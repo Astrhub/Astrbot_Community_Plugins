@@ -9,6 +9,10 @@ permissions:
   contents: read
   issues: write
 
+concurrency:
+  group: upstream-watch
+  cancel-in-progress: false
+
 jobs:
   watch:
     name: Check upstream spec
@@ -48,11 +52,8 @@ jobs:
             --color FBCA04 \
             --description "上游插件市场规范变化提醒" \
             --force
-          reported="$(gh issue list \
-            --label upstream-spec \
-            --state all \
-            --limit 200 \
-            --json title \
+          reported="$(gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/issues?labels=upstream-spec&state=all&per_page=100" \
             --jq '.[].title')"
           if printf '%s\n' "$reported" | grep -Fxq "$title"; then
             echo "同一次规范变化已经提醒过：$title"

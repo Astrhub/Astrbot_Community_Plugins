@@ -26,9 +26,14 @@ VERSION_ROW_PATTERN = re.compile(
     re.MULTILINE,
 )
 CURRENT_STATUS_MARKERS = ("当前", "Current")
+INLINE_TEXT_PATTERN = re.compile(r"[^\w\s.·\-]", re.UNICODE)
 
 CHANGED_EXIT_CODE = 3
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def fail(message: str) -> None:
+    raise SystemExit(f"上游规范比对失败：{message}")
 
 
 def http_get_text(url: str) -> str:
@@ -38,36 +43,48 @@ def http_get_text(url: str) -> str:
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
     if token:
         request.add_header("Authorization", f"Bearer {token}")
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return response.read().decode("utf-8")
-
-
-def http_get_text_or_empty(url: str) -> str:
     try:
-        return http_get_text(url)
-    except OSError:
-        return ""
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.read().decode("utf-8")
+    except OSError as error:
+        fail(f"请求 {url} 失败（{error}）")
 
 
-def fetch_default_branch() -> str:
+def fetch_head_commit(branch: str) -> str:
+    payload = json.loads(
+        http_get_text(
+            f"https://api.github.com/repos/{UPSTREAM_REPOSITORY}/commits/{branch}"
+        )
+    )
+    sha = str(payload.get("sha") or "")
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        fail(f"读取 {branch} 的最新提交失败")
+    return sha
+
+
+def fetch_branch() -> str:
     override = os.environ.get("UPSTREAM_BRANCH", "").strip()
     if override:
         return override
-    try:
-        payload = json.loads(
-            http_get_text(f"https://api.github.com/repos/{UPSTREAM_REPOSITORY}")
-        )
-    except OSError:
-        return "master"
-    return str(payload.get("default_branch") or "master")
+    payload = json.loads(
+        http_get_text(f"https://api.github.com/repos/{UPSTREAM_REPOSITORY}")
+    )
+    branch = str(payload.get("default_branch") or "")
+    if not branch:
+        fail("读取上游默认分支失败")
+    return branch
 
 
-def raw_url(branch: str, path: str) -> str:
-    return f"https://raw.githubusercontent.com/{UPSTREAM_REPOSITORY}/{branch}/{path}"
+def raw_url(commit: str, path: str) -> str:
+    return f"https://raw.githubusercontent.com/{UPSTREAM_REPOSITORY}/{commit}/{path}"
 
 
 def sha256_of(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def sanitize_inline(value: str, limit: int = 40) -> str:
+    return INLINE_TEXT_PATTERN.sub("", value).strip()[:limit]
 
 
 def parse_spec_versions(index_text: str) -> list[dict[str, str]]:
@@ -77,7 +94,7 @@ def parse_spec_versions(index_text: str) -> list[dict[str, str]]:
             {
                 "version": match.group("version"),
                 "schema": match.group("schema").strip("`"),
-                "status": match.group("status").strip(),
+                "status": sanitize_inline(match.group("status"), 20),
             }
         )
     return versions
@@ -103,21 +120,20 @@ def local_spec_version() -> str:
 
 
 def collect_upstream(branch: str) -> dict[str, Any]:
-    index_text = http_get_text(raw_url(branch, SPEC_INDEX_PATH))
+    commit = fetch_head_commit(branch)
+    index_text = http_get_text(raw_url(commit, SPEC_INDEX_PATH))
     versions = parse_spec_versions(index_text)
     version = current_version(versions)
-    page_text = (
-        http_get_text_or_empty(raw_url(branch, SPEC_PAGE_PATH.format(version=version)))
-        if version
-        else ""
-    )
+    if not version:
+        fail(f"{SPEC_INDEX_PATH} 中未解析到任何规范版本，请检查上游表格格式")
+    page_text = http_get_text(raw_url(commit, SPEC_PAGE_PATH.format(version=version)))
     return {
-        "branch": branch,
+        "branch": sanitize_inline(branch, 60),
+        "commit": commit,
         "market_spec_version": version,
         "spec_index_sha256": sha256_of(index_text),
-        "spec_page_sha256": sha256_of(page_text) if page_text else "",
+        "spec_page_sha256": sha256_of(page_text),
         "versions": versions,
-        "spec_page_available": bool(page_text),
     }
 
 
@@ -144,14 +160,14 @@ def render_report(
     )[:12]
     title = f"上游插件市场规范更新：{upstream['market_spec_version']}（spec {digest}）"
     rows = [
-        ("规范版本", baseline.get("market_spec_version", "")),
-        ("规范列表哈希", str(baseline.get("spec_index_sha256", ""))[:12]),
-        ("规范正文哈希", str(baseline.get("spec_page_sha256", ""))[:12]),
+        ("规范版本", str(baseline.get("market_spec_version") or "")),
+        ("规范列表哈希", str(baseline.get("spec_index_sha256") or "")[:12]),
+        ("规范正文哈希", str(baseline.get("spec_page_sha256") or "")[:12]),
     ]
     current_values = [
         upstream["market_spec_version"],
         upstream["spec_index_sha256"][:12],
-        upstream["spec_page_sha256"][:12] or "（正文暂不可取）",
+        upstream["spec_page_sha256"][:12],
     ]
     lines = [
         "## 上游插件市场规范变化",
@@ -168,10 +184,11 @@ def render_report(
     lines.extend(
         [
             "",
-            f"上游已发布版本：{listing or '（未解析到）'}",
+            f"上游已发布版本：{listing}",
             "",
-            f"上游分支：`{upstream['branch']}`；规范列表："
-            f"https://github.com/{UPSTREAM_REPOSITORY}/blob/{upstream['branch']}/{SPEC_INDEX_PATH}",
+            f"上游分支 `{upstream['branch']}` 提交 `{upstream['commit'][:12]}`；"
+            f"规范列表 https://github.com/{UPSTREAM_REPOSITORY}/blob/"
+            f"{upstream['commit']}/{SPEC_INDEX_PATH}",
             "",
             "处理建议：确认差异后同步 `ASTRBOT_MARKET_SPEC_VERSION`、`/plugins.json` 输出与 `docs/`，"
             "再执行 `python scripts/check_upstream.py --update-baseline` 刷新基线。",
@@ -185,11 +202,14 @@ def write_baseline(path: Path, upstream: dict[str, Any]) -> None:
         "market_spec_version": upstream["market_spec_version"],
         "spec_index_sha256": upstream["spec_index_sha256"],
         "spec_page_sha256": upstream["spec_page_sha256"],
+        "upstream_commit": upstream["commit"],
         "recorded_at": datetime.date.today().isoformat(),
     }
-    path.write_text(
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
+    os.replace(temporary, path)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -211,33 +231,31 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="用上游当前状态覆盖基线文件",
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="允许把基线降级到更早的规范版本",
+    )
     args = parser.parse_args(argv)
 
     baseline = load_baseline(args.baseline)
 
     if args.check_local:
-        version = local_spec_version()
-        recorded = str(baseline.get("market_spec_version") or "")
-        if version > recorded:
-            print(
-                f"{LOCAL_SPEC_CONSTANT} 为 {version}，基线仍为 {recorded}；"
-                "升级规范时请同步刷新 .github/upstream-baseline.json"
-            )
-            return 1
-        if version < recorded:
-            print(
-                f"本仓库实现 {version}，基线已记录上游 {recorded}；"
-                "同步新规范后刷新代码与基线"
-            )
-            return 0
-        print(f"{LOCAL_SPEC_CONSTANT} 与基线一致：{version}")
-        return 0
+        return check_local(baseline)
 
-    upstream = collect_upstream(fetch_default_branch())
+    upstream = collect_upstream(fetch_branch())
 
     if args.update_baseline:
+        recorded = str(baseline.get("market_spec_version") or "")
+        if recorded and upstream["market_spec_version"] < recorded and not args.force:
+            fail(
+                f"上游规范为 {upstream['market_spec_version']}，低于基线记录的 {recorded}；"
+                "如确认回退请加 --force"
+            )
         write_baseline(args.baseline, upstream)
-        print(f"已刷新基线：{upstream['market_spec_version']}")
+        print(
+            f"已刷新基线：{upstream['market_spec_version']}（{upstream['commit'][:12]}）"
+        )
         return 0
 
     changes = changed_fields(baseline, upstream)
@@ -252,6 +270,24 @@ def main(argv: list[str] | None = None) -> int:
         args.title.write_text(title, encoding="utf-8")
     print(report)
     return CHANGED_EXIT_CODE
+
+
+def check_local(baseline: dict[str, Any]) -> int:
+    version = local_spec_version()
+    recorded = str(baseline.get("market_spec_version") or "")
+    if version > recorded:
+        print(
+            f"{LOCAL_SPEC_CONSTANT} 为 {version}，基线仍为 {recorded}；"
+            "升级规范时请同步刷新 .github/upstream-baseline.json"
+        )
+        return 1
+    if version < recorded:
+        print(
+            f"本仓库实现 {version}，基线已记录上游 {recorded}；同步新规范后刷新代码与基线"
+        )
+        return 0
+    print(f"{LOCAL_SPEC_CONSTANT} 与基线一致：{version}")
+    return 0
 
 
 if __name__ == "__main__":
