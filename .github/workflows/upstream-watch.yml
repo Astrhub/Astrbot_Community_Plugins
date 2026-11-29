@@ -1,0 +1,64 @@
+name: Upstream Spec Watch
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  watch:
+    name: Check upstream spec
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compare upstream specification
+        id: compare
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          python3 scripts/check_upstream.py \
+            --baseline .github/upstream-baseline.json \
+            --report "$RUNNER_TEMP/report.md" \
+            --title "$RUNNER_TEMP/title.txt"
+          status=$?
+          set -e
+          if [ "$status" -eq 0 ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          elif [ "$status" -eq 3 ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            exit "$status"
+          fi
+
+      - name: Open issue for the new specification
+        if: steps.compare.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="$(cat "$RUNNER_TEMP/title.txt")"
+          gh label create upstream-spec \
+            --color FBCA04 \
+            --description "上游插件市场规范变化提醒" \
+            --force
+          reported="$(gh issue list \
+            --label upstream-spec \
+            --state all \
+            --limit 200 \
+            --json title \
+            --jq '.[].title')"
+          if printf '%s\n' "$reported" | grep -Fxq "$title"; then
+            echo "同一次规范变化已经提醒过：$title"
+            exit 0
+          fi
+          gh issue create \
+            --title "$title" \
+            --label upstream-spec \
+            --body-file "$RUNNER_TEMP/report.md"

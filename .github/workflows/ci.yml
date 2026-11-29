@@ -11,6 +11,8 @@ on:
       - "docker-compose*.yml"
       - "deploy/**"
       - ".github/workflows/ci.yml"
+      - "scripts/**"
+      - ".github/upstream-baseline.json"
   pull_request:
     branches: [main]
     paths:
@@ -21,6 +23,8 @@ on:
       - "docker-compose*.yml"
       - "deploy/**"
       - ".github/workflows/ci.yml"
+      - "scripts/**"
+      - ".github/upstream-baseline.json"
   merge_group:
   workflow_dispatch:
 
@@ -88,6 +92,9 @@ jobs:
                 api=true
                 web=true
                 ;;
+              scripts/*|.github/upstream-baseline.json)
+                api=true
+                ;;
               apps/api/*|Dockerfile|Dockerfile.*|docker-compose*.yml|deploy/*)
                 api=true
                 ;;
@@ -125,6 +132,9 @@ jobs:
 
       - name: Lint API
         run: uv run --project apps/api ruff check .
+
+      - name: Check specification baseline
+        run: python3 scripts/check_upstream.py --check-local
 
       - name: Test API
         run: uv run --project apps/api pytest

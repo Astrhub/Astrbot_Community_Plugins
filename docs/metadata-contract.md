@@ -2,6 +2,8 @@
 
 本约定与 AstrBot `4.30.0-beta.2`（源码提交 `6ee16ac19fdf3f181ac1a0ec83416108f1b74d81`）中的 `astrbot/core/star/star_manager.py`、`updater.py` 以及官方 [插件元数据示例](https://docs.astrbot.app/dev/star/plugin-publish.html) 保持对齐。
 
+上游规范基线记录在 `.github/upstream-baseline.json`：`scripts/check_upstream.py` 每日比对 `docs/zh/dev/plugin-market/index.md` 与当前规范正文，发现变化时由 `.github/workflows/upstream-watch.yml` 按变化项开 issue；同一份变化只提醒一次，`--check-local` 在 CI 中要求代码里的 `ASTRBOT_MARKET_SPEC_VERSION` 不高于基线记录，升级规范时必须同步刷新基线。
+
 > [!NOTE]
 > 本约定仅定义插件元数据文件的解析、预检与表单预填行为；服务端运行时烟雾测试探针的 AstrBot 基线版本仍按 [plugin-review-operations.md](plugin-review-operations.md) 独立固定与升级。
 
