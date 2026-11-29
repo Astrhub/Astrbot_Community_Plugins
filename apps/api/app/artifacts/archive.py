@@ -6,6 +6,7 @@ import re
 import stat
 import unicodedata
 import zipfile
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -15,6 +16,7 @@ import yaml
 from packaging.version import InvalidVersion, Version
 
 from ..config import ArtifactSettings
+from .policy import resolve_plugin_category
 
 PLUGIN_NAME_PATTERN = re.compile(r"^astrbot_plugin_[a-z0-9_]+$")
 GITHUB_HOSTS = {"github.com", "www.github.com"}
@@ -277,7 +279,7 @@ class ArchivePrechecker:
                 package_version=version,
                 normalized_package_version=normalized_version,
             )
-            metadata_warnings = tuple(plugin_view_warnings(metadata))
+            metadata_warnings = tuple(plugin_metadata_warnings(metadata))
             tree_sha256 = _tree_digest(members)
             return PrecheckResult(
                 metadata=metadata,
@@ -457,7 +459,23 @@ VIEW_SPEC_FIELDS = frozenset({"name", "target", "title", "description", "version
 VIEW_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9_-]+$")
 
 
-def plugin_view_warnings(metadata: dict[str, Any]) -> list[str]:
+def plugin_metadata_warnings(metadata: dict[str, Any]) -> list[str]:
+    """Collect metadata issues that AstrBot 4.30 rejects at load time."""
+    return _plugin_category_warnings(metadata) + _plugin_view_warnings(metadata)
+
+
+def _plugin_category_warnings(metadata: dict[str, Any]) -> list[str]:
+    if "category" not in metadata:
+        return []
+    value = metadata.get("category")
+    if not isinstance(value, str):
+        return [f"metadata category 必须是官方分类 ID 字符串，收到 {type(value).__name__}"]
+    if resolve_plugin_category(value) is None:
+        return [f"metadata category {value!r} 不是 AstrBot 官方分类 ID，市场与客户端都会忽略该值"]
+    return []
+
+
+def _plugin_view_warnings(metadata: dict[str, Any]) -> list[str]:
     """Collect AstrBot 4.30 ViewSpec violations; these never block the package."""
     key = "views" if "views" in metadata else "pages" if "pages" in metadata else ""
     if not key:
@@ -473,7 +491,7 @@ def plugin_view_warnings(metadata: dict[str, Any]) -> list[str]:
         if not isinstance(declaration, dict):
             warnings.append(f"{label} 必须是对象，AstrBot 4.30 会拒绝加载该插件")
             continue
-        unknown = sorted(set(declaration) - VIEW_SPEC_FIELDS)
+        unknown = sorted(str(key) for key in set(declaration) - VIEW_SPEC_FIELDS)
         if unknown:
             warnings.append(f"{label} 包含 AstrBot 4.30 不接受的字段：{', '.join(unknown)}")
         name = declaration.get("name")
@@ -499,7 +517,7 @@ def plugin_view_warnings(metadata: dict[str, Any]) -> list[str]:
         elif target == "plugin_page" and actions:
             warnings.append(f"{label} 的 target 为 plugin_page 时不能声明 actions")
 
-    duplicated = sorted({name for name in names if names.count(name) > 1})
+    duplicated = sorted(name for name, count in Counter(names).items() if count > 1)
     if duplicated:
         warnings.append(f"{key} 的视图名重复：{', '.join(duplicated)}")
     return warnings

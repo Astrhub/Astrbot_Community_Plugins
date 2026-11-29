@@ -175,7 +175,8 @@ def test_plugins_json_follows_astrbot_2026_06_27_schema_and_stable_md5(monkeypat
     feed = client.get("/plugins.json").json()
     assert list(feed) == ["$meta", "Alice/astrbot_plugin_weather"]
     meta = feed["$meta"]
-    assert [item["id"] for item in meta.pop("categories")] == [
+    categories = meta.pop("categories")
+    assert [item["id"] for item in categories] == [
         "utility",
         "ai_context",
         "entertainment",

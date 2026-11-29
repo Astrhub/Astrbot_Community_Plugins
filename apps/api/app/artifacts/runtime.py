@@ -38,7 +38,11 @@ from .malware import (
 )
 from .models import DecisionAction, DecisionSource, JobStatus, JobType, ReviewRunType
 from .notifications import ArtifactNotificationDispatcher
-from .policy import ReviewPolicyV1, parse_review_policy, review_policy_sha256
+from .policy import (
+    ReviewPolicyV1,
+    parse_review_policy,
+    policy_matches_sha256,
+)
 from .repository import InMemoryArtifactRepository, PgArtifactRepository
 from .runtime_dispatch import RuntimeDispatchController
 from .service import ArtifactService
@@ -343,7 +347,7 @@ class ArtifactRuntime:
                 reasons.append("active_policy_not_validated")
             if str(summary.get("policy_sha256") or "") != str(active.get("policy_sha256") or ""):
                 reasons.append("active_policy_validation_stale")
-            if review_policy_sha256(policy_model) != str(active.get("policy_sha256") or ""):
+            if not policy_matches_sha256(policy_model, str(active.get("policy_sha256") or "")):
                 reasons.append("active_policy_hash_mismatch")
         policy_component = _health_component(
             enabled=True,

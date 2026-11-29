@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import copy
 import json
 
@@ -11,6 +12,7 @@ from app.artifacts.policy import (
     ReviewPolicyStage,
     ReviewPolicyV1,
     canonical_policy_json,
+    policy_matches_sha256,
     review_policy_json_schema,
     review_policy_sha256,
 )
@@ -316,3 +318,38 @@ def test_review_policy_accepts_legacy_category_ids() -> None:
         "other",
     ]
     assert policy.category.default_category.value == "utility"
+
+
+def test_stored_policy_hash_survives_category_renaming() -> None:
+    payload = policy_payload()
+    payload["category"]["allowed_categories"] = [
+        "ai_tools",
+        "entertainment",
+        "integrations",
+        "productivity",
+        "utilities",
+        "other",
+    ]
+    payload["category"]["default_category"] = "ai_tools"
+    policy = ReviewPolicyV1.model_validate(payload)
+
+    legacy_document = policy.model_dump(mode="json")
+    legacy_document["category"]["allowed_categories"] = [
+        "ai_tools",
+        "entertainment",
+        "integrations",
+        "productivity",
+        "utilities",
+        "other",
+    ]
+    legacy_document["category"]["default_category"] = "ai_tools"
+    legacy_hash = hashlib.sha256(
+        json.dumps(
+            legacy_document, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+        ).encode("utf-8")
+    ).hexdigest()
+
+    assert legacy_hash != review_policy_sha256(policy)
+    assert policy_matches_sha256(policy, legacy_hash)
+    assert policy_matches_sha256(policy, review_policy_sha256(policy))
+    assert not policy_matches_sha256(policy, "0" * 64)

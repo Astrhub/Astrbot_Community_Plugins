@@ -2165,15 +2165,18 @@ async def run_category_migration_scenario(url: str) -> None:
         await apply_schema_migrations(connection, migrations[:-1])
         await seed_market(connection)
         await connection.execute(
-            "UPDATE market_plugins SET category = 'utilities', suggested_category = 'ai_tools'"
+            "UPDATE market_plugins SET category = 'utilities', suggested_category = 'ai_tools',"
+            " metadata = jsonb_set(metadata, '{category}', '\"utilities\"')"
         )
 
         await apply_schema_migrations(connection, migrations)
 
         row = await connection.fetchrow(
-            "SELECT category, suggested_category FROM market_plugins WHERE id = 'plugin-1'"
+            "SELECT category, suggested_category, metadata->>'category' AS metadata_category"
+            " FROM market_plugins WHERE id = 'plugin-1'"
         )
         assert (row["category"], row["suggested_category"]) == ("utility", "ai_context")
+        assert row["metadata_category"] == "utility"
         definition = await connection.fetchval(
             "SELECT pg_get_constraintdef(oid) FROM pg_constraint"
             " WHERE conname = 'market_plugins_category_check'"

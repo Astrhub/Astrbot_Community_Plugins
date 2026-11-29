@@ -535,6 +535,48 @@ def review_policy_sha256(payload: Mapping[str, Any] | ReviewPolicyV1) -> str:
     return hashlib.sha256(canonical_policy_json(payload).encode("utf-8")).hexdigest()
 
 
+_LEGACY_CATEGORY_NAMES = {
+    "ai_context": "ai_tools",
+    "integration": "integrations",
+    "utility": "utilities",
+}
+_LEGACY_CATEGORY_ORDER = {
+    "ai_tools": 0,
+    "entertainment": 1,
+    "integrations": 2,
+    "productivity": 3,
+    "utilities": 4,
+    "other": 5,
+}
+
+
+def legacy_review_policy_sha256(payload: Mapping[str, Any] | ReviewPolicyV1) -> str:
+    """Hash a stored policy the way releases before AstrBot 4.30 did, or return an empty string."""
+    document = parse_review_policy(payload).model_dump(mode="json")
+    category = document.get("category")
+    if not isinstance(category, dict):
+        return ""
+    allowed = category.get("allowed_categories")
+    if not isinstance(allowed, list) or not allowed:
+        return ""
+    legacy_names = [_LEGACY_CATEGORY_NAMES.get(str(value), str(value)) for value in allowed]
+    if any(name not in _LEGACY_CATEGORY_ORDER for name in legacy_names):
+        return ""
+    category["allowed_categories"] = sorted(legacy_names, key=_LEGACY_CATEGORY_ORDER.__getitem__)
+    default_category = str(category.get("default_category") or "")
+    category["default_category"] = _LEGACY_CATEGORY_NAMES.get(default_category, default_category)
+    serialized = json.dumps(document, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def policy_matches_sha256(payload: Mapping[str, Any] | ReviewPolicyV1, expected: str) -> bool:
+    """Accept the current canonical hash or the pre-4.30 category ordering."""
+    digest = str(expected or "")
+    if not digest:
+        return False
+    return digest in {review_policy_sha256(payload), legacy_review_policy_sha256(payload)}
+
+
 def review_policy_json_schema() -> dict[str, Any]:
     return ReviewPolicyV1.model_json_schema()
 

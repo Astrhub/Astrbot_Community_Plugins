@@ -230,3 +230,48 @@ def test_archive_rejects_metadata_above_one_megabyte(tmp_path):
         ArchivePrechecker(load_settings({}).artifacts).inspect(
             path, expected_repo="https://github.com/org/astrbot_plugin_demo"
         )
+
+
+def test_archive_warns_about_unknown_category_without_blocking(tmp_path):
+    path = _write_plugin_archive(
+        tmp_path,
+        "\n".join(
+            [
+                "name: astrbot_plugin_demo",
+                "desc: 插件描述",
+                "version: 1.0.0",
+                "author: Alice",
+                "repo: https://github.com/org/astrbot_plugin_demo",
+                "category: chatbot",
+            ]
+        ),
+    )
+    result = ArchivePrechecker(load_settings({}).artifacts).inspect(
+        path, expected_repo="https://github.com/org/astrbot_plugin_demo"
+    )
+
+    assert result.metadata["category"] == "chatbot"
+    assert any("category" in warning for warning in result.warnings)
+
+
+def test_archive_handles_non_string_view_keys(tmp_path):
+    path = _write_plugin_archive(
+        tmp_path,
+        "\n".join(
+            [
+                "name: astrbot_plugin_demo",
+                "desc: 插件描述",
+                "version: 1.0.0",
+                "author: Alice",
+                "repo: https://github.com/org/astrbot_plugin_demo",
+                "views:",
+                "  - name: ok_view",
+                "    1: legacy_key",
+            ]
+        ),
+    )
+    result = ArchivePrechecker(load_settings({}).artifacts).inspect(
+        path, expected_repo="https://github.com/org/astrbot_plugin_demo"
+    )
+
+    assert any("不接受的字段" in warning for warning in result.warnings)
