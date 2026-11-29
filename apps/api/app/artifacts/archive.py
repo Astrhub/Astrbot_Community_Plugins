@@ -491,7 +491,7 @@ def _plugin_view_warnings(metadata: dict[str, Any]) -> list[str]:
         if not isinstance(declaration, dict):
             warnings.append(f"{label} 必须是对象，AstrBot 4.30 会拒绝加载该插件")
             continue
-        unknown = sorted(str(key) for key in set(declaration) - VIEW_SPEC_FIELDS)
+        unknown = sorted(str(field) for field in set(declaration) - VIEW_SPEC_FIELDS)
         if unknown:
             warnings.append(f"{label} 包含 AstrBot 4.30 不接受的字段：{', '.join(unknown)}")
         name = declaration.get("name")
@@ -500,7 +500,7 @@ def _plugin_view_warnings(metadata: dict[str, Any]) -> list[str]:
         else:
             warnings.append(f"{label}.name 必须匹配 ^[a-zA-Z0-9_-]+$")
         target = declaration.get("target", "plugin_page")
-        if target not in VIEW_TARGETS:
+        if not isinstance(target, str) or target not in VIEW_TARGETS:
             warnings.append(f"{label}.target 只能是 {', '.join(sorted(VIEW_TARGETS))}")
         title = declaration.get("title", "")
         if not isinstance(title, str) or len(title) > 200:

@@ -254,7 +254,7 @@ def test_archive_warns_about_unknown_category_without_blocking(tmp_path):
     assert any("category" in warning for warning in result.warnings)
 
 
-def test_archive_handles_non_string_view_keys(tmp_path):
+def test_archive_handles_malformed_view_declarations(tmp_path):
     path = _write_plugin_archive(
         tmp_path,
         "\n".join(
@@ -267,6 +267,8 @@ def test_archive_handles_non_string_view_keys(tmp_path):
                 "views:",
                 "  - name: ok_view",
                 "    1: legacy_key",
+                "  - name: list_target",
+                "    target: [chat_message]",
             ]
         ),
     )
@@ -275,3 +277,4 @@ def test_archive_handles_non_string_view_keys(tmp_path):
     )
 
     assert any("不接受的字段" in warning for warning in result.warnings)
+    assert any("target" in warning for warning in result.warnings)
