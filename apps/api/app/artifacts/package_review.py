@@ -13,7 +13,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from .models import FindingSeverity, RiskLevel, risk_rank
-from .policy import LlmPolicy, PluginCategory, ReviewPolicyStage
+from .policy import LlmPolicy, PluginCategory, ReviewPolicyStage, resolve_category_field
 from .repository import ArtifactRepository
 from .storage import ArtifactStorage, ArtifactStorageError
 from .structured_llm import (
@@ -265,6 +265,12 @@ class PackageInputCoverageV1(_FrozenModel):
 
 class PackageReviewInputV1(_FrozenModel):
     schema_version: Literal["1"] = PACKAGE_INPUT_SCHEMA_VERSION
+
+    @field_validator("allowed_categories", mode="before")
+    @classmethod
+    def resolve_legacy_allowed_categories(cls, value: Any) -> Any:
+        return resolve_category_field(value)
+
     metadata: PackageMetadataV1
     readme_summary: str = Field(default="", max_length=MAX_README_CHARS)
     file_tree: tuple[PackageFileV1, ...] = Field(default=(), max_length=MAX_FILE_TREE_ITEMS)
@@ -313,6 +319,12 @@ class PackageReviewResultV1(_FrozenModel):
     risk_summary: str = Field(min_length=1, max_length=2000)
     suggested_files: tuple[str, ...] = Field(max_length=500)
     suggested_category: PluginCategory | None
+
+    @field_validator("suggested_category", mode="before")
+    @classmethod
+    def resolve_legacy_category(cls, value: Any) -> Any:
+        return resolve_category_field(value)
+
     confidence: float = Field(ge=0, le=1, allow_inf_nan=False)
     reasons: tuple[str, ...] = Field(min_length=1, max_length=20)
     coverage_notes: tuple[str, ...] = Field(max_length=20)

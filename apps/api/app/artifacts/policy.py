@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from enum import StrEnum
 from pathlib import PurePosixPath
@@ -46,17 +47,60 @@ class PolicySeverity(StrEnum):
 
 
 class PluginCategory(StrEnum):
-    AI_TOOLS = "ai_tools"
+    UTILITY = "utility"
+    AI_CONTEXT = "ai_context"
     ENTERTAINMENT = "entertainment"
-    INTEGRATIONS = "integrations"
+    GAME = "game"
+    MEDIA = "media"
     PRODUCTIVITY = "productivity"
-    UTILITIES = "utilities"
+    INTEGRATION = "integration"
+    PLATFORM_ADAPTER = "platform_adapter"
+    PROVIDER_ADAPTER = "provider_adapter"
     OTHER = "other"
+
+
+# AstrBot 4.30 起市场分类 ID 与官方推荐值对齐，旧的三个 ID 只在读取历史数据时映射。
+LEGACY_PLUGIN_CATEGORIES = {
+    "ai_tools": PluginCategory.AI_CONTEXT,
+    "integrations": PluginCategory.INTEGRATION,
+    "utilities": PluginCategory.UTILITY,
+}
+_REPORTED_LEGACY_CATEGORIES: set[str] = set()
+
+
+def resolve_plugin_category(value: Any) -> PluginCategory | None:
+    """Resolve a stored category value, mapping legacy IDs with a one-time warning."""
+    normalized = str(value or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if not normalized:
+        return None
+    if normalized in _CATEGORY_ORDER:
+        return PluginCategory(normalized)
+    legacy = LEGACY_PLUGIN_CATEGORIES.get(normalized)
+    if legacy is not None:
+        if normalized not in _REPORTED_LEGACY_CATEGORIES:
+            _REPORTED_LEGACY_CATEGORIES.add(normalized)
+            LOGGER.warning(
+                "Legacy plugin category %s is mapped to %s; new submissions must use the official category IDs",
+                normalized,
+                legacy.value,
+            )
+        return legacy
+    return None
+
+
+def resolve_category_field(value: Any) -> Any:
+    """Map legacy category values inside pydantic input without rejecting unknown ones."""
+    return (
+        tuple(resolve_plugin_category(item) or item for item in value)
+        if isinstance(value, (list, tuple))
+        else resolve_plugin_category(value) or value
+    )
 
 
 _STAGE_ORDER = {stage: index for index, stage in enumerate(ReviewPolicyStage)}
 _CATEGORY_ORDER = {category: index for index, category in enumerate(PluginCategory)}
 _SEVERITY_ORDER = {severity: index for index, severity in enumerate(PolicySeverity)}
+LOGGER = logging.getLogger(__name__)
 
 
 class FrozenPolicyModel(BaseModel):
@@ -320,6 +364,11 @@ class CategoryPolicy(FrozenPolicyModel):
         if normalized and not _SAFE_IDENTIFIER.fullmatch(normalized):
             raise ValueError("category model and prompt_version must be public identifiers")
         return normalized
+
+    @field_validator("allowed_categories", "default_category", mode="before")
+    @classmethod
+    def resolve_legacy_category_values(cls, value: Any) -> Any:
+        return resolve_category_field(value)
 
     @field_validator("allowed_categories")
     @classmethod

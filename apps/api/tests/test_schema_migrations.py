@@ -162,6 +162,7 @@ def test_artifact_foundation_migration_declares_required_schema() -> None:
         "20261126_015_download_tracking",
         "20261127_016_user_uploaded_avatar",
         "20261127_017_user_sessions",
+        "20261128_018_official_plugin_categories",
     ]
     sql = migrations[0].sql
     for table in (

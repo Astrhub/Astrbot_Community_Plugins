@@ -285,11 +285,15 @@ def test_review_policy_canonical_json_and_hash_ignore_set_order() -> None:
     second["runtime_targets"] = list(reversed(second["runtime_targets"]))
     second["category"]["allowed_categories"] = [
         "other",
-        "utilities",
+        "provider_adapter",
+        "platform_adapter",
+        "integration",
         "productivity",
-        "integrations",
+        "media",
+        "game",
         "entertainment",
-        "ai_tools",
+        "ai_context",
+        "utility",
     ]
 
     canonical = canonical_policy_json(first)
@@ -297,3 +301,18 @@ def test_review_policy_canonical_json_and_hash_ignore_set_order() -> None:
     assert review_policy_sha256(first) == review_policy_sha256(second)
     assert len(review_policy_sha256(first)) == 64
     assert " " not in canonical
+
+
+def test_review_policy_accepts_legacy_category_ids() -> None:
+    payload = policy_payload()
+    payload["category"]["allowed_categories"] = ["utilities", "entertainment", "other"]
+    payload["category"]["default_category"] = "utilities"
+
+    policy = ReviewPolicyV1.model_validate(payload)
+
+    assert [category.value for category in policy.category.allowed_categories] == [
+        "utility",
+        "entertainment",
+        "other",
+    ]
+    assert policy.category.default_category.value == "utility"

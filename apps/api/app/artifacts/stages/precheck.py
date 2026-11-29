@@ -2,15 +2,19 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+
 from ..archive import ArchivePrechecker, PrecheckError, read_member
 from ..models import JobType, ReviewStatus
 from ..storage import build_content_key
 from .base import StageContext, StageOutcome
+
+LOGGER = logging.getLogger(__name__)
 
 
 class PrecheckStage:
@@ -139,6 +143,12 @@ class PrecheckStage:
                     details={"path": exc.path, "risk_level": risk},
                 )
 
+            for warning in result.warnings:
+                LOGGER.warning(
+                    "plugin metadata warning for artifact %s: %s",
+                    context.artifact["id"],
+                    warning,
+                )
             manifests: list[dict[str, Any]] = []
             for member in result.members:
                 file_id = _file_id(str(context.artifact["id"]), member.path)
@@ -185,6 +195,7 @@ class PrecheckStage:
                         "normalized_version": result.normalized_version,
                         "file_count": len(result.members),
                         "tree_sha256": result.tree_sha256,
+                        "metadata_warnings": list(result.warnings),
                         "metadata": {
                             key: result.metadata.get(key)
                             for key in (

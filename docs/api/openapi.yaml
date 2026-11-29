@@ -828,7 +828,7 @@ paths:
     get:
       tags: [AstrBot Source]
       summary: AstrBot 插件源 feed
-      description: 遵循 AstrBot 2026-06-27 插件市场 JSON 规范（Schema Version 1），顶层包含 $meta 并以 author/name 为插件键。
+      description: 遵循 AstrBot 2026-11-25 插件市场 JSON 规范（Schema Version 1），顶层包含 $meta 与分类定义 $meta.categories，并以 author/name 为插件键。
       responses:
         "200":
           description: 插件源 JSON

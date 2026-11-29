@@ -1,9 +1,9 @@
 # 插件元数据读取约定
 
-本约定与 AstrBot `4.28.0`（源码提交 `f66eeb224516f2680a19123752dad667b23570bc`）中的 `astrbot/core/star/star_manager.py`、`updater.py` 以及官方 [helloworld 插件模板元数据](https://github.com/Soulter/helloworld/blob/8bbec36ebe40846b24d779c9a168b4042470eb160/metadata.yaml) 保持对齐。
+本约定与 AstrBot `4.30.0-beta.2`（源码提交 `6ee16ac19fdf3f181ac1a0ec83416108f1b74d81`）中的 `astrbot/core/star/star_manager.py`、`updater.py` 以及官方 [插件元数据示例](https://docs.astrbot.app/dev/star/plugin-publish.html) 保持对齐。
 
 > [!NOTE]
-> 本约定仅定义插件元数据文件的解析与表单预填行为；服务端运行时烟雾测试探针的 AstrBot 基线版本仍按 [plugin-review-operations.md](plugin-review-operations.md) 独立固定与升级。
+> 本约定仅定义插件元数据文件的解析、预检与表单预填行为；服务端运行时烟雾测试探针的 AstrBot 基线版本仍按 [plugin-review-operations.md](plugin-review-operations.md) 独立固定与升级。
 
 ## 元数据来源边界
 
@@ -17,6 +17,9 @@
 - **`desc` 与别名兼容**：当 `desc` 键不存在时，自动兼容读取 `description`；如果 `desc` 键显式存在但为空，不使用别名覆盖。完整描述不作 120 字截断。
 - **`display_name`**：可选字段。未填写时在表单、数据库与导出结果中均保持为空，不因展示名与描述内容相同而做替换；卡片展示时若缺少展示名，自动回退显示插件名 `name`。
 - **`short_desc`**：可选字段，与完整描述 `desc` 独立保存。卡片摘要按 `short_desc → desc → 空` 顺序展示，不会把短描述写回完整描述字段。
-- **YAML 解析**：完整支持多行文本、引号与注释，且只提取顶层键，避免将嵌套结构中的同名字段误判为插件顶层元数据。
+- **`category`**：可选字段，取值必须是 AstrBot 官方推荐的 10 个分类 ID 之一：`utility`、`ai_context`、`entertainment`、`game`、`media`、`productivity`、`integration`、`platform_adapter`、`provider_adapter`、`other`。历史数据中的 `ai_tools`、`integrations`、`utilities` 已由迁移 `20261128_018_official_plugin_categories.sql` 直接改写为新 ID；运行时读取遇到旧值仍按别名映射并记录告警，新提交只写入新 ID。
+- **`views` 与 `pages` 别名**：AstrBot 4.29.0 起使用 `views` 声明插件视图，`pages` 作为兼容别名仅在 `views` 键缺失时生效（与 `desc`/`description` 相同的键存在性规则）。
+- **YAML 解析**：完整支持多行文本、引号与注释，且只提取顶层键，避免将嵌套结构中的同名字段误判为插件顶层元数据。单个 `metadata.yaml` 上限 1 MiB，与 AstrBot 一致。
 - **预检必填项**：插件包预检要求 `name`、`desc`、`version`、`author` 均为非空字符串（`author` 不能包含 `/` 或 ASCII 控制字符），`repo` 必须属于受支持 OAuth Git 平台的公开 HTTPS 白名单地址并与市场登记仓库规范化地址一致，`display_name` 为可选项。
+- **视图声明只告警**：`views`/`pages` 中不符合 AstrBot `ViewSpec` 的声明（非列表、非对象、未知字段、`name` 不匹配 `^[a-zA-Z0-9_-]+$`、`target` 不在允许集合、`title` 超过 200 字符、`description` 超过 500 字符、`version` 不是 ≥1 的整数、`actions` 非字符串列表、`plugin_page` 声明 `actions`、视图名重复）只写入预检记录的 `metadata_warnings` 并记录告警日志，不阻断上架。
 - **市场提交校验**：插件名前缀（`astrbot_plugin_*`）、`author` 字符合法性、`author/name` 全局不区分大小写唯一性、官方分类白名单与最大标签数规则仍在提交时统一校验；预填表单直接展示元数据文件中的原始名称，不用仓库名掩盖不符合规范的名称。

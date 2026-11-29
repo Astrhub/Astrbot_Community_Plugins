@@ -7,11 +7,15 @@
 
 /** 插件分类（市场约定值，未匹配时归一化为 `other`）。 */
 export type PluginCategory =
-  | "ai_tools"
+  | "utility"
+  | "ai_context"
   | "entertainment"
-  | "integrations"
+  | "game"
+  | "media"
   | "productivity"
-  | "utilities"
+  | "integration"
+  | "platform_adapter"
+  | "provider_adapter"
   | "other";
 
 /** 插件排序键。 */

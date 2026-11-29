@@ -99,7 +99,7 @@ def test_public_private_and_error_route_seo_matrix(tmp_path: Path, monkeypatch: 
             "author": "Alice Name",
             "repo": "https://github.com/AliceGH/astrbot_plugin_weather",
             "tags": ["weather", "tool"],
-            "category": "utilities",
+            "category": "utility",
             "version": "1.2.3",
         },
     )

@@ -343,7 +343,7 @@ def test_third_party_submit_preview_readme_feed_and_redirect_guard(
         "desc: Works across git providers\n"
         "author: alice\n"
         "version: v1.2.0\n"
-        "category: utilities\n"
+        "category: utility\n"
     ).encode("utf-8")
     readme_md = b"# Multi Git Plugin\n\nRendered via backend."
     i18n_en = json.dumps({"metadata": {"display_name": "Multi Git EN"}}).encode("utf-8")
@@ -518,7 +518,7 @@ def test_third_party_submit_preview_readme_feed_and_redirect_guard(
             "desc": "Works across git providers",
             "author": "alice",
             "repo": repo_url,
-            "category": "utilities",
+            "category": "utility",
             "tags": ["multi"],
         },
     )

@@ -11,7 +11,7 @@
 
 - 详情查询接口 `/v1/plugins/by-author/{username}/{name}` 仅返回已上架插件；按 ID 访问的接口供评论、点赞、管理操作与审查工作台使用。
 - 旧 2 段地址 `/plugin/{id}` 已不再支持，统一返回真实 HTTP `404`（带 `noindex,nofollow`），不做重定向；未知或已下架插件同样返回真实 `404`。对于缺少 `owner_username` 且缺少 `owner_github_login` 的异常插件记录，公开接口的 `canonical_path` 返回空字符串，前端插件卡片、管理列表、运行时 SSR 首页及 `/sitemap.xml` 均不为其生成公开详情链接。
-- `/plugins.json` 遵循 AstrBot `2026-06-27` 插件市场 JSON 规范（Schema Version 1）：根对象包含保留键 `$meta`，插件条目使用 `${author}/${name}` 作为对象键，条目内保留实际插件名 `name` 且不输出客户端保留字段 `market_plugin_id`，同时允许不同作者登记同名插件且支持在 AstrBot 中与其他合规插件源互通绑定。
+- `/plugins.json` 遵循 AstrBot `2026-11-25` 插件市场 JSON 规范（Schema Version 1）：根对象包含保留键 `$meta`，其中 `$meta.categories` 输出官方 10 个分类 ID 与中英文显示名；插件条目使用 `${author}/${name}` 作为对象键，条目内保留实际插件名 `name`、输出解析后的官方 `category` 且不输出客户端保留字段 `market_plugin_id`，同时允许不同作者登记同名插件且支持在 AstrBot 中与其他合规插件源互通绑定。
 
 > [!NOTE]
 > 市场允许不同作者登记同名插件，但这并不意味着 AstrBot 能在同一实例中同时加载两个同名 Python 插件模块。

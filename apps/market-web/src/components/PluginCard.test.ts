@@ -20,7 +20,7 @@ const plugin: Plugin = {
   owner_username: "Alice",
   repo: "https://github.com/alice/astrbot_plugin_new",
   tags: ["demo"],
-  category: "utilities",
+  category: "utility",
   stars: 12,
   likes: 7,
   comments_count: 3,

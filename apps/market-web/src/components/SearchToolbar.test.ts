@@ -10,7 +10,7 @@ function mountToolbar(props: Record<string, unknown> = {}) {
     props: {
       categoryOptions: [
         { label: "全部分类", value: "all" },
-        { label: "实用工具", value: "utilities" },
+        { label: "实用工具", value: "utility" },
       ],
       ...props,
     },

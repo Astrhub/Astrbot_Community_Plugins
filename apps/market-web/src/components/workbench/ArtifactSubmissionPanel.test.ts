@@ -14,7 +14,7 @@ const plugin: Plugin = {
   version: "v1.0.0",
   logo: "",
   tags: [],
-  category: "utilities",
+  category: "utility",
   stars: 0,
   likes: 0,
   comments_count: 0,

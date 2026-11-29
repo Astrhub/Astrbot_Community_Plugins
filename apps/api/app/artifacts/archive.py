@@ -50,7 +50,7 @@ TEXT_SUFFIXES = {
     ".yaml",
     ".yml",
 }
-MAX_METADATA_BYTES = 256 * 1024
+MAX_METADATA_BYTES = 1024 * 1024
 LANGUAGE_BY_SUFFIX = {
     ".css": "css",
     ".html": "html",
@@ -164,6 +164,7 @@ class PrecheckResult:
     normalized_version: str
     tree_sha256: str
     members: tuple[ArchiveMember, ...]
+    warnings: tuple[str, ...] = ()
 
 
 class ArchivePrechecker:
@@ -276,6 +277,7 @@ class ArchivePrechecker:
                 package_version=version,
                 normalized_package_version=normalized_version,
             )
+            metadata_warnings = tuple(plugin_view_warnings(metadata))
             tree_sha256 = _tree_digest(members)
             return PrecheckResult(
                 metadata=metadata,
@@ -283,6 +285,7 @@ class ArchivePrechecker:
                 normalized_version=normalized_version,
                 tree_sha256=tree_sha256,
                 members=tuple(sorted(members, key=lambda item: item.path)),
+                warnings=metadata_warnings,
             )
 
 
@@ -445,6 +448,61 @@ def _validate_metadata(metadata: dict[str, Any], *, expected_repo: str) -> tuple
     if not re.fullmatch(r"[A-Za-z0-9._-]+", version):
         raise PrecheckError("version_path_unsafe", "metadata 版本号不能安全用于 CDN 路径")
     return version, normalize_version(version)
+
+
+VIEW_TARGETS = frozenset(
+    {"chat_message", "chat_workbench", "chat_workbench_with_launcher", "plugin_page"}
+)
+VIEW_SPEC_FIELDS = frozenset({"name", "target", "title", "description", "version", "actions"})
+VIEW_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9_-]+$")
+
+
+def plugin_view_warnings(metadata: dict[str, Any]) -> list[str]:
+    """Collect AstrBot 4.30 ViewSpec violations; these never block the package."""
+    key = "views" if "views" in metadata else "pages" if "pages" in metadata else ""
+    if not key:
+        return []
+    declarations = metadata.get(key)
+    if not isinstance(declarations, list):
+        return [f"metadata {key} 必须是列表，AstrBot 4.30 会拒绝加载该插件"]
+
+    warnings: list[str] = []
+    names: list[str] = []
+    for index, declaration in enumerate(declarations):
+        label = f"{key}[{index}]"
+        if not isinstance(declaration, dict):
+            warnings.append(f"{label} 必须是对象，AstrBot 4.30 会拒绝加载该插件")
+            continue
+        unknown = sorted(set(declaration) - VIEW_SPEC_FIELDS)
+        if unknown:
+            warnings.append(f"{label} 包含 AstrBot 4.30 不接受的字段：{', '.join(unknown)}")
+        name = declaration.get("name")
+        if isinstance(name, str) and VIEW_NAME_PATTERN.fullmatch(name):
+            names.append(name)
+        else:
+            warnings.append(f"{label}.name 必须匹配 ^[a-zA-Z0-9_-]+$")
+        target = declaration.get("target", "plugin_page")
+        if target not in VIEW_TARGETS:
+            warnings.append(f"{label}.target 只能是 {', '.join(sorted(VIEW_TARGETS))}")
+        title = declaration.get("title", "")
+        if not isinstance(title, str) or len(title) > 200:
+            warnings.append(f"{label}.title 必须是不超过 200 字符的字符串")
+        description = declaration.get("description", "")
+        if not isinstance(description, str) or len(description) > 500:
+            warnings.append(f"{label}.description 必须是不超过 500 字符的字符串")
+        version = declaration.get("version", 1)
+        if not isinstance(version, int) or isinstance(version, bool) or version < 1:
+            warnings.append(f"{label}.version 必须是大于等于 1 的整数")
+        actions = declaration.get("actions", [])
+        if not isinstance(actions, list) or any(not isinstance(action, str) for action in actions):
+            warnings.append(f"{label}.actions 必须是字符串列表")
+        elif target == "plugin_page" and actions:
+            warnings.append(f"{label} 的 target 为 plugin_page 时不能声明 actions")
+
+    duplicated = sorted({name for name in names if names.count(name) > 1})
+    if duplicated:
+        warnings.append(f"{key} 的视图名重复：{', '.join(duplicated)}")
+    return warnings
 
 
 def _tree_digest(members: list[ArchiveMember]) -> str:

@@ -63,7 +63,7 @@ describe("multi-tag filtering", () => {
         owner_username: "alice",
         owner_user_id: "usr_internal_secret_999",
         tags: ["工具"],
-        category: "utilities",
+        category: "utility",
         stars: 0,
         likes: 0,
         comments_count: 0,

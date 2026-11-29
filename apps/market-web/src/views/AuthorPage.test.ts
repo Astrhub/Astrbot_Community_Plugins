@@ -86,7 +86,7 @@ const listedPlugin: Plugin = {
   repo: "https://github.com/alice/astrbot_plugin_alpha",
   social_link: "https://alice.dev",
   tags: ["tools"],
-  category: "utilities",
+  category: "utility",
   stars: 10,
   likes: 3,
   comments_count: 1,

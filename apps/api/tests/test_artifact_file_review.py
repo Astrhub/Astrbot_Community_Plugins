@@ -79,7 +79,7 @@ def _package_result(**updates: Any) -> dict[str, Any]:
         "risk_level": "low",
         "risk_summary": "Package metadata suggests network behavior.",
         "suggested_files": ["helper.py"],
-        "suggested_category": "utilities",
+        "suggested_category": "utility",
         "confidence": 0.8,
         "reasons": ["The package registers network-facing handlers."],
         "coverage_notes": [],

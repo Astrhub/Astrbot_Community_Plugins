@@ -278,7 +278,7 @@ function handleToggleCdn(enabled: boolean, whitelist?: boolean): void {
             <n-select
               v-model:value="draft.category"
               :options="categoryOptions"
-              placeholder="生活实用"
+              placeholder="实用工具"
               :disabled="isBusy"
             />
           </div>
