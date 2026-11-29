@@ -31,6 +31,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   changes:
     name: Detect Changed Code
@@ -137,7 +141,8 @@ jobs:
         run: python3 scripts/check_upstream.py --check-local
 
       - name: Test API
-        run: uv run --project apps/api pytest
+        # --dist loadfile：按测试文件分发，同文件的用例仍在同一 worker 内顺序执行
+        run: uv run --project apps/api pytest -n auto --dist loadfile
 
   web:
     name: Vue market
