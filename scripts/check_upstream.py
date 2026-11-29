@@ -107,10 +107,6 @@ def current_version(versions: list[dict[str, str]]) -> str:
     return versions[0]["version"] if versions else ""
 
 
-def load_baseline(path: Path) -> dict[str, Any]:
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
 def local_spec_version() -> str:
     source = (REPO_ROOT / "apps/api/app/main.py").read_text(encoding="utf-8")
     match = SPEC_CONSTANT_PATTERN.search(source)
@@ -169,6 +165,10 @@ def render_report(
         upstream["spec_index_sha256"][:12],
         upstream["spec_page_sha256"][:12],
     ]
+    advice = (
+        "处理建议：确认差异后同步 `ASTRBOT_MARKET_SPEC_VERSION`、`/plugins.json` 输出与 `docs/`，"
+        "再执行 `python scripts/check_upstream.py --update-baseline` 刷新基线。"
+    )
     lines = [
         "## 上游插件市场规范变化",
         "",
@@ -190,14 +190,15 @@ def render_report(
             f"规范列表 https://github.com/{UPSTREAM_REPOSITORY}/blob/"
             f"{upstream['commit']}/{SPEC_INDEX_PATH}",
             "",
-            "处理建议：确认差异后同步 `ASTRBOT_MARKET_SPEC_VERSION`、`/plugins.json` 输出与 `docs/`，"
-            "再执行 `python scripts/check_upstream.py --update-baseline` 刷新基线。",
+            advice,
         ]
     )
     return title, "\n".join(lines)
 
 
-def write_baseline(path: Path, upstream: dict[str, Any]) -> None:
+def write_baseline(path: Path, upstream: dict[str, Any], original_text: str) -> None:
+    if path.read_text(encoding="utf-8") != original_text:
+        fail("基线文件在运行期间被修改，已放弃写入")
     payload = {
         "market_spec_version": upstream["market_spec_version"],
         "spec_index_sha256": upstream["spec_index_sha256"],
@@ -238,7 +239,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    baseline = load_baseline(args.baseline)
+    original_text = args.baseline.read_text(encoding="utf-8")
+    baseline = json.loads(original_text)
 
     if args.check_local:
         return check_local(baseline)
@@ -252,7 +254,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"上游规范为 {upstream['market_spec_version']}，低于基线记录的 {recorded}；"
                 "如确认回退请加 --force"
             )
-        write_baseline(args.baseline, upstream)
+        write_baseline(args.baseline, upstream, original_text)
         print(
             f"已刷新基线：{upstream['market_spec_version']}（{upstream['commit'][:12]}）"
         )
