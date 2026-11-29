@@ -55,12 +55,23 @@ PRIVATE_ROUTE_TITLES: dict[str, str] = {
 }
 
 PLUGIN_CATEGORY_LABELS: dict[str, str] = {
-    "ai_tools": "AI 增强",
+    "utility": "实用工具",
+    "ai_context": "AI 对话",
     "entertainment": "娱乐",
-    "integrations": "外部集成",
+    "game": "游戏",
+    "media": "媒体",
     "productivity": "效率",
-    "utilities": "生活实用",
+    "integration": "外部集成",
+    "platform_adapter": "平台适配器",
+    "provider_adapter": "提供商适配器",
     "other": "其他",
+}
+
+# 历史数据仍可能保存 4.30 之前的分类 ID，展示时沿用新分类的标签。
+LEGACY_PLUGIN_CATEGORY_LABELS: dict[str, str] = {
+    "ai_tools": "AI 对话",
+    "integrations": "外部集成",
+    "utilities": "实用工具",
 }
 
 
@@ -386,7 +397,9 @@ def build_plugin_detail_page(ctx: SiteSeoContext, plugin: Mapping[str, Any]) -> 
     author_name = str(plugin.get("author") or owner or "AstrBot 社区开发者").strip()
     version = str(plugin.get("version") or "").strip()
     category_key = str(plugin.get("category") or "other").strip().lower()
-    category_label = PLUGIN_CATEGORY_LABELS.get(category_key, "其他")
+    category_label = PLUGIN_CATEGORY_LABELS.get(
+        category_key, LEGACY_PLUGIN_CATEGORY_LABELS.get(category_key, "其他")
+    )
     raw_tags = plugin.get("tags")
     tags = (
         [str(tag).strip() for tag in raw_tags if str(tag).strip()]

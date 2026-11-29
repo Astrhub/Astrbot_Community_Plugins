@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from enum import StrEnum
 from pathlib import PurePosixPath
@@ -46,17 +47,60 @@ class PolicySeverity(StrEnum):
 
 
 class PluginCategory(StrEnum):
-    AI_TOOLS = "ai_tools"
+    UTILITY = "utility"
+    AI_CONTEXT = "ai_context"
     ENTERTAINMENT = "entertainment"
-    INTEGRATIONS = "integrations"
+    GAME = "game"
+    MEDIA = "media"
     PRODUCTIVITY = "productivity"
-    UTILITIES = "utilities"
+    INTEGRATION = "integration"
+    PLATFORM_ADAPTER = "platform_adapter"
+    PROVIDER_ADAPTER = "provider_adapter"
     OTHER = "other"
+
+
+# AstrBot 4.30 起市场分类 ID 与官方推荐值对齐，旧的三个 ID 只在读取历史数据时映射。
+LEGACY_PLUGIN_CATEGORIES = {
+    "ai_tools": PluginCategory.AI_CONTEXT,
+    "integrations": PluginCategory.INTEGRATION,
+    "utilities": PluginCategory.UTILITY,
+}
+_REPORTED_LEGACY_CATEGORIES: set[str] = set()
+
+
+def resolve_plugin_category(value: Any) -> PluginCategory | None:
+    """Resolve a stored category value, mapping legacy IDs with a one-time warning."""
+    normalized = str(value or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if not normalized:
+        return None
+    if normalized in _CATEGORY_ORDER:
+        return PluginCategory(normalized)
+    legacy = LEGACY_PLUGIN_CATEGORIES.get(normalized)
+    if legacy is not None:
+        if normalized not in _REPORTED_LEGACY_CATEGORIES:
+            _REPORTED_LEGACY_CATEGORIES.add(normalized)
+            LOGGER.warning(
+                "Legacy plugin category %s is mapped to %s; new submissions must use the official category IDs",
+                normalized,
+                legacy.value,
+            )
+        return legacy
+    return None
+
+
+def resolve_category_field(value: Any) -> Any:
+    """Map legacy category values inside pydantic input without rejecting unknown ones."""
+    return (
+        tuple(resolve_plugin_category(item) or item for item in value)
+        if isinstance(value, (list, tuple))
+        else resolve_plugin_category(value) or value
+    )
 
 
 _STAGE_ORDER = {stage: index for index, stage in enumerate(ReviewPolicyStage)}
 _CATEGORY_ORDER = {category: index for index, category in enumerate(PluginCategory)}
 _SEVERITY_ORDER = {severity: index for index, severity in enumerate(PolicySeverity)}
+LOGGER = logging.getLogger(__name__)
 
 
 class FrozenPolicyModel(BaseModel):
@@ -321,6 +365,11 @@ class CategoryPolicy(FrozenPolicyModel):
             raise ValueError("category model and prompt_version must be public identifiers")
         return normalized
 
+    @field_validator("allowed_categories", "default_category", mode="before")
+    @classmethod
+    def resolve_legacy_category_values(cls, value: Any) -> Any:
+        return resolve_category_field(value)
+
     @field_validator("allowed_categories")
     @classmethod
     def normalize_allowed_categories(
@@ -484,6 +533,48 @@ def canonical_policy_json(payload: Mapping[str, Any] | ReviewPolicyV1) -> str:
 
 def review_policy_sha256(payload: Mapping[str, Any] | ReviewPolicyV1) -> str:
     return hashlib.sha256(canonical_policy_json(payload).encode("utf-8")).hexdigest()
+
+
+_LEGACY_CATEGORY_NAMES = {
+    "ai_context": "ai_tools",
+    "integration": "integrations",
+    "utility": "utilities",
+}
+_LEGACY_CATEGORY_ORDER = {
+    "ai_tools": 0,
+    "entertainment": 1,
+    "integrations": 2,
+    "productivity": 3,
+    "utilities": 4,
+    "other": 5,
+}
+
+
+def legacy_review_policy_sha256(payload: Mapping[str, Any] | ReviewPolicyV1) -> str:
+    """Hash a stored policy the way releases before AstrBot 4.30 did, or return an empty string."""
+    document = parse_review_policy(payload).model_dump(mode="json")
+    category = document.get("category")
+    if not isinstance(category, dict):
+        return ""
+    allowed = category.get("allowed_categories")
+    if not isinstance(allowed, list) or not allowed:
+        return ""
+    legacy_names = [_LEGACY_CATEGORY_NAMES.get(str(value), str(value)) for value in allowed]
+    if any(name not in _LEGACY_CATEGORY_ORDER for name in legacy_names):
+        return ""
+    category["allowed_categories"] = sorted(legacy_names, key=_LEGACY_CATEGORY_ORDER.__getitem__)
+    default_category = str(category.get("default_category") or "")
+    category["default_category"] = _LEGACY_CATEGORY_NAMES.get(default_category, default_category)
+    serialized = json.dumps(document, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def policy_matches_sha256(payload: Mapping[str, Any] | ReviewPolicyV1, expected: str) -> bool:
+    """Accept the current canonical hash or the pre-4.30 category ordering."""
+    digest = str(expected or "")
+    if not digest:
+        return False
+    return digest in {review_policy_sha256(payload), legacy_review_policy_sha256(payload)}
 
 
 def review_policy_json_schema() -> dict[str, Any]:

@@ -14,7 +14,7 @@ const plugin: Plugin = {
   logo: "",
   repo: "https://github.com/alice/astrbot_plugin_readme",
   tags: [],
-  category: "utilities",
+  category: "utility",
   stars: 0,
   likes: 0,
   comments_count: 0,

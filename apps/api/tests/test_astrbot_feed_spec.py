@@ -164,7 +164,7 @@ def test_plugins_json_follows_astrbot_2026_06_27_schema_and_stable_md5(monkeypat
             "author": "Alice",
             "repo": "https://github.com/alice/astrbot_plugin_weather",
             "social_link": "https://github.com/alice",
-            "category": "utilities",
+            "category": "utility",
             "tags": ["weather"],
         },
     )
@@ -174,9 +174,23 @@ def test_plugins_json_follows_astrbot_2026_06_27_schema_and_stable_md5(monkeypat
 
     feed = client.get("/plugins.json").json()
     assert list(feed) == ["$meta", "Alice/astrbot_plugin_weather"]
-    assert feed["$meta"] == {
+    meta = feed["$meta"]
+    categories = meta.pop("categories")
+    assert [item["id"] for item in categories] == [
+        "utility",
+        "ai_context",
+        "entertainment",
+        "game",
+        "media",
+        "productivity",
+        "integration",
+        "platform_adapter",
+        "provider_adapter",
+        "other",
+    ]
+    assert meta == {
         "schema_version": 1,
-        "version": "2026-06-27",
+        "version": "2026-11-25",
         "name": "Astrhub Community",
         "description": "Community plugin market",
         "homepage": "https://plugins.eloina.cn",

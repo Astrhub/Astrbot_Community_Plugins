@@ -1318,7 +1318,7 @@ def test_owner_can_manage_own_plugins_without_bypassing_review() -> None:
     patched = client.patch(f"/v1/plugins/{plugin['id']}", json={"tags": ["demo", "tool"]})
     categorized = client.patch(
         f"/v1/plugins/{plugin['id']}",
-        json={"category": "utilities"},
+        json={"category": "utility"},
     )
     unlisted = client.post(f"/v1/plugins/{plugin['id']}/unlist", json={"reason": "维护中"})
     requested = client.post(f"/v1/plugins/{plugin['id']}/request-list")
@@ -1328,7 +1328,7 @@ def test_owner_can_manage_own_plugins_without_bypassing_review() -> None:
     assert patched.status_code == 200
     assert patched.json()["tags"] == ["demo", "tool"]
     assert categorized.status_code == 200
-    assert categorized.json()["category"] == "utilities"
+    assert categorized.json()["category"] == "utility"
     assert categorized.json()["category_source"] == "user"
     assert categorized.json()["category_explicit"] is True
     assert unlisted.status_code == 200
@@ -1354,7 +1354,7 @@ def test_core_admin_can_review_plugin_submissions() -> None:
     admin_plugins = client.get("/v1/admin/plugins")
     categorized = client.patch(
         f"/v1/plugins/{plugin['id']}",
-        json={"category": "integrations"},
+        json={"category": "integration"},
     )
     listed = client.post(f"/v1/admin/plugins/{plugin['id']}/list")
 
@@ -1714,7 +1714,7 @@ def test_plugin_submission_accepts_only_official_categories() -> None:
     )
 
     assert accepted.status_code == 201
-    assert accepted.json()["category"] == "ai_tools"
+    assert accepted.json()["category"] == "ai_context"
     assert rejected.status_code == 400
     assert rejected.json()["error"] == "Plugin category is invalid"
     assert legacy.status_code == 201
@@ -2323,9 +2323,13 @@ def test_astrbot_plugin_source_matches_core_custom_registry_format() -> None:
     assert list(feed) == ["$meta", "Alice/astrbot_plugin_demo"]
     plugin = feed["Alice/astrbot_plugin_demo"]
     assert plugin["updated_at"]
-    assert feed["$meta"] == {
+    meta = feed["$meta"]
+    assert [item["id"] for item in meta["categories"]][:2] == ["utility", "ai_context"]
+    assert meta["categories"][0]["i18n"]["en-US"]["display_name"] == "Utilities"
+    meta_without_categories = {key: value for key, value in meta.items() if key != "categories"}
+    assert meta_without_categories == {
         "schema_version": 1,
-        "version": "2026-06-27",
+        "version": "2026-11-25",
         "name": client.app.state.settings.site_name,
         "description": client.app.state.settings.site_description,
         "updated_at": plugin["updated_at"],
@@ -2344,7 +2348,6 @@ def test_astrbot_plugin_source_matches_core_custom_registry_format() -> None:
         "version": "",
         "pinned": False,
         "astrbot_version": "",
-        "category": "",
         "download_count": 0,
         "support_platforms": [],
     }
@@ -3397,7 +3400,7 @@ def test_public_plugin_endpoints_strip_internal_fields_and_preserve_owner_admin_
             "cdn_whitelist": True,
             "category_source": "ai",
             "category_explicit": False,
-            "suggested_category": "utilities",
+            "suggested_category": "utility",
             "category_confidence": 0.91,
             "category_reason": "Internal classifier reason",
             "github_sync_status": "error",

@@ -104,11 +104,15 @@ const failureOptions: Array<{ value: ReviewToolFailureAction; label: string }> =
   { value: "fail_closed", label: "阻断" },
 ];
 const categoryOptions: Array<{ value: ReviewPluginCategory; label: string }> = [
-  { value: "ai_tools", label: "AI 工具" },
+  { value: "utility", label: "实用工具" },
+  { value: "ai_context", label: "AI 对话" },
   { value: "entertainment", label: "娱乐" },
-  { value: "integrations", label: "集成" },
+  { value: "game", label: "游戏" },
+  { value: "media", label: "媒体" },
   { value: "productivity", label: "效率" },
-  { value: "utilities", label: "实用工具" },
+  { value: "integration", label: "外部集成" },
+  { value: "platform_adapter", label: "平台适配器" },
+  { value: "provider_adapter", label: "提供商适配器" },
   { value: "other", label: "其他" },
 ];
 

@@ -135,3 +135,146 @@ def test_archive_rejects_non_string_core_fields(tmp_path):
         ArchivePrechecker(load_settings({}).artifacts).inspect(
             path, expected_repo="https://github.com/org/astrbot_plugin_demo"
         )
+
+
+def _write_plugin_archive(tmp_path, metadata_text: str):
+    path = tmp_path / "plugin.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("metadata.yaml", metadata_text)
+        archive.writestr("main.py", "# fixture\n")
+    return path
+
+
+def test_archive_records_view_warnings_without_blocking(tmp_path):
+    path = _write_plugin_archive(
+        tmp_path,
+        "\n".join(
+            [
+                "name: astrbot_plugin_demo",
+                "desc: 插件描述",
+                "version: 1.0.0",
+                "author: Alice",
+                "repo: https://github.com/org/astrbot_plugin_demo",
+                "views:",
+                "  - name: workbench",
+                "    target: plugin_page",
+                "    actions: [submit]",
+                "  - name: workbench",
+                "    target: unknown_target",
+                "    launcher: true",
+            ]
+        ),
+    )
+    result = ArchivePrechecker(load_settings({}).artifacts).inspect(
+        path, expected_repo="https://github.com/org/astrbot_plugin_demo"
+    )
+
+    assert result.metadata["name"] == "astrbot_plugin_demo"
+    joined = "\n".join(result.warnings)
+    assert "actions" in joined
+    assert "target" in joined
+    assert "launcher" in joined
+    assert "重复" in joined
+
+
+def test_archive_reads_pages_alias_for_view_warnings(tmp_path):
+    path = _write_plugin_archive(
+        tmp_path,
+        "\n".join(
+            [
+                "name: astrbot_plugin_demo",
+                "desc: 插件描述",
+                "version: 1.0.0",
+                "author: Alice",
+                "repo: https://github.com/org/astrbot_plugin_demo",
+                "pages: not_a_list",
+            ]
+        ),
+    )
+    result = ArchivePrechecker(load_settings({}).artifacts).inspect(
+        path, expected_repo="https://github.com/org/astrbot_plugin_demo"
+    )
+
+    assert any("pages" in warning for warning in result.warnings)
+
+
+def test_archive_accepts_metadata_up_to_one_megabyte(tmp_path):
+    filler = "描述" * 60_000
+    path = _write_plugin_archive(
+        tmp_path,
+        "name: astrbot_plugin_demo\n"
+        f"desc: {filler}\n"
+        "version: 1.0.0\n"
+        "author: Alice\n"
+        "repo: https://github.com/org/astrbot_plugin_demo\n",
+    )
+    result = ArchivePrechecker(load_settings({}).artifacts).inspect(
+        path, expected_repo="https://github.com/org/astrbot_plugin_demo"
+    )
+
+    assert result.metadata["desc"] == filler
+
+
+def test_archive_rejects_metadata_above_one_megabyte(tmp_path):
+    filler = "a" * (1024 * 1024)
+    path = _write_plugin_archive(
+        tmp_path,
+        "name: astrbot_plugin_demo\n"
+        f"desc: {filler}\n"
+        "version: 1.0.0\n"
+        "author: Alice\n"
+        "repo: https://github.com/org/astrbot_plugin_demo\n",
+    )
+
+    with pytest.raises(PrecheckError, match="大小限制"):
+        ArchivePrechecker(load_settings({}).artifacts).inspect(
+            path, expected_repo="https://github.com/org/astrbot_plugin_demo"
+        )
+
+
+def test_archive_warns_about_unknown_category_without_blocking(tmp_path):
+    path = _write_plugin_archive(
+        tmp_path,
+        "\n".join(
+            [
+                "name: astrbot_plugin_demo",
+                "desc: 插件描述",
+                "version: 1.0.0",
+                "author: Alice",
+                "repo: https://github.com/org/astrbot_plugin_demo",
+                "category: chatbot",
+            ]
+        ),
+    )
+    result = ArchivePrechecker(load_settings({}).artifacts).inspect(
+        path, expected_repo="https://github.com/org/astrbot_plugin_demo"
+    )
+
+    assert result.metadata["category"] == "chatbot"
+    assert any("category" in warning for warning in result.warnings)
+
+
+def test_archive_handles_malformed_view_declarations(tmp_path):
+    path = _write_plugin_archive(
+        tmp_path,
+        "\n".join(
+            [
+                "name: astrbot_plugin_demo",
+                "desc: 插件描述",
+                "version: 1.0.0",
+                "author: Alice",
+                "repo: https://github.com/org/astrbot_plugin_demo",
+                "views:",
+                "  - name: ok_view",
+                "    1: legacy_key",
+                "  - name: list_target",
+                "    target: [chat_message]",
+            ]
+        ),
+    )
+    result = ArchivePrechecker(load_settings({}).artifacts).inspect(
+        path, expected_repo="https://github.com/org/astrbot_plugin_demo"
+    )
+
+    assert any("不接受的字段" in warning for warning in result.warnings)
+    assert any("target" in warning for warning in result.warnings)

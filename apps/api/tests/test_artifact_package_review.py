@@ -59,7 +59,7 @@ def _result(**updates: Any) -> dict[str, Any]:
         "risk_level": "medium",
         "risk_summary": "Network and subprocess behavior need human review.",
         "suggested_files": ["main.py"],
-        "suggested_category": "utilities",
+        "suggested_category": "utility",
         "confidence": 0.83,
         "reasons": ["The entrypoint registers external-facing handlers."],
         "coverage_notes": ["Package-level metadata only; source was not reviewed."],

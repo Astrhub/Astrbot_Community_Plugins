@@ -10,7 +10,12 @@ from pydantic import ValidationError
 
 from ..auth import is_core_admin
 from .models import ArtifactErrorCode, ReviewPolicyEventAction, ReviewPolicyStatus
-from .policy import ReviewPolicyV1, parse_review_policy, review_policy_sha256
+from .policy import (
+    ReviewPolicyV1,
+    parse_review_policy,
+    policy_matches_sha256,
+    review_policy_sha256,
+)
 from .repository import ArtifactRepository
 
 _POLICY_VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -375,7 +380,7 @@ def review_policy_validation_summary(policy: Mapping[str, Any]) -> dict[str, Any
                     "message": "Stored schema version does not match the policy payload",
                 }
             )
-        if review_policy_sha256(parsed) != str(policy.get("policy_sha256") or ""):
+        if not policy_matches_sha256(parsed, str(policy.get("policy_sha256") or "")):
             issues.append(
                 {
                     "path": "$",

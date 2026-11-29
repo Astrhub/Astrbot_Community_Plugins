@@ -20,7 +20,7 @@ function detailFixture(): ArtifactDetail {
       review_status: "pending_review",
       publication_status: "unpublished",
       risk_level: "high",
-      suggested_category: "utilities",
+      suggested_category: "utility",
       category_confidence: 0.92,
       category_reason: "Metadata indicates an operational tool",
       review_coverage: {

@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from .policy import CategoryPolicy, PluginCategory
+from .policy import CategoryPolicy, PluginCategory, resolve_category_field, resolve_plugin_category
 from .repository import ArtifactRepository
 from .storage import ArtifactStorage
 
@@ -138,6 +138,12 @@ class CategoryInputV1(_FrozenModel):
     readme_summary: str = Field(default="", max_length=MAX_README_CHARS)
     file_tree: tuple[CategoryFileV1, ...] = Field(default=(), max_length=2000)
     existing_category: PluginCategory
+
+    @field_validator("existing_category", "allowed_categories", mode="before")
+    @classmethod
+    def resolve_legacy_categories(cls, value: Any) -> Any:
+        return resolve_category_field(value)
+
     allowed_categories: tuple[PluginCategory, ...] = Field(min_length=1)
 
     @field_validator("readme_summary")
@@ -175,6 +181,12 @@ class CategoryInputV1(_FrozenModel):
 
 class CategorySuggestionV1(_FrozenModel):
     suggested_category: PluginCategory
+
+    @field_validator("suggested_category", mode="before")
+    @classmethod
+    def resolve_legacy_category(cls, value: Any) -> Any:
+        return resolve_category_field(value)
+
     confidence: float = Field(ge=0, le=1, allow_inf_nan=False)
     reason: str = Field(min_length=1, max_length=500)
     model: str = Field(min_length=1, max_length=128)
@@ -434,10 +446,7 @@ class CategoryInputBuilder:
         )
         readme = await self._read_readme(files)
         current = str(state.get("category") or PluginCategory.OTHER.value)
-        try:
-            existing_category = PluginCategory(current)
-        except ValueError:
-            existing_category = PluginCategory.OTHER
+        existing_category = resolve_plugin_category(current) or PluginCategory.OTHER
         input_data = CategoryInputV1(
             metadata=CategoryMetadataV1(
                 name=str(metadata.get("name") or ""),

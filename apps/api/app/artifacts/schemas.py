@@ -5,7 +5,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .policy import ReviewPolicyV1
+from .policy import ReviewPolicyV1, resolve_plugin_category
 
 
 ArtifactReviewStatus = Literal[
@@ -546,11 +546,15 @@ class PluginRegistrationPayload(BaseModel):
     repo: str = Field(min_length=1, max_length=500)
     tags: list[str] = Field(default_factory=list, max_length=20)
     category: Literal[
-        "ai_tools",
+        "utility",
+        "ai_context",
         "entertainment",
-        "integrations",
+        "game",
+        "media",
         "productivity",
-        "utilities",
+        "integration",
+        "platform_adapter",
+        "provider_adapter",
         "other",
     ] = "other"
 
@@ -558,6 +562,14 @@ class PluginRegistrationPayload(BaseModel):
     @classmethod
     def clean_required_text(cls, value: str) -> str:
         return value.strip()
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def clean_category(cls, value: object) -> str:
+        resolved = resolve_plugin_category(value)
+        if resolved is None:
+            raise ValueError("category must be an official plugin category ID")
+        return resolved.value
 
     @field_validator("tags")
     @classmethod

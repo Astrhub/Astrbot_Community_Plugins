@@ -535,20 +535,20 @@ async def run_category_precedence_scenario(url: str) -> None:
         )
         high = await repository.apply_category_suggestion(
             artifact["id"],
-            suggested_category="utilities",
+            suggested_category="utility",
             confidence=0.95,
             reason="High confidence",
             minimum_confidence=0.8,
         )
         assert low and low["category_applied"] is False
         assert high and high["category_applied"] is True
-        assert high["category"] == "utilities"
+        assert high["category"] == "utility"
         assert high["category_source"] == "ai"
 
         async def ai_update(index: int) -> dict[str, Any] | None:
             return await repository.apply_category_suggestion(
                 artifact["id"],
-                suggested_category="integrations",
+                suggested_category="integration",
                 confidence=0.99,
                 reason=f"Concurrent AI suggestion {index}",
                 minimum_confidence=0.8,
@@ -598,13 +598,13 @@ async def run_category_precedence_scenario(url: str) -> None:
             assert current
             assert current["category"] == "productivity"
             assert current["category_source"] == "user"
-            assert current["suggested_category"] == "integrations"
+            assert current["suggested_category"] == "integration"
             assert float(current["category_confidence"]) == 0.99
 
         await control.execute(
             """
             UPDATE market_plugins
-               SET category = 'integrations',
+               SET category = 'integration',
                    category_source = 'reviewer',
                    metadata = jsonb_set(
                        metadata,
@@ -617,17 +617,17 @@ async def run_category_precedence_scenario(url: str) -> None:
         state = await repository.get_artifact_category_state(artifact["id"])
         protected = await repository.apply_category_suggestion(
             artifact["id"],
-            suggested_category="ai_tools",
+            suggested_category="ai_context",
             confidence=1.0,
             reason="Reviewer category must win",
             minimum_confidence=0.8,
         )
         assert state and state["category_explicit"] is True
         assert protected and protected["category_applied"] is False
-        assert protected["category"] == "integrations"
+        assert protected["category"] == "integration"
         assert protected["category_source"] == "reviewer"
         stored_artifact = await repository.get_artifact(artifact["id"])
-        assert stored_artifact and stored_artifact["suggested_category"] == "ai_tools"
+        assert stored_artifact and stored_artifact["suggested_category"] == "ai_context"
     finally:
         if pool is not None:
             await pool.close()
@@ -2152,3 +2152,39 @@ def review_policy_payload(astrbot_version: str) -> dict[str, Any]:
         "dependency": {"enabled": True, "max_severity": "high"},
         "routing": {"auto_approve": False, "manual_review_at": "low"},
     }
+
+
+def test_official_category_migration_rewrites_legacy_values_against_postgres() -> None:
+    asyncio.run(run_category_migration_scenario(database_url()))
+
+
+async def run_category_migration_scenario(url: str) -> None:
+    connection, transaction = await begin_isolated_schema(url)
+    try:
+        migrations = discover_schema_migrations()
+        await apply_schema_migrations(connection, migrations[:-1])
+        await seed_market(connection)
+        await connection.execute(
+            "UPDATE market_plugins SET category = 'utilities', suggested_category = 'ai_tools',"
+            " metadata = jsonb_set(metadata, '{category}', '\"utilities\"')"
+        )
+
+        await apply_schema_migrations(connection, migrations)
+
+        row = await connection.fetchrow(
+            "SELECT category, suggested_category, metadata->>'category' AS metadata_category"
+            " FROM market_plugins WHERE id = 'plugin-1'"
+        )
+        assert (row["category"], row["suggested_category"]) == ("utility", "ai_context")
+        assert row["metadata_category"] == "utility"
+        definition = await connection.fetchval(
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint"
+            " WHERE conname = 'market_plugins_category_check'"
+        )
+        assert "'utility'" in definition
+        assert "'ai_tools'" not in definition
+        with pytest.raises(asyncpg.exceptions.CheckViolationError):
+            await connection.execute("UPDATE market_plugins SET category = 'ai_tools'")
+    finally:
+        await transaction.rollback()
+        await connection.close()

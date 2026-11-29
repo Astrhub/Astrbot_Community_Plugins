@@ -43,6 +43,7 @@ from .announcement_upload import (
 )
 from .artifacts import build_artifact_runtime
 from .artifacts.archive import PrecheckError, parse_plugin_metadata_bytes
+from .artifacts.policy import PluginCategory, resolve_plugin_category
 from .artifacts.routes import build_artifact_router
 from .downloads import normalize_publication_download_url
 from .cdn import CdnSubscriptions, cdn_enabled, cdn_whitelist, process_cdn_reviews
@@ -141,6 +142,7 @@ from .plugin_identity import PluginIdentityConflict, plugin_canonical_path
 from .seo_render import (
     CRAWLER_CACHE_CONTROL,
     HTML_CACHE_CONTROL,
+    PLUGIN_CATEGORY_LABELS,
     PRIVATE_ROUTE_TITLES,
     PageSpec,
     SiteSeoContext,
@@ -272,7 +274,7 @@ PLUGIN_I18N_MAX_BYTES = 1_000_000
 PLUGIN_I18N_LOCALE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 PLUGIN_I18N_METADATA_FIELDS = ("display_name", "desc", "short_desc")
 ASTRBOT_MARKET_SCHEMA_VERSION = 1
-ASTRBOT_MARKET_SPEC_VERSION = "2026-06-27"
+ASTRBOT_MARKET_SPEC_VERSION = "2026-11-25"
 SYSTEM_OPTION_KEYS = {
     "CLOUDFLARE_EMAIL_ACCOUNT_ID",
     "CLOUDFLARE_EMAIL_API_TOKEN",
@@ -391,14 +393,20 @@ PLUGIN_METADATA_SYNC_FIELDS = (
     "category",
     "support_platforms",
 )
-OFFICIAL_PLUGIN_CATEGORIES = {
-    "ai_tools",
-    "entertainment",
-    "integrations",
-    "productivity",
-    "utilities",
+ALLOWED_PLUGIN_CATEGORIES = {category.value for category in PluginCategory}
+
+PLUGIN_CATEGORY_ENGLISH_LABELS = {
+    "utility": "Utilities",
+    "ai_context": "AI Context",
+    "entertainment": "Entertainment",
+    "game": "Games",
+    "media": "Media",
+    "productivity": "Productivity",
+    "integration": "Integrations",
+    "platform_adapter": "Platform Adapters",
+    "provider_adapter": "Provider Adapters",
+    "other": "Other",
 }
-ALLOWED_PLUGIN_CATEGORIES = OFFICIAL_PLUGIN_CATEGORIES | {"other"}
 
 
 def create_app(
@@ -4141,6 +4149,9 @@ def validate_plugin_submission(payload: dict[str, Any], settings: Settings | Non
 
 
 def normalize_plugin_category(value: Any) -> str:
+    resolved = resolve_plugin_category(value)
+    if resolved is not None:
+        return resolved.value
     return str(value or "").strip().lower().replace("-", "_").replace(" ", "_")
 
 
@@ -7170,6 +7181,18 @@ def build_astrbot_market_meta(
     meta: dict[str, Any] = {
         "schema_version": ASTRBOT_MARKET_SCHEMA_VERSION,
         "version": ASTRBOT_MARKET_SPEC_VERSION,
+        "categories": [
+            {
+                "id": category.value,
+                "display_name": PLUGIN_CATEGORY_LABELS[category.value],
+                "i18n": {
+                    "en-US": {
+                        "display_name": PLUGIN_CATEGORY_ENGLISH_LABELS[category.value],
+                    },
+                },
+            }
+            for category in PluginCategory
+        ],
     }
     if settings is not None:
         if settings.site_name.strip():
@@ -7337,7 +7360,6 @@ def format_astrbot_plugin(
         "version": feed_version,
         "pinned": bool(plugin.get("pinned")),
         "astrbot_version": str(plugin.get("astrbot_version") or "").strip(),
-        "category": str(plugin.get("category") or "").strip(),
         "support_platforms": [
             str(platform).strip()
             for platform in (
@@ -7348,6 +7370,9 @@ def format_astrbot_plugin(
             if str(platform).strip()
         ],
     }
+    resolved_category = resolve_plugin_category(plugin.get("category"))
+    if resolved_category is not None:
+        record["category"] = resolved_category.value
     updated_at = normalize_iso_timestamp(plugin.get("updated_at"))
     if updated_at:
         record["updated_at"] = updated_at

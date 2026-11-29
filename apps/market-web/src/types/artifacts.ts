@@ -405,11 +405,15 @@ export type ReviewPolicyStage =
 export type ReviewPolicySeverity = "info" | "low" | "medium" | "high" | "critical";
 export type ReviewToolFailureAction = "manual_review" | "fail_closed";
 export type ReviewPluginCategory =
-  | "ai_tools"
+  | "utility"
+  | "ai_context"
   | "entertainment"
-  | "integrations"
+  | "game"
+  | "media"
   | "productivity"
-  | "utilities"
+  | "integration"
+  | "platform_adapter"
+  | "provider_adapter"
   | "other";
 
 export interface ReviewPolicyDocument {

@@ -49,20 +49,35 @@ const API_BASE_URL = normalizeBaseUrl(import.meta.env.VITE_API_BASE_URL);
 const COMMUNITY_REPO_URL = String(import.meta.env.VITE_COMMUNITY_REPO_URL || "");
 
 export const PLUGIN_CATEGORY_LABELS = Object.freeze({
-  ai_tools: "AI 增强",
+  utility: "实用工具",
+  ai_context: "AI 对话",
   entertainment: "娱乐",
-  integrations: "外部集成",
+  game: "游戏",
+  media: "媒体",
   productivity: "效率",
-  utilities: "生活实用",
+  integration: "外部集成",
+  platform_adapter: "平台适配器",
+  provider_adapter: "提供商适配器",
   other: "其他",
 }) as Record<PluginCategory, string>;
 
+// 4.30 之前入库的分类 ID 仍可能出现在接口响应里，展示与筛选都按新分类处理。
+const LEGACY_PLUGIN_CATEGORIES: Record<string, PluginCategory> = {
+  ai_tools: "ai_context",
+  integrations: "integration",
+  utilities: "utility",
+};
+
 export const PLUGIN_CATEGORY_VALUES = Object.freeze([
-  "ai_tools",
+  "utility",
+  "ai_context",
   "entertainment",
-  "integrations",
+  "game",
+  "media",
   "productivity",
-  "utilities",
+  "integration",
+  "platform_adapter",
+  "provider_adapter",
 ]) as PluginCategory[];
 
 export const PLUGIN_CATEGORY_OPTIONS: { label: string; value: PluginCategory }[] =
@@ -80,8 +95,9 @@ export const normalizePluginCategory = (value: unknown): PluginCategory => {
           .replace(/[\s-]+/g, "_")
       : "";
   if (!category) return "other";
-  return (PLUGIN_CATEGORY_VALUES as readonly string[]).includes(category)
-    ? (category as PluginCategory)
+  const resolved = LEGACY_PLUGIN_CATEGORIES[category] || category;
+  return (PLUGIN_CATEGORY_VALUES as readonly string[]).includes(resolved)
+    ? (resolved as PluginCategory)
     : "other";
 };
 
