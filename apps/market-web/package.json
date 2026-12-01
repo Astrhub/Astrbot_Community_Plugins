@@ -36,7 +36,7 @@
     "@vue/test-utils": "^2.4.11",
     "jsdom": "^29.1.1",
     "vite": "npm:@voidzero-dev/vite-plus-core@1.5.0",
-    "vite-plus": "1.5.0"
+    "vite-plus": "1.5.1"
   },
   "overrides": {
     "editorconfig": "3.0.2",
