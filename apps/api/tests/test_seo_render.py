@@ -167,9 +167,7 @@ def test_public_private_and_error_route_seo_matrix(tmp_path: Path, monkeypatch: 
     assert (
         detail_ld["url"] == "https://market.example.org/plugin/AlicePublic/astrbot_plugin_weather"
     )
-    assert (
-        '<span>发布者：<a href="/author/AlicePublic">AlicePublic</a></span>' in detail.text
-    )
+    assert '<span>发布者：<a href="/author/AlicePublic">AlicePublic</a></span>' in detail.text
     assert (
         '<span>作者：<a href="https://github.com/AliceGH" rel="noopener noreferrer">'
         "AliceGH</a></span>" in detail.text
@@ -282,8 +280,6 @@ def test_public_private_and_error_route_seo_matrix(tmp_path: Path, monkeypatch: 
         assert "etag" not in resp.headers
 
 
-
-
 def test_plugin_detail_ssr_splits_publisher_and_filters_repo_owner_contributor() -> None:
     ctx = SiteSeoContext(
         origin="https://market.example.org",
@@ -325,9 +321,7 @@ def test_plugin_detail_ssr_splits_publisher_and_filters_repo_owner_contributor()
     page = build_plugin_detail_page(ctx, plugin)
     assert _count_h1(page.body_html) == 1
     assert "<h1>天气助手</h1>" in page.body_html
-    assert (
-        '<span>发布者：<a href="/author/AlicePublic">AlicePublic</a></span>' in page.body_html
-    )
+    assert '<span>发布者：<a href="/author/AlicePublic">AlicePublic</a></span>' in page.body_html
     assert (
         '<span>作者：<a href="https://github.com/AliceGH" rel="noopener noreferrer">'
         "AliceGH</a></span>" in page.body_html

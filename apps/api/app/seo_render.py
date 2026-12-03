@@ -174,6 +174,7 @@ def safe_https_url(raw_url: Any) -> str:
         return ""
     return value
 
+
 def resolve_site_origin(raw_url: str | None) -> str:
     value = str(raw_url or "").strip()
     if value:
@@ -348,10 +349,7 @@ def _external_https_anchor(url: str, label: str) -> str:
     safe_url = safe_https_url(url)
     if not safe_url:
         return ""
-    return (
-        f'<a href="{escape_html(safe_url)}" rel="noopener noreferrer">'
-        f"{escape_html(label)}</a>"
-    )
+    return f'<a href="{escape_html(safe_url)}" rel="noopener noreferrer">{escape_html(label)}</a>'
 
 
 def _plugin_repo_author(plugin: Mapping[str, Any]) -> tuple[str, str]:
@@ -419,6 +417,7 @@ def _plugin_funding_links(plugin: Mapping[str, Any]) -> list[tuple[str, str]]:
             host = urlsplit(url).hostname or url
             items.append((host, url))
     return items
+
 
 def _render_plugin_list_items(plugins: Iterable[Mapping[str, Any]]) -> str:
     items: list[str] = []
