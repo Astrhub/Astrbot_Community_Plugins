@@ -13,6 +13,7 @@
 - 选择受支持平台（GitHub、GitLab.com、Gitee、AtomGit / GitCode、Gitea）的仓库只用于确定仓库地址与核验权限，不会使用仓库名称、About 简介、Topics、Homepage 或 OAuth 用户名来补齐缺失的元数据字段。
 - 元数据文件中未提供的字段在表单中保持为空；用户已手动编辑过的表单项不会被延迟到达的预取响应覆盖。
 - 插件本体的多语言翻译资源位于 `.astrbot-plugin/i18n/<locale>.json`，而非 `metadata.yaml` 内的嵌套字段；提交表单预填仅解析元数据文件，不读取翻译资源补全字段，但后台多平台元数据同步会采集其中的 `metadata.{display_name, desc, short_desc}` 并输出至 `/plugins.json` 的 `i18n` 字段供 AstrBot 市场展示。
+- 后台元数据同步会把 `metadata.yaml` 顶层的 `contributors` 与 `links` 规范化后写入插件记录，并输出到 `/plugins.json` 与公开详情 API；提交表单不预填这两项。
 
 ## 字段解析与校验规则
 
