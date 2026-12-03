@@ -582,3 +582,154 @@ def test_github_sync_preserves_i18n_on_transient_errors_and_skips_deep_json(monk
     mode["i18n_dir"] = "missing"
     assert client.post(f"/v1/plugins/{plugin_id}/refresh-github", json={}).status_code == 200
     assert "i18n" not in client.get("/plugins.json").json()["Alice/astrbot_plugin_i18n_guard"]
+
+
+def test_github_sync_publishes_and_clears_plugin_credits(monkeypatch) -> None:
+    client = make_client()
+    client.get("/v1/auth/debug-login?login=alice")
+    yaml_text = {
+        "value": "\n".join(
+            [
+                "name: astrbot_plugin_credits",
+                "desc: Credits plugin",
+                "author: Alice",
+                "version: 1.0.0",
+                "contributors:",
+                "  - name: Bob",
+                "    contact:",
+                "      email: ' bob@example.com '",
+                "      homepage: https://bob.example.com",
+                "  - name: '  '",
+                "  - not-an-object",
+                "  - name: Carol",
+                "    contact:",
+                "      homepage: http://insecure.example.com",
+                "      email: carol@example.com",
+                "  - 123",
+                "links:",
+                "  homepage: https://plugin.example.com",
+                "  issues: http://issues.example.com",
+                "  documentation: https://docs.example.com",
+                "  community: https://community.example.com",
+                "  unknown: https://unknown.example.com",
+                "  funding:",
+                "    github: https://github.com/sponsors/alice",
+                "    afdian: http://afdian.example.com",
+                "    open_collective: https://opencollective.com/demo",
+                "    buy_me_a_coffee: https://buymeacoffee.com/alice",
+                "    patreon: https://patreon.com/alice",
+                "    ko_fi: https://ko-fi.com/alice",
+                "    paypal: https://paypal.example.com",
+                "    custom:",
+                "      - https://custom.example.com/one",
+                "      - http://custom.example.com/insecure",
+                "      - https://custom.example.com/two",
+                "      - 12",
+            ]
+        )
+    }
+
+    class FakeResponse:
+        def __init__(self, status_code: int, data: object) -> None:
+            self.status_code = status_code
+            self._data = data
+            self.headers: dict[str, str] = {}
+
+        def json(self) -> object:
+            return self._data
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args) -> None:
+            return None
+
+        async def get(self, url: str, **kwargs) -> FakeResponse:
+            if url == "https://api.github.com/repos/alice/astrbot_plugin_credits":
+                return FakeResponse(
+                    200,
+                    {
+                        "stargazers_count": 4,
+                        "updated_at": "2026-11-20T08:30:00Z",
+                        "default_branch": "main",
+                    },
+                )
+            if url.endswith("/contents/metadata.yaml"):
+                return FakeResponse(
+                    200,
+                    {"content": base64.b64encode(yaml_text["value"].encode()).decode("ascii")},
+                )
+            if url.endswith("/contents"):
+                return FakeResponse(200, [{"name": "metadata.yaml", "type": "file"}])
+            return FakeResponse(404, {})
+
+    monkeypatch.setattr(main_module.httpx, "AsyncClient", FakeAsyncClient)
+
+    submitted = client.post(
+        "/v1/plugins/submissions",
+        json={
+            "cdn_enabled": False,
+            "name": "astrbot_plugin_credits",
+            "desc": "Credits plugin",
+            "author": "Alice",
+            "repo": "https://github.com/alice/astrbot_plugin_credits",
+        },
+    )
+    assert submitted.status_code == 201
+    plugin_id = submitted.json()["id"]
+    refreshed = client.post(f"/v1/plugins/{plugin_id}/refresh-github", json={})
+    assert refreshed.status_code == 200
+
+    expected_contributors = [
+        {
+            "name": "Bob",
+            "contact": {
+                "email": "bob@example.com",
+                "homepage": "https://bob.example.com",
+            },
+        },
+        {"name": "Carol", "contact": {"email": "carol@example.com"}},
+    ]
+    expected_links = {
+        "homepage": "https://plugin.example.com",
+        "documentation": "https://docs.example.com",
+        "community": "https://community.example.com",
+        "funding": {
+            "github": "https://github.com/sponsors/alice",
+            "open_collective": "https://opencollective.com/demo",
+            "buy_me_a_coffee": "https://buymeacoffee.com/alice",
+            "patreon": "https://patreon.com/alice",
+            "ko_fi": "https://ko-fi.com/alice",
+            "custom": [
+                "https://custom.example.com/one",
+                "https://custom.example.com/two",
+            ],
+        },
+    }
+
+    entry = client.get("/plugins.json").json()["Alice/astrbot_plugin_credits"]
+    assert entry["contributors"] == expected_contributors
+    assert entry["links"] == expected_links
+    assert "issues" not in entry["links"]
+
+    detail = client.get("/v1/plugins/by-author/alice/astrbot_plugin_credits").json()
+    assert detail["contributors"] == expected_contributors
+    assert detail["links"] == expected_links
+
+    yaml_text["value"] = "\n".join(
+        [
+            "name: astrbot_plugin_credits",
+            "desc: Credits plugin",
+            "author: Alice",
+            "version: 1.0.0",
+        ]
+    )
+    cleared = client.post(f"/v1/plugins/{plugin_id}/refresh-github", json={})
+    assert cleared.status_code == 200
+    after = client.get("/plugins.json").json()["Alice/astrbot_plugin_credits"]
+    assert "contributors" not in after
+    assert "links" not in after

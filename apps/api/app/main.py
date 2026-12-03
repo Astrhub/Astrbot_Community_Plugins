@@ -273,6 +273,15 @@ PLUGIN_I18N_MAX_FILES = 16
 PLUGIN_I18N_MAX_BYTES = 1_000_000
 PLUGIN_I18N_LOCALE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 PLUGIN_I18N_METADATA_FIELDS = ("display_name", "desc", "short_desc")
+PLUGIN_CREDIT_LINK_KEYS = ("homepage", "issues", "documentation", "community")
+PLUGIN_CREDIT_FUNDING_KEYS = (
+    "github",
+    "afdian",
+    "open_collective",
+    "buy_me_a_coffee",
+    "patreon",
+    "ko_fi",
+)
 ASTRBOT_MARKET_SCHEMA_VERSION = 1
 ASTRBOT_MARKET_SPEC_VERSION = "2026-11-25"
 SYSTEM_OPTION_KEYS = {
@@ -369,6 +378,8 @@ PUBLIC_MARKET_PLUGIN_FIELDS: frozenset[str] = frozenset(
         "readme_url",
         "changelog_url",
         "i18n",
+        "contributors",
+        "links",
         "owner_username",
         "owner_github_login",
         "created_at",
@@ -4878,6 +4889,7 @@ async def fetch_plugin_github_metadata(
         for extra_key in ("logo", "readme_url", "changelog_url", "i18n"):
             if extra_key in raw_meta:
                 payload[extra_key] = raw_meta[extra_key]
+        payload.update(normalize_plugin_credits(raw_meta))
         return payload
 
     owner = ref.owner
@@ -4980,6 +4992,7 @@ async def fetch_plugin_github_metadata(
         if has_metadata_value(value):
             payload[field] = value
     payload.update(root_updates)
+    payload.update(normalize_plugin_credits(metadata))
     return payload
 
 
@@ -5418,6 +5431,62 @@ def github_response_message(response: Any) -> str:
     if isinstance(data, dict):
         return str(data.get("message") or "")
     return ""
+
+
+def _https_credit_url(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    return text if is_https_url(text) else ""
+
+
+def normalize_plugin_credits(raw_metadata: Any) -> dict[str, Any]:
+    source = raw_metadata if isinstance(raw_metadata, dict) else {}
+    contributors: list[dict[str, Any]] = []
+    raw_contributors = source.get("contributors")
+    if isinstance(raw_contributors, list):
+        for item in raw_contributors:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name")
+            if not isinstance(name, str) or not name.strip():
+                continue
+            contributor: dict[str, Any] = {"name": name.strip()}
+            raw_contact = item.get("contact")
+            if isinstance(raw_contact, dict):
+                contact: dict[str, str] = {}
+                email = raw_contact.get("email")
+                if isinstance(email, str) and email.strip():
+                    contact["email"] = email.strip()
+                homepage = _https_credit_url(raw_contact.get("homepage"))
+                if homepage:
+                    contact["homepage"] = homepage
+                if contact:
+                    contributor["contact"] = contact
+            contributors.append(contributor)
+
+    links: dict[str, Any] = {}
+    raw_links = source.get("links")
+    if isinstance(raw_links, dict):
+        for key in PLUGIN_CREDIT_LINK_KEYS:
+            url = _https_credit_url(raw_links.get(key))
+            if url:
+                links[key] = url
+        raw_funding = raw_links.get("funding")
+        if isinstance(raw_funding, dict):
+            funding: dict[str, Any] = {}
+            for key in PLUGIN_CREDIT_FUNDING_KEYS:
+                url = _https_credit_url(raw_funding.get(key))
+                if url:
+                    funding[key] = url
+            raw_custom = raw_funding.get("custom")
+            if isinstance(raw_custom, list):
+                custom = [url for url in (_https_credit_url(item) for item in raw_custom) if url]
+                if custom:
+                    funding["custom"] = custom
+            if funding:
+                links["funding"] = funding
+    return {"contributors": contributors, "links": links}
 
 
 def normalize_plugin_metadata_field(field: str, value: Any) -> Any:
@@ -7393,6 +7462,11 @@ def format_astrbot_plugin(
     i18n = normalize_plugin_i18n(plugin.get("i18n"))
     if i18n:
         record["i18n"] = i18n
+    credits = normalize_plugin_credits(plugin)
+    if credits["contributors"]:
+        record["contributors"] = credits["contributors"]
+    if credits["links"]:
+        record["links"] = credits["links"]
     download_count = plugin.get("download_count")
     if download_count is not None and not isinstance(download_count, bool):
         parsed_count = parse_int(download_count, -1)
