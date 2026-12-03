@@ -165,6 +165,22 @@ def test_normalize_plugin_credits_filters_https_and_skips_invalid_entries():
     }
 
 
+def test_normalize_plugin_credits_deduplicates_contributor_names() -> None:
+    assert market.normalize_plugin_credits(
+        {
+            "contributors": [
+                {"name": "Bob", "contact": {"homepage": "https://bob.example.com"}},
+                {"name": " bob ", "contact": {"homepage": "https://other.example.com"}},
+            ]
+        }
+    ) == {
+        "contributors": [
+            {"name": "Bob", "contact": {"homepage": "https://bob.example.com"}},
+        ],
+        "links": {},
+    }
+
+
 def test_parse_metadata_yaml_bytes_keeps_raw_credit_structures():
     parsed = parse_metadata_yaml_bytes(
         b"name: astrbot_plugin_demo\n"

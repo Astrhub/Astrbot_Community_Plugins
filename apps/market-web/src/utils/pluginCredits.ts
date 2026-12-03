@@ -91,7 +91,7 @@ function normalizeHttpsUrl(value: string): string {
     const url = new URL(value.trim());
     if (url.protocol !== "https:" || !url.hostname) return "";
     const path = url.pathname.replace(/\/+$/, "");
-    return `https://${url.hostname.toLowerCase()}${path}${url.search}`.toLowerCase();
+    return `https://${url.hostname.toLowerCase()}${path}${url.search}`;
   } catch {
     return "";
   }
@@ -110,10 +110,14 @@ function creditNameKey(value: string): string {
 function normalizeContributors(raw: unknown): PluginCreditContributor[] {
   if (!Array.isArray(raw)) return [];
   const contributors: PluginCreditContributor[] = [];
+  const seen = new Set<string>();
   for (const item of raw) {
     if (!item || typeof item !== "object") continue;
     const record = item as Record<string, unknown>;
     if (typeof record.name !== "string" || !record.name.trim()) continue;
+    const nameKey = creditNameKey(record.name);
+    if (seen.has(nameKey)) continue;
+    seen.add(nameKey);
     const contributor: PluginCreditContributor = {
       name: record.name.trim(),
       email: "",

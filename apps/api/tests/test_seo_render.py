@@ -306,6 +306,7 @@ def test_plugin_detail_ssr_splits_publisher_and_filters_repo_owner_contributor()
             {"name": "AliceGH"},
             {"name": " alicegh "},
             {"name": "Bob", "contact": {"homepage": "https://bob.example.com"}},
+            {"name": " bob "},
             {"name": "AlicePublic"},
         ],
         "links": {
@@ -316,7 +317,7 @@ def test_plugin_detail_ssr_splits_publisher_and_filters_repo_owner_contributor()
                 "afdian": "http://afdian.example.com",
             },
         },
-        "social_link": "https://github.com/AliceGH",
+        "social_link": "https://alice.example.com",
     }
     page = build_plugin_detail_page(ctx, plugin)
     assert _count_h1(page.body_html) == 1
@@ -327,6 +328,11 @@ def test_plugin_detail_ssr_splits_publisher_and_filters_repo_owner_contributor()
         "AliceGH</a></span>" in page.body_html
     )
     assert "<span>贡献者：Bob、AlicePublic</span>" in page.body_html
+    assert (
+        '<span>作者主页：<a href="https://alice.example.com" rel="noopener noreferrer">'
+        "https://alice.example.com</a></span>" in page.body_html
+    )
+    assert "<span>贡献者：Bob、Bob</span>" not in page.body_html
     assert "Alice Name" not in page.body_html
     assert "http://issues.example.com" not in page.body_html
     assert "http://afdian.example.com" not in page.body_html

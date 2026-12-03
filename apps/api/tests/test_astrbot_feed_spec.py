@@ -659,6 +659,10 @@ def test_github_sync_publishes_and_clears_plugin_credits(monkeypatch) -> None:
                     },
                 )
             if url.endswith("/contents/metadata.yaml"):
+                if yaml_text.get("status") == "error":
+                    return FakeResponse(502, {"message": "bad gateway"})
+                if yaml_text.get("status") == "missing":
+                    return FakeResponse(404, {"message": "Not Found"})
                 return FakeResponse(
                     200,
                     {"content": base64.b64encode(yaml_text["value"].encode()).decode("ascii")},
@@ -733,3 +737,51 @@ def test_github_sync_publishes_and_clears_plugin_credits(monkeypatch) -> None:
     after = client.get("/plugins.json").json()["Alice/astrbot_plugin_credits"]
     assert "contributors" not in after
     assert "links" not in after
+
+    yaml_text["value"] = "\n".join(
+        [
+            "name: astrbot_plugin_credits",
+            "desc: Credits plugin",
+            "author: Alice",
+            "version: 1.0.0",
+            "contributors:",
+            "  - name: Bob",
+            "    contact:",
+            "      homepage: https://bob.example.com",
+            "  - name: ' bob '",
+            "    contact:",
+            "      homepage: https://other.example.com",
+        ]
+    )
+    yaml_text["status"] = "ok"
+    duplicated = client.post(f"/v1/plugins/{plugin_id}/refresh-github", json={})
+    assert duplicated.status_code == 200
+    restored = client.get("/plugins.json").json()["Alice/astrbot_plugin_credits"]
+    assert restored["contributors"] == [
+        {"name": "Bob", "contact": {"homepage": "https://bob.example.com"}},
+    ]
+
+    yaml_text["status"] = "error"
+    preserved = client.post(f"/v1/plugins/{plugin_id}/refresh-github", json={})
+    assert preserved.status_code == 200
+    still = client.get("/plugins.json").json()["Alice/astrbot_plugin_credits"]
+    assert still["contributors"] == restored["contributors"]
+
+    store = client.app.state.store
+    newer = store.update_plugin_metadata(
+        plugin_id,
+        {
+            "contributors": [{"name": "New"}],
+            "github_sync_fetched_at": "2026-12-04T12:00:00Z",
+        },
+    )
+    assert newer is not None
+    stale = store.update_plugin_metadata(
+        plugin_id,
+        {
+            "contributors": [{"name": "Old"}],
+            "github_sync_fetched_at": "2026-12-04T11:00:00Z",
+        },
+    )
+    assert stale is not None
+    assert stale["contributors"] == [{"name": "New"}]

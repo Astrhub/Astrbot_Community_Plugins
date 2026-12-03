@@ -165,6 +165,22 @@ def safe_external_http_url(raw_url: Any) -> str:
     return value
 
 
+def _https_url_identity(raw_url: str) -> str:
+    parsed = urlsplit(raw_url.strip())
+    hostname = (parsed.hostname or "").lower()
+    if parsed.scheme.lower() != "https" or not hostname:
+        return ""
+    path = parsed.path.rstrip("/")
+    query = f"?{parsed.query}" if parsed.query else ""
+    return f"https://{hostname}{path}{query}"
+
+
+def same_https_url(left: str, right: str) -> bool:
+    first = _https_url_identity(left)
+    second = _https_url_identity(right)
+    return bool(first and second and first == second)
+
+
 def safe_https_url(raw_url: Any) -> str:
     value = safe_external_http_url(raw_url)
     if not value:
@@ -371,6 +387,7 @@ def _plugin_contributor_names(plugin: Mapping[str, Any], author_name: str) -> li
         return []
     author_key = author_name.strip().lower()
     names: list[str] = []
+    seen: set[str] = set()
     for item in raw:
         if not isinstance(item, dict):
             continue
@@ -378,8 +395,12 @@ def _plugin_contributor_names(plugin: Mapping[str, Any], author_name: str) -> li
         if not isinstance(name, str) or not name.strip():
             continue
         cleaned = name.strip()
-        if author_key and cleaned.lower() == author_key:
+        name_key = cleaned.lower()
+        if author_key and name_key == author_key:
             continue
+        if name_key in seen:
+            continue
+        seen.add(name_key)
         names.append(cleaned)
     return names
 
@@ -572,7 +593,16 @@ def build_plugin_detail_page(ctx: SiteSeoContext, plugin: Mapping[str, Any]) -> 
     contributor_names = _plugin_contributor_names(plugin, author_name)
     if contributor_names:
         facts.append(f"<span>贡献者：{escape_html('、'.join(contributor_names))}</span>")
-    for label, url in _plugin_project_links(plugin):
+    project_links = _plugin_project_links(plugin)
+    homepage_url = next((url for label, url in project_links if label == "项目主页"), "")
+    social_link = safe_https_url(plugin.get("social_link"))
+    if (
+        social_link
+        and not same_https_url(social_link, author_git_url)
+        and not same_https_url(social_link, homepage_url)
+    ):
+        facts.append(f"<span>作者主页：{_external_https_anchor(social_link, social_link)}</span>")
+    for label, url in project_links:
         facts.append(f"<span>{escape_html(label)}：{_external_https_anchor(url, url)}</span>")
     funding_html = "、".join(
         _external_https_anchor(url, label) for label, url in _plugin_funding_links(plugin)

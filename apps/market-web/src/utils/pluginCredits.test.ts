@@ -107,6 +107,8 @@ describe("resolvePluginCredits", () => {
       }).authorHomepageUrl,
     ).toBe("");
     expect(sameHttpsUrl("https://plugin.example.com/", "https://plugin.example.com")).toBe(true);
+    expect(sameHttpsUrl("https://Ex.COM/Docs", "https://ex.com/Docs")).toBe(true);
+    expect(sameHttpsUrl("https://ex.com/Docs", "https://ex.com/docs")).toBe(false);
   });
 
   it("falls back to yaml author without a fake link when the repo cannot be parsed", () => {
@@ -128,5 +130,17 @@ describe("resolvePluginCredits", () => {
         contributors: [{ name: "AliceGH" }, { name: " alicegh " }],
       }).contributors,
     ).toEqual([]);
+  });
+
+  it("keeps the first contributor when the same name is listed twice", () => {
+    expect(
+      resolvePluginCredits({
+        repo: "https://github.com/AliceGH/astrbot_plugin_weather",
+        contributors: [
+          { name: "Bob", contact: { homepage: "https://bob.example.com" } },
+          { name: " bob ", contact: { homepage: "https://other.example.com" } },
+        ],
+      }).contributors,
+    ).toEqual([{ name: "Bob", email: "", homepage: "https://bob.example.com" }]);
   });
 });
