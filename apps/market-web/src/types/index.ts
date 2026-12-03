@@ -89,6 +89,38 @@ export interface AuthorOAuthProfile {
 /** 插件状态。 */
 export type PluginStatus = "pending" | "listed" | "unlisted";
 
+/** metadata.yaml 同步后的贡献者联系方式。 */
+export interface PluginContributorContact {
+  email?: string;
+  homepage?: string;
+}
+
+/** metadata.yaml 同步后的贡献者条目。 */
+export interface PluginContributor {
+  name: string;
+  contact?: PluginContributorContact;
+}
+
+/** metadata.yaml 同步后的赞助链接。 */
+export interface PluginFundingLinks {
+  github?: string;
+  afdian?: string;
+  open_collective?: string;
+  buy_me_a_coffee?: string;
+  patreon?: string;
+  ko_fi?: string;
+  custom?: string[];
+}
+
+/** metadata.yaml 同步后的项目与赞助链接。 */
+export interface PluginLinks {
+  homepage?: string;
+  issues?: string;
+  documentation?: string;
+  community?: string;
+  funding?: PluginFundingLinks;
+}
+
 /** 从 API 原始响应归一化后的插件条目。 */
 export interface Plugin {
   id: number | string;
@@ -104,6 +136,8 @@ export interface Plugin {
   repo_external_id?: string;
   normalized_repo?: string;
   social_link?: string;
+  contributors?: PluginContributor[];
+  links?: PluginLinks;
   tags: string[];
   category: PluginCategory;
   stars: number;

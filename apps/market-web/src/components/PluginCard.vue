@@ -17,6 +17,7 @@ import { usePluginStore } from "@/stores/plugins";
 import { resolvePluginLogoUrl, setDefaultPluginLogo } from "@/utils/github";
 import { isNewPlugin } from "@/utils/pluginFreshness";
 import { pluginDetailPath } from "@/utils/pluginRoute";
+import { pluginPublisherHandle, pluginPublisherPath } from "@/utils/pluginCredits";
 
 const props = withDefaults(
   defineProps<{
@@ -50,12 +51,8 @@ const showUnlistModal = shallowRef(false);
 const unlistReason = shallowRef("");
 const displayName = computed(() => props.plugin.display_name || props.plugin.name);
 const detailPath = computed(() => pluginDetailPath(props.plugin));
-const authorHandle = computed(() =>
-  String(props.plugin.owner_username || props.plugin.owner_github_login || "").trim(),
-);
-const authorProfilePath = computed(() =>
-  authorHandle.value ? `/author/${encodeURIComponent(authorHandle.value)}` : "",
-);
+const publisherHandle = computed(() => pluginPublisherHandle(props.plugin));
+const publisherProfilePath = computed(() => pluginPublisherPath(publisherHandle.value));
 const formattedVersion = computed(() => {
   const version = String(props.plugin.version || "1.0.0");
   return version.startsWith("v") ? version : `v${version}`;
@@ -164,14 +161,14 @@ async function unlistPlugin(): Promise<void> {
           <span>{{ formattedVersion }}</span>
           <span aria-hidden="true">·</span>
           <router-link
-            v-if="authorProfilePath"
+            v-if="publisherProfilePath"
             class="author-button"
-            :to="authorProfilePath"
+            :to="publisherProfilePath"
             @click.stop
           >
-            @{{ plugin.author || authorHandle }}
+            @{{ publisherHandle }}
           </router-link>
-          <span v-else class="author-button">@{{ plugin.author || "community" }}</span>
+          <span v-else class="author-button">@{{ publisherHandle || "community" }}</span>
         </p>
       </div>
     </div>
@@ -241,18 +238,9 @@ async function unlistPlugin(): Promise<void> {
           </template>
           {{ isCopied ? "已复制" : "复制仓库链接" }}
         </n-tooltip>
-        <n-tooltip
-          v-if="showSocialLink && (authorProfilePath || plugin.social_link)"
-          trigger="hover"
-          placement="top"
-        >
+        <n-tooltip v-if="showSocialLink && publisherProfilePath" trigger="hover" placement="top">
           <template #trigger>
-            <router-link
-              v-if="authorProfilePath"
-              v-slot="{ href, navigate }"
-              :to="authorProfilePath"
-              custom
-            >
+            <router-link v-slot="{ href, navigate }" :to="publisherProfilePath" custom>
               <n-button
                 tag="a"
                 :href="href"
@@ -260,7 +248,7 @@ async function unlistPlugin(): Promise<void> {
                 circle
                 size="tiny"
                 class="author-profile-action"
-                :aria-label="`查看 ${plugin.author || authorHandle} 的个人主页`"
+                aria-label="发布者主页"
                 @click.stop="navigate($event)"
               >
                 <template #icon
@@ -268,12 +256,16 @@ async function unlistPlugin(): Promise<void> {
                 ></template>
               </n-button>
             </router-link>
+          </template>
+          发布者主页
+        </n-tooltip>
+        <n-tooltip v-else-if="showSocialLink && plugin.social_link" trigger="hover" placement="top">
+          <template #trigger>
             <n-button
-              v-else
               quaternary
               circle
               size="tiny"
-              :aria-label="`打开 ${plugin.author} 的主页`"
+              aria-label="作者主页"
               @click="openExternal(plugin.social_link, $event)"
             >
               <template #icon

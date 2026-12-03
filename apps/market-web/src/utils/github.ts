@@ -195,6 +195,22 @@ const ALLOWED_GIT_HOSTS: Record<string, OAuthProviderKey> = {
 };
 
 const PATH_SEGMENT_PATTERN = /^[A-Za-z0-9._-]+$/;
+const MAX_GITLAB_PATH_DEPTH = 20;
+
+export const GIT_PROVIDER_CANONICAL_HOSTS: Record<OAuthProviderKey, string> = {
+  github: "github.com",
+  gitlab: "gitlab.com",
+  gitee: "gitee.com",
+  atomgit: "atomgit.com",
+  gitea: "gitea.com",
+};
+
+export interface ParsedGitRepository {
+  provider: OAuthProviderKey;
+  host: string;
+  owner: string;
+  repo: string;
+}
 
 export function getGitProviderLabel(provider?: string | null): string {
   const key = String(provider || "")
@@ -203,7 +219,7 @@ export function getGitProviderLabel(provider?: string | null): string {
   return GIT_PROVIDER_LABELS[key] || (key ? key.toUpperCase() : "Git");
 }
 
-export function detectGitProvider(value?: string | null): OAuthProviderKey | null {
+export function parseGitRepository(value?: string | null): ParsedGitRepository | null {
   const raw = String(value || "").trim();
   if (!raw) return null;
   try {
@@ -229,16 +245,31 @@ export function detectGitProvider(value?: string | null): OAuthProviderKey | nul
       return null;
     }
     if (provider === "gitlab") {
-      if (segments.length < 2 || segments.length > 20) return null;
+      if (segments.length < 2 || segments.length > MAX_GITLAB_PATH_DEPTH) return null;
     } else if (segments.length !== 2) {
       return null;
     }
     const repo = segments[segments.length - 1].replace(/\.git$/i, "");
     if (!repo || repo === "." || repo === "..") return null;
-    return provider;
+    const owner = segments.slice(0, -1).join("/");
+    if (!owner) return null;
+    return {
+      provider,
+      host: GIT_PROVIDER_CANONICAL_HOSTS[provider],
+      owner,
+      repo,
+    };
   } catch {
     return null;
   }
+}
+
+export function gitOwnerProfileUrl(parsed: ParsedGitRepository): string {
+  return `https://${parsed.host}/${parsed.owner}`;
+}
+
+export function detectGitProvider(value?: string | null): OAuthProviderKey | null {
+  return parseGitRepository(value)?.provider ?? null;
 }
 
 export function isSupportedGitRepoUrl(value?: string | null): boolean {

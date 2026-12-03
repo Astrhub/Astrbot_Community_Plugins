@@ -16,7 +16,9 @@ from app.config import load_settings
 from app.seo_render import (
     EXTERNAL_SITEMAPS,
     FALLBACK_SITE_ORIGIN,
+    SiteSeoContext,
     TemplateMarkerError,
+    build_plugin_detail_page,
     build_site_seo_context,
     clear_template_cache,
     get_cached_sitemap_xml,
@@ -165,6 +167,24 @@ def test_public_private_and_error_route_seo_matrix(tmp_path: Path, monkeypatch: 
     assert (
         detail_ld["url"] == "https://market.example.org/plugin/AlicePublic/astrbot_plugin_weather"
     )
+    assert (
+        '<span>发布者：<a href="/author/AlicePublic">AlicePublic</a></span>' in detail.text
+    )
+    assert (
+        '<span>作者：<a href="https://github.com/AliceGH" rel="noopener noreferrer">'
+        "AliceGH</a></span>" in detail.text
+    )
+    assert '<span>作者：<a href="/author/AlicePublic">Alice Name</a></span>' not in detail.text
+    assert detail_ld["publisher"] == {
+        "@type": "Person",
+        "name": "AlicePublic",
+        "url": "https://market.example.org/author/AlicePublic",
+    }
+    assert detail_ld["author"] == {
+        "@type": "Person",
+        "name": "AliceGH",
+        "url": "https://github.com/AliceGH",
+    }
 
     # Plugin 3-segment case mismatch & historical github_login alias both 301 with query preserved
     case_redirect = client.get(
@@ -260,6 +280,93 @@ def test_public_private_and_error_route_seo_matrix(tmp_path: Path, monkeypatch: 
         assert '<meta name="robots" content="noindex,nofollow" />' in resp.text
         assert '<link rel="canonical" href="https://market.example.org/404" />' in resp.text
         assert "etag" not in resp.headers
+
+
+
+
+def test_plugin_detail_ssr_splits_publisher_and_filters_repo_owner_contributor() -> None:
+    ctx = SiteSeoContext(
+        origin="https://market.example.org",
+        brand_name="测试插件市场",
+        site_subtitle="subtitle",
+        site_description="自定义市场描述",
+        default_og_image="https://market.example.org/og-cover.png",
+    )
+    plugin = {
+        "name": "astrbot_plugin_weather",
+        "display_name": "天气助手",
+        "desc": "实时天气查询插件",
+        "author": "Alice Name",
+        "repo": "https://github.com/AliceGH/astrbot_plugin_weather",
+        "owner_username": "AlicePublic",
+        "owner_github_login": "AliceGH",
+        "version": "1.2.3",
+        "category": "utility",
+        "tags": ["weather"],
+        "likes": 0,
+        "comments_count": 0,
+        "download_count": 0,
+        "contributors": [
+            {"name": "AliceGH"},
+            {"name": " alicegh "},
+            {"name": "Bob", "contact": {"homepage": "https://bob.example.com"}},
+            {"name": "AlicePublic"},
+        ],
+        "links": {
+            "homepage": "https://plugin.example.com",
+            "issues": "http://issues.example.com",
+            "funding": {
+                "github": "https://github.com/sponsors/alice",
+                "afdian": "http://afdian.example.com",
+            },
+        },
+        "social_link": "https://github.com/AliceGH",
+    }
+    page = build_plugin_detail_page(ctx, plugin)
+    assert _count_h1(page.body_html) == 1
+    assert "<h1>天气助手</h1>" in page.body_html
+    assert (
+        '<span>发布者：<a href="/author/AlicePublic">AlicePublic</a></span>' in page.body_html
+    )
+    assert (
+        '<span>作者：<a href="https://github.com/AliceGH" rel="noopener noreferrer">'
+        "AliceGH</a></span>" in page.body_html
+    )
+    assert "<span>贡献者：Bob、AlicePublic</span>" in page.body_html
+    assert "Alice Name" not in page.body_html
+    assert "http://issues.example.com" not in page.body_html
+    assert "http://afdian.example.com" not in page.body_html
+    assert (
+        '<a href="https://plugin.example.com" rel="noopener noreferrer">'
+        "https://plugin.example.com</a>" in page.body_html
+    )
+    assert (
+        '<a href="https://github.com/sponsors/alice" rel="noopener noreferrer">'
+        "GitHub Sponsors</a>" in page.body_html
+    )
+    assert page.json_ld is not None
+    assert page.json_ld["publisher"] == {
+        "@type": "Person",
+        "name": "AlicePublic",
+        "url": "https://market.example.org/author/AlicePublic",
+    }
+    assert page.json_ld["author"] == {
+        "@type": "Person",
+        "name": "AliceGH",
+        "url": "https://github.com/AliceGH",
+    }
+
+    fallback = build_plugin_detail_page(
+        ctx,
+        {
+            **plugin,
+            "repo": "https://example.com/not-supported/repo",
+            "contributors": [{"name": "Alice Name"}, {"name": "Bob"}],
+        },
+    )
+    assert "<span>作者：Alice Name</span>" in fallback.body_html
+    assert "https://example.com/not-supported" not in fallback.body_html
+    assert "<span>贡献者：Bob</span>" in fallback.body_html
 
 
 def test_host_header_poisoning_and_xss_protection(tmp_path: Path, monkeypatch: Any) -> None:

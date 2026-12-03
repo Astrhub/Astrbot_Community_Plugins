@@ -4,9 +4,11 @@ import {
   avatarVariantUrl,
   detectGitProvider,
   getGitProviderLabel,
+  gitOwnerProfileUrl,
   isGithubRepoUrl,
   isOverseasAvatarUrl,
   isSupportedGitRepoUrl,
+  parseGitRepository,
   resolveAuthorAvatarUrl,
   resolveMyAvatarUrl,
   resolvePluginLogoUrl,
@@ -101,6 +103,28 @@ describe("multi-platform Git URL helpers", () => {
     expect(isGithubRepoUrl("https://github.com/alice/astrbot_plugin_a")).toBe(true);
     expect(isGithubRepoUrl("https://gitlab.com/alice/astrbot_plugin_b")).toBe(false);
     expect(getGitProviderLabel("atomgit")).toBe("AtomGit");
+  });
+
+  it("parses repository owners including GitLab nested groups", () => {
+    const githubRepo = parseGitRepository("https://github.com/AliceGH/astrbot_plugin_weather");
+    expect(githubRepo).toEqual({
+      provider: "github",
+      host: "github.com",
+      owner: "AliceGH",
+      repo: "astrbot_plugin_weather",
+    });
+    expect(gitOwnerProfileUrl(githubRepo!)).toBe("https://github.com/AliceGH");
+    expect(
+      gitOwnerProfileUrl(
+        parseGitRepository("https://gitlab.com/org/team/sub/astrbot_plugin_b.git")!,
+      ),
+    ).toBe("https://gitlab.com/org/team/sub");
+    expect(parseGitRepository("https://gitcode.com/alice/astrbot_plugin_e.git/")).toEqual({
+      provider: "atomgit",
+      host: "atomgit.com",
+      owner: "alice",
+      repo: "astrbot_plugin_e",
+    });
   });
 
   it("proxies GitLab/Gitea logos and overseas avatars while keeping Gitee/AtomGit direct", () => {
