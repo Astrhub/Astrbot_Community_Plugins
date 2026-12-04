@@ -21,6 +21,7 @@ from .config import (
     DEFAULT_SITE_SUBTITLE,
     Settings,
 )
+from .git_sources.models import GitSourceError, parse_repository_ref
 
 LOGGER = logging.getLogger(__name__)
 
@@ -72,6 +73,23 @@ LEGACY_PLUGIN_CATEGORY_LABELS: dict[str, str] = {
     "ai_tools": "AI 对话",
     "integrations": "外部集成",
     "utilities": "实用工具",
+}
+
+
+PROJECT_LINK_LABELS: dict[str, str] = {
+    "homepage": "项目主页",
+    "issues": "问题跟踪",
+    "documentation": "文档",
+    "community": "社区",
+}
+
+FUNDING_LINK_LABELS: dict[str, str] = {
+    "github": "GitHub Sponsors",
+    "afdian": "爱发电",
+    "open_collective": "Open Collective",
+    "buy_me_a_coffee": "Buy Me a Coffee",
+    "patreon": "Patreon",
+    "ko_fi": "Ko-fi",
 }
 
 
@@ -143,6 +161,32 @@ def safe_external_http_url(raw_url: Any) -> str:
     except ValueError:
         return ""
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
+        return ""
+    return value
+
+
+def _https_url_identity(raw_url: str) -> str:
+    parsed = urlsplit(raw_url.strip())
+    hostname = (parsed.hostname or "").lower()
+    if parsed.scheme.lower() != "https" or not hostname:
+        return ""
+    path = parsed.path.rstrip("/")
+    query = f"?{parsed.query}" if parsed.query else ""
+    return f"https://{hostname}{path}{query}"
+
+
+def same_https_url(left: str, right: str) -> bool:
+    first = _https_url_identity(left)
+    second = _https_url_identity(right)
+    return bool(first and second and first == second)
+
+
+def safe_https_url(raw_url: Any) -> str:
+    value = safe_external_http_url(raw_url)
+    if not value:
+        return ""
+    parsed = urlsplit(value)
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
         return ""
     return value
 
@@ -317,6 +361,85 @@ def _plugin_summary_text(plugin: Mapping[str, Any]) -> str:
     return str(plugin.get("short_desc") or plugin.get("desc") or "").strip()
 
 
+def _external_https_anchor(url: str, label: str) -> str:
+    safe_url = safe_https_url(url)
+    if not safe_url:
+        return ""
+    return f'<a href="{escape_html(safe_url)}" rel="noopener noreferrer">{escape_html(label)}</a>'
+
+
+def _plugin_repo_author(plugin: Mapping[str, Any]) -> tuple[str, str]:
+    repo = str(plugin.get("repo") or "").strip()
+    if repo:
+        try:
+            ref = parse_repository_ref(repo)
+        except GitSourceError:
+            ref = None
+        if ref is not None:
+            return ref.owner, f"{ref.instance_url}/{ref.owner}"
+    yaml_author = str(plugin.get("author") or "").strip()
+    return yaml_author, ""
+
+
+def _plugin_contributor_names(plugin: Mapping[str, Any], author_name: str) -> list[str]:
+    raw = plugin.get("contributors")
+    if not isinstance(raw, list):
+        return []
+    author_key = author_name.strip().lower()
+    names: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("name")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        cleaned = name.strip()
+        name_key = cleaned.lower()
+        if author_key and name_key == author_key:
+            continue
+        if name_key in seen:
+            continue
+        seen.add(name_key)
+        names.append(cleaned)
+    return names
+
+
+def _plugin_project_links(plugin: Mapping[str, Any]) -> list[tuple[str, str]]:
+    raw = plugin.get("links")
+    if not isinstance(raw, dict):
+        return []
+    items: list[tuple[str, str]] = []
+    for key, label in PROJECT_LINK_LABELS.items():
+        url = safe_https_url(raw.get(key))
+        if url:
+            items.append((label, url))
+    return items
+
+
+def _plugin_funding_links(plugin: Mapping[str, Any]) -> list[tuple[str, str]]:
+    raw = plugin.get("links")
+    if not isinstance(raw, dict):
+        return []
+    funding = raw.get("funding")
+    if not isinstance(funding, dict):
+        return []
+    items: list[tuple[str, str]] = []
+    for key, label in FUNDING_LINK_LABELS.items():
+        url = safe_https_url(funding.get(key))
+        if url:
+            items.append((label, url))
+    custom = funding.get("custom")
+    if isinstance(custom, list):
+        for item in custom:
+            url = safe_https_url(item)
+            if not url:
+                continue
+            host = urlsplit(url).hostname or url
+            items.append((host, url))
+    return items
+
+
 def _render_plugin_list_items(plugins: Iterable[Mapping[str, Any]]) -> str:
     items: list[str] = []
     for plugin in plugins:
@@ -394,7 +517,7 @@ def build_plugin_detail_page(ctx: SiteSeoContext, plugin: Mapping[str, Any]) -> 
     ).strip()
     meta_desc = f"{owner} 发布的 {display_name}。{raw_desc}" if owner else raw_desc
     title = f"{display_name} · {owner}" if owner else display_name
-    author_name = str(plugin.get("author") or owner or "AstrBot 社区开发者").strip()
+    author_name, author_git_url = _plugin_repo_author(plugin)
     version = str(plugin.get("version") or "").strip()
     category_key = str(plugin.get("category") or "other").strip().lower()
     category_label = PLUGIN_CATEGORY_LABELS.get(
@@ -410,6 +533,12 @@ def build_plugin_detail_page(ctx: SiteSeoContext, plugin: Mapping[str, Any]) -> 
     comments_count = int(plugin.get("comments_count") or 0)
     download_count = int(plugin.get("download_count") or 0)
     date_modified = _plugin_timestamp(plugin)
+    author_ld: dict[str, Any] = {
+        "@type": "Person",
+        "name": author_name or "AstrBot 社区开发者",
+    }
+    if author_git_url:
+        author_ld["url"] = author_git_url
 
     json_ld: dict[str, Any] = {
         "@context": "https://schema.org",
@@ -417,7 +546,7 @@ def build_plugin_detail_page(ctx: SiteSeoContext, plugin: Mapping[str, Any]) -> 
         "name": display_name,
         "applicationCategory": "UtilitiesApplication",
         "operatingSystem": "AstrBot",
-        "author": {"@type": "Person", "name": author_name},
+        "author": author_ld,
         "description": raw_desc,
         "url": f"{ctx.origin}{canonical_path}",
         "interactionStatistic": [
@@ -438,23 +567,56 @@ def build_plugin_detail_page(ctx: SiteSeoContext, plugin: Mapping[str, Any]) -> 
             },
         ],
     }
+    if owner:
+        json_ld["publisher"] = {
+            "@type": "Person",
+            "name": owner,
+            "url": f"{ctx.origin}{author_public_path(owner)}",
+        }
     if version:
         json_ld["softwareVersion"] = version
     if date_modified:
         json_ld["dateModified"] = date_modified
 
-    facts = [
-        f'<span>作者：<a href="{escape_html(author_public_path(owner))}">'
-        f"{escape_html(author_name)}</a></span>"
-        if owner
-        else f"<span>作者：{escape_html(author_name)}</span>",
-        f"<span>分类：{escape_html(category_label)}</span>",
-        f"<span>点赞：{likes}</span>",
-        f"<span>评论：{comments_count}</span>",
-        f"<span>下载：{download_count}</span>",
-    ]
+    facts: list[str] = []
     if version:
-        facts.insert(1, f"<span>版本：{escape_html(version)}</span>")
+        facts.append(f"<span>版本：{escape_html(version)}</span>")
+    if owner:
+        facts.append(
+            f'<span>发布者：<a href="{escape_html(author_public_path(owner))}">'
+            f"{escape_html(owner)}</a></span>"
+        )
+    if author_name and author_git_url:
+        facts.append(f"<span>作者：{_external_https_anchor(author_git_url, author_name)}</span>")
+    elif author_name:
+        facts.append(f"<span>作者：{escape_html(author_name)}</span>")
+    contributor_names = _plugin_contributor_names(plugin, author_name)
+    if contributor_names:
+        facts.append(f"<span>贡献者：{escape_html('、'.join(contributor_names))}</span>")
+    project_links = _plugin_project_links(plugin)
+    homepage_url = next((url for label, url in project_links if label == "项目主页"), "")
+    social_link = safe_https_url(plugin.get("social_link"))
+    if (
+        social_link
+        and not same_https_url(social_link, author_git_url)
+        and not same_https_url(social_link, homepage_url)
+    ):
+        facts.append(f"<span>作者主页：{_external_https_anchor(social_link, social_link)}</span>")
+    for label, url in project_links:
+        facts.append(f"<span>{escape_html(label)}：{_external_https_anchor(url, url)}</span>")
+    funding_html = "、".join(
+        _external_https_anchor(url, label) for label, url in _plugin_funding_links(plugin)
+    )
+    if funding_html:
+        facts.append(f"<span>赞助：{funding_html}</span>")
+    facts.extend(
+        [
+            f"<span>分类：{escape_html(category_label)}</span>",
+            f"<span>点赞：{likes}</span>",
+            f"<span>评论：{comments_count}</span>",
+            f"<span>下载：{download_count}</span>",
+        ]
+    )
     tags_html = f'<p class="ssr-meta">标签：{escape_html(" / ".join(tags))}</p>' if tags else ""
     body_html = (
         '<main class="ssr-shell">'

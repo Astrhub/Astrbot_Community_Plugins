@@ -273,6 +273,15 @@ PLUGIN_I18N_MAX_FILES = 16
 PLUGIN_I18N_MAX_BYTES = 1_000_000
 PLUGIN_I18N_LOCALE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 PLUGIN_I18N_METADATA_FIELDS = ("display_name", "desc", "short_desc")
+PLUGIN_CREDIT_LINK_KEYS = ("homepage", "issues", "documentation", "community")
+PLUGIN_CREDIT_FUNDING_KEYS = (
+    "github",
+    "afdian",
+    "open_collective",
+    "buy_me_a_coffee",
+    "patreon",
+    "ko_fi",
+)
 ASTRBOT_MARKET_SCHEMA_VERSION = 1
 ASTRBOT_MARKET_SPEC_VERSION = "2026-11-25"
 SYSTEM_OPTION_KEYS = {
@@ -369,6 +378,8 @@ PUBLIC_MARKET_PLUGIN_FIELDS: frozenset[str] = frozenset(
         "readme_url",
         "changelog_url",
         "i18n",
+        "contributors",
+        "links",
         "owner_username",
         "owner_github_login",
         "created_at",
@@ -4430,6 +4441,7 @@ async def refresh_plugin_github_metadata_for_plugin(
     token: str = "",
     raise_errors: bool = False,
 ) -> dict[str, Any] | None:
+    fetched_at = isoformat_utc(datetime.now(UTC))
     settings = await runtime_settings_for_app(app)
     try:
         metadata = await fetch_plugin_github_metadata(
@@ -4441,7 +4453,9 @@ async def refresh_plugin_github_metadata_for_plugin(
             app=app,
         )
     except GithubMetadataError as exc:
-        await update_plugin_github_sync_failure(app.state.store, plugin, settings, exc.message)
+        await update_plugin_github_sync_failure(
+            app.state.store, plugin, settings, exc.message, fetched_at=fetched_at
+        )
         if raise_errors:
             raise error(exc.status_code, exc.message) from exc
         return plugin
@@ -4454,6 +4468,7 @@ async def refresh_plugin_github_metadata_for_plugin(
         # 保留旧市场 API 的 version 字段，但发布判断只读取 repo_version。
         metadata["version"] = repo_version
     metadata.update(github_sync_success_metadata(settings, user))
+    metadata["github_sync_fetched_at"] = fetched_at
     try:
         updated = await resolve_optional_awaitable(
             app.state.store.update_plugin_metadata(plugin["id"], metadata)
@@ -4463,7 +4478,9 @@ async def refresh_plugin_github_metadata_for_plugin(
             await CdnSubscriptions(app.state.store).queue_version(updated)
         return updated
     except PluginIdentityConflict as exc:
-        await update_plugin_github_sync_failure(app.state.store, plugin, settings, str(exc))
+        await update_plugin_github_sync_failure(
+            app.state.store, plugin, settings, str(exc), fetched_at=fetched_at
+        )
         if raise_errors:
             raise
         return plugin
@@ -4878,6 +4895,8 @@ async def fetch_plugin_github_metadata(
         for extra_key in ("logo", "readme_url", "changelog_url", "i18n"):
             if extra_key in raw_meta:
                 payload[extra_key] = raw_meta[extra_key]
+        if metadata_yaml_fields_present(raw_meta):
+            payload.update(normalize_plugin_credits(raw_meta))
         return payload
 
     owner = ref.owner
@@ -4901,13 +4920,15 @@ async def fetch_plugin_github_metadata(
             if not repository:
                 return {}
             default_branch = str(repository.get("default_branch") or "main").strip() or "main"
-            metadata = await fetch_github_plugin_metadata_files(
+            metadata_files = await fetch_github_plugin_metadata_files(
                 client,
                 owner,
                 repo_name,
                 headers,
                 store=status_store,
             )
+            metadata_ready = metadata_files is not None
+            metadata = metadata_files or {}
             root_entries = await fetch_github_repo_directory(
                 client,
                 owner,
@@ -4980,6 +5001,8 @@ async def fetch_plugin_github_metadata(
         if has_metadata_value(value):
             payload[field] = value
     payload.update(root_updates)
+    if metadata_ready:
+        payload.update(normalize_plugin_credits(metadata))
     return payload
 
 
@@ -5169,7 +5192,8 @@ async def fetch_github_plugin_metadata_files(
     repo: str,
     headers: dict[str, str],
     store: Any | None = None,
-) -> dict[str, Any]:
+) -> dict[str, Any] | None:
+    saw_transient = False
     for filename in ("metadata.yaml", "metadata.yml"):
         response = await github_get(
             client,
@@ -5178,17 +5202,20 @@ async def fetch_github_plugin_metadata_files(
             store=store,
         )
         raise_for_github_rate_limit(response)
-        if response.status_code != 200:
-            continue
-        data = response.json()
-        content = data.get("content") if isinstance(data, dict) else ""
-        if not isinstance(content, str) or not content:
-            continue
-        try:
-            text = base64.b64decode(content).decode("utf-8", errors="replace")
-        except (ValueError, TypeError):
-            continue
-        return parse_plugin_metadata_yaml(text)
+        if response.status_code == 200:
+            data = response.json()
+            content = data.get("content") if isinstance(data, dict) else ""
+            if not isinstance(content, str) or not content:
+                continue
+            try:
+                text = base64.b64decode(content).decode("utf-8", errors="replace")
+            except (ValueError, TypeError):
+                continue
+            return parse_plugin_metadata_yaml(text)
+        if response.status_code != 404:
+            saw_transient = True
+    if saw_transient:
+        return None
     return {}
 
 
@@ -5420,6 +5447,74 @@ def github_response_message(response: Any) -> str:
     return ""
 
 
+def _https_credit_url(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    return text if is_https_url(text) else ""
+
+
+def metadata_yaml_fields_present(raw_meta: dict[str, Any]) -> bool:
+    for key in (*PLUGIN_METADATA_SYNC_FIELDS, "contributors", "links", "version"):
+        if key in raw_meta:
+            return True
+    return False
+
+
+def normalize_plugin_credits(raw_metadata: Any) -> dict[str, Any]:
+    source = raw_metadata if isinstance(raw_metadata, dict) else {}
+    contributors: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    raw_contributors = source.get("contributors")
+    if isinstance(raw_contributors, list):
+        for item in raw_contributors:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name")
+            if not isinstance(name, str) or not name.strip():
+                continue
+            name_key = name.strip().casefold()
+            if name_key in seen_names:
+                continue
+            seen_names.add(name_key)
+            contributor: dict[str, Any] = {"name": name.strip()}
+            raw_contact = item.get("contact")
+            if isinstance(raw_contact, dict):
+                contact: dict[str, str] = {}
+                email = raw_contact.get("email")
+                if isinstance(email, str) and email.strip():
+                    contact["email"] = email.strip()
+                homepage = _https_credit_url(raw_contact.get("homepage"))
+                if homepage:
+                    contact["homepage"] = homepage
+                if contact:
+                    contributor["contact"] = contact
+            contributors.append(contributor)
+
+    links: dict[str, Any] = {}
+    raw_links = source.get("links")
+    if isinstance(raw_links, dict):
+        for key in PLUGIN_CREDIT_LINK_KEYS:
+            url = _https_credit_url(raw_links.get(key))
+            if url:
+                links[key] = url
+        raw_funding = raw_links.get("funding")
+        if isinstance(raw_funding, dict):
+            funding: dict[str, Any] = {}
+            for key in PLUGIN_CREDIT_FUNDING_KEYS:
+                url = _https_credit_url(raw_funding.get(key))
+                if url:
+                    funding[key] = url
+            raw_custom = raw_funding.get("custom")
+            if isinstance(raw_custom, list):
+                custom = [url for url in (_https_credit_url(item) for item in raw_custom) if url]
+                if custom:
+                    funding["custom"] = custom
+            if funding:
+                links["funding"] = funding
+    return {"contributors": contributors, "links": links}
+
+
 def normalize_plugin_metadata_field(field: str, value: Any) -> Any:
     if field not in {"tags", "support_platforms"} and not isinstance(value, str):
         return ""
@@ -5458,18 +5553,23 @@ async def update_plugin_github_sync_failure(
     plugin: dict[str, Any],
     settings: Settings,
     message: str,
+    *,
+    fetched_at: str = "",
 ) -> None:
     now = datetime.now(UTC)
     interval = github_sync_interval_seconds(settings)
+    payload: dict[str, Any] = {
+        "github_synced_at": isoformat_utc(now),
+        "github_next_sync_at": isoformat_utc(now + timedelta(seconds=interval)),
+        "github_sync_status": "error",
+        "github_sync_error": message,
+    }
+    if fetched_at:
+        payload["github_sync_fetched_at"] = fetched_at
     await resolve_optional_awaitable(
         store.update_plugin_metadata(
             plugin["id"],
-            {
-                "github_synced_at": isoformat_utc(now),
-                "github_next_sync_at": isoformat_utc(now + timedelta(seconds=interval)),
-                "github_sync_status": "error",
-                "github_sync_error": message,
-            },
+            payload,
         )
     )
 
@@ -7393,6 +7493,11 @@ def format_astrbot_plugin(
     i18n = normalize_plugin_i18n(plugin.get("i18n"))
     if i18n:
         record["i18n"] = i18n
+    credits = normalize_plugin_credits(plugin)
+    if credits["contributors"]:
+        record["contributors"] = credits["contributors"]
+    if credits["links"]:
+        record["links"] = credits["links"]
     download_count = plugin.get("download_count")
     if download_count is not None and not isinstance(download_count, bool):
         parsed_count = parse_int(download_count, -1)

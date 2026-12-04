@@ -9,6 +9,7 @@ import app.main as market
 from app.artifacts.archive import ArchivePrechecker, PrecheckError
 from app.artifacts.schemas import PluginRegistrationPayload
 from app.config import load_settings
+from app.git_sources.base import parse_metadata_yaml_bytes
 from app.store import InMemoryMarketStore
 
 
@@ -82,6 +83,125 @@ def test_optional_metadata_is_not_synthesized_from_other_fields():
     )
     assert market.normalize_plugin_metadata_field("desc", {"nested": "not text"}) == ""
     assert market.normalize_plugin_metadata_field("category", None) == ""
+
+
+def test_normalize_plugin_credits_defaults_to_empty_when_absent():
+    assert market.normalize_plugin_credits({}) == {"contributors": [], "links": {}}
+    assert market.normalize_plugin_credits(None) == {"contributors": [], "links": {}}
+    assert market.normalize_plugin_credits({"contributors": "Bob", "links": []}) == {
+        "contributors": [],
+        "links": {},
+    }
+
+
+def test_normalize_plugin_credits_filters_https_and_skips_invalid_entries():
+    raw = {
+        "contributors": [
+            {
+                "name": "  Bob  ",
+                "role": "ignored",
+                "contact": {
+                    "email": "  bob@example.com  ",
+                    "homepage": "https://bob.example.com",
+                    "twitter": "https://x.com/bob",
+                },
+            },
+            "not-an-object",
+            {"contact": {"email": "skip@example.com"}},
+            {"name": "   "},
+            {
+                "name": "Carol",
+                "contact": {
+                    "homepage": "http://insecure.example.com",
+                    "email": "carol@example.com",
+                },
+            },
+            123,
+        ],
+        "links": {
+            "homepage": "https://plugin.example.com",
+            "issues": "http://issues.example.com",
+            "documentation": "https://docs.example.com",
+            "community": "https://community.example.com",
+            "unknown": "https://unknown.example.com",
+            "funding": {
+                "github": "https://github.com/sponsors/alice",
+                "afdian": "http://afdian.example.com",
+                "open_collective": "https://opencollective.com/demo",
+                "paypal": "https://paypal.example.com",
+                "custom": [
+                    "https://custom.example.com/one",
+                    "http://custom.example.com/insecure",
+                    "https://custom.example.com/two",
+                    12,
+                ],
+            },
+        },
+    }
+    assert market.normalize_plugin_credits(raw) == {
+        "contributors": [
+            {
+                "name": "Bob",
+                "contact": {
+                    "email": "bob@example.com",
+                    "homepage": "https://bob.example.com",
+                },
+            },
+            {"name": "Carol", "contact": {"email": "carol@example.com"}},
+        ],
+        "links": {
+            "homepage": "https://plugin.example.com",
+            "documentation": "https://docs.example.com",
+            "community": "https://community.example.com",
+            "funding": {
+                "github": "https://github.com/sponsors/alice",
+                "open_collective": "https://opencollective.com/demo",
+                "custom": [
+                    "https://custom.example.com/one",
+                    "https://custom.example.com/two",
+                ],
+            },
+        },
+    }
+
+
+def test_normalize_plugin_credits_deduplicates_contributor_names() -> None:
+    assert market.normalize_plugin_credits(
+        {
+            "contributors": [
+                {"name": "Bob", "contact": {"homepage": "https://bob.example.com"}},
+                {"name": " bob ", "contact": {"homepage": "https://other.example.com"}},
+            ]
+        }
+    ) == {
+        "contributors": [
+            {"name": "Bob", "contact": {"homepage": "https://bob.example.com"}},
+        ],
+        "links": {},
+    }
+
+
+def test_parse_metadata_yaml_bytes_keeps_raw_credit_structures():
+    parsed = parse_metadata_yaml_bytes(
+        b"name: astrbot_plugin_demo\n"
+        b"contributors:\n"
+        b"  - name: Bob\n"
+        b"    extra: keep-raw\n"
+        b"links:\n"
+        b"  homepage: http://insecure.example.com\n"
+        b"  funding:\n"
+        b"    github: https://github.com/sponsors/bob\n"
+    )
+    assert parsed["contributors"] == [{"name": "Bob", "extra": "keep-raw"}]
+    assert parsed["links"] == {
+        "homepage": "http://insecure.example.com",
+        "funding": {"github": "https://github.com/sponsors/bob"},
+    }
+    preview = market.build_plugin_submission_metadata_preview(
+        "org", "astrbot_plugin_demo", metadata=parsed
+    )
+    assert "contributors" not in preview
+    assert "links" not in preview
 
 
 def test_yaml_nested_keys_do_not_override_top_level_and_long_description_is_preserved():

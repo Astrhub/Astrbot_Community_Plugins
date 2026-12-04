@@ -26,6 +26,7 @@ import AppFooter from "../components/AppFooter.vue";
 import AppHeader from "../components/AppHeader.vue";
 import GitProviderIcon from "../components/GitProviderIcon.vue";
 import { pluginDetailPath } from "../utils/pluginRoute";
+import { resolvePluginCredits } from "../utils/pluginCredits";
 
 const PluginDetails = defineAsyncComponent(() => import("../components/PluginDetails.vue"));
 const route = useRoute();
@@ -63,16 +64,24 @@ const showDirectCloneVersionHint = computed(
     plugin.value?.cdn_enabled !== true,
 );
 const likesEnabled = computed(() => Boolean(siteConfig.value.market?.likes_enabled));
+const credits = computed(() => resolvePluginCredits(plugin.value || {}));
 const { absoluteSiteUrl } = useSeoContext();
 const jsonLd = computed(() => {
   if (!plugin.value) return null;
-  return {
+  const author: Record<string, unknown> = {
+    "@type": "Person",
+    name: credits.value.authorName || "AstrBot 社区开发者",
+  };
+  if (credits.value.authorGitUrl) {
+    author.url = credits.value.authorGitUrl;
+  }
+  const data: Record<string, unknown> = {
     "@context": "https://schema.org",
     "@type": "SoftwareApplication",
     name: displayName.value,
     applicationCategory: "UtilitiesApplication",
     operatingSystem: "AstrBot",
-    author: { "@type": "Person", name: plugin.value.author || "AstrBot 社区开发者" },
+    author,
     softwareVersion: plugin.value.version || undefined,
     description: description.value,
     dateModified: plugin.value.updated_at || plugin.value.created_at || undefined,
@@ -95,6 +104,14 @@ const jsonLd = computed(() => {
       },
     ],
   };
+  if (credits.value.publisherHandle) {
+    data.publisher = {
+      "@type": "Person",
+      name: credits.value.publisherHandle,
+      url: absoluteSiteUrl(credits.value.publisherPath),
+    };
+  }
+  return data;
 });
 
 useSeo({
@@ -248,17 +265,97 @@ function updatePlugin(updated: PluginDetail): void {
                 <dt>版本</dt>
                 <dd>{{ plugin.version || "未知" }}</dd>
               </div>
-              <div>
+              <div v-if="credits.publisherHandle">
+                <dt>发布者</dt>
+                <dd>
+                  <router-link class="author-profile-link" :to="credits.publisherPath">
+                    {{ credits.publisherHandle }}
+                  </router-link>
+                </dd>
+              </div>
+              <div v-if="credits.authorName">
                 <dt>作者</dt>
                 <dd>
-                  <router-link
-                    v-if="plugin.owner_username || plugin.owner_github_login"
-                    class="author-profile-link"
-                    :to="`/author/${encodeURIComponent(plugin.owner_username || plugin.owner_github_login || '')}`"
+                  <a
+                    v-if="credits.authorGitUrl"
+                    class="plugin-fact-link"
+                    :href="credits.authorGitUrl"
+                    rel="noopener noreferrer"
+                    target="_blank"
                   >
-                    {{ plugin.author || plugin.owner_username || plugin.owner_github_login }}
-                  </router-link>
-                  <template v-else>{{ plugin.author || "社区开发者" }}</template>
+                    {{ credits.authorName }}
+                  </a>
+                  <template v-else>{{ credits.authorName }}</template>
+                </dd>
+              </div>
+              <div v-if="credits.contributors.length">
+                <dt>贡献者</dt>
+                <dd>
+                  <template
+                    v-for="(contributor, index) in credits.contributors"
+                    :key="`${contributor.name}-${index}`"
+                  >
+                    <a
+                      v-if="contributor.homepage"
+                      class="plugin-fact-link"
+                      :href="contributor.homepage"
+                      rel="noopener noreferrer"
+                      target="_blank"
+                    >
+                      {{ contributor.name }}
+                    </a>
+                    <a
+                      v-else-if="contributor.email"
+                      class="plugin-fact-link"
+                      :href="`mailto:${contributor.email}`"
+                    >
+                      {{ contributor.name }}
+                    </a>
+                    <template v-else>{{ contributor.name }}</template>
+                    <template v-if="index < credits.contributors.length - 1">、</template>
+                  </template>
+                </dd>
+              </div>
+              <div v-if="credits.authorHomepageUrl">
+                <dt>作者主页</dt>
+                <dd>
+                  <a
+                    class="plugin-fact-link"
+                    :href="credits.authorHomepageUrl"
+                    rel="noopener noreferrer"
+                    target="_blank"
+                  >
+                    {{ credits.authorHomepageUrl }}
+                  </a>
+                </dd>
+              </div>
+              <div v-for="link in credits.projectLinks" :key="link.key">
+                <dt>{{ link.label }}</dt>
+                <dd>
+                  <a
+                    class="plugin-fact-link"
+                    :href="link.url"
+                    rel="noopener noreferrer"
+                    target="_blank"
+                  >
+                    {{ link.url }}
+                  </a>
+                </dd>
+              </div>
+              <div v-if="credits.fundingLinks.length">
+                <dt>赞助</dt>
+                <dd>
+                  <template v-for="(link, index) in credits.fundingLinks" :key="link.key">
+                    <a
+                      class="plugin-fact-link"
+                      :href="link.url"
+                      rel="noopener noreferrer"
+                      target="_blank"
+                    >
+                      {{ link.label }}
+                    </a>
+                    <template v-if="index < credits.fundingLinks.length - 1">、</template>
+                  </template>
                 </dd>
               </div>
               <div>
@@ -330,13 +427,15 @@ function updatePlugin(updated: PluginDetail): void {
 </template>
 
 <style scoped>
-.author-profile-link {
+.author-profile-link,
+.plugin-fact-link {
   color: inherit;
   text-decoration: none;
   transition: color 0.2s ease;
 }
 
-.author-profile-link:hover {
+.author-profile-link:hover,
+.plugin-fact-link:hover {
   color: var(--primary-color);
 }
 .plugin-page-shell {

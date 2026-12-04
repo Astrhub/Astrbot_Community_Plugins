@@ -56,6 +56,8 @@ PLUGIN_METADATA_KEYS: tuple[str, ...] = (
     "astrbot_version",
     "category",
     "support_platforms",
+    "contributors",
+    "links",
 )
 
 

@@ -35,6 +35,7 @@ describe("PluginCard", () => {
       history: createMemoryHistory(),
       routes: [
         { path: "/", component: { template: "<div />" } },
+        { path: "/author/:username", name: "AuthorPage", component: { template: "<div />" } },
         {
           path: "/plugin/:username/:name",
           name: "PluginDetails",
@@ -165,6 +166,102 @@ describe("PluginCard", () => {
     expect(wrapper.find(".plugin-card__detail-link").exists()).toBe(false);
     expect(wrapper.get(".plugin-name").text()).toBe("New Plugin");
     expect(wrapper.get(".description").text()).toBe("Plugin card fixture");
+    wrapper.unmount();
+  });
+
+  it("shows the market publisher handle instead of yaml author", async () => {
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: "/", component: { template: "<div />" } },
+        { path: "/author/:username", name: "AuthorPage", component: { template: "<div />" } },
+        {
+          path: "/plugin/:username/:name",
+          name: "PluginDetails",
+          component: { template: "<div />" },
+        },
+      ],
+    });
+    await router.push("/");
+    await router.isReady();
+
+    const listed: Plugin = {
+      ...plugin,
+      author: "Alice Name",
+      owner_username: "AlicePublic",
+      owner_github_login: "AliceGH",
+    };
+    const Host = defineComponent({
+      components: {
+        NConfigProvider,
+        NDialogProvider,
+        NMessageProvider,
+        PluginCard,
+      },
+      setup: () => ({ plugin: listed }),
+      template: `
+        <n-config-provider>
+          <n-message-provider>
+            <n-dialog-provider>
+              <plugin-card :plugin="plugin" />
+            </n-dialog-provider>
+          </n-message-provider>
+        </n-config-provider>
+      `,
+    });
+    const wrapper = mount(Host, { global: { plugins: [createPinia(), router] } });
+    expect(wrapper.get(".author-button").text()).toBe("@AlicePublic");
+    expect(wrapper.get(".author-button").attributes("href")).toBe("/author/AlicePublic");
+    expect(wrapper.get(".author-profile-action").attributes("href")).toBe("/author/AlicePublic");
+    expect(wrapper.get(".author-profile-action").attributes("aria-label")).toBe("发布者主页");
+    wrapper.unmount();
+  });
+
+  it("keeps the social_link fallback labeled as the source author homepage", async () => {
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: "/", component: { template: "<div />" } },
+        {
+          path: "/plugin/:username/:name",
+          name: "PluginDetails",
+          component: { template: "<div />" },
+        },
+      ],
+    });
+    await router.push("/");
+    await router.isReady();
+
+    const ownerless: Plugin = {
+      ...plugin,
+      author: "Alice Name",
+      owner_username: "",
+      owner_github_login: "",
+      social_link: "https://alice.example.com",
+      canonical_path: "",
+    };
+    const Host = defineComponent({
+      components: {
+        NConfigProvider,
+        NDialogProvider,
+        NMessageProvider,
+        PluginCard,
+      },
+      setup: () => ({ plugin: ownerless }),
+      template: `
+        <n-config-provider>
+          <n-message-provider>
+            <n-dialog-provider>
+              <plugin-card :plugin="plugin" />
+            </n-dialog-provider>
+          </n-message-provider>
+        </n-config-provider>
+      `,
+    });
+    const wrapper = mount(Host, { global: { plugins: [createPinia(), router] } });
+    expect(wrapper.get(".author-button").text()).toBe("@community");
+    expect(wrapper.find('[aria-label="作者主页"]').exists()).toBe(true);
+    expect(wrapper.find(".author-profile-action").exists()).toBe(false);
     wrapper.unmount();
   });
 });

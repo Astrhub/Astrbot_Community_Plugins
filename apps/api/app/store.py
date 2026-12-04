@@ -97,6 +97,16 @@ def utc_now() -> str:
     return _format_utc(datetime.now(UTC))
 
 
+def is_stale_observation(current: dict[str, Any], patch: dict[str, Any], field: str) -> bool:
+    incoming = _parse_utc_timestamp(patch.get(field))
+    if incoming is None:
+        return False
+    existing = _parse_utc_timestamp(current.get(field))
+    if existing is None:
+        return False
+    return existing > incoming
+
+
 def generate_access_key() -> str:
     return f"sk-ah-{secrets.token_hex(24)}"
 
@@ -1494,6 +1504,8 @@ class InMemoryMarketStore:
         if not plugin:
             return None
         changes = {key: value for key, value in patch.items() if value is not None}
+        if is_stale_observation(plugin, changes, "github_sync_fetched_at"):
+            return deepcopy(plugin)
         changes.pop("version_updated_at", None)
         if "repo" in changes:
             new_repo = str(changes["repo"])
@@ -5213,104 +5225,112 @@ class PgRedisMarketStore(InMemoryMarketStore):
         patch: dict[str, Any],
     ) -> dict[str, Any] | None:
         clean_patch = {key: value for key, value in patch.items() if value is not None}
-        current = await self.get_plugin(plugin_id)
-        if not current:
-            return None
-        updated = {**current, **clean_patch, "updated_at": utc_now()}
-        if "repo" in clean_patch:
-            prev_norm = str(current.get("normalized_repo") or "")
-            repo_provider, repo_external_id, normalized_repo = _canonical_repo_fields(
-                str(clean_patch["repo"]),
-                str(clean_patch.get("repo_provider") or ""),
-                str(clean_patch.get("repo_external_id") or ""),
-            )
-            if normalized_repo == prev_norm:
-                if "repo_provider" not in clean_patch and not repo_provider:
-                    repo_provider = str(current.get("repo_provider") or "")
-                if "repo_external_id" not in clean_patch:
-                    repo_external_id = str(current.get("repo_external_id") or "")
-        else:
-            repo_provider, repo_external_id, normalized_repo = _canonical_repo_fields(
-                str(updated.get("repo") or ""),
-                str(updated.get("repo_provider") or ""),
-                str(updated.get("repo_external_id") or ""),
-            )
-        updated["repo_provider"] = repo_provider
-        updated["repo_external_id"] = repo_external_id
-        updated["normalized_repo"] = normalized_repo
-        metadata = {
-            key: value
-            for key, value in updated.items()
-            if key not in PLUGIN_COLUMN_KEYS
-            and key not in {"id", "created_at", "updated_at", "version_updated_at"}
-            and value is not None
-        }
-        row = await self._pool().fetchrow(
-            """
-            UPDATE market_plugins
-               SET name = $2,
-                   display_name = $3,
-                   desc_text = $4,
-                   author = $5,
-                   repo = $6,
-                   repo_provider = $7,
-                   repo_external_id = $8,
-                   normalized_repo = $9,
-                   tags = $10::jsonb,
-                   social_link = $11,
-                   owner_user_id = $12,
-                   owner_github_login = $13,
-                   owner_username = $14,
-                   status = $15,
-                   stars = $16,
-                   likes = $17,
-                   comments_count = $18,
-                   moderated_by = $19,
-                   repo_version = $20,
-                   version_updated_at = CASE
-                       WHEN NULLIF($20, '') IS NOT NULL
-                            AND market_plugins.repo_version IS DISTINCT FROM $20
-                       THEN now()
-                       ELSE market_plugins.version_updated_at
-                   END,
-                   category = $21,
-                   category_source = $22,
-                   suggested_category = $23,
-                   category_confidence = $24,
-                   category_reason = $25,
-                   metadata = $26::jsonb,
-                   updated_at = now()
-             WHERE id = $1
-         RETURNING *
-            """,
-            plugin_id,
-            updated["name"],
-            updated["display_name"],
-            updated["desc"],
-            updated["author"],
-            updated["repo"],
-            repo_provider,
-            repo_external_id,
-            normalized_repo,
-            updated["tags"],
-            updated.get("social_link", ""),
-            updated["owner_user_id"],
-            updated["owner_github_login"],
-            updated.get("owner_username") or updated.get("owner_github_login") or "",
-            updated["status"],
-            int(updated.get("stars") or 0),
-            int(updated.get("likes") or 0),
-            int(updated.get("comments_count") or 0),
-            updated.get("moderated_by"),
-            updated.get("repo_version", ""),
-            updated.get("category", "other"),
-            updated.get("category_source", "user"),
-            updated.get("suggested_category", ""),
-            updated.get("category_confidence"),
-            updated.get("category_reason", ""),
-            metadata,
-        )
-        return self._plugin_from_record(row) if row else None
+        async with self._pool().acquire() as connection:
+            async with connection.transaction():
+                row = await connection.fetchrow(
+                    "SELECT * FROM market_plugins WHERE id = $1 FOR UPDATE",
+                    plugin_id,
+                )
+                if not row:
+                    return None
+                current = self._plugin_from_record(row)
+                if is_stale_observation(current, clean_patch, "github_sync_fetched_at"):
+                    return current
+                updated = {**current, **clean_patch, "updated_at": utc_now()}
+                if "repo" in clean_patch:
+                    prev_norm = str(current.get("normalized_repo") or "")
+                    repo_provider, repo_external_id, normalized_repo = _canonical_repo_fields(
+                        str(clean_patch["repo"]),
+                        str(clean_patch.get("repo_provider") or ""),
+                        str(clean_patch.get("repo_external_id") or ""),
+                    )
+                    if normalized_repo == prev_norm:
+                        if "repo_provider" not in clean_patch and not repo_provider:
+                            repo_provider = str(current.get("repo_provider") or "")
+                        if "repo_external_id" not in clean_patch:
+                            repo_external_id = str(current.get("repo_external_id") or "")
+                else:
+                    repo_provider, repo_external_id, normalized_repo = _canonical_repo_fields(
+                        str(updated.get("repo") or ""),
+                        str(updated.get("repo_provider") or ""),
+                        str(updated.get("repo_external_id") or ""),
+                    )
+                updated["repo_provider"] = repo_provider
+                updated["repo_external_id"] = repo_external_id
+                updated["normalized_repo"] = normalized_repo
+                metadata = {
+                    key: value
+                    for key, value in updated.items()
+                    if key not in PLUGIN_COLUMN_KEYS
+                    and key not in {"id", "created_at", "updated_at", "version_updated_at"}
+                    and value is not None
+                }
+                row = await connection.fetchrow(
+                    """
+                    UPDATE market_plugins
+                       SET name = $2,
+                           display_name = $3,
+                           desc_text = $4,
+                           author = $5,
+                           repo = $6,
+                           repo_provider = $7,
+                           repo_external_id = $8,
+                           normalized_repo = $9,
+                           tags = $10::jsonb,
+                           social_link = $11,
+                           owner_user_id = $12,
+                           owner_github_login = $13,
+                           owner_username = $14,
+                           status = $15,
+                           stars = $16,
+                           likes = $17,
+                           comments_count = $18,
+                           moderated_by = $19,
+                           repo_version = $20,
+                           version_updated_at = CASE
+                               WHEN NULLIF($20, '') IS NOT NULL
+                                    AND market_plugins.repo_version IS DISTINCT FROM $20
+                               THEN now()
+                               ELSE market_plugins.version_updated_at
+                           END,
+                           category = $21,
+                           category_source = $22,
+                           suggested_category = $23,
+                           category_confidence = $24,
+                           category_reason = $25,
+                           metadata = $26::jsonb,
+                           updated_at = now()
+                     WHERE id = $1
+                 RETURNING *
+                    """,
+                    plugin_id,
+                    updated["name"],
+                    updated["display_name"],
+                    updated["desc"],
+                    updated["author"],
+                    updated["repo"],
+                    repo_provider,
+                    repo_external_id,
+                    normalized_repo,
+                    updated["tags"],
+                    updated.get("social_link", ""),
+                    updated["owner_user_id"],
+                    updated["owner_github_login"],
+                    updated.get("owner_username") or updated.get("owner_github_login") or "",
+                    updated["status"],
+                    int(updated.get("stars") or 0),
+                    int(updated.get("likes") or 0),
+                    int(updated.get("comments_count") or 0),
+                    updated.get("moderated_by"),
+                    updated.get("repo_version", ""),
+                    updated.get("category", "other"),
+                    updated.get("category_source", "user"),
+                    updated.get("suggested_category", ""),
+                    updated.get("category_confidence"),
+                    updated.get("category_reason", ""),
+                    metadata,
+                )
+                return self._plugin_from_record(row) if row else None
 
     async def add_comment(
         self,
