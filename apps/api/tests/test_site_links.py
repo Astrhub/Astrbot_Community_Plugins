@@ -1,0 +1,52 @@
+from app.site_links import (
+    extract_site_actions,
+    render_email_html,
+    site_action,
+)
+
+ORIGIN = "https://plugins.eloina.cn"
+
+
+def test_site_action_labels_known_modules() -> None:
+    workbench = site_action(ORIGIN, "/plugin-workbench?artifact=artifact-1")
+    policy = site_action(ORIGIN, "/plugin-workbench?view=policy")
+    plugin = site_action(ORIGIN, "/plugin/alice/astrbot_plugin_demo")
+    settings = site_action(ORIGIN, "/settings/personal")
+    unknown = site_action(ORIGIN, "/docs/rest")
+
+    assert workbench is not None
+    assert workbench.label == "插件审查工作台"
+    assert workbench.path == "/plugin-workbench?artifact=artifact-1"
+    assert workbench.presentation == "button"
+    assert policy is not None and policy.label == "审查策略"
+    assert plugin is not None and plugin.label == "插件详情"
+    assert settings is not None and settings.presentation == "text"
+    assert unknown is None
+
+
+def test_extract_site_actions_strips_same_origin_urls() -> None:
+    text = (
+        "请进入站内工作台查看审查意见。\n"
+        "查看详情：https://plugins.eloina.cn/plugin-workbench?artifact=artifact-1\n"
+        "外部：https://github.com/alice/demo"
+    )
+    remainder, actions = extract_site_actions(text, ORIGIN)
+    assert "https://plugins.eloina.cn" not in remainder
+    assert "https://github.com/alice/demo" in remainder
+    assert [item.label for item in actions] == ["插件审查工作台"]
+
+
+def test_render_email_html_draws_module_button_and_settings_text_link() -> None:
+    content = (
+        "Alice 提交了 Demo（astrbot_plugin_demo），请进入插件审核处理。\n"
+        "插件审查工作台：https://plugins.eloina.cn/plugin-workbench\n\n"
+        "如果不想继续接收此类邮件，可到账号设置关闭对应邮件通知。\n"
+        "https://plugins.eloina.cn/settings/personal"
+    )
+    rendered = render_email_html(content, ORIGIN)
+    assert "https://plugins.eloina.cn/plugin-workbench" in rendered
+    assert ">插件审查工作台</a>" in rendered
+    assert 'bgcolor="#0e74e4"' in rendered
+    assert "<button" not in rendered
+    assert "账号设置</a>" in rendered
+    assert "https://plugins.eloina.cn/plugin-workbench" in content
