@@ -12,6 +12,7 @@ import pytest
 import app.main as main_module
 from app.auth import Role, can_edit_plugin, can_manage_admins, can_moderate_plugins
 from app.config import load_settings
+from app.site_links import render_email_html
 from app.store import InMemoryMarketStore, PgRedisMarketStore, SCHEMA_SQL
 from tests.github_access_helpers import install_github_access_double
 
@@ -1244,7 +1245,8 @@ def test_top_level_comment_notifies_plugin_owner_by_email(monkeypatch) -> None:
     assert sent[0]["receiver"] == "notify@example.com"
     assert sent[0]["subject"] == "Astrhub 插件市场 - 你的插件有新评论"
     assert "bob 评论了 Demo：Great plugin" in sent[0]["content"]
-    assert "个人设置的通知偏好" in sent[0]["content"]
+    assert "账号设置" in sent[0]["content"]
+    assert "http://127.0.0.1:8787/settings/personal" in sent[0]["content"]
     client.get("/v1/auth/debug-login?login=alice")
     notifications = client.get("/v1/me/notifications").json()["items"]
     assert notifications[0]["type"] == "plugin_comment"
@@ -1369,7 +1371,38 @@ def test_core_admin_can_review_plugin_submissions() -> None:
     notifications = client.get("/v1/me/notifications").json()["items"]
     assert notifications[0]["type"] == "plugin_listed"
     assert notifications[0]["metadata"]["plugin_id"] == plugin["id"]
+    assert notifications[0]["metadata"]["action_path"] == "/plugin/alice/astrbot_plugin_demo"
+    assert notifications[0]["metadata"]["action_label"] == "插件详情"
     assert "已通过审核并上架" in notifications[0]["body"]
+    assert "http://" not in notifications[0]["body"]
+
+
+def test_listed_in_app_notification_survives_settings_lookup_failure(monkeypatch) -> None:
+    client = make_client()
+    store = client.app.state.store
+    store.create_internal_admin("admin", main_module.hash_password("password123"))
+    owner = client.get("/v1/auth/debug-login?login=alice").json()["user"]
+    plugin = store.submit_plugin(owner, plugin_payload())
+    client.post(
+        "/v1/auth/internal/login",
+        json={"username": "admin", "password": "password123"},
+    )
+
+    async def boom(_app):
+        raise RuntimeError("options unavailable")
+
+    monkeypatch.setattr(
+        main_module,
+        "queue_plugin_github_metadata_refresh",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(main_module, "runtime_settings_for_app", boom)
+    listed = client.post(f"/v1/admin/plugins/{plugin['id']}/list")
+    assert listed.status_code == 200
+    notifications = store.list_notifications(owner["id"])
+    assert notifications[0]["type"] == "plugin_listed"
+    assert "已通过审核并上架" in notifications[0]["body"]
+    assert notifications[0]["metadata"]["action_path"] == "/plugin/alice/astrbot_plugin_demo"
 
 
 def test_review_and_unlist_notifications_can_send_email(monkeypatch) -> None:
@@ -1410,8 +1443,10 @@ def test_review_and_unlist_notifications_can_send_email(monkeypatch) -> None:
     assert [item["receiver"] for item in sent] == ["owner@example.com", "owner@example.com"]
     assert sent[0]["subject"] == "Astrhub 插件市场 - 插件审核通过"
     assert "Demo 已通过审核并上架" in sent[0]["content"]
+    assert "插件详情：http://127.0.0.1:8787/plugin/alice/astrbot_plugin_demo" in sent[0]["content"]
     assert sent[1]["subject"] == "Astrhub 插件市场 - 插件已下架"
     assert "插件无法正常安装" in sent[1]["content"]
+    assert "插件详情：http://127.0.0.1:8787/plugin/alice/astrbot_plugin_demo" in sent[1]["content"]
 
 
 def test_pending_review_email_is_sent_to_one_opted_in_admin(monkeypatch) -> None:
@@ -1468,6 +1503,7 @@ def test_pending_review_email_is_sent_to_one_opted_in_admin(monkeypatch) -> None
     assert sent[0]["receiver"] == "core@example.com"
     assert sent[0]["subject"] == "Astrhub 插件市场 - 有新的插件待审查"
     assert "astrbot_plugin_pending_b" in sent[0]["content"]
+    assert "插件审查工作台：http://127.0.0.1:8787/plugin-workbench" in sent[0]["content"]
 
 
 def test_admin_unlist_requires_reason_and_notifies_owner() -> None:
@@ -3005,7 +3041,7 @@ def test_cloudflare_email_test_uses_official_sending_endpoint(monkeypatch) -> No
         "from": {"email": "noreply@example.com", "name": "Astrhub Plugins Market"},
         "subject": "Test",
         "text": "Hello",
-        "html": "Hello",
+        "html": render_email_html("Hello", settings.web_url),
     }
 
 

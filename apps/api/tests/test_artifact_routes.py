@@ -208,7 +208,12 @@ def test_artifact_routes_enforce_ownership_and_publish_feed(tmp_path: Path) -> N
             f"https://plugins.example.test/packages/{plugin['id']}/artifact_"
         )
         notifications = store.list_notifications(plugin["owner_user_id"])
-        assert any("/plugin-workbench?artifact=" in item["body"] for item in notifications)
+        assert any(
+            str((item.get("metadata") or {}).get("action_path") or "").startswith(
+                "/plugin-workbench?artifact="
+            )
+            for item in notifications
+        )
         assert all("print" not in item["body"] for item in notifications)
 
         store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.1.0", "version": "v1.1.0"})

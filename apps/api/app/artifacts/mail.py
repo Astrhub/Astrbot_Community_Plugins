@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import html
 from contextlib import suppress
 from email.message import EmailMessage
 from email.utils import formataddr
@@ -11,6 +10,7 @@ import aiosmtplib
 import httpx
 
 from ..config import Settings, normalize_smtp_auth_method, normalize_smtp_encryption
+from ..site_links import render_email_html
 
 CLOUDFLARE_EMAIL_SEND_ENDPOINT = (
     "https://api.cloudflare.com/client/v4/accounts/{account_id}/email/sending/send"
@@ -52,6 +52,7 @@ async def _send_smtp(settings: Settings, receiver: str, subject: str, content: s
     message["To"] = receiver
     message["Subject"] = subject[:998]
     message.set_content(content)
+    message.add_alternative(render_email_html(content, settings.web_url), subtype="html")
     encryption = normalize_smtp_encryption(settings.smtp_encryption)
     options: dict[str, Any] = {
         "hostname": settings.smtp_host,
@@ -109,7 +110,7 @@ async def _send_cloudflare(settings: Settings, receiver: str, subject: str, cont
         },
         "subject": subject[:998],
         "text": content,
-        "html": html.escape(content).replace("\n", "<br>"),
+        "html": render_email_html(content, settings.web_url),
     }
     try:
         async with httpx.AsyncClient(timeout=10) as client:

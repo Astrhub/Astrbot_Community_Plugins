@@ -16,12 +16,14 @@ import {
 } from "naive-ui";
 import { ArrowBack, NotificationsOutline, RefreshOutline, TrashOutline } from "@vicons/ionicons5";
 import { usePluginStore } from "@/stores/plugins";
+import type { AppNotification } from "@/types";
+import { extractNotificationActions } from "@/utils/siteLinks";
 
 const router = useRouter();
 const message = useMessage();
 const dialog = useDialog();
 const store = usePluginStore();
-const { currentUser, unreadNotificationCount } = storeToRefs(store);
+const { currentUser, unreadNotificationCount, siteConfig } = storeToRefs(store);
 const {
   clearNotifications,
   deleteNotification,
@@ -33,11 +35,26 @@ const {
 
 const loading = shallowRef(true);
 const deleting = shallowRef(false);
-const notifications = shallowRef([]);
+const notifications = shallowRef<AppNotification[]>([]);
 const selectedIds = shallowRef([]);
 const page = shallowRef(1);
 const pageSize = shallowRef(20);
 const total = shallowRef(0);
+const siteWebUrl = computed(() => String(siteConfig.value.web_url || "").trim());
+const presentedNotifications = computed(() =>
+  notifications.value.map((notification) => {
+    const extracted = extractNotificationActions(
+      String(notification.body || ""),
+      siteWebUrl.value,
+      notification.metadata,
+    );
+    return {
+      ...notification,
+      displayBody: extracted.body,
+      actions: extracted.actions.filter((action) => action.presentation === "button"),
+    };
+  }),
+);
 
 const selectedCount = computed(() => selectedIds.value.length);
 const selectedIdSet = computed(() => new Set(selectedIds.value));
@@ -273,7 +290,7 @@ onMounted(async () => {
         <NEmpty v-if="notifications.length === 0" description="暂无消息" />
         <div v-else class="bubble-list">
           <article
-            v-for="notification in notifications"
+            v-for="notification in presentedNotifications"
             :key="notification.id"
             class="bubble-message"
           >
@@ -293,7 +310,17 @@ onMounted(async () => {
                 </div>
                 <time>{{ formatTime(notification.created_at) }}</time>
               </div>
-              <p>{{ notification.body }}</p>
+              <p v-if="notification.displayBody">{{ notification.displayBody }}</p>
+              <div v-if="notification.actions.length" class="site-actions">
+                <router-link
+                  v-for="action in notification.actions"
+                  :key="action.path"
+                  class="site-action-button"
+                  :to="action.path"
+                >
+                  {{ action.label }}
+                </router-link>
+              </div>
               <div class="message-actions">
                 <NButton
                   quaternary
@@ -498,6 +525,34 @@ onMounted(async () => {
   color: var(--text-secondary, var(--text-color-2));
   line-height: 1.7;
   white-space: pre-wrap;
+}
+
+.site-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.site-action-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  padding: 0 14px;
+  border: 1px solid var(--primary-color, #0e74e4);
+  border-radius: 8px;
+  background: var(--primary-color, #0e74e4);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.site-action-button:hover {
+  background: var(--primary-hover, #0958b0);
+  border-color: var(--primary-hover, #0958b0);
+  color: #ffffff;
 }
 
 .message-actions {

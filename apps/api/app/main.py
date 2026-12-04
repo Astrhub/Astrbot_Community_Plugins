@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
-import html
 import inspect
 import json
 import logging
@@ -167,6 +166,7 @@ from .seo_render import (
     render_html_document,
     set_cached_sitemap_xml,
 )
+from .site_links import append_action_line, render_email_html, site_action
 from .schemas import (
     PluginCdnPayload,
     AnnouncementCreate,
@@ -3798,8 +3798,12 @@ def notification_email_address(user: dict[str, Any]) -> str:
     return str(user.get("github_email") or "").strip()
 
 
-def notification_email_footer() -> str:
-    return "\n\n如果不想继续接收此类邮件，可到个人设置的通知偏好中关闭对应邮件通知。"
+def notification_email_footer(web_url: str) -> str:
+    settings_action = site_action(web_url, "/settings/personal")
+    footer = "\n\n如果不想继续接收此类邮件，可到账号设置关闭对应邮件通知。"
+    if settings_action is None:
+        return footer
+    return f"{footer}\n{settings_action.url}"
 
 
 async def send_preference_email(
@@ -3823,7 +3827,7 @@ async def send_preference_email(
             settings,
             receiver,
             f"{settings.site_name} - {subject}",
-            f"{body}{notification_email_footer()}",
+            f"{body}{notification_email_footer(settings.web_url)}",
         )
     except HTTPException as exc:
         LOGGER.warning(
@@ -3852,6 +3856,7 @@ async def create_preference_notification(
     email_subject: str | None = None,
     email_body: str | None = None,
     skip_self: bool = True,
+    action_path: str | None = None,
 ) -> None:
     if not recipient_user_id:
         return
@@ -3860,6 +3865,22 @@ async def create_preference_notification(
     recipient = await call_store(request, "get_user_by_id", recipient_user_id)
     if not recipient:
         return
+    try:
+        settings = await runtime_settings_for_app(request.app)
+    except Exception as exc:
+        LOGGER.warning(
+            "Notification site-link lookup fell back to process settings for user %s: %s",
+            recipient_user_id,
+            safe_exception_message(exc),
+        )
+        settings = request.app.state.settings
+    action = site_action(settings.web_url, action_path or "")
+    stored_metadata = dict(metadata)
+    outgoing_email = email_body or body
+    if action is not None:
+        stored_metadata["action_path"] = action.path
+        stored_metadata["action_label"] = action.label
+        outgoing_email = append_action_line(outgoing_email, action)
     if notification_preference_enabled(recipient, preference_key):
         await call_store(
             request,
@@ -3868,14 +3889,14 @@ async def create_preference_notification(
             title,
             body,
             notification_type,
-            metadata,
+            stored_metadata,
         )
     await send_preference_email(
         request,
         recipient,
         email_preference_key,
         email_subject or title,
-        email_body or body,
+        outgoing_email,
     )
 
 
@@ -3907,6 +3928,7 @@ async def notify_plugin_review(
         },
         email_preference_key="email_notify_plugin_review",
         skip_self=False,
+        action_path=plugin_canonical_path(plugin),
     )
 
 
@@ -3926,13 +3948,20 @@ async def notify_pending_plugin_review(
     if not candidates:
         return
     recipient = secrets.choice(candidates)
+    settings = await runtime_settings_for_app(request.app)
+    pending_action = site_action(settings.web_url, "/plugin-workbench")
+    pending_body = (
+        f"{user_display_name(submitter)} 提交了 {plugin_display_name(plugin)}"
+        f"（{plugin.get('name') or plugin.get('id')}），请进入插件审核处理。"
+    )
+    if pending_action is not None:
+        pending_body = append_action_line(pending_body, pending_action)
     await send_preference_email(
         request,
         recipient,
         "email_notify_pending_review",
         "有新的插件待审查",
-        f"{user_display_name(submitter)} 提交了 {plugin_display_name(plugin)}"
-        f"（{plugin.get('name') or plugin.get('id')}），请进入插件审核处理。",
+        pending_body,
     )
 
 
@@ -3960,6 +3989,7 @@ async def notify_plugin_unlisted(
         },
         email_preference_key="email_notify_unlist",
         skip_self=False,
+        action_path=plugin_canonical_path(plugin),
     )
 
 
@@ -3985,6 +4015,7 @@ async def notify_plugin_comment(
             "actor_user_id": actor["id"],
         },
         email_preference_key="email_notify_comments",
+        action_path=plugin_canonical_path(plugin),
     )
 
 
@@ -4014,6 +4045,7 @@ async def notify_comment_reply(
             "actor_user_id": actor["id"],
         },
         email_preference_key="email_notify_replies",
+        action_path=plugin_canonical_path(plugin),
     )
 
 
@@ -4036,6 +4068,7 @@ async def notify_plugin_like(
             "actor_user_id": actor["id"],
         },
         email_preference_key="email_notify_likes",
+        action_path=plugin_canonical_path(plugin),
     )
 
 
@@ -4060,6 +4093,7 @@ async def notify_comment_like(
             "actor_user_id": actor["id"],
         },
         email_preference_key="email_notify_likes",
+        action_path=plugin_canonical_path(plugin or {}),
     )
 
 
@@ -7094,7 +7128,7 @@ async def send_email_via_cloudflare(
         },
         "subject": subject[:998],
         "text": content,
-        "html": html.escape(content).replace("\n", "<br>"),
+        "html": render_email_html(content, settings.web_url),
     }
     endpoint = CLOUDFLARE_EMAIL_SEND_ENDPOINT.format(
         account_id=quote(settings.cloudflare_email_account_id, safe="")
@@ -7161,6 +7195,7 @@ async def send_email_via_smtp_client(
     message["To"] = receiver
     message["Subject"] = subject
     message.set_content(content)
+    message.add_alternative(render_email_html(content, settings.web_url), subtype="html")
     smtp_encryption = normalize_smtp_encryption(
         settings.smtp_encryption,
     )

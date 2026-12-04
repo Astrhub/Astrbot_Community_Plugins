@@ -10,6 +10,7 @@ from urllib.parse import urlencode
 
 from ..auth import is_admin, is_core_admin
 from ..config import Settings
+from ..site_links import site_action
 from .mail import send_artifact_status_email
 from .mail_settings import notification_settings
 from .repository import ArtifactRepository
@@ -246,8 +247,14 @@ class ArtifactNotificationDispatcher:
         full_body = f"{copy.body}\n"
         if reason:
             full_body += f"原因：{reason}\n"
-        full_body += f"查看详情：{subject['link']}"
-
+        full_body = full_body.rstrip()
+        action = site_action(settings.web_url, subject["link"])
+        if action is not None:
+            subject["metadata"] = {
+                **dict(subject["metadata"]),
+                "action_path": action.path,
+                "action_label": action.label,
+            }
         recipient_id = str(event.get("recipient_user_id") or "")
         if recipient_id:
             recipient = await self._call_store("get_user_by_id", recipient_id)

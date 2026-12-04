@@ -113,6 +113,9 @@ def test_artifact_email_omits_free_text_reason_but_in_app_notification_keeps_it(
 
     assert len(notifications) == 1
     assert reason in notifications[0]["body"]
+    assert "查看详情：" not in notifications[0]["body"]
+    assert notifications[0]["metadata"]["action_path"] == ("/plugin-workbench?artifact=artifact-1")
+    assert notifications[0]["metadata"]["action_label"] == "插件审查工作台"
     assert len(sent) == 1
     assert reason not in sent[0]["content"]
     assert "插件：Demo Plugin" in sent[0]["content"]
@@ -287,6 +290,8 @@ def test_policy_lifecycle_alert_only_notifies_core_admins(monkeypatch) -> None:
         "policy_id": "policy-1",
         "event_type": "review_policy_activated",
         "outbox_event_id": "event-policy-1:admin:core-1",
+        "action_path": "/plugin-workbench?view=policy",
+        "action_label": "审查策略",
     }
     assert "contains config:secret-ref" in notifications[0]["body"]
 
