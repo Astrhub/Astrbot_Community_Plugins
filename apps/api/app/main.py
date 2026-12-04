@@ -4897,6 +4897,7 @@ async def fetch_plugin_github_metadata(
                 payload[extra_key] = raw_meta[extra_key]
         if metadata_yaml_fields_present(raw_meta):
             payload.update(normalize_plugin_credits(raw_meta))
+        return payload
 
     owner = ref.owner
     repo_name = ref.repo_name
