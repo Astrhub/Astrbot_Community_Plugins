@@ -3865,7 +3865,15 @@ async def create_preference_notification(
     recipient = await call_store(request, "get_user_by_id", recipient_user_id)
     if not recipient:
         return
-    settings = await runtime_settings_for_app(request.app)
+    try:
+        settings = await runtime_settings_for_app(request.app)
+    except Exception as exc:
+        LOGGER.warning(
+            "Notification site-link lookup fell back to process settings for user %s: %s",
+            recipient_user_id,
+            safe_exception_message(exc),
+        )
+        settings = request.app.state.settings
     action = site_action(settings.web_url, action_path or "")
     stored_metadata = dict(metadata)
     outgoing_email = email_body or body

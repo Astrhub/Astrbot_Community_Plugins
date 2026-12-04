@@ -1377,6 +1377,34 @@ def test_core_admin_can_review_plugin_submissions() -> None:
     assert "http://" not in notifications[0]["body"]
 
 
+def test_listed_in_app_notification_survives_settings_lookup_failure(monkeypatch) -> None:
+    client = make_client()
+    store = client.app.state.store
+    store.create_internal_admin("admin", main_module.hash_password("password123"))
+    owner = client.get("/v1/auth/debug-login?login=alice").json()["user"]
+    plugin = store.submit_plugin(owner, plugin_payload())
+    client.post(
+        "/v1/auth/internal/login",
+        json={"username": "admin", "password": "password123"},
+    )
+
+    async def boom(_app):
+        raise RuntimeError("options unavailable")
+
+    monkeypatch.setattr(
+        main_module,
+        "queue_plugin_github_metadata_refresh",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(main_module, "runtime_settings_for_app", boom)
+    listed = client.post(f"/v1/admin/plugins/{plugin['id']}/list")
+    assert listed.status_code == 200
+    notifications = store.list_notifications(owner["id"])
+    assert notifications[0]["type"] == "plugin_listed"
+    assert "已通过审核并上架" in notifications[0]["body"]
+    assert notifications[0]["metadata"]["action_path"] == "/plugin/alice/astrbot_plugin_demo"
+
+
 def test_review_and_unlist_notifications_can_send_email(monkeypatch) -> None:
     client = make_client()
     enable_test_email(client)

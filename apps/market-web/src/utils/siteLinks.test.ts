@@ -44,4 +44,13 @@ describe("extractNotificationActions", () => {
     expect(extracted.body).toContain("https://github.com/alice/demo");
     expect(extracted.actions).toEqual([]);
   });
+
+  it("strips Chinese punctuation and ignores malformed URLs", () => {
+    const extracted = extractNotificationActions(
+      "见 http://[:: 以及 https://plugins.eloina.cn/plugin-workbench?artifact=artifact-1。",
+      ORIGIN,
+    );
+    expect(extracted.body).toContain("http://[::");
+    expect(extracted.actions[0]?.path).toBe("/plugin-workbench?artifact=artifact-1");
+  });
 });

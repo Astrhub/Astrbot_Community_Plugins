@@ -50,3 +50,17 @@ def test_render_email_html_draws_module_button_and_settings_text_link() -> None:
     assert "<button" not in rendered
     assert "账号设置</a>" in rendered
     assert "https://plugins.eloina.cn/plugin-workbench" in content
+
+
+def test_extract_ignores_malformed_urls_and_chinese_trailing_punctuation() -> None:
+    remainder, actions = extract_site_actions(
+        "见 http://[:: 以及 https://plugins.eloina.cn/plugin-workbench?artifact=artifact-1。",
+        ORIGIN,
+    )
+    assert "http://[::" in remainder
+    assert [item.path for item in actions] == ["/plugin-workbench?artifact=artifact-1"]
+    rendered = render_email_html(
+        "评论：看这个 http://[\n工作台：https://plugins.eloina.cn/plugin-workbench",
+        ORIGIN,
+    )
+    assert ">插件审查工作台</a>" in rendered

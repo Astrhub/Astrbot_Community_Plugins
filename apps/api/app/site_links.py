@@ -14,6 +14,7 @@ _URL_PATTERN = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 _DANGLING_LABEL = re.compile(
     r"(?m)^(?:查看详情|工作台|插件详情|插件审查工作台|审查策略|账号设置)[：:]\s*$"
 )
+_TRAILING_URL_PUNCTUATION = ").,;]。、，）】》"
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,6 +27,10 @@ class SiteAction:
 
 def site_origin(web_url: str) -> str:
     return str(web_url or "").strip().rstrip("/")
+
+
+def strip_trailing_url_punctuation(value: str) -> str:
+    return str(value or "").strip().rstrip(_TRAILING_URL_PUNCTUATION)
 
 
 def join_site_url(web_url: str, path: str) -> str:
@@ -74,8 +79,10 @@ def site_action(web_url: str, path: str) -> SiteAction | None:
     normalized = str(path or "").strip()
     if not normalized:
         return None
-    parsed = urlparse(normalized)
-    relative = normalized
+    try:
+        parsed = urlparse(normalized)
+    except ValueError:
+        return None
     if parsed.scheme and parsed.netloc:
         relative = canonical_action_path(normalized)
     else:
@@ -96,11 +103,14 @@ def site_action(web_url: str, path: str) -> SiteAction | None:
 
 def parse_site_url(web_url: str, raw_url: str) -> SiteAction | None:
     origin = site_origin(web_url)
-    candidate = str(raw_url or "").strip().rstrip(").,;]")
+    candidate = strip_trailing_url_punctuation(raw_url)
     if not origin or not candidate:
         return None
-    parsed = urlparse(candidate)
-    origin_parsed = urlparse(origin)
+    try:
+        parsed = urlparse(candidate)
+        origin_parsed = urlparse(origin)
+    except ValueError:
+        return None
     if parsed.scheme.lower() != origin_parsed.scheme.lower():
         return None
     if parsed.netloc.lower() != origin_parsed.netloc.lower():

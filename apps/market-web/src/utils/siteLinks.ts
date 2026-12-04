@@ -21,8 +21,8 @@ function metadataText(value: unknown): string {
 export function describeSitePath(
   pathAndQuery: string,
 ): { label: string; presentation: SiteAction["presentation"] } | null {
-  let pathname = "/";
-  let search = "";
+  let pathname: string;
+  let search: string;
   try {
     const parsed = new URL(pathAndQuery, "https://example.invalid");
     pathname = parsed.pathname || "/";
@@ -72,7 +72,7 @@ export function parseSiteUrl(webUrl: string, rawUrl: string): SiteAction | null 
   const origin = siteOrigin(webUrl);
   const candidate = String(rawUrl || "")
     .trim()
-    .replace(/[).,;\]]+$/, "");
+    .replace(/[).,;\]。、，）】》]+$/, "");
   if (!origin || !candidate) return null;
   let parsed: URL;
   let originParsed: URL;
