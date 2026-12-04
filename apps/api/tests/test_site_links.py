@@ -64,3 +64,19 @@ def test_extract_ignores_malformed_urls_and_chinese_trailing_punctuation() -> No
         ORIGIN,
     )
     assert ">插件审查工作台</a>" in rendered
+
+
+def test_extract_stops_url_before_trailing_chinese_text() -> None:
+    remainder, actions = extract_site_actions(
+        "评论里贴了 https://plugins.eloina.cn/plugin-workbench?artifact=artifact-1。还有别的内容",
+        ORIGIN,
+    )
+    assert [item.path for item in actions] == ["/plugin-workbench?artifact=artifact-1"]
+    assert "还有别的内容" in remainder
+    assert "%E8%BF%98" not in remainder
+    rendered = render_email_html(
+        "评论：https://plugins.eloina.cn/plugin-workbench?artifact=artifact-1。还有",
+        ORIGIN,
+    )
+    assert "artifact-1%E3%80%82" not in rendered
+    assert 'href="https://plugins.eloina.cn/plugin-workbench?artifact=artifact-1"' in rendered
