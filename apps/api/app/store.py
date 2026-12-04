@@ -97,12 +97,14 @@ def utc_now() -> str:
     return _format_utc(datetime.now(UTC))
 
 
-def is_stale_github_sync(current: dict[str, Any], patch: dict[str, Any]) -> bool:
-    incoming = str(patch.get("github_sync_fetched_at") or "")
-    if not incoming:
+def is_stale_observation(current: dict[str, Any], patch: dict[str, Any], field: str) -> bool:
+    incoming = _parse_utc_timestamp(patch.get(field))
+    if incoming is None:
         return False
-    existing = str(current.get("github_sync_fetched_at") or "")
-    return bool(existing and existing > incoming)
+    existing = _parse_utc_timestamp(current.get(field))
+    if existing is None:
+        return False
+    return existing > incoming
 
 
 def generate_access_key() -> str:
@@ -1502,7 +1504,7 @@ class InMemoryMarketStore:
         if not plugin:
             return None
         changes = {key: value for key, value in patch.items() if value is not None}
-        if is_stale_github_sync(plugin, changes):
+        if is_stale_observation(plugin, changes, "github_sync_fetched_at"):
             return deepcopy(plugin)
         changes.pop("version_updated_at", None)
         if "repo" in changes:
@@ -5232,7 +5234,7 @@ class PgRedisMarketStore(InMemoryMarketStore):
                 if not row:
                     return None
                 current = self._plugin_from_record(row)
-                if is_stale_github_sync(current, clean_patch):
+                if is_stale_observation(current, clean_patch, "github_sync_fetched_at"):
                     return current
                 updated = {**current, **clean_patch, "updated_at": utc_now()}
                 if "repo" in clean_patch:
