@@ -14,6 +14,16 @@ export function siteOrigin(webUrl: string): string {
     .replace(/\/+$/, "");
 }
 
+function asciiUrlHead(rawUrl: string): string {
+  const text = String(rawUrl || "");
+  for (let index = 0; index < text.length; index += 1) {
+    if (text.charCodeAt(index) > 0x7f) {
+      return text.slice(0, index);
+    }
+  }
+  return text;
+}
+
 function metadataText(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
@@ -70,7 +80,7 @@ export function canonicalActionPath(pathAndQuery: string): string {
 
 export function parseSiteUrl(webUrl: string, rawUrl: string): SiteAction | null {
   const origin = siteOrigin(webUrl);
-  const candidate = String(rawUrl || "")
+  const candidate = asciiUrlHead(rawUrl)
     .trim()
     .replace(/[).,;\]。、，）】》]+$/, "");
   if (!origin || !candidate) return null;
@@ -130,7 +140,7 @@ export function extractNotificationActions(
         seen.add(action.path);
         actions.push(action);
       }
-      return "";
+      return match.slice(asciiUrlHead(match).length);
     });
   }
   remainder = remainder

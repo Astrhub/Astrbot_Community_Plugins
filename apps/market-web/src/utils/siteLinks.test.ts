@@ -53,4 +53,14 @@ describe("extractNotificationActions", () => {
     expect(extracted.body).toContain("http://[::");
     expect(extracted.actions[0]?.path).toBe("/plugin-workbench?artifact=artifact-1");
   });
+
+  it("stops the URL before trailing Chinese text", () => {
+    const extracted = extractNotificationActions(
+      "评论里贴了 https://plugins.eloina.cn/plugin-workbench?artifact=artifact-1。还有别的内容",
+      ORIGIN,
+    );
+    expect(extracted.actions[0]?.path).toBe("/plugin-workbench?artifact=artifact-1");
+    expect(extracted.body).toContain("还有别的内容");
+    expect(extracted.body).not.toContain("%E8%BF%98");
+  });
 });

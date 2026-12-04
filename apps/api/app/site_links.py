@@ -101,9 +101,17 @@ def site_action(web_url: str, path: str) -> SiteAction | None:
     )
 
 
+def ascii_url_head(raw_url: str) -> str:
+    """Return the ASCII prefix of a raw URL match, stopping at the first non-ASCII character."""
+    for index, character in enumerate(str(raw_url or "")):
+        if character > "\x7f":
+            return str(raw_url)[:index]
+    return str(raw_url or "")
+
+
 def parse_site_url(web_url: str, raw_url: str) -> SiteAction | None:
     origin = site_origin(web_url)
-    candidate = strip_trailing_url_punctuation(raw_url)
+    candidate = strip_trailing_url_punctuation(ascii_url_head(raw_url))
     if not origin or not candidate:
         return None
     try:
@@ -129,7 +137,8 @@ def extract_site_actions(text: str, web_url: str) -> tuple[str, list[SiteAction]
         action = parse_site_url(web_url, match)
         if action is None:
             continue
-        remainder = remainder.replace(match, "")
+        tail = match[len(ascii_url_head(match)) :]
+        remainder = remainder.replace(match, tail, 1)
         if action.path in seen:
             continue
         seen.add(action.path)
