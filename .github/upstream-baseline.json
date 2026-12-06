@@ -1,7 +1,7 @@
 {
   "market_spec_version": "2026-11-25",
-  "spec_index_sha256": "e639d6fc8458f4a8b90b807faa115632790e2fa820d329446eea76527d0f8505",
+  "spec_index_sha256": "9f716bb9b93f551637c5d53352fd165158e84d7c88f280af54fb6976de2f18fd",
   "spec_page_sha256": "aa80fadbe3721f899d085404a35bef4b6bb64ef2d48ea42d9b888bc3fbfe272a",
-  "upstream_commit": "4942cf36c7f00f369486e58caff35780250d9b9f",
-  "recorded_at": "2026-12-04"
+  "upstream_commit": "c8ac6563b3a74abded626645b8e0f97f303cc598",
+  "recorded_at": "2026-12-06"
 }
