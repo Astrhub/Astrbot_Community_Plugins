@@ -11,8 +11,9 @@ from typing import Any
 from .archive import ArchiveMember, is_excluded_review_path
 from .models import highest_risk
 from .requirements_parser import RequirementsParseError, parse_requirements
+from .static_evidence import HTTP_OPERATIONS, import_bindings, network_execution_evidence
 
-RULESET_VERSION = "p1.2"
+RULESET_VERSION = "p1.3"
 URL_PATTERN = re.compile(r"https?://", re.IGNORECASE)
 LONG_ENCODED_PATTERN = re.compile(r"[A-Za-z0-9+/]{512,}={0,2}")
 _DATA_URI_PREFIX = re.compile(
@@ -89,25 +90,13 @@ _DECODE_CALL_NAMES = frozenset(
         "codecs.decode",
     }
 )
-_NETWORK_PREFIXES = ("requests.", "httpx.", "urllib.request.", "aiohttp.")
-_SHELL_OR_INTERPRETER_BINS = frozenset(
-    {
-        "sh",
-        "bash",
-        "zsh",
-        "dash",
-        "ash",
-        "cmd",
-        "cmd.exe",
-        "powershell",
-        "pwsh",
-        "python",
-        "python3",
-        "node",
-        "perl",
-        "ruby",
-    }
-)
+_INLINE_CODE_FLAGS = {
+    **dict.fromkeys(("sh", "bash", "dash", "ash", "zsh", "python", "python3"), ("-c",)),
+    **dict.fromkeys(("perl", "ruby"), ("-e",)),
+    "node": ("-e", "--eval"),
+    **dict.fromkeys(("cmd", "cmd.exe"), ("/c", "/C")),
+    **dict.fromkeys(("powershell", "pwsh"), ("-Command", "-command")),
+}
 
 
 class StaticScanner:
@@ -160,7 +149,7 @@ def _scan_python(path: str, source: str) -> list[dict[str, Any]]:
 
     findings: list[dict[str, Any]] = []
     call_names: set[str] = set()
-    has_dangerous_execute = False
+    execution_calls: dict[ast.Call, tuple[str, ast.expr | None]] = {}
     has_dynamic_exec = False
 
     for node in ast.walk(tree):
@@ -178,7 +167,7 @@ def _scan_python(path: str, source: str) -> list[dict[str, Any]]:
                 continue
             has_dynamic_exec = True
             if name not in {"compile", "builtins.compile"}:
-                has_dangerous_execute = True
+                execution_calls[node] = (name, node.args[0] if node.args else None)
             findings.append(
                 _finding(
                     rule_id="PY001",
@@ -193,7 +182,7 @@ def _scan_python(path: str, source: str) -> list[dict[str, Any]]:
             )
         elif name in _PROCESS_EXEC_NAMES:
             if _is_dangerous_process_call(node, name):
-                has_dangerous_execute = True
+                execution_calls[node] = (name, _process_execution_operand(node, name))
             findings.append(
                 _finding(
                     rule_id="PY002",
@@ -236,21 +225,33 @@ def _scan_python(path: str, source: str) -> list[dict[str, Any]]:
             )
 
     literals = _executable_string_literals(tree, docstring_ids)
-    has_url_literal = any(URL_PATTERN.search(value) for _, value in literals)
-    has_network_call = any(
-        name.startswith(prefix) for name in call_names for prefix in _NETWORK_PREFIXES
+    proof, bound_request = (
+        network_execution_evidence(tree, execution_calls) if execution_calls else (None, False)
     )
-    if has_url_literal and has_network_call and has_dangerous_execute:
+    has_request = bound_request or not call_names.isdisjoint(HTTP_OPERATIONS)
+    if proof or (
+        execution_calls and has_request and any(URL_PATTERN.search(v) for _, v in literals)
+    ):
+        if proof:
+            source_line, call = proof
+            message = "网络响应正文进入代码或命令执行入口"
+            evidence = f"响应来源：第 {source_line} 行；执行入口：第 {call.lineno} 行"
+        else:
+            call = min(execution_calls, key=lambda node: (node.lineno, node.col_offset))
+            message = "同文件包含网络调用和执行入口，需人工核对两者是否相关"
+            evidence = "仅发现两种能力，未确认响应正文进入执行入口"
         findings.append(
             _finding(
                 rule_id="PY006",
-                severity="critical",
-                category="download_and_execute",
+                severity="critical" if proof else "medium",
+                deterministic=bool(proof),
+                category="download_and_execute" if proof else "network_execution_capabilities",
                 path=path,
-                line=None,
-                message="同一文件同时包含网络下载与代码/命令执行能力",
-                suggestion="禁止执行远程内容；如确有需要，使用固定摘要和显式人工确认",
-                evidence="package-level heuristic: network + execution",
+                line=call.lineno,
+                end_line=call.end_lineno,
+                message=message,
+                suggestion="移除对远端内容的执行" if proof else "核对执行参数的来源和插件用途",
+                evidence=evidence,
             )
         )
 
@@ -366,21 +367,8 @@ def _scan_requirements(path: str, source: str) -> list[dict[str, Any]]:
 def _imported_aliases(tree: ast.AST) -> dict[str, str]:
     aliases: dict[str, str] = {}
     for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                local = alias.asname or alias.name.split(".", 1)[0]
-                target = alias.name if alias.asname else local
-                aliases[local] = target
-        elif isinstance(node, ast.ImportFrom):
-            for alias in node.names:
-                if alias.name == "*":
-                    continue
-                local = alias.asname or alias.name
-                if node.level == 0 and node.module:
-                    aliases[local] = f"{node.module}.{alias.name}"
-                elif node.level > 0:
-                    prefix = "." * node.level + (node.module or "")
-                    aliases[local] = f"{prefix}.{alias.name}"
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            aliases.update(import_bindings(node))
     return aliases
 
 
@@ -474,8 +462,45 @@ def _is_dangerous_process_call(node: ast.Call, name: str) -> bool:
         if not (isinstance(first_elem, ast.Constant) and isinstance(first_elem.value, str)):
             return True
         program = PurePosixPath(first_elem.value.replace("\\", "/")).name.casefold()
-        return program in _SHELL_OR_INTERPRETER_BINS
+        return program in _INLINE_CODE_FLAGS
     return True
+
+
+def _process_execution_operand(node: ast.Call, name: str) -> ast.expr | None:
+    keywords = {kw.arg: kw.value for kw in node.keywords}
+    if None in keywords:
+        return None
+    if "executable" in keywords:
+        return keywords["executable"]
+    command = (
+        node.args[0]
+        if node.args
+        else next(
+            (kw.value for kw in node.keywords if kw.arg in {"args", "cmd", "command", "program"}),
+            None,
+        )
+    )
+    if name == "asyncio.create_subprocess_exec":
+        argv = node.args
+    elif not isinstance(command, (ast.List, ast.Tuple)):
+        return command
+    elif name in {"subprocess.getoutput", "subprocess.getstatusoutput"}:
+        return command.elts[0] if command.elts else None
+    elif name.startswith("subprocess.") and len(node.args) <= 1:
+        argv = command.elts
+    else:
+        return None
+    if not argv:
+        return None
+    shell = keywords.get("shell")
+    if shell is not None and not (isinstance(shell, ast.Constant) and shell.value is False):
+        return argv[0] if isinstance(shell, ast.Constant) and shell.value is True else None
+    if len(argv) >= 3 and isinstance(argv[0], ast.Constant) and isinstance(argv[1], ast.Constant):
+        if isinstance(argv[0].value, str):
+            program = PurePosixPath(argv[0].value.replace("\\", "/")).name.casefold()
+            if argv[1].value in _INLINE_CODE_FLAGS.get(program, ()):
+                return argv[2]
+    return argv[0]
 
 
 def _executable_string_literals(
@@ -547,6 +572,8 @@ def _finding(
     message: str,
     suggestion: str,
     evidence: str,
+    deterministic: bool = True,
+    end_line: int | None = None,
 ) -> dict[str, Any]:
     fingerprint_source = f"{rule_id}\x00{path}\x00{line or 0}\x00{message}"
     return {
@@ -554,8 +581,9 @@ def _finding(
         "rule_id": rule_id,
         "file_path": path,
         "line_start": line,
-        "line_end": line,
+        "line_end": end_line or line,
         "severity": severity,
+        "deterministic": deterministic,
         "category": category,
         "message": message,
         "suggestion": suggestion,

@@ -16,6 +16,8 @@ from app.artifacts.routing_evaluator import RouteKind, RoutingEvaluation, Routin
 from app.artifacts.stages import RoutingStage, StageContext, StageOutcomeKind
 from app.artifacts.storage import LocalArtifactStorage
 from app.store import InMemoryMarketStore
+from test_artifact_pipeline import VERSION_LOOKUP_SOURCE
+from test_static_scan_precision import _scan_sources
 
 
 POLICY_ID = "policy-routing-v1"
@@ -25,6 +27,7 @@ def _policy(
     *,
     auto_approve: bool = False,
     degraded_action: str = "manual_review",
+    reject_at: str = "critical",
 ) -> ReviewPolicyV1:
     return ReviewPolicyV1.model_validate(
         {
@@ -44,7 +47,7 @@ def _policy(
             "routing": {
                 "auto_approve": auto_approve,
                 "manual_review_at": "medium",
-                "deterministic_reject_at": "critical",
+                "deterministic_reject_at": reject_at,
                 "degraded_action": degraded_action,
                 "require_complete_coverage": True,
             },
@@ -785,6 +788,39 @@ def test_routing_stage_manual_path_records_run_without_automatic_decision(
     assert routing["status"] == "succeeded"
     assert routing["coverage"]["route"] == "manual_review"
     assert routing["coverage"]["reason_codes"] == ["auto_approve_disabled"]
+
+
+def test_py006_hint_cannot_auto_approve_or_override_independent_blockers(tmp_path: Path) -> None:
+    findings = [
+        {**item, "run_id": "run-static"}
+        for item in _scan_sources(tmp_path, main_source=VERSION_LOOKUP_SOURCE)
+    ]
+    hint = next(item for item in findings if item["rule_id"] == "PY006")
+    policy = _policy(auto_approve=True)
+    strict = _policy(auto_approve=True, reject_at="high")
+    for active in (policy, strict):
+        isolated = _evaluate(policy=active, findings=[hint])
+        assert isolated.kind is RouteKind.MANUAL_REVIEW
+        assert isolated.reason_codes == ("finding_requires_manual_review",)
+    assert _evaluate(policy=policy, findings=findings).kind is RouteKind.MANUAL_REVIEW
+    assert _evaluate(policy=strict, findings=findings).kind is RouteKind.AUTO_REJECT
+
+    async def route() -> None:
+        repository, artifact, snapshot, _ = await _repository_fixture(auto_approve=True)
+        await repository.replace_findings(artifact["id"], "run-static", findings)
+        context = _stage_context(
+            repository,
+            LocalArtifactStorage(tmp_path, "https://cdn.example.test"),
+            artifact,
+            snapshot,
+        )
+        await RoutingStage().execute(context)
+        current = await repository.get_artifact(artifact["id"])
+        assert current and current["review_status"] == "pending_review"
+        assert not await repository.list_review_decisions(artifact["id"])
+        assert not any(job["type"] == "publish" for job in repository.jobs.values())
+
+    asyncio.run(route())
 
 
 def test_routing_stage_auto_rejects_deterministic_critical_with_audit_inputs(

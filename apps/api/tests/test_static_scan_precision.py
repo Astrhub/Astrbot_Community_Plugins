@@ -127,6 +127,75 @@ def test_static_scanner_eliminates_common_ai_plugin_false_positives(tmp_path: Pa
     ]
 
 
+def test_py006_hint_needs_an_http_operation_and_a_url_literal(tmp_path: Path) -> None:
+    findings = _scan_sources(
+        tmp_path,
+        extra_files={
+            "client_only.py": (
+                "import httpx, subprocess\n"
+                "client = httpx.Client(base_url=httpx.URL('https://example.invalid'))\n"
+                "subprocess.run(['python', '--version'])\n"
+            ),
+            "configured_url.py": (
+                "import requests, subprocess\n"
+                "def local_version(url):\n"
+                "    label = requests.get(url).text\n"
+                "    return subprocess.run(['python', '--version'])\n"
+            ),
+        },
+    )
+    assert sorted((item["file_path"], item["rule_id"]) for item in findings) == [
+        ("client_only.py", "PY002"),
+        ("configured_url.py", "PY002"),
+    ]
+
+
+def test_py006_requires_a_response_body_in_the_execution_operand(tmp_path: Path) -> None:
+    imports = "import requests\nimport subprocess\n"
+    read_version = "requests.get('https://example.invalid/versions').text"
+    cases = {
+        "client_request.py": (
+            "import httpx\nwith httpx.Client() as client:\n"
+            "    version = client.get('https://example.invalid/versions').text\n"
+            "subprocess.run(['python', '--version'])\n",
+            (6, 6),
+        ),
+        "separate_scopes.py": (
+            f"def release_label():\n    command = {read_version}\n    return command\n"
+            "def local_version(command=('python', '--version')):\n"
+            "    return subprocess.run(command)\n",
+            (7, 7),
+        ),
+        "reassigned.py": (
+            f"command = {read_version}\n"
+            "command = ['python', '--version']\nsubprocess.run(command)\n",
+            (5, 5),
+        ),
+        "ordinary_argument.py": (
+            f"label = {read_version}\nsubprocess.run(\n    ['python', '--version', label]\n)\n",
+            (4, 6),
+        ),
+        "separate_branches.py": (
+            "def inspect_version(online, command=('python', '--version')):\n"
+            f"    if online:\n        command = {read_version}\n"
+            "    else:\n        return subprocess.run(command)\n",
+            (7, 7),
+        ),
+    }
+    findings = _scan_sources(
+        tmp_path, extra_files={path: imports + source for path, (source, _) in cases.items()}
+    )
+    hints = {item["file_path"]: item for item in findings if item["rule_id"] == "PY006"}
+    assert hints.keys() == cases.keys()
+    for path, (_, lines) in cases.items():
+        hint = hints[path]
+        assert (hint["severity"], hint["deterministic"]) == ("medium", False)
+        assert hint["category"] == "network_execution_capabilities"
+        assert (hint["line_start"], hint["line_end"]) == lines
+        assert "人工核对" in hint["message"]
+    assert not any(item["severity"] == "critical" for item in findings)
+
+
 def test_static_scanner_preserves_true_security_detections(tmp_path: Path) -> None:
     real_github_token = "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWx"
     encoded_blob = "A" * 520
@@ -175,6 +244,12 @@ def test_static_scanner_preserves_true_security_detections(tmp_path: Path) -> No
     assert ("main.py", "PY007") in by_rule
     assert ("downloader.py", "PY002") in by_rule
     assert by_rule[("downloader.py", "PY006")]["severity"] == "critical"
+    confirmed = by_rule[("downloader.py", "PY006")]
+    assert confirmed["deterministic"] is True
+    assert confirmed["category"] == "download_and_execute"
+    assert confirmed["line_start"] == confirmed["line_end"] == 5
+    assert "响应来源：第 4 行" in confirmed["evidence_excerpt"]
+    assert "响应正文进入" in confirmed["message"]
     assert by_rule[("obfuscated.py", "PY008")]["severity"] == "critical"
     assert real_github_token not in json.dumps(findings)
 

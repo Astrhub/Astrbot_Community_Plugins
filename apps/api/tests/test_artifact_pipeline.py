@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import logging
 import stat
 import zipfile
 from pathlib import Path
@@ -15,12 +16,22 @@ from app.artifacts.jobs import ArtifactJobRunner
 from app.artifacts.policy_service import ReviewPolicyService
 from app.artifacts.repository import InMemoryArtifactRepository
 from app.artifacts.service import ArtifactService
+from app.artifacts.stages import StageContext, StaticScanStage
 from app.artifacts.static_scan import StaticScanner
 from app.artifacts.storage import LocalArtifactStorage
 from app.config import load_settings
 from app.downloads import normalize_publication_download_url
 from app.main import format_astrbot_plugin
 from app.store import InMemoryMarketStore
+from test_artifact_repository import artifact_payload, make_repository
+
+
+VERSION_LOOKUP_SOURCE = (
+    "import requests\n"
+    "import subprocess\n"
+    "release = requests.get('https://example.invalid/versions').text\n"
+    "subprocess.run(['python', '--version'], check=True)\n"
+)
 
 
 def plugin_zip(
@@ -119,6 +130,9 @@ def test_static_scanner_marks_download_and_execute_as_critical(tmp_path: Path) -
     findings = StaticScanner().scan(str(archive_path), result.members)
 
     assert any(item["severity"] == "critical" for item in findings)
+    finding = next(item for item in findings if item["rule_id"] == "PY006")
+    assert finding["deterministic"] is True
+    assert finding["line_start"] == finding["line_end"] == 4
     assert StaticScanner.risk_level(findings) == "critical"
 
 
@@ -779,6 +793,61 @@ def test_terminal_precheck_failure_closes_run_and_marks_processing_failed(tmp_pa
     assert jobs[0]["status"] == "failed"
 
 
+def test_static_job_redelivery_keeps_the_p12_report_and_rejection(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        repository, owner, plugin = make_repository()
+        artifact = await repository.create_artifact(artifact_payload(plugin, owner))
+        aid = artifact["id"]
+        await repository.transition_review_status(aid, "prechecking")
+        await repository.transition_review_status(aid, "scanning")
+        old_run = await repository.create_review_run(
+            {"artifact_id": aid, "type": "static", "status": "succeeded", "ruleset_version": "p1.2"}
+        )
+        old_findings = await repository.replace_findings(
+            aid,
+            old_run["id"],
+            [
+                {
+                    "rule_id": "PY006",
+                    "fingerprint": "old-capability-finding",
+                    "severity": "critical",
+                    "message": "旧规则发现同文件共现",
+                    "metadata": {"ruleset_version": "p1.2"},
+                }
+            ],
+        )
+        rejected = await repository.decide_artifact(
+            aid,
+            action="auto_reject",
+            target_status="rejected",
+            reviewer=None,
+            reason="旧规则拒绝",
+            rejection_code="critical_static_finding",
+            risk_level="critical",
+            idempotency_key="old-static-decision",
+        )
+        assert rejected is not None
+        decisions = await repository.list_review_decisions(aid)
+        context = StageContext.create(
+            job={"type": "static_scan", "artifact_id": aid},
+            artifact=rejected,
+            policy=None,
+            repository=repository,
+            storage=LocalArtifactStorage(tmp_path, "https://cdn.example.test"),
+            tools={"scanner": StaticScanner()},
+            logger=logging.getLogger(__name__),
+        )
+        outcome = await StaticScanStage(advanced_review_enabled=False).execute(context)
+        assert outcome.coverage["recovered"] is True
+        assert await repository.list_review_runs(aid) == [old_run]
+        assert await repository.list_findings(aid) == old_findings
+        assert await repository.list_review_decisions(aid) == decisions
+        current = await repository.get_artifact(aid)
+        assert current and current["review_status"] == "rejected"
+
+    asyncio.run(scenario())
+
+
 def test_p1_precheck_and_static_recover_lost_worker_leases(tmp_path: Path) -> None:
     async def scenario() -> tuple[dict, list[dict], list[dict]]:
         settings = load_settings(
@@ -826,7 +895,7 @@ def test_p1_precheck_and_static_recover_lost_worker_leases(tmp_path: Path) -> No
             submitted = await service.submit_upload(
                 plugin=plugin,
                 user=owner,
-                stream=byte_stream(plugin_zip()),
+                stream=byte_stream(plugin_zip(main_source=VERSION_LOOKUP_SOURCE)),
             )
             precheck_job = (await repository.claim_jobs("crashed-precheck-worker", 1, 60))[0]
             await repository.transition_review_status(submitted["id"], "prechecking")
@@ -840,6 +909,10 @@ def test_p1_precheck_and_static_recover_lost_worker_leases(tmp_path: Path) -> No
             assert await runner.run_once() == 1
             artifact = await repository.get_artifact(submitted["id"])
             assert artifact is not None
+            findings = await repository.list_findings(submitted["id"])
+            hint = next(item for item in findings if item["rule_id"] == "PY006")
+            assert (hint["severity"], hint["deterministic"]) == ("medium", False)
+            assert not await repository.list_review_decisions(submitted["id"])
             return (
                 artifact,
                 await repository.list_review_runs(submitted["id"]),
@@ -857,6 +930,8 @@ def test_p1_precheck_and_static_recover_lost_worker_leases(tmp_path: Path) -> No
     assert artifact["review_status"] == "pending_review"
     assert [(run["attempt"], run["status"]) for run in precheck_runs] == [(2, "succeeded")]
     assert [(run["attempt"], run["status"]) for run in static_runs] == [(1, "succeeded")]
+    assert static_runs[0]["ruleset_version"] == "p1.3"
+    assert not any(job["type"] == "publish" for job in jobs)
     assert precheck_job["attempts"] == 2 and precheck_job["status"] == "succeeded"
     assert static_job["attempts"] == 2 and static_job["status"] == "succeeded"
 
