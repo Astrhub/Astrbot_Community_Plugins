@@ -7660,8 +7660,8 @@ async def promote_org_admin_if_needed(
     if access_token:
         try:
             is_member = await is_github_org_member(org, access_token)
-        except httpx.HTTPError:
-            pass
+        except httpx.HTTPError as exc:
+            LOGGER.warning("GitHub OAuth membership check failed: %s", type(exc).__name__)
 
     if not is_member and login:
         site_token = first_github_api_token(settings.github_api_token)
@@ -7673,8 +7673,8 @@ async def promote_org_admin_if_needed(
                         headers=github_headers(site_token),
                     )
                 is_member = response.status_code == 204
-            except httpx.HTTPError:
-                pass
+            except httpx.HTTPError as exc:
+                LOGGER.warning("GitHub site-token membership check failed: %s", type(exc).__name__)
 
     if is_member:
         await call_store(request, "update_user_role", user["id"], "admin")

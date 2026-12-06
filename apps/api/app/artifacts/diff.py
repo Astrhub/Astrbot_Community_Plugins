@@ -7,6 +7,7 @@ import re
 import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence, Set
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
@@ -427,7 +428,8 @@ class ArtifactDiffService:
         latest = await repository.get_artifact(artifact_id)
         clear_tree_sha256 = str((latest or {}).get("tree_sha256") or current_tree_sha256)
         if _SHA256_PATTERN.fullmatch(clear_tree_sha256):
-            try:
+            # A tree change after the lookup makes this cleanup obsolete.
+            with suppress(ValueError):
                 await repository.replace_artifact_diffs(
                     artifact_id,
                     None,
@@ -435,8 +437,6 @@ class ArtifactDiffService:
                     base_tree_sha256=None,
                     diffs=(),
                 )
-            except ValueError:
-                pass
         input_sha256 = _sha256_json(
             {
                 "artifact_id": artifact_id,

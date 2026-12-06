@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -49,6 +50,8 @@ from .service import ArtifactService
 from .static_scan import StaticScanner
 from .storage import create_artifact_storage
 from .structured_llm import OpenAICompatibleStructuredLlmProvider
+
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -460,8 +463,8 @@ class ArtifactRuntime:
                     now - timedelta(hours=24)
                 )
                 metrics_available = True
-            except Exception:
-                pass
+            except Exception as exc:
+                LOGGER.warning("Artifact review metrics unavailable: %s", type(exc).__name__)
         return {
             "health": {
                 "review": review,

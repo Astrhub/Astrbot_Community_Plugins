@@ -283,10 +283,8 @@ class ArtifactJobRunner:
             handled = await self.run_once(limit=4)
             if handled:
                 continue
-            try:
+            with suppress(TimeoutError):
                 await asyncio.wait_for(self._stopping.wait(), timeout=self.poll_seconds)
-            except TimeoutError:
-                pass
 
     async def run_once(self, *, limit: int = 1) -> int:
         self._heartbeat_capacity = max(1, int(limit))

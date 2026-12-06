@@ -6,6 +6,7 @@ import base64
 import hashlib
 import inspect
 import json
+import logging
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -17,6 +18,8 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from .auth import can_edit_plugin
 from .git_sources.models import GitSourceError, parse_repository_ref
 from .git_sources.registry import get_provider_adapter
+
+LOGGER = logging.getLogger(__name__)
 
 OVERSEAS_PROXY_PROVIDERS = frozenset({"gitlab", "gitea"})
 OVERSEAS_AVATAR_HOSTS = frozenset(
@@ -114,8 +117,8 @@ async def _load_cached_media(store: Any, key: str) -> tuple[bytes, str, str] | N
                     str(payload["content_type"]),
                     str(payload["etag"]),
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            LOGGER.warning("Redis media cache read failed; checking memory: %s", type(exc).__name__)
     entry = _MEMORY_CACHE.get(key)
     if entry is not None:
         _MEMORY_CACHE.move_to_end(key)
