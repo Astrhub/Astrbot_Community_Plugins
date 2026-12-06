@@ -54,6 +54,14 @@ def test_queue_permissions_cache_and_query_bounds(tmp_path: Path) -> None:
             for query in ("limit=0", "limit=101", "offset=-1", "status=unknown", "risk_level=all"):
                 assert client.get(f"{path}?{query}").status_code == 422
 
+        for params in (
+            {"after": "a", "before": "b"},
+            {"before": "a", "offset": 1},
+            {"after": "x" * 129},
+            {"before": "invalid\x00id"},
+        ):
+            assert client.get(GROUPS, params=params).status_code == 422
+
 
 async def seed_versions(
     repository: InMemoryArtifactRepository | PgArtifactRepository,
@@ -72,6 +80,14 @@ async def seed_versions(
         (f"history-{i:03}", "plugin-1", i - 200, "rejected", "unpublished", "none")
         for i in reversed(range(105))
     )
+    await seed_rows(repository, db, rows)
+
+
+async def seed_rows(
+    repository: InMemoryArtifactRepository | PgArtifactRepository,
+    db: asyncpg.Connection | None,
+    rows: list[tuple[str, str, int, str, str, str]],
+) -> None:
     for number, (artifact_id, plugin_id, minute, status, publication, risk) in enumerate(rows):
         await repository.create_artifact(
             {
@@ -79,7 +95,7 @@ async def seed_versions(
                 "plugin_id": plugin_id,
                 "version": f"v1.0.{number}",
                 "source_type": "upload",
-                "source_repo": REPOS[plugin_id],
+                "source_repo": REPOS.get(plugin_id, f"https://github.com/alice/{plugin_id}"),
                 "quarantine_key": f"private/{artifact_id}.zip",
                 "archive_sha256": f"{number:064x}",
                 "size_bytes": 128,
@@ -237,3 +253,69 @@ def test_queue_groups_and_versions_page_filtered_results(queue_client: TestClien
     legacy = page("/v1/admin/artifacts", limit=1)
     assert set(legacy) == {"items", "limit", "offset"}
     assert legacy["items"][0]["id"] == "failed-revoke"
+
+
+async def seed_cursor_groups(repository: InMemoryArtifactRepository | PgArtifactRepository) -> None:
+    plugins = [f"astrbot_plugin_queue_{i:02}" for i in range(1, 43)]
+    db = None
+    if isinstance(repository, PgArtifactRepository):
+        db = repository.store.pool.connection
+        await db.executemany(
+            """INSERT INTO market_plugins
+                   (id, name, display_name, desc_text, author, repo,
+                    owner_user_id, owner_github_login, status)
+               VALUES ($1, $1, $1, '', 'Alice', $2, 'owner-1', 'alice', 'pending')""",
+            [(plugin, f"https://github.com/alice/{plugin}") for plugin in plugins],
+        )
+    else:
+        owner = repository.store.upsert_github_user({"login": "alice"})
+        for plugin in plugins:
+            repository.store.register_plugin(
+                owner,
+                {
+                    "id": plugin,
+                    "name": plugin,
+                    "author": "Alice",
+                    "desc": "",
+                    "repo": f"https://github.com/alice/{plugin}",
+                },
+            )
+    await seed_rows(
+        repository,
+        db,
+        [
+            (f"v{i:02}", plugin, 0, "pending_review", "unpublished", "critical")
+            for i, plugin in enumerate(plugins, start=1)
+        ],
+    )
+
+
+def test_group_cursors_survive_reviews_on_either_side(queue_client: TestClient) -> None:
+    repository = queue_client.app.state.artifact_runtime.service.repository
+    portal = queue_client.portal
+    assert portal is not None
+    portal.call(seed_cursor_groups, repository)
+
+    def page(**position: str) -> tuple[list[str], int, bool]:
+        response = queue_client.get(GROUPS, params={"risk_level": "critical", **position})
+        assert response.status_code == 200, response.text
+        data = response.json()
+        return [g["first_artifact_id"] for g in data["items"]], data["offset"], data["has_more"]
+
+    versions = [f"v{i:02}" for i in range(1, 43)]
+    first, offset, more = page()
+    assert (first, offset, more) == (versions[:20], 0, True)
+    portal.call(repository.transition_review_status, "v07", "rejected")
+    second = page(after=first[-1])
+    assert second == (versions[20:40], 19, True)
+    portal.call(repository.transition_review_status, first[-1], "approved")
+    assert page(after=first[-1]) == (second[0], 18, True)
+    assert page(before="v21") == ([v for v in first if v not in ("v07", "v20")], 0, True)
+    assert page(after="v40") == (versions[40:], 38, False)
+    assert page(before="v41") == (second[0], 18, True)
+
+    for version in versions[40:]:
+        portal.call(repository.transition_review_status, version, "approved")
+    assert page(after="v40") == ([], 0, False)
+    assert page(before="v41") == (second[0], 18, False)
+    assert page(after="unknown-artifact") == ([], 0, False)

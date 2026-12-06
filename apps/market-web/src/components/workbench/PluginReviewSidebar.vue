@@ -12,6 +12,8 @@ const props = defineProps<{
   selectedId: string;
   statusFilter: ArtifactQueueStatus | "";
   page: number;
+  groupId: string;
+  versionPage: number;
   riskFilter: ArtifactRiskLevel | "";
   loading: boolean;
   isAdmin: boolean;
@@ -21,6 +23,8 @@ defineEmits<{
   select: [artifactId: string];
   statusChange: [status: ArtifactQueueStatus | ""];
   changePage: [page: number];
+  changeGroup: [pluginId: string, versionPage?: number];
+  retryVersions: [];
   retry: [];
   riskChange: [risk: ArtifactRiskLevel | ""];
 }>();
@@ -40,11 +44,6 @@ const emptyMessage = computed(() => {
   if (props.statusFilter === "pending_review" && !props.riskFilter) return "暂无待人工审查的版本";
   return "没有符合筛选条件的插件";
 });
-
-function toggleGroup(pluginId: string) {
-  if (store.expandedGroupId === pluginId) store.closeGroup();
-  else void store.loadGroupVersions(pluginId);
-}
 </script>
 
 <template>
@@ -86,26 +85,21 @@ function toggleGroup(pluginId: string) {
             <button
               type="button"
               class="plugin-group__toggle"
-              :aria-expanded="store.expandedGroupId === group.plugin_id"
-              @click="toggleGroup(group.plugin_id)"
+              :aria-expanded="groupId === group.plugin_id"
+              @click="$emit('changeGroup', groupId === group.plugin_id ? '' : group.plugin_id)"
             >
               <strong>{{ group.plugin_name || group.plugin_id }}</strong>
               <span>{{ group.plugin_repo || group.plugin_id }}</span>
               <span>
                 {{ group.version_count }} 个匹配版本 ·
-                {{ store.expandedGroupId === group.plugin_id ? "收起" : "展开" }}
+                {{ groupId === group.plugin_id ? "收起" : "展开" }}
               </span>
             </button>
-            <div v-if="store.expandedGroupId === group.plugin_id" class="plugin-group__versions">
+            <div v-if="groupId === group.plugin_id" class="plugin-group__versions">
               <p v-if="store.loadingVersions" role="status">正在加载版本…</p>
               <NEmpty v-else-if="store.versionError" :description="store.versionError">
                 <template #extra>
-                  <NButton
-                    size="small"
-                    @click="store.loadGroupVersions(group.plugin_id, store.versionPage)"
-                  >
-                    重试
-                  </NButton>
+                  <NButton size="small" @click="$emit('retryVersions')">重试</NButton>
                 </template>
               </NEmpty>
               <ReviewVersionList
@@ -118,10 +112,10 @@ function toggleGroup(pluginId: string) {
               <p v-else>本页没有匹配的版本</p>
               <ReviewQueuePager
                 label="版本"
-                :page="store.versionPage"
+                :page="versionPage"
                 :has-more="store.groupVersions?.has_more ?? false"
                 :loading="store.loadingVersions"
-                @change="store.loadGroupVersions(group.plugin_id, $event)"
+                @change="$emit('changeGroup', group.plugin_id, $event)"
               />
             </div>
           </section>

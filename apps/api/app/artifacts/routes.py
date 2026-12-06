@@ -34,6 +34,7 @@ from .schemas import (
     ArtifactDetailResponse,
     ArtifactEnvelope,
     ArtifactGroup,
+    ArtifactGroupQuery,
     ArtifactQueuePage,
     ArtifactQueueQuery,
     PublicArtifact,
@@ -853,11 +854,10 @@ def build_artifact_router() -> APIRouter:
         response_model=ArtifactQueuePage[ArtifactGroup],
     )
     async def admin_artifact_groups(
-        request: Request, query: Annotated[ArtifactQueueQuery, Query()]
-    ) -> dict[str, Any]:
+        request: Request, query: Annotated[ArtifactGroupQuery, Query()]
+    ) -> ArtifactQueuePage[ArtifactGroup]:
         await _require_admin(request)
-        rows = await _require_service(request).repository.list_artifact_groups(query)
-        return _queue_page(query, rows)
+        return await _require_service(request).repository.list_artifact_groups(query)
 
     @router.get(
         "/v1/admin/artifact-groups/{plugin_id}/versions",

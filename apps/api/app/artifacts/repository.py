@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import secrets
+from bisect import bisect_left, bisect_right
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
@@ -45,7 +46,7 @@ from .models import (
     validate_publication_transition,
     validate_review_transition,
 )
-from .schemas import ArtifactQueueQuery
+from .schemas import ArtifactGroup, ArtifactGroupQuery, ArtifactQueuePage, ArtifactQueueQuery
 
 _QUEUE_FILTER_SQL = """
     ($1::text = 'all' OR a.review_status = $1 OR (
@@ -95,8 +96,10 @@ class ArtifactRepository(Protocol):
     ) -> list[dict[str, Any]]:
         """List artifacts oldest first, optionally filtered by review status and risk level."""
 
-    async def list_artifact_groups(self, query: ArtifactQueueQuery) -> list[dict[str, Any]]:
-        """List matching plugin groups in queue order, including one lookahead group."""
+    async def list_artifact_groups(
+        self, query: ArtifactGroupQuery
+    ) -> ArtifactQueuePage[ArtifactGroup]:
+        """Return a page of matching plugin groups in forward queue order."""
 
     async def list_artifact_group_versions(
         self, plugin_id: str, query: ArtifactQueueQuery
@@ -895,7 +898,10 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
         )
         return [_record(row) for row in rows]
 
-    async def list_artifact_groups(self, query: ArtifactQueueQuery) -> list[dict[str, Any]]:
+    async def list_artifact_groups(
+        self, query: ArtifactGroupQuery
+    ) -> ArtifactQueuePage[ArtifactGroup]:
+        comparison, direction = ("<", "DESC") if query.before else (">", "ASC")
         rows = await self._pool().fetch(
             f"""
             WITH first_match AS (
@@ -905,20 +911,38 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                   FROM plugin_artifacts a
                  WHERE {_QUEUE_FILTER_SQL}
               ORDER BY a.plugin_id, a.created_at, a.id COLLATE "C"
+            ), ranked AS (
+                SELECT f.*, row_number() OVER queue_order - 1 AS queue_offset,
+                       lead(f.id) OVER queue_order IS NOT NULL AS has_next
+                  FROM first_match f
+                WINDOW queue_order AS (ORDER BY f.created_at, f.plugin_id COLLATE "C")
             )
             SELECT f.plugin_id, p.name AS plugin_name, p.repo AS plugin_repo,
-                   f.version_count, f.id AS first_artifact_id
-              FROM first_match f
+                   f.version_count, f.id AS first_artifact_id, f.queue_offset, f.has_next
+              FROM ranked f
               JOIN market_plugins p ON p.id = f.plugin_id
-          ORDER BY f.created_at, f.plugin_id COLLATE "C"
+             WHERE $5::text IS NULL OR (f.created_at, f.plugin_id COLLATE "C") {comparison}
+                   (SELECT created_at, plugin_id FROM plugin_artifacts WHERE id = $5)
+          ORDER BY f.created_at {direction}, f.plugin_id COLLATE "C" {direction}
              LIMIT $3 OFFSET $4
             """,
             query.status,
             query.risk_level,
-            query.limit + 1,
+            query.limit,
             query.offset,
+            query.after or query.before,
         )
-        return [_record(row) for row in rows]
+        if query.before:
+            rows.reverse()
+        return ArtifactQueuePage[ArtifactGroup](
+            items=[
+                ArtifactGroup(**{key: row[key] for key in ArtifactGroup.model_fields})
+                for row in rows
+            ],
+            limit=query.limit,
+            offset=rows[0]["queue_offset"] if rows else query.offset,
+            has_more=bool(rows and rows[-1]["has_next"]),
+        )
 
     async def list_artifact_group_versions(
         self, plugin_id: str, query: ArtifactQueueQuery
@@ -2953,21 +2977,49 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
             items.append(artifact)
         return sorted(items, key=lambda a: (_parse_time(a["created_at"]), a["plugin_id"], a["id"]))
 
-    async def list_artifact_groups(self, query: ArtifactQueueQuery) -> list[dict[str, Any]]:
-        groups: dict[str, dict[str, Any]] = {}
+    async def list_artifact_groups(
+        self, query: ArtifactGroupQuery
+    ) -> ArtifactQueuePage[ArtifactGroup]:
+        groups: dict[str, ArtifactGroup] = {}
         for artifact in self._ordered_queue_artifacts(query):
             plugin_id = artifact["plugin_id"]
-            if plugin_id not in groups:
-                first = self._with_plugin(artifact)
-                groups[plugin_id] = {
-                    "plugin_id": plugin_id,
-                    "plugin_name": first["plugin_name"],
-                    "plugin_repo": first["plugin_repo"],
-                    "version_count": 0,
-                    "first_artifact_id": first["id"],
-                }
-            groups[plugin_id]["version_count"] += 1
-        return list(groups.values())[query.offset : query.offset + query.limit + 1]
+            if plugin_id in groups:
+                groups[plugin_id].version_count += 1
+                continue
+            first = self._with_plugin(artifact)
+            groups[plugin_id] = ArtifactGroup(
+                plugin_id=plugin_id,
+                plugin_name=first["plugin_name"],
+                plugin_repo=first["plugin_repo"],
+                version_count=1,
+                first_artifact_id=first["id"],
+            )
+
+        ordered = list(groups.values())
+        start, end = query.offset, query.offset + query.limit
+        if cursor := query.after or query.before:
+            anchor = self.artifacts.get(cursor)
+            if anchor is None:
+                start = end = 0
+            else:
+                boundary = (_parse_time(anchor["created_at"]), anchor["plugin_id"])
+                keys = [
+                    (_parse_time(self.artifacts[g.first_artifact_id]["created_at"]), g.plugin_id)
+                    for g in ordered
+                ]
+                if query.before:
+                    end = bisect_left(keys, boundary)
+                    start = max(0, end - query.limit)
+                else:
+                    start = bisect_right(keys, boundary)
+                    end = start + query.limit
+        items = ordered[start:end]
+        return ArtifactQueuePage[ArtifactGroup](
+            items=items,
+            limit=query.limit,
+            offset=start if items else query.offset,
+            has_more=bool(items and start + len(items) < len(ordered)),
+        )
 
     async def list_artifact_group_versions(
         self, plugin_id: str, query: ArtifactQueueQuery

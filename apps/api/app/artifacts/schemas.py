@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Generic, Literal, TypeVar
+from typing import Annotated, Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -100,7 +100,21 @@ class ArtifactQueueQuery(BaseModel):
     status: ArtifactReviewStatus | Literal["all", "exceptions"] = "pending_review"
     risk_level: ArtifactRiskLevel | None = None
     limit: int = Field(default=20, ge=1, le=100)
-    offset: int = Field(default=0, ge=0)
+    offset: int = Field(default=0, ge=0, le=2**63 - 1)
+
+
+GroupBoundary = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[^\x00]+$")]
+
+
+class ArtifactGroupQuery(ArtifactQueueQuery):
+    after: GroupBoundary | None = None
+    before: GroupBoundary | None = None
+
+    @model_validator(mode="after")
+    def validate_position(self) -> ArtifactGroupQuery:
+        if sum(bool(value) for value in (self.offset, self.after, self.before)) > 1:
+            raise ValueError("use only one of offset, after or before")
+        return self
 
 
 class ArtifactGroup(PublicResponseModel):

@@ -296,7 +296,7 @@ describe("useArtifactStore", () => {
     await store.loadGroupVersions("two/plugin", 2);
     staleGroup.resolve(page([{ id: "old" }]));
     await first;
-    expect(store.expandedGroupId).toBe("two/plugin");
+    expect(store.groupVersions?.offset).toBe(20);
     expect(store.groupVersions?.items).toEqual([{ id: "new" }]);
     const url = new URL(fetchMock.mock.calls[2]![0], "https://market.example");
     expect(url.pathname).toBe("/v1/admin/artifact-groups/two%2Fplugin/versions");

@@ -6,6 +6,7 @@ import type {
   RouteLocationNormalizedLoaded,
 } from "vue-router";
 import type {
+  ArtifactGroupBoundary,
   ArtifactQueueStatus,
   ArtifactReviewStatus,
   ArtifactRiskLevel,
@@ -48,10 +49,14 @@ export interface ReviewSelection {
   lineEnd: number | null;
   status: ArtifactQueueStatus | "";
   page: number;
+  after: string;
+  before: string;
+  groupId: string;
+  versionPage: number;
   risk: ArtifactRiskLevel | "";
 }
 
-export interface ReviewSelectionPatch {
+export interface ReviewSelectionPatch extends ArtifactGroupBoundary {
   artifact?: string;
   view?: ReviewWorkspaceView;
   file?: string;
@@ -62,11 +67,18 @@ export interface ReviewSelectionPatch {
   line_end?: number;
   status?: ArtifactQueueStatus | "";
   page?: number;
+  group?: string;
+  version_page?: number;
   risk?: ArtifactRiskLevel | "";
 }
 
 function stringValue(value: LocationQuery[string]): string {
   return typeof value === "string" ? value.trim() : "";
+}
+
+function groupBoundary(value: LocationQuery[string]): string {
+  const id = stringValue(value);
+  return id.length <= 128 && !id.includes("\0") ? id : "";
 }
 
 function positiveInteger(value: LocationQuery[string]): number | null {
@@ -83,6 +95,8 @@ export function parseReviewSelection(query: LocationQuery): ReviewSelection {
   const risk = stringValue(query.risk) as ArtifactRiskLevel;
   const lineStart = positiveInteger(query.line);
   const rawLineEnd = positiveInteger(query.line_end);
+  const after = groupBoundary(query.after);
+  const before = groupBoundary(query.before);
   return {
     artifactId: stringValue(query.artifact),
     view: VIEWS.has(view) ? view : "summary",
@@ -94,12 +108,16 @@ export function parseReviewSelection(query: LocationQuery): ReviewSelection {
     lineEnd: rawLineEnd && lineStart ? Math.max(lineStart, rawLineEnd) : lineStart,
     status: STATUSES.has(status) ? status : "",
     page: positiveInteger(query.page) ?? 1,
+    after: before ? "" : after,
+    before: after ? "" : before,
+    groupId: stringValue(query.group),
+    versionPage: positiveInteger(query.version_page) ?? 1,
     risk: RISKS.has(risk) ? risk : "",
   };
 }
 
 export function buildReviewQuery(
-  current: LocationQuery,
+  current: LocationQueryRaw,
   patch: ReviewSelectionPatch,
 ): LocationQueryRaw {
   const query: LocationQueryRaw = { ...current };
@@ -109,8 +127,8 @@ export function buildReviewQuery(
   return query;
 }
 
-export function reviewArtifactLocation(route: RouteLocationNormalizedLoaded, artifactId: string) {
-  const query = buildReviewQuery(route.query, {
+function artifactPatch(artifactId: string): ReviewSelectionPatch {
+  return {
     artifact: artifactId,
     view: "summary",
     file: "",
@@ -119,12 +137,17 @@ export function reviewArtifactLocation(route: RouteLocationNormalizedLoaded, art
     side: "current",
     line: undefined,
     line_end: undefined,
-  });
+  };
+}
+
+export function reviewArtifactLocation(route: RouteLocationNormalizedLoaded, artifactId: string) {
+  const query = buildReviewQuery(route.query, artifactPatch(artifactId));
   return { name: "PluginWorkbench", query, hash: route.hash };
 }
 
 export function useReviewSelection(route: RouteLocationNormalizedLoaded, router: Router) {
   const selection = computed(() => parseReviewSelection(route.query));
+  let pending: { base: LocationQuery; query: LocationQueryRaw } | undefined;
 
   function resolveLocalPage(path: unknown) {
     return typeof path === "string" && /^\/(?![/\\])/.test(path) ? router.resolve(path) : null;
@@ -146,12 +169,19 @@ export function useReviewSelection(route: RouteLocationNormalizedLoaded, router:
     router.back();
   }
 
-  async function replace(patch: ReviewSelectionPatch): Promise<void> {
-    await router.replace({ query: buildReviewQuery(route.query, patch) });
+  async function replace(patch: ReviewSelectionPatch, hash?: string): Promise<void> {
+    const base = route.query;
+    const query = buildReviewQuery(pending?.base === base ? pending.query : base, patch);
+    pending = { base, query };
+    try {
+      await router.replace(hash ? { query, hash } : { query });
+    } finally {
+      if (pending?.query === query) pending = undefined;
+    }
   }
 
-  async function setArtifact(artifactId: string): Promise<void> {
-    await router.replace(reviewArtifactLocation(route, artifactId));
+  function setArtifact(artifactId: string): Promise<void> {
+    return replace(artifactPatch(artifactId), route.hash);
   }
 
   function setView(view: ReviewWorkspaceView): Promise<void> {
@@ -171,12 +201,24 @@ export function useReviewSelection(route: RouteLocationNormalizedLoaded, router:
     });
   }
 
+  const firstQueuePage = {
+    page: undefined,
+    after: "",
+    before: "",
+    group: "",
+    version_page: undefined,
+  };
+
   function setQueueFilters(filters: Pick<ReviewSelectionPatch, "status" | "risk">): Promise<void> {
-    return replace({ ...filters, page: undefined });
+    return replace({ ...firstQueuePage, ...filters });
   }
 
-  function setQueuePage(page: number): Promise<void> {
-    return replace({ page: page > 1 ? page : undefined });
+  function setQueuePage(page: number, boundary: ArtifactGroupBoundary = {}): Promise<void> {
+    return replace({ ...firstQueuePage, page: page > 1 ? page : undefined, ...boundary });
+  }
+
+  function setQueueGroup(group: string, page = 1): Promise<void> {
+    return replace({ group, version_page: group && page > 1 ? page : undefined });
   }
 
   function selectFile(fileId: string, lineStart?: number, lineEnd?: number): Promise<void> {
@@ -228,6 +270,7 @@ export function useReviewSelection(route: RouteLocationNormalizedLoaded, router:
     setStatus,
     setQueueFilters,
     setQueuePage,
+    setQueueGroup,
     selectFile,
     selectDiff,
     selectLine,

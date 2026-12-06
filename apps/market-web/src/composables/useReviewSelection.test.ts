@@ -32,6 +32,10 @@ describe("review workspace route selection", () => {
       lineEnd: 18,
       status: "pending_review",
       page: 1,
+      after: "",
+      before: "",
+      groupId: "",
+      versionPage: 1,
       risk: "critical",
     });
 
@@ -67,7 +71,14 @@ describe("review workspace route selection", () => {
     try {
       await router.push({
         path: "/plugin-workbench",
-        query: { ...evidence, status: "all", page: "3" },
+        query: {
+          ...evidence,
+          status: "all",
+          page: "3",
+          before: "v61",
+          group: "astrbot_plugin_demo",
+          version_page: "2",
+        },
       });
       const state = () => useReviewSelection(router.currentRoute.value, router);
       expect(state().selection.value).toMatchObject({ status: "all", page: 3 });

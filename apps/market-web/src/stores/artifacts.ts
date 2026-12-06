@@ -4,6 +4,7 @@ import type {
   ArtifactDecision,
   ArtifactDetail,
   ArtifactGroup,
+  ArtifactGroupBoundary,
   ArtifactQueuePage,
   ArtifactQueueStatus,
   ArtifactRiskLevel,
@@ -28,9 +29,7 @@ export const useArtifactStore = defineStore("artifacts", () => {
   const items = shallowRef<PluginArtifact[]>([]);
   const groups = shallowRef<ArtifactQueuePage<ArtifactGroup> | null>(null);
   const groupError = shallowRef("");
-  const expandedGroupId = shallowRef("");
   const groupVersions = shallowRef<ArtifactQueuePage<PluginArtifact> | null>(null);
-  const versionPage = shallowRef(1);
   const loadingVersions = shallowRef(false);
   const versionError = shallowRef("");
   let groupQuery = "";
@@ -95,9 +94,7 @@ export const useArtifactStore = defineStore("artifacts", () => {
 
   function closeGroup(): void {
     versionsRequest++;
-    expandedGroupId.value = "";
     groupVersions.value = null;
-    versionPage.value = 1;
     versionError.value = "";
     loadingVersions.value = false;
   }
@@ -111,39 +108,60 @@ export const useArtifactStore = defineStore("artifacts", () => {
     closeGroup();
   }
 
-  async function loadGroupVersions(pluginId: string, page = 1): Promise<void> {
-    if (!groups.value?.items.some((group) => group.plugin_id === pluginId)) return;
+  async function loadGroupVersions(
+    pluginId: string,
+    page = 1,
+  ): Promise<ArtifactQueuePage<PluginArtifact> | null> {
+    if (!groups.value?.items.some((group) => group.plugin_id === pluginId)) return null;
     const id = ++versionsRequest;
-    expandedGroupId.value = pluginId;
-    versionPage.value = page;
     groupVersions.value = null;
     versionError.value = "";
     loadingVersions.value = true;
     const query = new URLSearchParams(groupQuery);
+    query.delete("after");
+    query.delete("before");
     query.set("offset", String((page - 1) * PAGE_SIZE));
     try {
       const result = await request<ArtifactQueuePage<PluginArtifact>>(
         `/v1/admin/artifact-groups/${encodeURIComponent(pluginId)}/versions?${query}`,
       );
-      if (id === versionsRequest) groupVersions.value = result;
+      if (id !== versionsRequest) return null;
+      groupVersions.value = result;
+      return result;
     } catch (error) {
       if (id === versionsRequest)
         versionError.value = error instanceof Error ? error.message : "版本列表加载失败";
+      return null;
     } finally {
       if (id === versionsRequest) loadingVersions.value = false;
     }
   }
 
-  async function loadGroups(
+  function loadGroups(filters: QueueFilters, page: number, boundary: ArtifactGroupBoundary = {}) {
+    const offset = (page - 1) * PAGE_SIZE;
+    return readGroupPage(filters, { ...boundary, limit: PAGE_SIZE, offset }, true);
+  }
+
+  async function legacyGroupAnchor(filters: QueueFilters, page: number): Promise<string | null> {
+    const offset = (page - 1) * PAGE_SIZE - 1;
+    const previous = await readGroupPage(filters, { limit: 1, offset }, false);
+    if (!previous) return null;
+    return previous.items[0]?.first_artifact_id ?? "";
+  }
+
+  async function readGroupPage(
     filters: QueueFilters,
-    page: number,
+    { after, before, limit, offset }: ArtifactGroupBoundary & { limit: number; offset: number },
+    display: boolean,
   ): Promise<ArtifactQueuePage<ArtifactGroup> | null> {
     const query = new URLSearchParams({
       status: filters.status,
-      limit: String(PAGE_SIZE),
-      offset: String((page - 1) * PAGE_SIZE),
+      limit: String(limit),
     });
     if (filters.risk) query.set("risk_level", filters.risk);
+    if (after) query.set("after", after);
+    else if (before) query.set("before", before);
+    else query.set("offset", String(offset));
     if (query.toString() !== groupQuery) resetQueue();
     groupQuery = query.toString();
     const id = ++listRequest;
@@ -154,16 +172,7 @@ export const useArtifactStore = defineStore("artifacts", () => {
         `/v1/admin/artifact-groups?${query}`,
       );
       if (id !== listRequest) return null;
-      groups.value = result;
-      if (expandedGroupId.value) {
-        const group = result.items.find((item) => item.plugin_id === expandedGroupId.value);
-        if (group) {
-          const lastPage = Math.ceil(group.version_count / PAGE_SIZE);
-          void loadGroupVersions(group.plugin_id, Math.min(versionPage.value, lastPage));
-        } else {
-          closeGroup();
-        }
-      }
+      if (display) groups.value = result;
       return result;
     } catch (error) {
       if (id === listRequest) {
@@ -387,12 +396,11 @@ export const useArtifactStore = defineStore("artifacts", () => {
     loadMine,
     groups,
     groupError,
-    expandedGroupId,
     groupVersions,
-    versionPage,
     loadingVersions,
     versionError,
     loadGroups,
+    legacyGroupAnchor,
     loadGroupVersions,
     closeGroup,
     resetQueue,

@@ -170,12 +170,15 @@ function queueResponse(url: URL, records: QueueRecord[], pluginId?: string) {
       (status === "all" || (status === "exceptions" ? exception : item.review_status === status))
     );
   });
-  const page = <T>(items: T[]) => ({
-    items: items.slice(offset, offset + limit),
-    limit,
-    offset,
-    has_more: items.length > offset + limit,
-  });
+  const page = <T>(items: T[], start = offset, end = start + limit) => {
+    const slice = items.slice(start, end);
+    return {
+      items: slice,
+      limit,
+      offset: slice.length ? start : offset,
+      has_more: slice.length > 0 && end < items.length,
+    };
+  };
   if (pluginId !== undefined) return page(matches.filter((item) => item.plugin_id === pluginId));
   const groups = new Map<string, ArtifactGroup>();
   for (const { plugin_id, plugin_name, plugin_repo, id } of matches) {
@@ -192,7 +195,17 @@ function queueResponse(url: URL, records: QueueRecord[], pluginId?: string) {
       });
     }
   }
-  return page([...groups.values()]);
+  const ordered = [...groups.values()];
+  const after = url.searchParams.get("after");
+  const before = url.searchParams.get("before");
+  if (!after && !before) return page(ordered);
+  const boundary = records.findIndex((item) => item.id === (after || before));
+  if (boundary < 0) return page([]);
+  const prefix = new Set(records.slice(0, boundary + (after ? 1 : 0)).map((item) => item.id));
+  const preceding = ordered.filter((group) => prefix.has(group.first_artifact_id)).length;
+  return before
+    ? page(ordered, Math.max(0, preceding - limit), preceding)
+    : page(ordered, preceding);
 }
 
 async function installApi(
@@ -575,10 +588,10 @@ test("queue pagination and filters preserve historical evidence links", async ({
     plugin_repo: "https://github.com/another/audit-guard",
   };
   const queue: QueueRecord[] = [
-    alpha,
+    { ...alpha, id: "candidate-first" },
     ...Array.from({ length: 20 }, (_, i) => ({
       ...alpha,
-      id: `candidate-${i}`,
+      id: i === 19 ? alpha.id : `candidate-${i}`,
       version: `1.4.${i + 1}`,
     })),
     { ...beta, id: "other-candidate" },
@@ -618,12 +631,45 @@ test("queue pagination and filters preserve historical evidence links", async ({
     await sidebar.getByRole("button", { name: "下一页版本" }).click();
     await expect(sidebar.getByRole("link")).toHaveCount(1);
     await expect(sidebar.getByRole("link")).toContainText("1.4.20");
+    await page.reload();
+    await expect(groups.first()).toHaveAttribute("aria-expanded", "true");
+    const version = sidebar.getByRole("link");
+    await expect(version).toHaveCount(1);
+    await expect(version).toContainText("1.4.20");
+    const href = new URL((await version.getAttribute("href"))!, page.url());
+    expect(Object.fromEntries(href.searchParams)).toMatchObject({
+      artifact: alpha.id,
+      group: alpha.plugin_id,
+      version_page: "2",
+    });
+    const copy = await context.newPage();
+    await installApi(copy, "loaded", unknown, queue);
+    await copy.goto(href.href);
+    const copied = copy.locator(".review-workspace__sidebar a[aria-current=true]");
+    await expect(copied).toContainText("1.4.20");
+    await expect(copy.locator('.queue-pager[aria-label="版本分页"]')).toContainText("第 2 页");
+    await copy.close();
     await groups.nth(1).click();
     await expect(groups.nth(0)).toHaveAttribute("aria-expanded", "false");
+    expect(new URL(page.url()).searchParams.has("version_page")).toBe(false);
+    queue.find((item) => item.id === "extra-0")!.review_status = "approved";
     await sidebar.getByRole("button", { name: "下一页插件" }).click();
     await expect(page).toHaveURL(/page=2/);
     await page.reload();
     await expect(groups).toHaveCount(1);
+    await expect(groups.first()).toContainText("插件 18");
+    expect(new URL(page.url()).searchParams.get("after")).toBe("extra-17");
+    await sidebar.getByRole("button", { name: "上一页插件" }).click();
+    await expect(groups).toHaveCount(19);
+    expect(new URL(page.url()).searchParams.get("before")).toBe("extra-18");
+    await sidebar.getByRole("button", { name: "下一页插件" }).click();
+    await expect(groups.first()).toContainText("插件 18");
+    queue.find((item) => item.id === "extra-18")!.review_status = "approved";
+    await page.reload();
+    await expect(groups).toHaveCount(19);
+    for (const key of ["after", "before", "page", "group", "version_page"]) {
+      expect(new URL(page.url()).searchParams.has(key)).toBe(false);
+    }
     await sidebar.getByLabel("筛选审查状态").click();
     await page.locator(".n-base-select-option").getByText("异常版本", { exact: true }).click();
     await expect(groups).toHaveCount(1);

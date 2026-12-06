@@ -15,7 +15,11 @@ import ReviewFileBrowser from "@/components/workbench/ReviewFileBrowser.vue";
 import ReviewHistoryTimeline from "@/components/workbench/ReviewHistoryTimeline.vue";
 import ReviewPolicyPanel from "@/components/workbench/ReviewPolicyPanel.vue";
 import ReviewSummaryPanel from "@/components/workbench/ReviewSummaryPanel.vue";
-import { useReviewSelection, type ReviewSelection } from "@/composables/useReviewSelection";
+import {
+  useReviewSelection,
+  type ReviewSelection,
+  type ReviewSelectionPatch,
+} from "@/composables/useReviewSelection";
 import { useArtifactStore } from "@/stores/artifacts";
 import { useReviewWorkspaceStore, WorkspaceApiError } from "@/stores/reviewWorkspace";
 import { usePluginStore } from "@/stores/plugins";
@@ -112,6 +116,14 @@ const currentNickname = computed(
 );
 const policyMode = computed(() => selection.value.view === "policy");
 const queueStatus = computed(() => selection.value.status || "pending_review");
+const expandedGroup = computed(() =>
+  groups.value?.items.find((group) => group.plugin_id === selection.value.groupId),
+);
+const versionPage = computed(() => {
+  if (!expandedGroup.value || !groups.value) return 1;
+  const last = Math.ceil(expandedGroup.value.version_count / groups.value.limit);
+  return Math.min(selection.value.versionPage, last);
+});
 const authorStatus = computed(() => {
   const status = selection.value.status;
   return status === "all" || status === "exceptions" ? "" : status;
@@ -163,23 +175,80 @@ const selectedAnchor = computed<ReviewAnchor | null>(() => {
 async function refreshList(): Promise<void> {
   if (!currentUser.value || policyMode.value) return;
   try {
-    let firstId: string | undefined;
     if (isAdmin.value) {
-      const page = await artifactStore.loadGroups(
-        { status: queueStatus.value, risk: selection.value.risk },
-        selection.value.page,
-      );
-      firstId = page?.items[0]?.first_artifact_id;
-    } else {
-      await artifactStore.loadMine();
-      firstId = visibleItems.value[0]?.id;
+      const { risk, page, after, before } = selection.value;
+      const filters = { status: queueStatus.value, risk };
+      if (page > 1 && !after && !before) {
+        const anchor = await artifactStore.legacyGroupAnchor(filters, page);
+        if (anchor === null || disposed || !isAdmin.value || policyMode.value) return;
+        if (anchor) await reviewRoute.replace({ after: anchor, before: "" });
+        else await reviewRoute.setQueuePage(1);
+        return;
+      }
+      await artifactStore.loadGroups(filters, page, { after, before });
+      return;
     }
+    await artifactStore.loadMine();
+    const firstId = visibleItems.value[0]?.id;
     if (firstId && initialized.value && !policyMode.value && !selectedId.value) {
       await reviewRoute.replace({ artifact: firstId });
     }
   } catch (error) {
     message.error(errorMessage(error, "版本列表加载失败"));
   }
+}
+
+function syncQueueUrl(): void {
+  const result = groups.value;
+  if (!result || !initialized.value || !isAdmin.value || policyMode.value) return;
+  const state = selection.value;
+  if (!result.items.length && (state.page > 1 || state.after || state.before)) {
+    void reviewRoute.setQueuePage(1);
+    return;
+  }
+  const page = Math.ceil(result.offset / result.limit) + 1;
+  const patch: ReviewSelectionPatch = {
+    page: page > 1 ? page : undefined,
+    after: state.after || undefined,
+    before: state.before || undefined,
+    group: expandedGroup.value?.plugin_id,
+    version_page: versionPage.value > 1 ? versionPage.value : undefined,
+  };
+  if (!selectedId.value && result.items[0]) patch.artifact = result.items[0].first_artifact_id;
+  const corrections = Object.entries(patch).filter(
+    ([key, value]) => route.query[key] !== (value == null ? undefined : String(value)),
+  );
+  if (corrections.length) void reviewRoute.replace(Object.fromEntries(corrections));
+}
+
+let emptyVersionPage: { pluginId: string; page: number } | null = null;
+async function refreshVersions(): Promise<void> {
+  const group = expandedGroup.value;
+  if (!group) {
+    emptyVersionPage = null;
+    artifactStore.closeGroup();
+    return;
+  }
+  const page = versionPage.value;
+  const versions = await artifactStore.loadGroupVersions(group.plugin_id, page);
+  if (!versions || disposed || group !== expandedGroup.value || page !== versionPage.value) return;
+  if (versions.items.length) {
+    emptyVersionPage = null;
+    return;
+  }
+  if (emptyVersionPage?.pluginId === group.plugin_id && emptyVersionPage.page === page) return;
+  emptyVersionPage = { pluginId: group.plugin_id, page };
+  await refreshList();
+}
+
+function changeQueuePage(page: number): void {
+  const items = groups.value?.items;
+  if (!items?.length) return;
+  const boundary =
+    page > selection.value.page
+      ? { after: items[items.length - 1]!.first_artifact_id }
+      : { before: items[0]!.first_artifact_id };
+  void reviewRoute.setQueuePage(page, boundary);
 }
 
 async function refreshAll(): Promise<void> {
@@ -672,7 +741,9 @@ watch(
   [
     () => selection.value.status,
     () => selection.value.risk,
-    () => selection.value.page,
+    () => selection.value.after,
+    () => selection.value.before,
+    () => (selection.value.after || selection.value.before ? 0 : selection.value.page),
     isAdmin,
     policyMode,
   ],
@@ -682,6 +753,14 @@ watch(
     else void refreshList();
   },
 );
+watch(
+  [
+    groups,
+    ...["page", "after", "before", "group", "version_page"].map((key) => () => route.query[key]),
+  ],
+  syncQueueUrl,
+);
+watch([expandedGroup, versionPage], refreshVersions);
 watch(
   evidenceFields.map((field) => () => selection.value[field]),
   () => {
@@ -741,13 +820,17 @@ onBeforeUnmount(() => {
         :selected-id="selectedId"
         :status-filter="isAdmin ? queueStatus : authorStatus"
         :page="selection.page"
+        :group-id="selection.groupId"
+        :version-page="versionPage"
         :risk-filter="selection.risk"
         :loading="loadingList"
         :is-admin="isAdmin"
         @select="selectArtifact"
         @status-change="changeStatus"
         @risk-change="changeRisk"
-        @change-page="reviewRoute.setQueuePage"
+        @change-page="changeQueuePage"
+        @change-group="reviewRoute.setQueueGroup"
+        @retry-versions="refreshVersions"
         @retry="refreshList"
       />
     </template>
