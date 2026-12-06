@@ -14,7 +14,13 @@ import httpx
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import HTTPException, Request
 
-from .artifacts.archive import normalize_github_repo
+from .artifacts.archive import normalize_github_repo, resolved_github_repo_url
+from .artifacts.whitelist import (
+    WhitelistPublicationError,
+    check_verified_repository,
+    check_whitelist_approval,
+)
+from .cdn import CdnPublicationError
 from .auth import is_admin
 from .git_sources.credentials import CredentialStore, oauth_credential_cipher
 from .git_sources.models import (
@@ -659,10 +665,11 @@ async def _verify_admin_publication(
         or current.get("disabled", False) is not False
     ):
         raise auth_error(403, "github_repository_unavailable", "仓库必须公开且未归档或禁用")
+    current_repo = resolved_github_repo_url(f"https://github.com/{current.get('full_name') or ''}")
     if (
         str(current.get("id") or "") != str(proof["id"])
         or str((current.get("owner") or {}).get("id") or "") != str(proof["owner_id"])
-        or "https://github.com/" + str(current.get("full_name") or "") != canonical
+        or current_repo != canonical
     ):
         raise auth_error(409, "github_repository_changed", "GitHub 仓库身份或所属方已变化")
 
@@ -785,9 +792,30 @@ async def verify_publication_access(
         raise auth_error(403, "plugin_owner_changed", "插件维护者已变化，需要重新提交")
     if str(user["id"]) != proof.get("user_id"):
         raise auth_error(403, "github_identity_changed", "提交身份已变化")
+    if proof.get("origin") == "admin_cdn_submission" and not is_admin(user):
+        raise auth_error(403, "cdn_role_changed", "提交者的管理权限已失效")
+    whitelist_approval = None
     admin_approval = None
     if artifact.get("review_status") == "approved":
         decisions = await repository.list_review_decisions(artifact_id)
+        if any(
+            decision.get("action") == "auto_approve"
+            and (decision.get("metadata") or {}).get("cdn_whitelist") is True
+            for decision in decisions
+        ):
+            current = await repository.get_publication_artifact(artifact_id)
+            if not current or not current.get("whitelist_approval"):
+                raise auth_error(403, "cdn_whitelist_ineligible", "该版本没有有效的白名单决定")
+            if (
+                current["archive_sha256"] != artifact["archive_sha256"]
+                or current["submitted_by_snapshot"] != artifact["submitted_by_snapshot"]
+            ):
+                raise auth_error(409, "artifact_identity_changed", "提交的包或仓库授权已变化")
+            try:
+                check_whitelist_approval(current)
+                whitelist_approval = current["whitelist_approval"]
+            except (WhitelistPublicationError, CdnPublicationError) as exc:
+                raise auth_error(403, exc.code, "该版本的管理员 CDN 白名单授权已失效") from exc
         admin_approval = next(
             (
                 decision
@@ -815,7 +843,7 @@ async def verify_publication_access(
             raise auth_error(403, "cdn_authorization_required", "缺少有效的 CDN 授权或批准")
         if provider == "github" and site_repository_loader is None:
             raise auth_error(403, "cdn_authorization_required", "缺少有效的 CDN 授权或批准")
-        actor, _ = await verify_subscription(
+        actor, platform_repository = await verify_subscription(
             store,
             plugin,
             subscription,
@@ -840,11 +868,29 @@ async def verify_publication_access(
             approved_sha = (admin_approval.get("metadata") or {}).get("archive_sha256")
             if approved_sha and approved_sha != artifact["archive_sha256"]:
                 raise auth_error(409, "artifact_identity_changed", "批准包已变化")
+        verified_ids = {}
+        if whitelist_approval:
+            if provider == "github":
+                verified_ids = {
+                    "repo_external_id": str(platform_repository["id"]),
+                    "repo_owner_id": str(platform_repository["owner"]["id"]),
+                }
+            else:
+                platform_proof = platform_repository["proof"]
+                verified_ids = {
+                    "repo_external_id": str(platform_proof.repo_external_id),
+                    "repo_owner_id": str(platform_proof.owner_id),
+                }
+            try:
+                check_verified_repository(whitelist_approval, verified_ids)
+            except WhitelistPublicationError as exc:
+                raise auth_error(403, exc.code, "平台仓库身份与白名单决定不一致") from exc
         return {
             "artifact_id": artifact_id,
             "archive_sha256": artifact["archive_sha256"],
             "repo": plugin["repo"],
             "owner_user_id": str(plugin["owner_user_id"]),
+            **verified_ids,
         }
     if proof.get("mode") == "site_admin":
         if not is_admin(user) or not _same_repo(plugin["repo"], proof.get("repo")):

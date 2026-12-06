@@ -183,7 +183,8 @@ class StructuredLlmProvider(Protocol):
     name: str
     version: str
 
-    async def complete(self, request: StructuredLlmRequest) -> StructuredLlmResponse: ...
+    async def complete(self, request: StructuredLlmRequest) -> StructuredLlmResponse:
+        """Return the completion text, raw response, and available token usage."""
 
 
 class DeterministicStructuredLlmProvider:

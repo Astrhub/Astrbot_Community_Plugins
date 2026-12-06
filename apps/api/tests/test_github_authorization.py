@@ -17,7 +17,6 @@ from app.github_authorization import (
     save_authorization,
     verify_publication_access,
 )
-from app.main import create_app
 import app.main as main_module
 from app.store import InMemoryMarketStore, PgRedisMarketStore
 
@@ -336,7 +335,7 @@ def test_repository_change_and_cross_origin_redirect_are_not_accepted(tmp_path):
 def test_repository_endpoint_is_private_and_requires_reconnection_for_old_sessions(tmp_path):
     store = InMemoryMarketStore()
     cfg = settings(tmp_path)
-    client = TestClient(create_app(cfg, store))
+    client = TestClient(main_module.create_app(cfg, store))
     assert client.get("/v1/me/github/repositories").status_code == 401
     user = store.upsert_github_user({"id": "1", "login": "alice"})
     session = store.create_session(user["id"])
@@ -418,7 +417,7 @@ def test_oauth_callback_keeps_credentials_server_side_and_returns_to_submit(tmp_
 
     monkeypatch.setattr(main_module, "exchange_github_code", exchange)
     monkeypatch.setattr(main_module, "fetch_github_profile", profile)
-    client = TestClient(create_app(cfg, store))
+    client = TestClient(main_module.create_app(cfg, store))
     client.get("/v1/auth/github/login?next=/submit", follow_redirects=False)
     state = client.cookies[cfg.oauth_state_cookie_name]
     response = client.get(
@@ -447,7 +446,7 @@ def test_submit_rechecks_permission_instead_of_trusting_a_previously_loaded_list
         return httpx.Response(200, json=item)
 
     store, cfg, _, session, _ = asyncio.run(authorized(tmp_path, handler))
-    app = create_app(cfg, store)
+    app = main_module.create_app(cfg, store)
     app.state.github_access_factory = lambda *args: GithubRepositoryAccess(
         *args, transport=httpx.MockTransport(handler)
     )
@@ -496,7 +495,7 @@ def test_revoked_organization_member_cannot_repoint_existing_listing_to_a_person
             "status": "listed",
         }
     )
-    app = create_app(cfg, store)
+    app = main_module.create_app(cfg, store)
     app.state.github_access_factory = lambda *args: GithubRepositoryAccess(
         *args, transport=httpx.MockTransport(handler)
     )
@@ -672,7 +671,7 @@ def test_cdn_enable_succeeds_after_redis_github_cache_expires(tmp_path):
             "cdn_enabled": False,
         }
     )
-    app = create_app(cfg, store)
+    app = main_module.create_app(cfg, store)
     app.state.github_access_factory = lambda *args: GithubRepositoryAccess(
         *args, transport=httpx.MockTransport(handler)
     )

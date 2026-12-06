@@ -6907,12 +6907,8 @@ def new_id(prefix: str) -> str:
 
 
 def serialize_json(value: Any) -> str:
-    import json
-
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
 def parse_json(value: str) -> Any:
-    import json
-
     return json.loads(value)

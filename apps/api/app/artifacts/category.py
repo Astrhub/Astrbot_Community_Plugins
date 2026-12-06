@@ -238,7 +238,8 @@ class CategoryProvider(Protocol):
     name: str
     version: str
 
-    async def complete(self, request: CategoryProviderRequest) -> CategoryProviderResponse: ...
+    async def complete(self, request: CategoryProviderRequest) -> CategoryProviderResponse:
+        """Return the category suggestion text and raw provider response for the plugin input."""
 
 
 class DeterministicCategoryProvider:

@@ -49,41 +49,49 @@ class InstallExecutionOutput:
 
 @runtime_checkable
 class ContainerExecutor(Protocol):
-    async def prepare(self, work: RuntimeDispatchWorkItem) -> PreparedRuntime: ...
+    async def prepare(self, work: RuntimeDispatchWorkItem) -> PreparedRuntime:
+        """为本次任务准备容器运行环境，并返回资源标识和实际的 Python 版本。"""
 
     async def install(
         self,
         prepared: PreparedRuntime,
         work: RuntimeDispatchWorkItem,
-    ) -> InstallExecutionOutput | InstallResult: ...
+    ) -> InstallExecutionOutput | InstallResult:
+        """在准备好的环境中安装插件依赖，返回安装结果和可选的 SBOM。"""
 
     async def smoke(
         self,
         prepared: PreparedRuntime,
         work: RuntimeDispatchWorkItem,
-    ) -> SmokeResult: ...
+    ) -> SmokeResult:
+        """在准备好的环境中探测插件的生命周期并返回结果。"""
 
     async def attest(
         self,
         prepared: PreparedRuntime,
         work: RuntimeDispatchWorkItem,
-    ) -> NetworkAttestation: ...
+    ) -> NetworkAttestation:
+        """返回安装和冒烟测试阶段的网络隔离状态。"""
 
     async def cleanup(
         self,
         prepared: PreparedRuntime,
         work: RuntimeDispatchWorkItem,
-    ) -> CleanupResult: ...
+    ) -> CleanupResult:
+        """清理本次任务的容器资源，并报告移除数量和遗留资源。"""
 
     async def abort(
         self,
         prepared: PreparedRuntime,
         work: RuntimeDispatchWorkItem,
-    ) -> None: ...
+    ) -> None:
+        """中止本次任务正在运行的容器。"""
 
-    async def cleanup_orphans(self) -> int: ...
+    async def cleanup_orphans(self) -> int:
+        """清理未被活动任务使用的遗留资源，并返回移除数量。"""
 
-    async def close(self) -> None: ...
+    async def close(self) -> None:
+        """释放容器执行器持有的客户端资源。"""
 
 
 class ContainerExecutionPipeline(RuntimeExecutionService):

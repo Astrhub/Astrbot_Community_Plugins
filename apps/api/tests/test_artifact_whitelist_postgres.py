@@ -1,0 +1,727 @@
+"""CDN whitelist transactions against PostgreSQL and a local quarantine store."""
+
+import asyncio
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+from types import SimpleNamespace
+
+import asyncpg
+import pytest
+from fastapi import HTTPException
+
+from app.artifacts.archive import ArchivePrechecker
+from app.artifacts.jobs import ArtifactJobRunner
+from app.artifacts.models import new_domain_id
+from app.artifacts.publication_authorization import PublicationAuthorizationError
+from app.artifacts.repository import PgArtifactRepository
+from app.artifacts.static_scan import StaticScanner
+from app.artifacts.storage import LocalArtifactStorage, build_quarantine_key
+from app.artifacts.whitelist import inspect_whitelist_archive
+from app.cdn import CdnSubscriptions
+from app.config import load_settings
+from app.github_authorization import verify_publication_access
+from app.schema_migrations import apply_schema_migrations
+from app.store import SCHEMA_SQL, PgRedisMarketStore
+from test_advanced_artifact_postgres import _configure_json_codec, database_url, seed_market
+from test_artifact_pipeline import byte_stream, plugin_zip
+from test_git_providers import _make_plugin_zip
+
+
+REPO = "https://github.com/alice/astrbot_plugin_demo"
+HISTORICAL_REPO = "https://github.com/piexian/astrbot_plugin_devin_web_search"
+REPOSITORY_ID = 1411538007
+REPOSITORY_OWNER_ID = 64474352
+
+
+@asynccontextmanager
+async def whitelist_market(
+    root: Path,
+    *,
+    max_files: int = 100,
+    repo_url: str = REPO,
+    legacy_github: bool = False,
+    remote_repository_id: int = REPOSITORY_ID,
+    remote_owner_id: int = REPOSITORY_OWNER_ID,
+    remote_full_name: str | None = None,
+):
+    url = database_url()
+    db = await asyncpg.connect(url)
+    schema = f"whitelist_{uuid.uuid4().hex}"
+    pool = None
+    try:
+        await db.execute(f"CREATE SCHEMA {schema}")
+        await db.execute(f"SET search_path TO {schema}")
+        await _configure_json_codec(db)
+        await db.execute(SCHEMA_SQL)
+        await apply_schema_migrations(db)
+        await seed_market(db)
+        await db.execute(
+            "UPDATE market_users SET role='admin', github_id=$1 WHERE id='owner-1'",
+            str(REPOSITORY_OWNER_ID),
+        )
+        await db.execute(
+            """UPDATE market_plugins SET name=$3, repo=$1, normalized_repo=lower($1),
+                      repo_external_id=$2, repo_version='v1.0.0',
+                      metadata='{"cdn_enabled":true,"cdn_generation":7,"cdn_whitelist":true}'
+                WHERE id='plugin-1'""",
+            repo_url,
+            str(REPOSITORY_ID),
+            repo_url.rsplit("/", 1)[-1],
+        )
+        store = PgRedisMarketStore("postgresql://unused", "redis://unused", 60)
+        pool = await asyncpg.create_pool(
+            url,
+            min_size=1,
+            max_size=4,
+            init=_configure_json_codec,
+            server_settings={"search_path": schema},
+        )
+        store.pool = pool
+        proof = {
+            "id": str(REPOSITORY_ID),
+            "owner_id": str(REPOSITORY_OWNER_ID),
+            "repo": repo_url,
+            "user_id": "owner-1",
+            "plugin_owner_user_id": "owner-1",
+            "github_user_id": str(REPOSITORY_OWNER_ID),
+            "mode": None,
+        }
+        if not legacy_github:
+            binding = await store.upsert_git_repository_binding(
+                "owner-1",
+                normalized_repo=repo_url.lower(),
+                repo_url=repo_url,
+                provider="github",
+                instance_url="https://github.com",
+                repo_external_id=str(REPOSITORY_ID),
+                owner_id=str(REPOSITORY_OWNER_ID),
+            )
+            proof.update(provider="github", binding_generation=binding["binding_generation"])
+        await db.execute(
+            """INSERT INTO plugin_cdn_subscriptions
+                   (plugin_id, "authorization", generation, requested_version, state)
+               VALUES ('plugin-1', $1::jsonb, 7, '1.0.0', 'submitted')""",
+            proof,
+        )
+        repo = PgArtifactRepository(store)
+        storage = LocalArtifactStorage(root, "https://market.example.test/packages")
+        settings = load_settings(
+            {"APP_ENV_FILE": str(root / "no.env"), "ARTIFACT_MAX_FILES": str(max_files)}
+        )
+        prechecker = ArchivePrechecker(settings.artifacts)
+        state = SimpleNamespace(
+            store=store, artifact_runtime=SimpleNamespace(repository=repo), settings=settings
+        )
+        request = SimpleNamespace(app=SimpleNamespace(state=state))
+
+        async def load_repository(requested_repo):
+            assert requested_repo == repo_url.lower()
+            return {
+                "id": remote_repository_id,
+                "owner": {"id": remote_owner_id},
+                "full_name": remote_full_name or repo_url.removeprefix("https://github.com/"),
+                "private": False,
+                "archived": False,
+            }
+
+        async def authorize(artifact):
+            try:
+                return await verify_publication_access(
+                    request, artifact["id"], site_repository_loader=load_repository
+                )
+            except HTTPException as exc:
+                raise PublicationAuthorizationError(
+                    exc.detail["code"], exc.detail["error"]
+                ) from exc
+
+        worker = ArtifactJobRunner(
+            repository=repo,
+            storage=storage,
+            prechecker=prechecker,
+            scanner=StaticScanner(),
+            worker_id="test-whitelist",
+            lease_seconds=60,
+            poll_seconds=1,
+            publication_authorizer=SimpleNamespace(verify=authorize),
+        )
+        yield db, repo, storage, worker
+    finally:
+        if pool is not None:
+            await pool.close()
+        await db.execute("RESET search_path")
+        await db.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        await db.close()
+
+
+async def queue_package(
+    repo, storage, *, release_tag="v1.0.0", source_repo=REPO, archive=None, proof_patch=None
+):
+    subscription = await CdnSubscriptions(repo.store).get("plugin-1")
+    plugin = await repo.store.get_plugin("plugin-1")
+    artifact_id = new_domain_id("artifact")
+    stored = await storage.put_quarantine(
+        byte_stream(archive if archive is not None else plugin_zip()),
+        build_quarantine_key(artifact_id),
+        65536,
+    )
+    return await repo.create_artifact(
+        {
+            "id": artifact_id,
+            "plugin_id": "plugin-1",
+            "source_type": "github",
+            "source_repo": source_repo,
+            "source_ref": release_tag,
+            "source_commit_sha": "b" * 40,
+            "archive_sha256": stored.sha256,
+            "size_bytes": stored.size_bytes,
+            "quarantine_key": stored.key,
+            "submitted_by": "owner-1",
+            "submitted_by_snapshot": {
+                "repository_authorization": {
+                    **subscription["authorization"],
+                    "mode": "cdn_subscription",
+                    **(proof_patch or {}),
+                },
+                "github_release": {"tag_name": release_tag},
+            },
+        },
+        submission_generation=plugin["cdn_generation"],
+    )
+
+
+def test_whitelist_publish_and_redelivery_against_postgres(tmp_path):
+    async def run():
+        async with whitelist_market(tmp_path) as (_, repo, storage, worker):
+            artifact = await queue_package(repo, storage)
+            (job,) = await repo.list_artifact_jobs(artifact["id"])
+            assert job["type"] == "publish" and artifact["review_status"] == "quarantined"
+            assert not await repo.list_current_publications(["plugin-1"])
+            assert await worker.run_once() == 1
+            await worker._run_publish(job)
+            current = await repo.get_artifact(artifact["id"])
+            assert current["publication_status"] == "published"
+            assert current["current_artifact_id"] == artifact["id"]
+            published = await storage.stat_published(current["published_key"])
+            assert (
+                published.sha256 == artifact["archive_sha256"]
+                and published.size_bytes == artifact["size_bytes"]
+            )
+            assert not await repo.list_review_runs(artifact["id"])
+            assert not await repo.list_artifact_files(artifact["id"])
+            assert not any(storage.content_root.rglob("*"))
+            (decision,) = await repo.list_review_decisions(artifact["id"])
+            assert decision["source"] == "system" and decision["input_run_ids"] == []
+            assert decision["metadata"]["tree_sha256"] == current["tree_sha256"]
+            (finished,) = await repo.list_artifact_jobs(artifact["id"])
+            assert finished["id"] == job["id"] and finished["status"] == "succeeded"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("legacy_github", [False, True], ids=["bound-generation", "legacy-github"])
+def test_empty_market_id_uses_current_server_subscription(tmp_path, legacy_github):
+    async def run():
+        async with whitelist_market(
+            tmp_path, repo_url=HISTORICAL_REPO, legacy_github=legacy_github
+        ) as market:
+            db, repo, storage, worker = market
+            await db.execute("UPDATE market_plugins SET repo_external_id='' WHERE id='plugin-1'")
+            artifact = await queue_package(
+                repo,
+                storage,
+                source_repo=HISTORICAL_REPO,
+                archive=_make_plugin_zip(
+                    name="astrbot_plugin_devin_web_search", repo=HISTORICAL_REPO
+                ),
+            )
+            (job,) = await repo.list_artifact_jobs(artifact["id"])
+            assert job["type"] == "publish" and artifact["review_status"] == "quarantined"
+            assert await worker.run_once() == 1
+            current = await repo.get_artifact(artifact["id"])
+            assert (
+                current["publication_status"] == "published" and current["repo_external_id"] == ""
+            )
+            assert (await storage.stat_published(current["published_key"])).sha256 == artifact[
+                "archive_sha256"
+            ]
+            (decision,) = await repo.list_review_decisions(artifact["id"])
+            assert decision["metadata"]["repo_external_id"] == str(REPOSITORY_ID)
+            assert decision["metadata"]["repo_owner_id"] == str(REPOSITORY_OWNER_ID)
+            assert decision["metadata"]["binding_generation"] == (None if legacy_github else 1)
+            assert decision["input_run_ids"] == []
+            assert not await repo.list_review_runs(artifact["id"])
+            assert not await repo.list_artifact_files(artifact["id"])
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "case,code",
+    [
+        ("sha", "sha256_mismatch"),
+        ("size", "size_mismatch"),
+        ("limit", "too_many_files"),
+        ("release", "release_version_mismatch"),
+        ("repo", "metadata_repo_mismatch"),
+    ],
+)
+def test_whitelist_worker_validates_quarantine_before_publish(tmp_path, case, code):
+    async def run():
+        async with whitelist_market(tmp_path, max_files=2 if case == "limit" else 100) as (
+            db,
+            repo,
+            storage,
+            worker,
+        ):
+            artifact = await queue_package(
+                repo,
+                storage,
+                release_tag="v2" if case == "release" else "v1.0.0",
+                archive=_make_plugin_zip(repo=REPO + "_other") if case == "repo" else None,
+            )
+            if case == "sha":
+                await db.execute(
+                    "UPDATE plugin_artifacts SET archive_sha256=$2 WHERE id=$1",
+                    artifact["id"],
+                    "0" * 64,
+                )
+            elif case == "size":
+                await db.execute(
+                    "UPDATE plugin_artifacts SET size_bytes=size_bytes+1 WHERE id=$1",
+                    artifact["id"],
+                )
+            if case in {"sha", "size"}:
+                expected = await repo.get_artifact(artifact["id"])
+                download = storage.download_quarantine
+
+                async def download_with_recorded_metadata(key, path):
+                    await download(key, path)
+                    return SimpleNamespace(
+                        sha256=expected["archive_sha256"], size_bytes=expected["size_bytes"]
+                    )
+
+                storage.download_quarantine = download_with_recorded_metadata
+            assert await worker.run_once() == 1
+            current = await repo.get_artifact(artifact["id"])
+            assert (current["review_status"], current["rejection_code"]) == ("rejected", code)
+            assert current["current_artifact_id"] is None and current["published_key"] is None
+            assert not list(storage.published_root.rglob("*.zip"))
+            assert not await repo.list_artifact_files(artifact["id"])
+            assert not await repo.list_review_runs(artifact["id"])
+            (decision,) = await repo.list_review_decisions(artifact["id"])
+            assert decision["action"] == "auto_reject"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "whitelist",
+        "role",
+        "repo_id",
+        "owner",
+        "cdn_generation",
+        "binding",
+        "subscription_id",
+        "subscription_owner",
+        "subscription_generation",
+        "binding_owner",
+        "binding_generation",
+    ],
+)
+def test_whitelist_publish_transaction_rechecks_after_storage_write(tmp_path, change):
+    async def run():
+        async with whitelist_market(tmp_path) as (db, repo, storage, worker):
+            await db.execute("UPDATE market_plugins SET repo_external_id='' WHERE id='plugin-1'")
+            artifact = await queue_package(repo, storage)
+            publish = storage.publish_verified_file
+            subscriptions = CdnSubscriptions(repo.store)
+            owner = await repo.store.get_user_by_id("owner-1")
+
+            async def change_after_copy(*args):
+                stored = await publish(*args)
+                if change == "whitelist":
+                    for flag in (False, True):
+                        updated = await subscriptions.configure(
+                            "plugin-1", enabled=True, actor=owner, whitelist=flag
+                        )
+                        assert updated["cdn_whitelist"] is flag
+                elif change == "role":
+                    await db.execute("UPDATE market_users SET role='user' WHERE id='owner-1'")
+                elif change == "repo_id":
+                    await db.execute(
+                        "UPDATE market_plugins SET repo_external_id='910' WHERE id='plugin-1'"
+                    )
+                elif change == "owner":
+                    await db.execute(
+                        "UPDATE market_plugins SET owner_user_id='reviewer-1' WHERE id='plugin-1'"
+                    )
+                elif change == "cdn_generation":
+                    await db.execute(
+                        "UPDATE market_plugins SET metadata=metadata || $1::jsonb WHERE id='plugin-1'",
+                        {"cdn_generation": 8},
+                    )
+                elif change in {"subscription_id", "subscription_owner"}:
+                    key = "id" if change == "subscription_id" else "owner_id"
+                    await db.execute(
+                        """UPDATE plugin_cdn_subscriptions SET "authorization"="authorization" || $1::jsonb
+                           WHERE plugin_id='plugin-1' """,
+                        {key: "910"},
+                    )
+                elif change == "subscription_generation":
+                    await db.execute(
+                        "UPDATE plugin_cdn_subscriptions SET generation=generation+1 WHERE plugin_id='plugin-1'"
+                    )
+                elif change == "binding_owner":
+                    await db.execute(
+                        "UPDATE market_git_repository_bindings SET owner_id='910' WHERE user_id='owner-1'"
+                    )
+                elif change == "binding_generation":
+                    await db.execute(
+                        "UPDATE market_git_repository_bindings SET binding_generation=binding_generation+1 WHERE user_id='owner-1'"
+                    )
+                else:
+                    await db.execute(
+                        "UPDATE market_git_repository_bindings SET revoked_at=now() WHERE user_id='owner-1'"
+                    )
+                return stored
+
+            storage.publish_verified_file = change_after_copy
+            assert await worker.run_once() == 1
+            current = await repo.get_publication_artifact(artifact["id"])
+            assert current["review_status"] == "approved" and current["whitelist_approval"]
+            assert current["publication_status"] == "publish_failed"
+            assert current["current_artifact_id"] is None and current["published_key"] is None
+            assert not await repo.list_review_runs(artifact["id"])
+            (decision,) = await repo.list_review_decisions(artifact["id"])
+            assert (
+                decision["input_run_ids"] == []
+                and decision["metadata"]["tree_sha256"] == current["tree_sha256"]
+            )
+            jobs = await repo.list_artifact_jobs(artifact["id"])
+            assert sorted(j["type"] for j in jobs) == ["cleanup_orphan", "publish"]
+            assert await worker.run_once() == 1
+            assert not list(storage.published_root.rglob("*.zip"))
+            storage.publish_verified_file = publish
+            retry = await repo.enqueue_job(
+                {
+                    "type": "publish",
+                    "artifact_id": artifact["id"],
+                    "payload": {"expected_repo_version": "v1.0.0"},
+                    "idempotency_key": "ordinary-publish-retry",
+                }
+            )
+            assert "inspect_whitelist_archive" not in retry["payload"]
+            assert await worker.run_once() == 1
+            assert (await repo.get_artifact(artifact["id"]))["current_artifact_id"] is None
+            assert not await repo.list_current_publications(["plugin-1"])
+            assert not list(storage.published_root.rglob("*.zip"))
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "legacy,remote_id,remote_owner,remote_name",
+    [
+        (False, 910, REPOSITORY_OWNER_ID, None),
+        (True, 910, REPOSITORY_OWNER_ID, None),
+        (True, REPOSITORY_ID, 910, None),
+        (True, REPOSITORY_ID, REPOSITORY_OWNER_ID, "alice/renamed-demo"),
+    ],
+    ids=["bound-id", "legacy-id", "legacy-owner", "legacy-repo"],
+)
+def test_whitelist_remote_repository_id_change_stops_before_public_copy(
+    tmp_path, legacy, remote_id, remote_owner, remote_name
+):
+    async def run():
+        async with whitelist_market(
+            tmp_path,
+            legacy_github=legacy,
+            remote_repository_id=remote_id,
+            remote_owner_id=remote_owner,
+            remote_full_name=remote_name,
+        ) as market:
+            db, repo, storage, worker = market
+            await db.execute("UPDATE market_plugins SET repo_external_id='' WHERE id='plugin-1'")
+            artifact = await queue_package(repo, storage)
+            assert await worker.run_once() == 1
+            (job,) = await repo.list_artifact_jobs(artifact["id"])
+            assert job["last_error_code"] == "cdn_repository_changed"
+            current = await repo.get_artifact(artifact["id"])
+            assert current["publication_status"] == "publish_failed"
+            assert current["current_artifact_id"] is None and current["published_key"] is None
+            assert not list(storage.published_root.rglob("*.zip"))
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "bound_patch,submitted_patch",
+    [
+        pytest.param(
+            {"id": ""}, {"id": str(REPOSITORY_ID)}, id="submitted-id-cannot-supply-missing-consent"
+        ),
+        pytest.param(
+            {"owner_id": ""}, {"owner_id": str(REPOSITORY_OWNER_ID)}, id="missing-consent-owner"
+        ),
+        pytest.param({}, {"id": "910"}, id="conflicting-submitted-id"),
+        pytest.param({}, {"owner_id": "910"}, id="conflicting-submitted-owner"),
+        pytest.param({}, {"binding_generation": None}, id="missing-submitted-generation"),
+        pytest.param({"id": "910"}, {}, id="conflicting-binding-id"),
+        pytest.param({"owner_id": "910"}, {}, id="conflicting-binding-owner"),
+        pytest.param({"binding_generation": 2}, {}, id="conflicting-binding-generation"),
+        pytest.param({"repo": REPO + "_other"}, {}, id="wrong-consent-repo"),
+        pytest.param({"plugin_owner_user_id": "reviewer-1"}, {}, id="wrong-market-owner"),
+    ],
+)
+def test_empty_market_id_cannot_override_conflicting_evidence(
+    tmp_path, bound_patch, submitted_patch
+):
+    async def run():
+        async with whitelist_market(tmp_path) as (db, repo, storage, _):
+            await db.execute("UPDATE market_plugins SET repo_external_id='' WHERE id='plugin-1'")
+            await db.execute(
+                """UPDATE plugin_cdn_subscriptions SET "authorization"="authorization" || $1::jsonb
+                   WHERE plugin_id='plugin-1' """,
+                bound_patch,
+            )
+            artifact = await queue_package(repo, storage, proof_patch=submitted_patch)
+            (job,) = await repo.list_artifact_jobs(artifact["id"])
+            assert job["type"] == "precheck" and not await repo.list_review_decisions(
+                artifact["id"]
+            )
+            assert not await repo.list_current_publications(["plugin-1"])
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "missing", [True, False], ids=["missing-pinned-binding", "revoked-legacy-binding"]
+)
+def test_empty_market_id_requires_valid_binding_history(tmp_path, missing):
+    async def run():
+        async with whitelist_market(tmp_path, legacy_github=missing) as (db, repo, storage, _):
+            await db.execute("UPDATE market_plugins SET repo_external_id='' WHERE id='plugin-1'")
+            if missing:
+                await db.execute(
+                    """UPDATE plugin_cdn_subscriptions SET "authorization"="authorization" || $1::jsonb
+                       WHERE plugin_id='plugin-1' """,
+                    {"provider": "github", "binding_generation": 1},
+                )
+            else:
+                await db.execute(
+                    """UPDATE plugin_cdn_subscriptions SET "authorization"="authorization" - 'binding_generation'
+                       WHERE plugin_id='plugin-1' """
+                )
+                await db.execute(
+                    "UPDATE market_git_repository_bindings SET revoked_at=now() WHERE user_id='owner-1'"
+                )
+            artifact = await queue_package(repo, storage)
+            (job,) = await repo.list_artifact_jobs(artifact["id"])
+            assert job["type"] == "precheck" and not await repo.list_review_decisions(
+                artifact["id"]
+            )
+
+    asyncio.run(run())
+
+
+def test_whitelist_missing_quarantine_returns_to_review_after_last_attempt(tmp_path):
+    async def run():
+        async with whitelist_market(tmp_path) as (db, repo, storage, worker):
+            artifact = await queue_package(repo, storage)
+            await storage.delete_quarantine(artifact["quarantine_key"])
+            await db.execute(
+                "UPDATE artifact_jobs SET max_attempts=1 WHERE artifact_id=$1", artifact["id"]
+            )
+            assert await worker.run_once() == 1
+            jobs = await repo.list_artifact_jobs(artifact["id"])
+            assert {(job["type"], job["status"]) for job in jobs} == {
+                ("publish", "failed"),
+                ("precheck", "queued"),
+            }
+            assert not await repo.list_review_decisions(artifact["id"])
+
+    asyncio.run(run())
+
+
+def test_demoted_owner_new_package_queues_only_precheck(tmp_path):
+    async def run():
+        async with whitelist_market(tmp_path) as (db, repo, storage, _):
+            await db.execute("UPDATE market_users SET role='user' WHERE id='owner-1'")
+            artifact = await queue_package(repo, storage)
+            (job,) = await repo.list_artifact_jobs(artifact["id"])
+            assert job["type"] == "precheck" and job["payload"] == {}
+            assert artifact["review_status"] == "quarantined"
+
+    asyncio.run(run())
+
+
+def test_whitelist_revoked_before_approval_returns_to_ordinary_review(tmp_path):
+    async def run():
+        async with whitelist_market(tmp_path) as (_, repo, storage, worker):
+            artifact = await queue_package(repo, storage)
+            queued = await repo.get_artifact(artifact["id"])
+            path = tmp_path / "inspection.zip"
+            await storage.download_quarantine(artifact["quarantine_key"], path)
+            inspection = inspect_whitelist_archive(worker.prechecker, path, queued, "v1.0.0")
+            owner = await repo.store.get_user_by_id("owner-1")
+            await CdnSubscriptions(repo.store).configure(
+                "plugin-1", enabled=True, actor=owner, whitelist=False
+            )
+            for _ in range(2):
+                assert not await repo.prepare_whitelist_publication(
+                    queued, inspection, expected_repo_version="v1.0.0", expected_cdn_generation=7
+                )
+            assert not await repo.list_review_decisions(artifact["id"])
+            assert await worker.run_once(limit=2) == 2
+            assert await worker.run_once() == 1
+            assert (await repo.get_artifact(artifact["id"]))["review_status"] == "pending_review"
+            await repo.approve_artifact(
+                artifact["id"],
+                reviewer=await repo.store.get_user_by_id("reviewer-1"),
+                reason="复核通过",
+                expected_repo_version="v1.0.0",
+                expected_normalized_version="1.0.0",
+                idempotency_key="manual-review",
+            )
+            assert await worker.run_once() == 1
+            assert (await repo.get_artifact(artifact["id"]))["publication_status"] == "published"
+            assert {
+                j["idempotency_key"] for j in await repo.list_artifact_jobs(artifact["id"])
+            } == {
+                f"{prefix}:{artifact['id']}"
+                for prefix in ("cdn-whitelist-publish", "precheck", "static", "publish")
+            }
+
+    asyncio.run(run())
+
+
+def test_ordinary_approval_keeps_real_publish_policy_conflict(tmp_path):
+    async def run():
+        async with whitelist_market(tmp_path) as (db, repo, storage, worker):
+            owner = await repo.store.get_user_by_id("owner-1")
+            await CdnSubscriptions(repo.store).configure(
+                "plugin-1", enabled=True, actor=owner, whitelist=False
+            )
+            artifact = await queue_package(repo, storage)
+            assert await worker.run_once() == 1
+            assert await worker.run_once() == 1
+            await db.execute("""INSERT INTO review_policies (id, version, schema_version, policy_sha256)
+                                VALUES ('another-policy', 'p2', '1', repeat('a', 64))""")
+            await db.execute(
+                """INSERT INTO artifact_jobs (id, artifact_id, type, idempotency_key, policy_version_id)
+                                VALUES ('reserved-job', $1, 'publish', $2, 'another-policy')""",
+                artifact["id"],
+                f"publish:{artifact['id']}",
+            )
+            with pytest.raises(ValueError, match="^idempotency_key_conflict$"):
+                await repo.approve_artifact(
+                    artifact["id"],
+                    reviewer=await repo.store.get_user_by_id("reviewer-1"),
+                    reason="复核通过",
+                    expected_repo_version="v1.0.0",
+                    expected_normalized_version="1.0.0",
+                    idempotency_key="approve-with-conflict",
+                )
+            current = await repo.get_artifact(artifact["id"])
+            assert (
+                current["review_status"] == "pending_review"
+                and current["policy_version_id"] is None
+            )
+            assert not await repo.list_review_decisions(artifact["id"])
+            assert (
+                await db.fetchval(
+                    "SELECT policy_version_id FROM artifact_jobs WHERE id='reserved-job'"
+                )
+                == "another-policy"
+            )
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "receipt",
+    [
+        {"repo_owner_id": str(REPOSITORY_OWNER_ID)},
+        {"repo_external_id": str(REPOSITORY_ID), "repo_owner_id": "910"},
+    ],
+    ids=["missing-id", "wrong-owner"],
+)
+def test_whitelist_commit_requires_matching_platform_receipt(tmp_path, receipt):
+    async def run():
+        async with whitelist_market(tmp_path, legacy_github=True) as (db, repo, storage, worker):
+            await db.execute("UPDATE market_plugins SET repo_external_id='' WHERE id='plugin-1'")
+            artifact = await queue_package(repo, storage)
+            candidate = await repo.get_publication_artifact(artifact["id"])
+            path = tmp_path / "inspection.zip"
+            await storage.download_quarantine(candidate["quarantine_key"], path)
+            inspection = inspect_whitelist_archive(worker.prechecker, path, candidate, "v1.0.0")
+            assert await repo.prepare_whitelist_publication(
+                candidate, inspection, expected_repo_version="v1.0.0", expected_cdn_generation=7
+            )
+            with pytest.raises(ValueError, match="^cdn_whitelist_ineligible$"):
+                await repo.publish_artifact(
+                    artifact["id"],
+                    expected_repo_version="v1.0.0",
+                    expected_cdn_generation=7,
+                    published_key="uncommitted.zip",
+                    download_url="",
+                    expected_repo=REPO,
+                    expected_owner_user_id="owner-1",
+                    verified_archive_sha256=candidate["archive_sha256"],
+                    verified_repository=receipt,
+                )
+            assert not await repo.list_current_publications(["plugin-1"])
+            assert (await repo.get_artifact(artifact["id"]))["published_key"] is None
+
+    asyncio.run(run())
+
+
+def test_concurrent_whitelist_approval_writes_one_decision_and_job(tmp_path):
+    async def run():
+        async with whitelist_market(tmp_path) as (_, repo, storage, worker):
+            artifact = await queue_package(repo, storage)
+            await repo.create_artifact(artifact, submission_generation=7)
+            candidate = await repo.get_artifact(artifact["id"])
+            path = tmp_path / "inspection.zip"
+            await storage.download_quarantine(candidate["quarantine_key"], path)
+            inspection = inspect_whitelist_archive(worker.prechecker, path, candidate, "v1.0.0")
+
+            async def prepare():
+                return await repo.prepare_whitelist_publication(
+                    candidate, inspection, expected_repo_version="v1.0.0", expected_cdn_generation=7
+                )
+
+            assert await asyncio.gather(prepare(), prepare()) == [True, True]
+            assert len(await repo.list_review_decisions(artifact["id"])) == 1
+            assert len(await repo.list_artifact_jobs(artifact["id"])) == 1
+            assert await worker.run_once() == 1
+            assert (await repo.get_artifact(artifact["id"]))["publication_status"] == "published"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("terminal", ["rejected", "withdrawn"])
+def test_stale_whitelist_job_preserves_terminal_decision(tmp_path, terminal):
+    async def run():
+        async with whitelist_market(tmp_path) as (_, repo, storage, worker):
+            artifact = await queue_package(repo, storage)
+            queued = await repo.get_artifact(artifact["id"])
+            path = tmp_path / "inspection.zip"
+            await storage.download_quarantine(artifact["quarantine_key"], path)
+            inspection = inspect_whitelist_archive(worker.prechecker, path, queued, "v1.0.0")
+            await repo.transition_review_status(artifact["id"], terminal)
+            assert not await repo.prepare_whitelist_publication(
+                queued, inspection, expected_repo_version="v1.0.0", expected_cdn_generation=7
+            )
+            assert await worker.run_once() == 1
+            current = await repo.get_artifact(artifact["id"])
+            assert (
+                current["review_status"] == terminal
+                and current["publication_status"] == "unpublished"
+            )
+            assert not await repo.list_review_decisions(artifact["id"])
+
+    asyncio.run(run())

@@ -139,7 +139,7 @@ def test_diff_hunks_are_deterministic_bounded_and_preserve_newline_metadata(
                 "base_artifact_id": base["id"],
             }
         )
-        base = await _seed_manifest(
+        await _seed_manifest(
             repository,
             storage,
             base,

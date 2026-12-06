@@ -8,7 +8,6 @@ from enum import StrEnum
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 
-REQUIREMENTS_PARSER_VERSION = "requirements-parser-v1"
 MAX_REQUIREMENTS_BYTES = 256 * 1024
 MAX_REQUIREMENT_LINES = 2000
 MAX_REQUIREMENT_HASHES = 32

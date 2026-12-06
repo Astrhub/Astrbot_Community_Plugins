@@ -41,7 +41,7 @@ from .announcement_upload import (
     AnnouncementImageUploadMiddleware,
 )
 from .artifacts import build_artifact_runtime
-from .artifacts.archive import PrecheckError, parse_plugin_metadata_bytes
+from .artifacts.archive import PrecheckError, parse_plugin_metadata_bytes, resolved_github_repo_url
 from .artifacts.policy import PluginCategory, resolve_plugin_category
 from .artifacts.routes import build_artifact_router
 from .downloads import normalize_publication_download_url
@@ -4571,8 +4571,10 @@ async def fetch_publication_repository(app: FastAPI, repo: str) -> dict[str, Any
 
 
 async def resolve_cdn_source(app: FastAPI, repository: Mapping[str, Any]) -> ResolvedGithubSource:
-    owner, repo_name = str(repository["full_name"]).split("/", 1)
-    canonical = "https://github.com/" + str(repository["full_name"])
+    canonical = resolved_github_repo_url(f"https://github.com/{repository.get('full_name') or ''}")
+    if canonical is None:
+        raise HTTPException(409, {"code": "github_repository_changed", "error": "仓库地址已变化"})
+    owner, repo_name = canonical.removeprefix("https://github.com/").split("/", 1)
     release = await _fetch_cdn_github_json_optional(app, canonical, suffix="/releases/latest")
     if release and is_formal_release(release):
         tag_name = str(release["tag_name"]).strip()
@@ -7658,8 +7660,8 @@ async def promote_org_admin_if_needed(
     if access_token:
         try:
             is_member = await is_github_org_member(org, access_token)
-        except httpx.HTTPError:
-            pass
+        except httpx.HTTPError as exc:
+            LOGGER.warning("GitHub OAuth membership check failed: %s", type(exc).__name__)
 
     if not is_member and login:
         site_token = first_github_api_token(settings.github_api_token)
@@ -7671,8 +7673,8 @@ async def promote_org_admin_if_needed(
                         headers=github_headers(site_token),
                     )
                 is_member = response.status_code == 204
-            except httpx.HTTPError:
-                pass
+            except httpx.HTTPError as exc:
+                LOGGER.warning("GitHub site-token membership check failed: %s", type(exc).__name__)
 
     if is_member:
         await call_store(request, "update_user_role", user["id"], "admin")

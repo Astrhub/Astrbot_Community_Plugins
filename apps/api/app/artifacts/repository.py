@@ -17,6 +17,16 @@ from ..cdn import (
     check_publication_cdn,
     publication_payload,
 )
+from .archive import PrecheckResult
+from .whitelist import (
+    approval_metadata,
+    check_whitelist_approval,
+    check_verified_repository,
+    initial_job,
+    precheck_job,
+    should_approve_whitelist,
+    whitelist_identity,
+)
 from .manual_review import InMemoryManualReviewMixin, PgManualReviewMixin, REVIEW_JOB_TYPES
 from .advanced_repository import (
     InMemoryAdvancedReviewRepositoryMixin,
@@ -38,20 +48,29 @@ from .models import (
 
 
 class ArtifactRepository(Protocol):
-    async def create_artifact(self, payload: Mapping[str, Any]) -> dict[str, Any]: ...
+    async def create_artifact(
+        self, payload: Mapping[str, Any], *, submission_generation: int | None = None
+    ) -> dict[str, Any]:
+        """Reuse a plugin artifact by hash or create it, queuing a job if given a generation."""
 
-    async def get_artifact(self, artifact_id: str) -> dict[str, Any] | None: ...
+    async def get_artifact(self, artifact_id: str) -> dict[str, Any] | None:
+        """Return an artifact and its plugin details, or None if the artifact is missing."""
+
+    async def get_publication_artifact(self, artifact_id: str) -> dict[str, Any] | None:
+        """Return the artifact with any whitelist identity and approval evidence for publication."""
 
     async def get_artifact_by_published_key(self, published_key: str) -> dict[str, Any] | None:
         """Return an artifact using its unique published key."""
 
     async def get_artifact_by_sha(
         self, plugin_id: str, archive_sha256: str
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Return an artifact by plugin ID and archive SHA-256."""
 
     async def list_user_artifacts(
         self, user_id: str, limit: int, offset: int
-    ) -> list[dict[str, Any]]: ...
+    ) -> list[dict[str, Any]]:
+        """List artifacts submitted by the user or belonging to plugins they own, newest first."""
 
     async def list_review_queue(
         self,
@@ -60,11 +79,13 @@ class ArtifactRepository(Protocol):
         risk_level: str,
         limit: int,
         offset: int,
-    ) -> list[dict[str, Any]]: ...
+    ) -> list[dict[str, Any]]:
+        """List artifacts oldest first, optionally filtered by review status and risk level."""
 
     async def replace_artifact_files(
         self, artifact_id: str, files: Sequence[Mapping[str, Any]], tree_sha256: str
-    ) -> list[dict[str, Any]]: ...
+    ) -> list[dict[str, Any]]:
+        """Replace the artifact's file records and store the corresponding tree SHA-256."""
 
     async def update_artifact_manifest(
         self,
@@ -73,13 +94,17 @@ class ArtifactRepository(Protocol):
         version: str,
         normalized_version: str,
         tree_sha256: str,
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Save the manifest versions and tree SHA-256 while the artifact is in precheck."""
 
-    async def list_artifact_files(self, artifact_id: str) -> list[dict[str, Any]]: ...
+    async def list_artifact_files(self, artifact_id: str) -> list[dict[str, Any]]:
+        """List the artifact's recorded files in path order."""
 
-    async def get_artifact_file(self, artifact_id: str, file_id: str) -> dict[str, Any] | None: ...
+    async def get_artifact_file(self, artifact_id: str, file_id: str) -> dict[str, Any] | None:
+        """Return a file record only if it belongs to the specified artifact."""
 
-    async def get_artifact_category_state(self, artifact_id: str) -> dict[str, Any] | None: ...
+    async def get_artifact_category_state(self, artifact_id: str) -> dict[str, Any] | None:
+        """Return the category, its source, and the latest suggestion for the artifact's plugin."""
 
     async def apply_category_suggestion(
         self,
@@ -89,19 +114,24 @@ class ArtifactRepository(Protocol):
         confidence: float,
         reason: str,
         minimum_confidence: float,
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Save the suggestion; change an eligible category only if confidence meets the cutoff."""
 
     async def create_review_policy(
         self,
         payload: Mapping[str, Any],
         event: Mapping[str, Any] | None = None,
-    ) -> dict[str, Any]: ...
+    ) -> dict[str, Any]:
+        """Create or reuse a matching policy version and record the optional event."""
 
-    async def get_review_policy(self, policy_id: str) -> dict[str, Any] | None: ...
+    async def get_review_policy(self, policy_id: str) -> dict[str, Any] | None:
+        """Return the review policy with the given ID, or None if it is missing."""
 
-    async def get_active_review_policy(self) -> dict[str, Any] | None: ...
+    async def get_active_review_policy(self) -> dict[str, Any] | None:
+        """Return the active default review policy, or None if no default is active."""
 
-    async def list_review_policies(self, limit: int, offset: int) -> list[dict[str, Any]]: ...
+    async def list_review_policies(self, limit: int, offset: int) -> list[dict[str, Any]]:
+        """Return a page of review policies, newest first."""
 
     async def upsert_review_worker_heartbeat(
         self,
@@ -112,17 +142,23 @@ class ArtifactRepository(Protocol):
         ttl_seconds: int,
         capacity: int,
         active_count: int,
-    ) -> dict[str, Any]: ...
+    ) -> dict[str, Any]:
+        """Refresh the worker's component status, capacity, active count, and heartbeat expiry."""
 
-    async def list_review_worker_heartbeats(self, limit: int = 100) -> list[dict[str, Any]]: ...
+    async def list_review_worker_heartbeats(self, limit: int = 100) -> list[dict[str, Any]]:
+        """List worker heartbeats with a flag indicating whether each is still live."""
 
-    async def list_latest_review_tool_runs(self) -> list[dict[str, Any]]: ...
+    async def list_latest_review_tool_runs(self) -> list[dict[str, Any]]:
+        """Return the latest run of each monitored review type."""
 
-    async def get_review_observability_snapshot(self, since: datetime) -> dict[str, Any]: ...
+    async def get_review_observability_snapshot(self, since: datetime) -> dict[str, Any]:
+        """Return current queue and tool status and review metrics since the given time."""
 
-    async def append_review_policy_event(self, payload: Mapping[str, Any]) -> dict[str, Any]: ...
+    async def append_review_policy_event(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Record a policy event once for its idempotency key."""
 
-    async def list_review_policy_events(self, policy_id: str) -> list[dict[str, Any]]: ...
+    async def list_review_policy_events(self, policy_id: str) -> list[dict[str, Any]]:
+        """List events for the review policy in chronological order."""
 
     async def transition_review_policy(
         self,
@@ -133,16 +169,17 @@ class ArtifactRepository(Protocol):
         expected_active_policy_id: str | None,
         validation_summary: Mapping[str, Any] | None,
         event: Mapping[str, Any],
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Apply a policy lifecycle action against the expected state and record its event."""
 
-    async def bind_artifact_policy(
-        self, artifact_id: str, policy_id: str
-    ) -> dict[str, Any] | None: ...
+    async def bind_artifact_policy(self, artifact_id: str, policy_id: str) -> dict[str, Any] | None:
+        """Bind a policy to the artifact without replacing a different policy snapshot."""
 
     async def snapshot_active_review_policy(
         self,
         artifact_id: str,
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Bind the validated active default policy if the artifact has no policy snapshot."""
 
     async def migrate_artifact_policy(
         self,
@@ -153,7 +190,8 @@ class ArtifactRepository(Protocol):
         reason: str,
         request_id: str,
         idempotency_key: str,
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Switch a nonterminal artifact's policy and clear its automated review completion time."""
 
     async def update_artifact_review_coverage(
         self,
@@ -161,7 +199,8 @@ class ArtifactRepository(Protocol):
         coverage: Mapping[str, Any],
         *,
         automated_review_completed: bool = False,
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Save review coverage and optional completion time without overwriting manual approval."""
 
     async def replace_artifact_diffs(
         self,
@@ -171,11 +210,14 @@ class ArtifactRepository(Protocol):
         current_tree_sha256: str,
         base_tree_sha256: str | None,
         diffs: Sequence[Mapping[str, Any]],
-    ) -> list[dict[str, Any]]: ...
+    ) -> list[dict[str, Any]]:
+        """Replace file diffs after verifying the current and optional base tree digests."""
 
-    async def list_artifact_diffs(self, artifact_id: str) -> list[dict[str, Any]]: ...
+    async def list_artifact_diffs(self, artifact_id: str) -> list[dict[str, Any]]:
+        """List the artifact's file diffs in path order with their resolved paths."""
 
-    async def get_artifact_diff(self, artifact_id: str, diff_id: str) -> dict[str, Any] | None: ...
+    async def get_artifact_diff(self, artifact_id: str, diff_id: str) -> dict[str, Any] | None:
+        """Return a file diff for the artifact with its base and current paths."""
 
     async def replace_dependency_edges(
         self,
@@ -183,9 +225,11 @@ class ArtifactRepository(Protocol):
         *,
         tree_sha256: str,
         edges: Sequence[Mapping[str, Any]],
-    ) -> list[dict[str, Any]]: ...
+    ) -> list[dict[str, Any]]:
+        """Replace the artifact's dependency edges if its tree matches the supplied digest."""
 
-    async def list_dependency_edges(self, artifact_id: str) -> list[dict[str, Any]]: ...
+    async def list_dependency_edges(self, artifact_id: str) -> list[dict[str, Any]]:
+        """List the artifact's dependency edges with their source and target paths."""
 
     async def replace_artifact_graph(
         self,
@@ -197,23 +241,29 @@ class ArtifactRepository(Protocol):
         coverage: Mapping[str, Any],
         base_artifact_id: str | None = None,
         base_tree_sha256: str | None = None,
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]: ...
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Save file graph annotations, dependency edges, and coverage for the expected tree."""
 
-    async def create_runtime_dispatch(self, payload: Mapping[str, Any]) -> dict[str, Any]: ...
+    async def create_runtime_dispatch(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Create a dispatch for a runtime review run, reusing a matching dispatch on retry."""
 
-    async def get_runtime_dispatch(self, dispatch_id: str) -> dict[str, Any] | None: ...
+    async def get_runtime_dispatch(self, dispatch_id: str) -> dict[str, Any] | None:
+        """Return the runtime dispatch with the given ID, or None if it is missing."""
 
     async def claim_runtime_dispatches(
         self, runner_id: str, limit: int, lease_seconds: int
-    ) -> list[dict[str, Any]]: ...
+    ) -> list[dict[str, Any]]:
+        """Lease queued dispatches or reclaim expired leases while attempts remain."""
 
     async def renew_runtime_dispatch_lease(
         self, dispatch_id: str, runner_id: str, lease_seconds: int
-    ) -> bool: ...
+    ) -> bool:
+        """Extend the lease only if the runner still owns the running dispatch."""
 
     async def complete_runtime_dispatch(
         self, dispatch_id: str, runner_id: str, payload: Mapping[str, Any]
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Record a terminal result only for a running dispatch leased to the runner."""
 
     async def cancel_runtime_dispatch(
         self,
@@ -221,9 +271,11 @@ class ArtifactRepository(Protocol):
         *,
         error_code: str,
         error_message: str,
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Cancel a queued or running dispatch, recording its error and releasing its lease."""
 
-    async def expire_runtime_dispatches(self, limit: int) -> list[dict[str, Any]]: ...
+    async def expire_runtime_dispatches(self, limit: int) -> list[dict[str, Any]]:
+        """Mark dispatches timed out when their last allowed lease expires."""
 
     async def collect_runtime_dispatch(
         self,
@@ -231,13 +283,16 @@ class ArtifactRepository(Protocol):
         run_payload: Mapping[str, Any] | None = None,
         findings: Sequence[Mapping[str, Any]] = (),
         sbom_payload: Mapping[str, Any] | None = None,
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Collect a terminal dispatch once, storing any supplied run result, findings, and SBOM."""
 
-    async def create_review_comment(self, payload: Mapping[str, Any]) -> dict[str, Any]: ...
+    async def create_review_comment(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Create a review comment thread and record its initial event."""
 
     async def append_review_comment_event(
         self, thread_id: str, payload: Mapping[str, Any]
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Apply a versioned comment event to the thread and return the updated thread."""
 
     async def get_review_comment(
         self,
@@ -245,7 +300,8 @@ class ArtifactRepository(Protocol):
         thread_id: str,
         *,
         event_limit: int = 20,
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Return an artifact's comment thread with its most recent events."""
 
     async def list_review_comments(
         self,
@@ -254,21 +310,25 @@ class ArtifactRepository(Protocol):
         limit: int = 100,
         offset: int = 0,
         event_limit: int = 20,
-    ) -> list[dict[str, Any]]: ...
+    ) -> list[dict[str, Any]]:
+        """Return a page of comment threads with recent events for each thread."""
 
-    async def count_review_comments(self, artifact_id: str) -> int: ...
+    async def count_review_comments(self, artifact_id: str) -> int:
+        """Count the comment threads on the artifact."""
 
-    async def lock_review_comments(self, artifact_id: str) -> int: ...
+    async def lock_review_comments(self, artifact_id: str) -> int:
+        """Lock the artifact's comment threads and return how many were newly locked."""
 
     async def update_finding_state(
         self, finding_id: str, payload: Mapping[str, Any]
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Apply the versioned finding update and record its state transition."""
 
-    async def list_finding_events(self, artifact_id: str) -> list[dict[str, Any]]: ...
+    async def list_finding_events(self, artifact_id: str) -> list[dict[str, Any]]:
+        """List the artifact's finding events in chronological order."""
 
-    async def get_review_finding(
-        self, artifact_id: str, finding_id: str
-    ) -> dict[str, Any] | None: ...
+    async def get_review_finding(self, artifact_id: str, finding_id: str) -> dict[str, Any] | None:
+        """Return the finding only if it belongs to the specified artifact."""
 
     async def list_review_history_records(
         self,
@@ -276,19 +336,25 @@ class ArtifactRepository(Protocol):
         *,
         limit: int,
         after: tuple[datetime, str, str] | None,
-    ) -> list[dict[str, Any]]: ...
+    ) -> list[dict[str, Any]]:
+        """Return a chronological page of artifact review history after the supplied cursor."""
 
-    async def create_artifact_sbom(self, payload: Mapping[str, Any]) -> dict[str, Any]: ...
+    async def create_artifact_sbom(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Record the SBOM digest and object key for a review run belonging to the artifact."""
 
-    async def list_artifact_sboms(self, artifact_id: str) -> list[dict[str, Any]]: ...
+    async def list_artifact_sboms(self, artifact_id: str) -> list[dict[str, Any]]:
+        """List the artifact's SBOM records in chronological order."""
 
-    async def get_review_history_sources(self, artifact_id: str) -> dict[str, Any]: ...
+    async def get_review_history_sources(self, artifact_id: str) -> dict[str, Any]:
+        """Return the artifact, runs, decisions, and events that make up its review history."""
 
-    async def create_review_run(self, payload: Mapping[str, Any]) -> dict[str, Any]: ...
+    async def create_review_run(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Create a review run, reusing a matching run when an idempotency key is supplied."""
 
     async def complete_review_run(
         self, run_id: str, payload: Mapping[str, Any]
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Record the run's final status and results unless manual review already closed it."""
 
     async def review_action(
         self,
@@ -300,9 +366,11 @@ class ArtifactRepository(Protocol):
         archive_sha256: str,
         confirmed: bool,
         idempotency_key: str,
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Apply a manual comment, approval, or review retry to the specified archive."""
 
-    async def list_review_runs(self, artifact_id: str) -> list[dict[str, Any]]: ...
+    async def list_review_runs(self, artifact_id: str) -> list[dict[str, Any]]:
+        """List the artifact's review runs in creation order, excluding superseded runs."""
 
     async def fail_open_review_runs(
         self,
@@ -312,13 +380,16 @@ class ArtifactRepository(Protocol):
         error_code: str,
         summary: str,
         run_id: str = "",
-    ) -> int: ...
+    ) -> int:
+        """Fail matching queued or running reviews and return the number changed."""
 
     async def replace_findings(
         self, artifact_id: str, run_id: str, findings: Sequence[Mapping[str, Any]]
-    ) -> list[dict[str, Any]]: ...
+    ) -> list[dict[str, Any]]:
+        """Replace the run's findings, matching them by artifact and fingerprint."""
 
-    async def list_findings(self, artifact_id: str) -> list[dict[str, Any]]: ...
+    async def list_findings(self, artifact_id: str) -> list[dict[str, Any]]:
+        """List findings in severity order, excluding those from superseded review runs."""
 
     async def transition_review_status(
         self,
@@ -327,23 +398,30 @@ class ArtifactRepository(Protocol):
         *,
         risk_level: str | None = None,
         rejection_code: str | None = None,
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Apply an allowed review transition and any supplied risk level or rejection code."""
 
     async def transition_publication_status(
         self, artifact_id: str, target: str
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Apply an allowed publication status transition to the artifact."""
 
-    async def enqueue_job(self, payload: Mapping[str, Any]) -> dict[str, Any]: ...
+    async def enqueue_job(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Queue a job or return the matching job for its idempotency key."""
 
-    async def list_artifact_jobs(self, artifact_id: str) -> list[dict[str, Any]]: ...
+    async def list_artifact_jobs(self, artifact_id: str) -> list[dict[str, Any]]:
+        """List the artifact's jobs in creation order, excluding superseded jobs."""
 
     async def claim_jobs(
         self, worker_id: str, limit: int, lease_seconds: int
-    ) -> list[dict[str, Any]]: ...
+    ) -> list[dict[str, Any]]:
+        """Lease eligible queued jobs or reclaim jobs whose leases have expired."""
 
-    async def renew_job_lease(self, job_id: str, worker_id: str, lease_seconds: int) -> bool: ...
+    async def renew_job_lease(self, job_id: str, worker_id: str, lease_seconds: int) -> bool:
+        """Extend the lease only if the worker still owns the running job."""
 
-    async def complete_job(self, job_id: str, worker_id: str) -> bool: ...
+    async def complete_job(self, job_id: str, worker_id: str) -> bool:
+        """Mark the worker's running job as succeeded and release its lease."""
 
     async def fail_job(
         self,
@@ -354,7 +432,8 @@ class ArtifactRepository(Protocol):
         error_message: str,
         retry: bool,
         retry_delay_seconds: int = 0,
-    ) -> bool: ...
+    ) -> bool:
+        """Record a leased job's failure and requeue it if a retry is requested and allowed."""
 
     async def decide_artifact(
         self,
@@ -374,7 +453,8 @@ class ArtifactRepository(Protocol):
         metadata: Mapping[str, Any] | None = None,
         risk_level: str | None = None,
         rejection_code: str | None = None,
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Record the decision, apply its review transition, and lock the artifact's comments."""
 
     async def approve_artifact(
         self,
@@ -385,7 +465,8 @@ class ArtifactRepository(Protocol):
         expected_repo_version: str,
         expected_normalized_version: str,
         idempotency_key: str,
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Approve a pending review and queue publication after checking versions and runs."""
 
     async def auto_approve_artifact(
         self,
@@ -402,19 +483,18 @@ class ArtifactRepository(Protocol):
         coverage_sha256: str,
         metadata: Mapping[str, Any],
         risk_level: str,
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Approve a scanning artifact and queue publication when versions and policy runs match."""
 
-    async def whitelist_approve_artifact(
+    async def prepare_whitelist_publication(
         self,
-        artifact_id: str,
+        artifact: Mapping[str, Any],
+        inspection: PrecheckResult | None,
         *,
-        reason: str,
         expected_repo_version: str,
-        expected_normalized_version: str,
-        expected_version: str,
-        idempotency_key: str,
-        precheck_run_id: str,
-    ) -> dict[str, Any] | None: ...
+        expected_cdn_generation: int,
+    ) -> bool:
+        """Approve a quarantined release if whitelist checks pass, or queue its regular precheck."""
 
     async def request_revoke_artifact(
         self,
@@ -428,7 +508,8 @@ class ArtifactRepository(Protocol):
         metadata: Mapping[str, Any] | None = None,
         finding_link: Mapping[str, Any] | None = None,
         notification: Mapping[str, Any] | None = None,
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Record the revocation request and queue a revoke job for the current publication."""
 
     async def publish_artifact(
         self,
@@ -440,15 +521,21 @@ class ArtifactRepository(Protocol):
         expected_repo: str | None = None,
         expected_owner_user_id: str | None = None,
         expected_cdn_generation: int = 0,
-    ) -> dict[str, Any] | None: ...
+        verified_archive_sha256: str | None = None,
+        verified_repository: Mapping[str, str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Make the artifact current after checking the repository version and CDN generation."""
 
-    async def revoke_artifact(self, artifact_id: str) -> dict[str, Any] | None: ...
+    async def revoke_artifact(self, artifact_id: str) -> dict[str, Any] | None:
+        """Mark the release revoked and unlist the plugin if this was its current artifact."""
 
     async def list_current_publications(
         self, plugin_ids: Sequence[str]
-    ) -> dict[str, dict[str, Any]]: ...
+    ) -> dict[str, dict[str, Any]]:
+        """Map the requested plugin IDs to their current publication records."""
 
-    async def list_review_decisions(self, artifact_id: str) -> list[dict[str, Any]]: ...
+    async def list_review_decisions(self, artifact_id: str) -> list[dict[str, Any]]:
+        """List the artifact's review decisions in chronological order."""
 
     async def record_decision(
         self,
@@ -467,17 +554,22 @@ class ArtifactRepository(Protocol):
         input_fingerprints: Sequence[str] = (),
         coverage_sha256: str = "",
         metadata: Mapping[str, Any] | None = None,
-    ) -> dict[str, Any]: ...
+    ) -> dict[str, Any]:
+        """Record a review decision by idempotency key without changing the artifact's status."""
 
-    async def enqueue_outbox(self, payload: Mapping[str, Any]) -> dict[str, Any]: ...
+    async def enqueue_outbox(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Queue an outbox event or return the existing event with the same deduplication key."""
 
-    async def list_pending_outbox(self, limit: int) -> list[dict[str, Any]]: ...
+    async def list_pending_outbox(self, limit: int) -> list[dict[str, Any]]:
+        """List queued or failed outbox events in creation order."""
 
     async def claim_outbox(
         self, worker_id: str, limit: int, lease_seconds: int
-    ) -> list[dict[str, Any]]: ...
+    ) -> list[dict[str, Any]]:
+        """Lease eligible outbox events to the worker, including events with expired leases."""
 
-    async def complete_outbox(self, event_id: str, worker_id: str) -> bool: ...
+    async def complete_outbox(self, event_id: str, worker_id: str) -> bool:
+        """Mark the worker's leased event delivered and release its lease."""
 
     async def fail_outbox(
         self,
@@ -487,9 +579,11 @@ class ArtifactRepository(Protocol):
         error_message: str,
         retry: bool,
         retry_delay_seconds: int = 0,
-    ) -> bool: ...
+    ) -> bool:
+        """Record a failed delivery for retry, or cancel the event when no retry is allowed."""
 
-    async def mark_outbox_delivered(self, event_id: str) -> bool: ...
+    async def mark_outbox_delivered(self, event_id: str) -> bool:
+        """Mark an undelivered event as delivered and report whether its status changed."""
 
 
 class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin):
@@ -499,10 +593,55 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
     def rebind_store(self, store: Any) -> None:
         self.store = store
 
-    async def create_artifact(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+    async def create_artifact(
+        self, payload: Mapping[str, Any], *, submission_generation: int | None = None
+    ) -> dict[str, Any]:
         artifact_id = str(payload.get("id") or new_domain_id("artifact"))
+        async with self._pool().acquire() as connection:
+            async with connection.transaction():
+                row = await self._insert_artifact(connection, artifact_id, payload)
+                if row is None:
+                    existing = await connection.fetchrow(
+                        "SELECT * FROM plugin_artifacts WHERE plugin_id=$1 AND archive_sha256=$2",
+                        payload["plugin_id"],
+                        payload["archive_sha256"],
+                    )
+                    if not existing:
+                        raise ValueError("artifact_state_changed")
+                    return _record(existing)
+                if submission_generation is not None:
+                    artifact = await self._load_artifact(connection, artifact_id, lock=True)
+                    assert artifact is not None
+                    await self._insert_initial_job(
+                        connection,
+                        initial_job(artifact, submission_generation),
+                        artifact["policy_version_id"],
+                    )
+                return _record(row)
+
+    @staticmethod
+    async def _insert_initial_job(
+        connection: asyncpg.Connection, job: Mapping[str, Any], policy_version_id: str | None
+    ) -> None:
+        await connection.execute(
+            """INSERT INTO artifact_jobs (
+                   id, artifact_id, type, payload, max_attempts, idempotency_key, policy_version_id
+               ) VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7)""",
+            new_domain_id("job"),
+            job["artifact_id"],
+            job["type"],
+            job["payload"],
+            job["max_attempts"],
+            job["idempotency_key"],
+            policy_version_id,
+        )
+
+    @staticmethod
+    async def _insert_artifact(
+        connection: asyncpg.Connection, artifact_id: str, payload: Mapping[str, Any]
+    ) -> asyncpg.Record | None:
         path_suffix = str(payload.get("path_suffix") or secrets.token_hex(5))
-        row = await self._pool().fetchrow(
+        return await connection.fetchrow(
             """
             INSERT INTO plugin_artifacts (
                 id, plugin_id, version, normalized_version, source_type, source_repo,
@@ -516,8 +655,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                 $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
                 $14, $15::jsonb, $16, $17, $18, $19::jsonb, $20, $21, $22
             )
-            ON CONFLICT (plugin_id, archive_sha256) DO UPDATE
-               SET plugin_id = EXCLUDED.plugin_id
+            ON CONFLICT (plugin_id, archive_sha256) DO NOTHING
             RETURNING *
             """,
             artifact_id,
@@ -543,22 +681,36 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
             payload.get("category_confidence"),
             payload.get("category_reason", ""),
         )
-        return _record(row)
 
     async def get_artifact(self, artifact_id: str) -> dict[str, Any] | None:
-        row = await self._pool().fetchrow(
+        return await self._load_artifact(self._pool(), artifact_id)
+
+    async def get_publication_artifact(self, artifact_id: str) -> dict[str, Any] | None:
+        return await self._load_artifact(self._pool(), artifact_id, publication_context=True)
+
+    @staticmethod
+    async def _load_artifact(
+        connection: asyncpg.Pool | asyncpg.Connection,
+        artifact_id: str,
+        *,
+        publication_context: bool = False,
+        lock: bool = False,
+    ) -> dict[str, Any] | None:
+        row = await connection.fetchrow(
             """
             SELECT a.*,
                    p.name AS plugin_name,
                    p.repo AS plugin_repo,
                    p.repo_version,
-                   COALESCE((p.metadata->>'cdn_enabled')::boolean, true) AS cdn_enabled,
+                   p.repo_external_id,
+                   COALESCE(p.metadata->'cdn_enabled', 'true'::jsonb) = 'true'::jsonb AS cdn_enabled,
                    COALESCE((p.metadata->>'cdn_generation')::integer, 0) AS cdn_generation,
-                   COALESCE((p.metadata->>'cdn_whitelist')::boolean, false) AS cdn_whitelist,
+                   p.metadata @> '{"cdn_whitelist": true}'::jsonb AS cdn_whitelist,
                    p.current_artifact_id,
                    p.owner_user_id,
                    p.owner_github_login,
                    owner_user.role AS owner_role,
+                   owner_user.github_id AS owner_github_id,
                    submitter_user.role AS submitter_role,
                    current.version AS published_version
               FROM plugin_artifacts a
@@ -567,10 +719,67 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
          LEFT JOIN market_users submitter_user ON submitter_user.id = a.submitted_by
          LEFT JOIN plugin_artifacts current ON current.id = p.current_artifact_id
              WHERE a.id = $1
-            """,
+            """
+            + (" FOR NO KEY UPDATE OF a, p" if lock else ""),
             artifact_id,
         )
-        return _record(row) if row else None
+        if not row:
+            return None
+        artifact = _record(row)
+        if not (lock or publication_context):
+            return artifact
+        if artifact["cdn_whitelist"] and artifact["owner_user_id"] == artifact["submitted_by"]:
+            if lock:
+                owner = await connection.fetchrow(
+                    "SELECT role, github_id FROM market_users WHERE id=$1 FOR SHARE",
+                    artifact["owner_user_id"],
+                )
+                artifact["owner_role"] = artifact["submitter_role"] = (
+                    owner["role"] if owner else None
+                )
+                artifact["owner_github_id"] = owner["github_id"] if owner else None
+            share_lock = " FOR SHARE" if lock else ""
+            subscription = await connection.fetchrow(
+                """SELECT plugin_id, generation, state, "authorization"
+                   FROM plugin_cdn_subscriptions WHERE plugin_id=$1"""
+                + share_lock,
+                artifact["plugin_id"],
+            )
+            if subscription and isinstance(subscription["authorization"], Mapping):
+                repo_key = artifact["source_repo"]
+                binding_filter = " AND revoked_at IS NULL"
+                if subscription["authorization"].get("binding_generation") is None:
+                    binding_filter = " ORDER BY binding_generation DESC LIMIT 1"
+                    if lock:
+                        # Serialize the first binding insert with a legacy unbound publication.
+                        await connection.execute(
+                            "SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))",
+                            f"git_binding:{repo_key.lower()}",
+                        )
+                binding = await connection.fetchrow(
+                    """SELECT user_id, normalized_repo, repo_url, provider, repo_external_id, owner_id,
+                              binding_generation, revoked_at FROM market_git_repository_bindings
+                       WHERE lower(normalized_repo)=lower($1)"""
+                    + binding_filter
+                    + share_lock,
+                    repo_key,
+                )
+                artifact["whitelist_identity"] = whitelist_identity(artifact, subscription, binding)
+        if artifact["review_status"] == ReviewStatus.APPROVED.value:
+            decision = await connection.fetchrow(
+                """SELECT d.metadata, j.payload AS original_publish_payload
+                     FROM review_decisions d
+                LEFT JOIN artifact_jobs j ON j.artifact_id = d.artifact_id
+                      AND j.idempotency_key = 'publish:' || d.artifact_id
+                    WHERE d.artifact_id = $1 AND d.action = 'auto_approve'
+                      AND d.metadata @> '{"cdn_whitelist": true}'::jsonb""",
+                artifact_id,
+            )
+            if decision:
+                artifact["whitelist_approval"] = _whitelist_audit(
+                    decision["metadata"], decision["original_publish_payload"]
+                )
+        return artifact
 
     async def get_artifact_by_published_key(self, published_key: str) -> dict[str, Any] | None:
         row = await self._pool().fetchrow(
@@ -1651,12 +1860,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                     f"publish:{artifact_id}",
                     effective_policy_id,
                 )
-                if (
-                    str(publish_job["artifact_id"] or "") != artifact_id
-                    or str(publish_job["type"] or "") != JobType.PUBLISH.value
-                    or str(publish_job["policy_version_id"] or "") != effective_policy_id
-                ):
-                    raise ValueError(ArtifactErrorCode.IDEMPOTENCY_KEY_CONFLICT.value)
+                _check_publish_job(publish_job, artifact_id, effective_policy_id)
         return _record(approved)
 
     async def auto_approve_artifact(
@@ -1823,144 +2027,62 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                     f"publish:{artifact_id}",
                     effective_policy_id,
                 )
-                if (
-                    str(publish_job["artifact_id"] or "") != artifact_id
-                    or str(publish_job["type"] or "") != JobType.PUBLISH.value
-                    or str(publish_job["policy_version_id"] or "") != effective_policy_id
-                ):
-                    raise ValueError(ArtifactErrorCode.IDEMPOTENCY_KEY_CONFLICT.value)
+                _check_publish_job(publish_job, artifact_id, effective_policy_id)
         return _record(approved)
 
-    async def whitelist_approve_artifact(
+    async def prepare_whitelist_publication(
         self,
-        artifact_id: str,
+        artifact: Mapping[str, Any],
+        inspection: PrecheckResult | None,
         *,
-        reason: str,
         expected_repo_version: str,
-        expected_normalized_version: str,
-        expected_version: str,
-        idempotency_key: str,
-        precheck_run_id: str,
-    ) -> dict[str, Any] | None:
+        expected_cdn_generation: int,
+    ) -> bool:
+        artifact_id = artifact["id"]
         async with self._pool().acquire() as connection:
             async with connection.transaction():
-                existing = await connection.fetchrow(
-                    "SELECT artifact_id FROM review_decisions WHERE idempotency_key = $1",
-                    idempotency_key,
-                )
-                if existing:
-                    if str(existing["artifact_id"]) != artifact_id:
-                        raise ValueError(ArtifactErrorCode.IDEMPOTENCY_KEY_CONFLICT.value)
-                    row = await connection.fetchrow(
-                        "SELECT * FROM plugin_artifacts WHERE id = $1",
+                current = await self._load_artifact(connection, artifact_id, lock=True)
+                if not current or current["review_status"] != ReviewStatus.QUARANTINED.value:
+                    return bool(current and current.get("whitelist_approval"))
+                if current["publication_status"] != PublicationStatus.UNPUBLISHED.value:
+                    return False
+                if not should_approve_whitelist(
+                    current, artifact, inspection, expected_repo_version, expected_cdn_generation
+                ):
+                    await self._insert_initial_job(
+                        connection, precheck_job(artifact_id), current["policy_version_id"]
+                    )
+                    await connection.execute(
+                        "UPDATE plugin_artifacts SET review_status='prechecking', updated_at=now() WHERE id=$1",
                         artifact_id,
                     )
-                    return _record(row) if row else None
-
-                current = await connection.fetchrow(
-                    """
-                    SELECT a.*, p.repo_version, p.metadata AS cdn_settings,
-                           owner_user.role AS owner_role,
-                           submitter_user.role AS submitter_role
-                      FROM plugin_artifacts a
-                      JOIN market_plugins p ON p.id = a.plugin_id
-                 LEFT JOIN market_users owner_user ON owner_user.id = p.owner_user_id
-                 LEFT JOIN market_users submitter_user ON submitter_user.id = a.submitted_by
-                     WHERE a.id = $1
-                     FOR UPDATE OF a, p
-                    """,
-                    artifact_id,
-                )
-                if not current:
-                    return None
-                if str(current["review_status"]) != ReviewStatus.PRECHECKING.value:
-                    raise ArtifactStateError(
-                        ArtifactErrorCode.ARTIFACT_ALREADY_DECIDED,
-                        str(current["review_status"]),
-                        ReviewStatus.APPROVED.value,
-                    )
-                cdn_settings = dict(current["cdn_settings"] or {})
-                if cdn_settings.get("cdn_enabled", True) is not True:
-                    raise ValueError("cdn_disabled_or_changed")
-                if cdn_settings.get("cdn_whitelist") is not True:
-                    raise ValueError("cdn_whitelist_ineligible")
-                if str(current["owner_role"] or "") not in {"admin", "core_admin"}:
-                    raise ValueError("cdn_whitelist_ineligible")
-                if str(current["submitter_role"] or "") not in {"admin", "core_admin"}:
-                    raise ValueError("cdn_whitelist_ineligible")
-                if str(current["repo_version"] or "") != expected_repo_version:
-                    raise ValueError("repo_version_changed")
-                if str(current["normalized_version"] or "") != expected_normalized_version:
-                    raise ValueError("artifact_version_changed")
-                if str(current["version"] or "") != expected_version:
-                    raise ValueError("artifact_version_changed")
-
-                effective_policy_id = str(current["policy_version_id"] or "") or None
-                effective_policy_version = "p1"
-                if effective_policy_id:
-                    policy_row = await connection.fetchrow(
-                        "SELECT version FROM review_policies WHERE id = $1",
-                        effective_policy_id,
-                    )
-                    if policy_row:
-                        effective_policy_version = str(policy_row["version"])
-
+                    return False
+                assert inspection is not None
                 await connection.execute(
-                    """
-                    INSERT INTO review_decisions (
-                        id, artifact_id, action, from_status, to_status, reason,
-                        reviewer_user_id, reviewer_nickname, policy_version,
-                        idempotency_key, source, policy_version_id, input_run_ids,
-                        input_fingerprints, coverage_sha256, metadata
-                    )
-                    VALUES (
-                        $1, $2, 'auto_approve', $3, 'approved', $4,
-                        $5, '管理员白名单直发', $6, $7, 'admin', $8,
-                        $9::text[], ARRAY[]::text[], '', $10::jsonb
-                    )
-                    """,
+                    """INSERT INTO review_decisions (
+                           id, artifact_id, action, from_status, to_status, reason, reviewer_nickname,
+                           source, policy_version, idempotency_key, metadata, policy_version_id
+                       ) VALUES ($1, $2, 'auto_approve', 'quarantined', 'approved',
+                           '发布作业验证隔离包并复核管理员白名单', '管理员白名单直发',
+                           'system', COALESCE((SELECT version FROM review_policies WHERE id=$5), 'p1'),
+                           $3, $4::jsonb, $5)""",
                     new_domain_id("decision"),
                     artifact_id,
-                    current["review_status"],
-                    reason,
-                    current["submitted_by"],
-                    effective_policy_version,
-                    idempotency_key,
-                    effective_policy_id,
-                    [precheck_run_id] if precheck_run_id else [],
-                    {"cdn_whitelist": True},
-                )
-                approved = await connection.fetchrow(
-                    """
-                    UPDATE plugin_artifacts
-                       SET review_status = 'approved',
-                           risk_level = 'low',
-                           reviewed_at = now(),
-                           updated_at = now()
-                     WHERE id = $1
-                 RETURNING *
-                    """,
-                    artifact_id,
+                    f"cdn-whitelist-approve:{artifact_id}",
+                    approval_metadata(current, inspection),
+                    current["policy_version_id"],
                 )
                 await connection.execute(
-                    """
-                    INSERT INTO artifact_jobs (
-                        id, artifact_id, type, payload, max_attempts, idempotency_key,
-                        policy_version_id
-                    )
-                    VALUES ($1, $2, 'publish', $3::jsonb, 5, $4, $5)
-                    ON CONFLICT (idempotency_key) DO NOTHING
-                    """,
-                    new_domain_id("job"),
+                    """UPDATE plugin_artifacts SET review_status='approved', risk_level='low',
+                              publication_status='publishing',
+                              version=$2, normalized_version=$3, tree_sha256=$4,
+                              reviewed_at=now(), updated_at=now() WHERE id=$1""",
                     artifact_id,
-                    publication_payload(
-                        cdn_settings,
-                        {"expected_repo_version": expected_repo_version},
-                    ),
-                    f"publish:{artifact_id}",
-                    effective_policy_id,
+                    inspection.version,
+                    inspection.normalized_version,
+                    inspection.tree_sha256,
                 )
-        return _record(approved)
+                return True
 
     async def request_revoke_artifact(
         self,
@@ -2250,26 +2372,25 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
         expected_repo: str | None = None,
         expected_owner_user_id: str | None = None,
         expected_cdn_generation: int = 0,
+        verified_archive_sha256: str | None = None,
+        verified_repository: Mapping[str, str] | None = None,
     ) -> dict[str, Any] | None:
         async with self._pool().acquire() as connection:
             async with connection.transaction():
-                row = await connection.fetchrow(
-                    """
-                    SELECT a.*, p.repo_version, p.repo AS current_repo, p.owner_user_id,
-                           p.metadata AS cdn_settings
-                      FROM plugin_artifacts a
-                      JOIN market_plugins p ON p.id = a.plugin_id
-                     WHERE a.id = $1
-                     FOR UPDATE OF a, p
-                    """,
-                    artifact_id,
-                )
+                row = await self._load_artifact(connection, artifact_id, lock=True)
                 if not row:
                     return None
-                check_publication_cdn(row["cdn_settings"], expected_cdn_generation)
+                check_publication_cdn(row, expected_cdn_generation)
+                _check_publication_review(
+                    row,
+                    expected_repo,
+                    expected_owner_user_id,
+                    verified_archive_sha256,
+                    verified_repository,
+                )
                 if str(row["repo_version"]) != expected_repo_version:
                     raise ValueError("repo_version_changed")
-                if (expected_repo is not None and row["current_repo"] != expected_repo) or (
+                if (expected_repo is not None and row["plugin_repo"] != expected_repo) or (
                     expected_owner_user_id is not None
                     and str(row["owner_user_id"]) != expected_owner_user_id
                 ):
@@ -2612,7 +2733,9 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
     def rebind_store(self, store: Any) -> None:
         self.store = store
 
-    async def create_artifact(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+    async def create_artifact(
+        self, payload: Mapping[str, Any], *, submission_generation: int | None = None
+    ) -> dict[str, Any]:
         async with self._lock:
             for artifact in self.artifacts.values():
                 if (
@@ -2657,12 +2780,25 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
                 "published_at": None,
                 "revoked_at": None,
             }
+            job = (
+                initial_job(
+                    self._with_plugin(artifact, publication_context=True), submission_generation
+                )
+                if submission_generation is not None
+                else None
+            )
             self.artifacts[artifact["id"]] = artifact
+            if job is not None:
+                await self.enqueue_job(job)
             return deepcopy(artifact)
 
     async def get_artifact(self, artifact_id: str) -> dict[str, Any] | None:
         artifact = self.artifacts.get(artifact_id)
         return deepcopy(self._with_plugin(artifact)) if artifact else None
+
+    async def get_publication_artifact(self, artifact_id: str) -> dict[str, Any] | None:
+        artifact = self.artifacts.get(artifact_id)
+        return deepcopy(self._with_plugin(artifact, publication_context=True)) if artifact else None
 
     async def get_artifact_by_published_key(self, published_key: str) -> dict[str, Any] | None:
         artifact = next(
@@ -3412,6 +3548,11 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
             }
             if not {"precheck", "static"}.issubset(succeeded):
                 raise ValueError("required_review_runs_missing")
+            publish_key = f"publish:{artifact_id}"
+            existing_publish = next(
+                (job for job in self.jobs.values() if job["idempotency_key"] == publish_key), None
+            )
+            _check_publish_job(existing_publish, artifact_id, effective_policy_id)
             decision = {
                 "id": new_domain_id("decision"),
                 "artifact_id": artifact_id,
@@ -3453,7 +3594,7 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
                 "available_at": now,
                 "lease_owner": None,
                 "lease_expires_at": None,
-                "idempotency_key": f"publish:{artifact_id}",
+                "idempotency_key": publish_key,
                 "policy_version_id": artifact.get("policy_version_id"),
                 "run_id": None,
                 "stage_name": "publish",
@@ -3463,9 +3604,7 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
                 "updated_at": now,
                 "completed_at": None,
             }
-            if not any(
-                item["idempotency_key"] == job["idempotency_key"] for item in self.jobs.values()
-            ):
+            if existing_publish is None:
                 self.jobs[job["id"]] = job
             return deepcopy(artifact)
 
@@ -3533,12 +3672,7 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
                 (job for job in self.jobs.values() if job["idempotency_key"] == publish_key),
                 None,
             )
-            if existing_publish and (
-                existing_publish.get("artifact_id") != artifact_id
-                or existing_publish.get("type") != JobType.PUBLISH.value
-                or existing_publish.get("policy_version_id") != effective_policy_id
-            ):
-                raise ValueError(ArtifactErrorCode.IDEMPOTENCY_KEY_CONFLICT.value)
+            _check_publish_job(existing_publish, artifact_id, effective_policy_id)
 
             now = _utc_now()
             decision = {
@@ -3596,106 +3730,57 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
                 self.jobs[publish_job["id"]] = publish_job
             return deepcopy(artifact)
 
-    async def whitelist_approve_artifact(
+    async def prepare_whitelist_publication(
         self,
-        artifact_id: str,
+        artifact: Mapping[str, Any],
+        inspection: PrecheckResult | None,
         *,
-        reason: str,
         expected_repo_version: str,
-        expected_normalized_version: str,
-        expected_version: str,
-        idempotency_key: str,
-        precheck_run_id: str,
-    ) -> dict[str, Any] | None:
+        expected_cdn_generation: int,
+    ) -> bool:
+        artifact_id = artifact["id"]
         async with self._lock:
-            for decision in self.decisions.values():
-                if decision["idempotency_key"] == idempotency_key:
-                    if decision["artifact_id"] != artifact_id:
-                        raise ValueError(ArtifactErrorCode.IDEMPOTENCY_KEY_CONFLICT.value)
-                    artifact = self.artifacts.get(artifact_id)
-                    return deepcopy(artifact) if artifact else None
-            artifact = self.artifacts.get(artifact_id)
-            if not artifact:
-                return None
-            if artifact["review_status"] != ReviewStatus.PRECHECKING.value:
-                raise ArtifactStateError(
-                    ArtifactErrorCode.ARTIFACT_ALREADY_DECIDED,
-                    artifact["review_status"],
-                    ReviewStatus.APPROVED.value,
-                )
-            plugin = self._plugin(artifact["plugin_id"]) or {}
-            if not cdn_enabled(plugin):
-                raise ValueError("cdn_disabled_or_changed")
-            if not cdn_whitelist(plugin):
-                raise ValueError("cdn_whitelist_ineligible")
-            owner = self._user(str(plugin.get("owner_user_id") or ""))
-            submitter = self._user(str(artifact.get("submitted_by") or ""))
-            if str((owner or {}).get("role") or "") not in {"admin", "core_admin"}:
-                raise ValueError("cdn_whitelist_ineligible")
-            if str((submitter or {}).get("role") or "") not in {"admin", "core_admin"}:
-                raise ValueError("cdn_whitelist_ineligible")
-            if str(plugin.get("repo_version") or "") != expected_repo_version:
-                raise ValueError("repo_version_changed")
-            if artifact["normalized_version"] != expected_normalized_version:
-                raise ValueError("artifact_version_changed")
-            if artifact["version"] != expected_version:
-                raise ValueError("artifact_version_changed")
-            effective_policy_id = str(artifact.get("policy_version_id") or "") or None
-            effective_policy_version = "p1"
-            if effective_policy_id and effective_policy_id in self.policies:
-                effective_policy_version = str(self.policies[effective_policy_id]["version"])
+            row = self.artifacts.get(artifact_id)
+            if not row:
+                return False
+            current = self._with_plugin(row, publication_context=True)
+            if current["review_status"] != ReviewStatus.QUARANTINED.value:
+                return bool(current.get("whitelist_approval"))
+            if current["publication_status"] != PublicationStatus.UNPUBLISHED.value:
+                return False
+            if not should_approve_whitelist(
+                current, artifact, inspection, expected_repo_version, expected_cdn_generation
+            ):
+                await self.enqueue_job(precheck_job(artifact_id))
+                row.update(review_status=ReviewStatus.PRECHECKING.value, updated_at=_utc_now())
+                return False
+            assert inspection is not None
             now = _utc_now()
-            decision = {
-                "id": new_domain_id("decision"),
-                "artifact_id": artifact_id,
-                "action": "auto_approve",
-                "from_status": artifact["review_status"],
-                "to_status": ReviewStatus.APPROVED.value,
-                "reason": reason,
-                "reviewer_user_id": artifact.get("submitted_by"),
-                "reviewer_nickname": "管理员白名单直发",
-                "policy_version": effective_policy_version,
-                "policy_version_id": effective_policy_id,
-                "source": "admin",
-                "input_run_ids": [precheck_run_id] if precheck_run_id else [],
-                "input_fingerprints": [],
-                "coverage_sha256": "",
-                "metadata": {"cdn_whitelist": True},
-                "idempotency_key": idempotency_key,
-                "created_at": now,
-            }
-            self.decisions[decision["id"]] = decision
-            artifact["review_status"] = ReviewStatus.APPROVED.value
-            artifact["risk_level"] = "low"
-            artifact["reviewed_at"] = now
-            artifact["updated_at"] = now
-            publish_key = f"publish:{artifact_id}"
-            if not any(job["idempotency_key"] == publish_key for job in self.jobs.values()):
-                job = {
-                    "id": new_domain_id("job"),
-                    "artifact_id": artifact_id,
-                    "type": JobType.PUBLISH.value,
-                    "status": JobStatus.QUEUED.value,
-                    "payload": publication_payload(
-                        plugin, {"expected_repo_version": expected_repo_version}
-                    ),
-                    "attempts": 0,
-                    "max_attempts": 5,
-                    "available_at": now,
-                    "lease_owner": None,
-                    "lease_expires_at": None,
-                    "idempotency_key": publish_key,
-                    "policy_version_id": effective_policy_id,
-                    "run_id": None,
-                    "stage_name": "publish",
-                    "last_error_code": "",
-                    "last_error": "",
-                    "created_at": now,
-                    "updated_at": now,
-                    "completed_at": None,
-                }
-                self.jobs[job["id"]] = job
-            return deepcopy(artifact)
+            decision_key = f"cdn-whitelist-approve:{artifact_id}"
+            if any(item["idempotency_key"] == decision_key for item in self.decisions.values()):
+                raise ValueError(ArtifactErrorCode.IDEMPOTENCY_KEY_CONFLICT.value)
+            await self.record_decision(
+                artifact_id,
+                action="auto_approve",
+                from_status=ReviewStatus.QUARANTINED.value,
+                to_status=ReviewStatus.APPROVED.value,
+                reason="发布作业验证隔离包并复核管理员白名单",
+                reviewer={"internal_username": "管理员白名单直发"},
+                source="system",
+                idempotency_key=decision_key,
+                metadata=approval_metadata(current, inspection),
+            )
+            row.update(
+                review_status=ReviewStatus.APPROVED.value,
+                publication_status=PublicationStatus.PUBLISHING.value,
+                risk_level="low",
+                version=inspection.version,
+                normalized_version=inspection.normalized_version,
+                tree_sha256=inspection.tree_sha256,
+                reviewed_at=now,
+                updated_at=now,
+            )
+            return True
 
     async def request_revoke_artifact(
         self,
@@ -3951,12 +4036,22 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
         expected_repo: str | None = None,
         expected_owner_user_id: str | None = None,
         expected_cdn_generation: int = 0,
+        verified_archive_sha256: str | None = None,
+        verified_repository: Mapping[str, str] | None = None,
     ) -> dict[str, Any] | None:
         artifact = self.artifacts.get(artifact_id)
         if not artifact:
             return None
         plugin = self._plugin(artifact["plugin_id"])
         check_publication_cdn(plugin or {}, expected_cdn_generation)
+        current = self._with_plugin(artifact, publication_context=True)
+        _check_publication_review(
+            current,
+            expected_repo,
+            expected_owner_user_id,
+            verified_archive_sha256,
+            verified_repository,
+        )
         if not plugin or str(plugin.get("repo_version") or "") != expected_repo_version:
             raise ValueError("repo_version_changed")
         if (expected_repo is not None and plugin.get("repo") != expected_repo) or (
@@ -4203,16 +4298,38 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
         event["updated_at"] = _utc_now()
         return True
 
-    def _with_plugin(self, artifact: Mapping[str, Any]) -> dict[str, Any]:
+    def _with_plugin(
+        self, artifact: Mapping[str, Any], *, publication_context: bool = False
+    ) -> dict[str, Any]:
         plugin = self._plugin(str(artifact["plugin_id"])) or {}
         current = self.artifacts.get(str(plugin.get("current_artifact_id") or "")) or {}
         owner = self._user(str(plugin.get("owner_user_id") or ""))
         submitter = self._user(str(artifact.get("submitted_by") or ""))
-        return {
+        approval = None
+        if publication_context and artifact.get("review_status") == ReviewStatus.APPROVED.value:
+            for decision in self.decisions.values():
+                if (
+                    decision["artifact_id"] == artifact["id"]
+                    and decision["action"] == "auto_approve"
+                    and (decision.get("metadata") or {}).get("cdn_whitelist") is True
+                ):
+                    original = next(
+                        (
+                            job["payload"]
+                            for job in self.jobs.values()
+                            if job["idempotency_key"] == f"publish:{artifact['id']}"
+                        ),
+                        None,
+                    )
+                    approval = _whitelist_audit(decision["metadata"], original)
+                    break
+        result = {
             **artifact,
             "cdn_enabled": cdn_enabled(plugin),
             "cdn_generation": cdn_generation(plugin),
             "cdn_whitelist": cdn_whitelist(plugin),
+            "repo_external_id": plugin.get("repo_external_id"),
+            "whitelist_approval": approval,
             "plugin_name": plugin.get("name", artifact["plugin_id"]),
             "plugin_repo": plugin.get("repo", artifact.get("source_repo", "")),
             "repo_version": plugin.get("repo_version", ""),
@@ -4221,8 +4338,33 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
             "owner_user_id": plugin.get("owner_user_id"),
             "owner_github_login": plugin.get("owner_github_login", ""),
             "owner_role": (owner or {}).get("role", ""),
+            "owner_github_id": (owner or {}).get("github_id"),
             "submitter_role": (submitter or {}).get("role", ""),
         }
+        if (
+            publication_context
+            and result["cdn_whitelist"]
+            and result["submitted_by"] == result["owner_user_id"]
+        ):
+            subscription = getattr(self.store, "_cdn_subscriptions", {}).get(artifact["plugin_id"])
+            if subscription and isinstance(subscription["authorization"], Mapping):
+                repo_key = artifact["source_repo"].lower()
+                if subscription["authorization"].get("binding_generation") is not None:
+                    binding = self.store.get_active_git_repository_binding(repo_key)
+                else:
+                    binding = max(
+                        (
+                            item
+                            for item in self.store.list_git_repository_bindings(
+                                include_revoked=True
+                            )
+                            if item["normalized_repo"] == repo_key
+                        ),
+                        key=lambda item: item["binding_generation"],
+                        default=None,
+                    )
+                result["whitelist_identity"] = whitelist_identity(result, subscription, binding)
+        return result
 
     def _user(self, user_id: str) -> dict[str, Any] | None:
         if not self.store or not user_id:
@@ -4238,6 +4380,45 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
 
     def _plugin_owner(self, plugin_id: str) -> str | None:
         return (self._plugin(plugin_id) or {}).get("owner_user_id")
+
+
+def _check_publish_job(
+    job: Mapping[str, Any] | None, artifact_id: str, policy_id: str | None
+) -> None:
+    if job is not None and (
+        job["artifact_id"] != artifact_id
+        or job["type"] != JobType.PUBLISH.value
+        or job["policy_version_id"] != policy_id
+    ):
+        raise ValueError(ArtifactErrorCode.IDEMPOTENCY_KEY_CONFLICT.value)
+
+
+def _whitelist_audit(metadata: Mapping[str, Any], original_job: Mapping[str, Any] | None) -> dict:
+    # Older approvals kept the CDN generation on their original publish job.
+    audit = dict(metadata)
+    if "cdn_generation" not in audit and original_job is not None:
+        audit["cdn_generation"] = int(original_job.get("cdn_generation") or 0)
+    return audit
+
+
+def _check_publication_review(
+    artifact: Mapping[str, Any],
+    expected_repo: str | None,
+    expected_owner_user_id: str | None,
+    verified_archive_sha256: str | None,
+    verified_repository: Mapping[str, str] | None,
+) -> None:
+    if artifact["review_status"] in {ReviewStatus.REJECTED.value, ReviewStatus.WITHDRAWN.value}:
+        raise ValueError("artifact_not_approved")
+    if verified_archive_sha256 is not None and not artifact.get("whitelist_approval"):
+        raise ValueError("artifact_not_approved")
+    if artifact.get("whitelist_approval"):
+        if not expected_repo or not expected_owner_user_id:
+            raise ValueError("repository_authorization_changed")
+        if verified_archive_sha256 != artifact["archive_sha256"]:
+            raise ValueError("artifact_identity_changed")
+        check_whitelist_approval(artifact)
+        check_verified_repository(artifact["whitelist_approval"], verified_repository)
 
 
 def _record(row: Mapping[str, Any]) -> dict[str, Any]:

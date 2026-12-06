@@ -5,7 +5,7 @@ import re
 import uuid
 from collections.abc import AsyncIterator, Mapping
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, NoReturn
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Response, UploadFile
 from pydantic import ValidationError
@@ -658,9 +658,9 @@ def build_artifact_router() -> APIRouter:
                 body=body,
                 idempotency_key=idempotency_key,
             )
-            return {"comment": comment}
         except Exception as exc:
             _raise_artifact_error(exc)
+        return {"comment": comment}
 
     @router.get(
         "/v1/admin/review-policies/active",
@@ -1010,7 +1010,7 @@ def build_artifact_router() -> APIRouter:
         if not artifact_id:
             raise _http_error(409, "published_artifact_missing", "插件没有当前 CDN 版本")
         try:
-            return await service.request_revoke(
+            result = await service.request_revoke(
                 artifact_id=artifact_id,
                 reason=payload.reason,
                 idempotency_key=payload.idempotency_key
@@ -1019,6 +1019,7 @@ def build_artifact_router() -> APIRouter:
             )
         except Exception as exc:
             _raise_artifact_error(exc)
+        return result
 
     return router
 
@@ -1113,7 +1114,7 @@ async def _visible_artifact(
     return artifact
 
 
-def _raise_artifact_error(exc: Exception) -> None:
+def _raise_artifact_error(exc: Exception) -> NoReturn:
     if isinstance(exc, HTTPException):
         raise exc
     if isinstance(exc, ArtifactServiceError):

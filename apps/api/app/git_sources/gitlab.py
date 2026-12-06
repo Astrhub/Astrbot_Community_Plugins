@@ -84,11 +84,13 @@ class GitLabAdapter(BaseGitProviderAdapter):
         levels = []
         for key in ("project_access", "group_access"):
             entry = permissions.get(key)
-            if isinstance(entry, Mapping):
-                try:
-                    levels.append(int(entry.get("access_level") or 0))
-                except (TypeError, ValueError):
-                    pass
+            if not isinstance(entry, Mapping):
+                continue
+            try:
+                level = int(entry.get("access_level") or 0)
+            except (TypeError, ValueError):
+                continue
+            levels.append(level)
         return max(levels, default=0)
 
     async def fetch_user_profile(self, access_token: str) -> OAuthUserProfile:

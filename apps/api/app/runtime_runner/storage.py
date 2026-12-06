@@ -34,7 +34,8 @@ class RuntimeResultWriter(Protocol):
         content: bytes,
         *,
         max_bytes: int,
-    ) -> RuntimeStoredResult: ...
+    ) -> RuntimeStoredResult:
+        """Store result bytes within the size limit and return their key, size, and SHA-256."""
 
 
 @runtime_checkable
@@ -44,7 +45,8 @@ class RuntimeResultReader(Protocol):
         key: str,
         max_bytes: int,
         expected_sha256: str = "",
-    ) -> bytes: ...
+    ) -> bytes:
+        """Read result bytes within the size limit and verify the expected SHA-256 if given."""
 
 
 class LocalRuntimeResultWriter:

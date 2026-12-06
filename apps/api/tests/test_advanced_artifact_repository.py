@@ -299,6 +299,8 @@ def test_artifact_graph_projection_is_tree_bound_and_atomic() -> None:
             ],
             coverage={"complete": True, "output_sha256": "a" * 64},
         )
+        assert {item["id"] for item in files} == {"graph-main", "graph-helper"}
+        assert [edge["id"] for edge in edges] == ["edge-main-helper"]
         with pytest.raises(ValueError, match="import_graph_incomplete"):
             await repo.replace_artifact_graph(
                 artifact["id"],

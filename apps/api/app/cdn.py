@@ -12,7 +12,12 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from .artifacts.archive import PrecheckError, normalize_github_repo, normalize_version
+from .artifacts.archive import (
+    PrecheckError,
+    normalize_github_repo,
+    normalize_version,
+    resolved_github_repo_url,
+)
 from .artifacts.github_source import GithubSourceError
 from .artifacts.storage import ArtifactStorageError
 from .auth import can_configure_plugin_cdn, is_admin
@@ -28,11 +33,12 @@ from .git_sources.registry import ensure_valid_provider_token, get_provider_adap
 PERMANENT_CDN_HTTP_STATUSES = {400, 403, 404, 409, 413, 422}
 
 
-def _canonical_repo_url(repo: str) -> str:
-    try:
-        return normalize_git_repo_url(repo)
-    except GitSourceError:
-        return normalize_github_repo(repo)
+def _same_cdn_repo(left: str | None, right: str | None) -> bool:
+    """Fold GitHub path case and keep exact matching for other providers."""
+    if left == right:
+        return bool(left)
+    canonical = resolved_github_repo_url(left)
+    return canonical is not None and canonical == resolved_github_repo_url(right)
 
 
 def cdn_enabled(plugin: Mapping[str, Any]) -> bool:
@@ -141,16 +147,23 @@ class CdnSubscriptions:
                         "SELECT * FROM plugin_cdn_subscriptions WHERE plugin_id=$1 FOR UPDATE",
                         plugin_id,
                     )
-                    values = self._configuration(plugin, old, enabled, authorization, queue_review)
+                    values = self._configuration(
+                        plugin, old, enabled, authorization, queue_review, effective_whitelist
+                    )
                     if values.get("unchanged"):
                         if effective_whitelist != cdn_whitelist(plugin):
                             await connection.execute(
+                                'UPDATE plugin_cdn_subscriptions SET "authorization"=$2::jsonb WHERE plugin_id=$1',
+                                plugin_id,
+                                values["authorization"],
+                            )
+                            row = await connection.fetchrow(
                                 """UPDATE market_plugins SET metadata=metadata || $2::jsonb, updated_at=now()
-                                   WHERE id=$1""",
+                                   WHERE id=$1 RETURNING *""",
                                 plugin_id,
                                 {"cdn_whitelist": effective_whitelist},
                             )
-                            return await store_call(self.store, "get_plugin", plugin_id)
+                            return self.store._plugin_from_record(row)
                         return plugin
                     await connection.execute(
                         """UPDATE market_plugins SET metadata=metadata || $2::jsonb, updated_at=now()
@@ -184,10 +197,16 @@ class CdnSubscriptions:
                 plugin, enabled=enabled, actor=actor, whitelist=whitelist
             )
             values = self._configuration(
-                plugin, self.rows.get(plugin_id), enabled, authorization, queue_review
+                plugin,
+                self.rows.get(plugin_id),
+                enabled,
+                authorization,
+                queue_review,
+                effective_whitelist,
             )
             if values.get("unchanged"):
                 if effective_whitelist != cdn_whitelist(plugin):
+                    self.rows[plugin_id]["authorization"] = values["authorization"]
                     return await store_call(
                         self.store,
                         "update_plugin_metadata",
@@ -251,32 +270,36 @@ class CdnSubscriptions:
             raise cdn_error("plugin_owner_changed", "无权管理此插件的 CDN", 403)
 
     @staticmethod
-    def _configuration(plugin, old, enabled, authorization, queue_review):
+    def _configuration(plugin, old, enabled, authorization, queue_review, effective_whitelist):
         generation = cdn_generation(plugin) + int(enabled != cdn_enabled(plugin))
         proof = dict(authorization or (old or {}).get("authorization") or {})
         proof.pop("auth_reference", None)
+        revision = int(((old or {}).get("authorization") or {}).get("whitelist_revision") or 0)
+        revision += int(cdn_whitelist(plugin) and not effective_whitelist)
+        proof["whitelist_revision"] = revision
         if enabled:
             try:
-                proof_repo = _canonical_repo_url(str(proof.get("repo") or ""))
-                plugin_repo = _canonical_repo_url(str(plugin["repo"]))
-            except (PrecheckError, GitSourceError):
-                proof_repo = ""
-                plugin_repo = "mismatch"
-            if not proof or proof_repo != plugin_repo:
+                proof_repo = normalize_git_repo_url(str(proof.get("repo") or ""))
+                plugin_repo = normalize_git_repo_url(str(plugin["repo"]))
+                matches = _same_cdn_repo(proof_repo, plugin_repo)
+            except (ValueError, GitSourceError):
+                matches = False
+            if not matches:
                 raise cdn_error("cdn_authorization_required", "开启 CDN 前需要验证仓库权限", 403)
             proof["plugin_owner_user_id"] = str(plugin["owner_user_id"])
         target = version_key(plugin.get("repo_version") or plugin.get("version"))
         scope = (
             "provider",
-            "repo",
             "id",
             "owner_id",
             "user_id",
             "plugin_owner_user_id",
             "binding_generation",
         )
-        same_scope = old and all(
-            str(proof.get(key)) == str(old["authorization"].get(key)) for key in scope
+        same_scope = (
+            old
+            and _same_cdn_repo(proof.get("repo"), old["authorization"].get("repo"))
+            and all(str(proof.get(key)) == str(old["authorization"].get(key)) for key in scope)
         )
         if (
             old
@@ -286,7 +309,7 @@ class CdnSubscriptions:
             and version_key(old["requested_version"]) == target
             and old["state"] in {"queued", "running", "submitted"}
         ):
-            return {"unchanged": True}
+            return {"unchanged": True, "authorization": proof}
         if old and enabled and cdn_enabled(plugin) and not same_scope:
             generation += 1
         return {
@@ -545,10 +568,11 @@ async def verify_subscription(
         or current.get("disabled", False) is not False
     ):
         raise cdn_error("cdn_repository_unavailable", "CDN 仅支持公开且未归档的仓库", 403)
+    current_repo = resolved_github_repo_url(f"https://github.com/{current.get('full_name') or ''}")
     if (
         str(current.get("id")) != str(proof["id"])
         or str((current.get("owner") or {}).get("id")) != str(proof["owner_id"])
-        or "https://github.com/" + str(current.get("full_name") or "") != canonical
+        or current_repo != canonical
     ):
         raise cdn_error("cdn_repository_changed", "仓库身份或归属已变化，需要重新授权", 403)
     return user, current
@@ -594,7 +618,7 @@ async def process_cdn_reviews(
                 if (
                     published.get("publication_status") == "published"
                     and version_key(published.get("version")) == claim["requested_version"]
-                    and published.get("source_repo") == plugin["repo"]
+                    and _same_cdn_repo(published.get("source_repo"), plugin["repo"])
                 ):
                     await subscriptions.finish(claim, artifact_id=published["id"])
                     return
@@ -639,6 +663,15 @@ async def process_cdn_reviews(
                     "unpublished",
                     "publish_failed",
                 }:
+                    jobs = await runtime.repository.list_artifact_jobs(artifact["id"])
+                    if any(
+                        job["type"] == "publish"
+                        and job["status"] in {"queued", "running"}
+                        and (job.get("payload") or {}).get("inspect_whitelist_archive") is True
+                        for job in jobs
+                    ):
+                        await subscriptions.finish(claim, artifact_id=artifact["id"])
+                        return
                     await runtime.repository.enqueue_job(
                         {
                             "artifact_id": artifact["id"],

@@ -802,8 +802,13 @@ class StorageManager:
             try:
                 src_driver = self.service.driver_for_profile(draining_profile.id)
                 self.service.register_profile(draining_profile, src_driver)
-            except ObjectStorageError:
-                pass
+            except ObjectStorageError as exc:
+                LOGGER.warning(
+                    "Could not refresh draining profile after %s rebind (generation %d): %s",
+                    binding.purpose.value,
+                    binding.generation,
+                    exc.code,
+                )
         if migration is not None and run_immediately:
             migration = await self.run_migration(migration.id)
 
@@ -1250,10 +1255,11 @@ class StorageManager:
             if max_age_seconds > 0 and record.updated_at:
                 try:
                     updated_dt = datetime.fromisoformat(record.updated_at.replace("Z", "+00:00"))
+                except ValueError:
+                    LOGGER.warning("Pending object has an invalid update time; continuing recovery")
+                else:
                     if (now_dt - updated_dt).total_seconds() < max_age_seconds:
                         continue
-                except ValueError:
-                    pass
             try:
                 driver = self.service.driver_for_profile(record.profile_id)
             except ObjectStorageError:
@@ -2680,11 +2686,11 @@ def _extract_public_alias_paths(
     paths: list[str] = []
     if source_public_url:
         try:
-            parsed = urlsplit(source_public_url)
-            if parsed.path and parsed.path.startswith("/"):
-                paths.append(parsed.path)
+            source_path = urlsplit(source_public_url).path
         except ValueError:
-            pass
+            source_path = ""
+        if source_path.startswith("/"):
+            paths.append(source_path)
     if purpose == StoragePurpose.ARTIFACT_PUBLISHED and source_key:
         pkg_alias = f"/packages/{source_key.lstrip('/')}"
         if pkg_alias not in paths:

@@ -390,11 +390,11 @@
                         :disabled="submitting"
                         class="cdn-whitelist-checkbox"
                       >
-                        管理员白名单直发（跳过安全审查直接发布）
+                        管理员白名单直发（发布时验证插件包）
                       </n-checkbox>
                       <p class="repository-hint">
-                        仅管理员本人名下插件可用。开启后仍会校验压缩包结构与元数据，通过后写入管理员白名单审计决策并直接发布到
-                        CDN。
+                        仅限管理员本人名下的插件。发布服务会校验包内容、版本和仓库权限，通过后才提供
+                        CDN 下载。
                       </p>
                     </div>
                     <p v-if="!formData.cdn_enabled" class="repository-hint">
@@ -573,7 +573,7 @@
             v-model:checked="batchCdnWhitelist"
             :disabled="batchRunning"
           >
-            管理员白名单直发（跳过安全审查直接发布）
+            管理员白名单直发（发布时验证插件包）
           </n-checkbox>
         </div>
       </div>
@@ -1206,7 +1206,7 @@ async function submitSelectedBatchRepos(): Promise<void> {
         const result = await store.submitPlugin(payload);
         const outcomeLabel = result.cdn_enabled
           ? result.cdn_whitelist
-            ? "已加入 CDN 白名单直发"
+            ? "已启用 CDN 白名单直发"
             : "已加入 CDN 队列"
           : result.status === "listed"
             ? "已上架"
@@ -1438,7 +1438,7 @@ const handleSubmit = () => {
       message.success(
         result.cdn_enabled
           ? result.cdn_whitelist
-            ? "已加入 CDN 白名单直发队列，预检通过后将直接发布"
+            ? "已启用 CDN 白名单直发，发布时将验证插件包和权限"
             : "已加入 CDN 审查队列，通过后提供资源链接"
           : result.status === "listed"
             ? "插件已上架"

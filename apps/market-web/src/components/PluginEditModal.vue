@@ -346,7 +346,7 @@ function handleToggleCdn(enabled: boolean, whitelist?: boolean): void {
           <template
             v-if="isAdminUser && plugin.cdn_enabled === true && plugin.cdn_whitelist === true"
           >
-            当前已开启管理员白名单直发，新版本完成基础预检后将跳过审查直接发布。
+            已开启管理员白名单直发。发布服务会验证新包和仓库权限，通过后才提供 CDN 下载。
           </template>
           <template
             v-if="plugin.repo && !isGithubRepoUrl(plugin.repo) && plugin.cdn_enabled !== true"

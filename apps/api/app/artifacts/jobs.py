@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
+import tempfile
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
+from pathlib import Path
 from typing import Any
 
 from .advisory import (
@@ -56,6 +58,12 @@ from .stages import (
 )
 from .static_scan import StaticScanner
 from .summary_review import SummaryReviewService
+from .whitelist import (
+    WhitelistPublicationError,
+    check_verified_repository,
+    check_whitelist_approval,
+    inspect_whitelist_archive,
+)
 from .structured_llm import StructuredLlmProvider, UnavailableStructuredLlmProvider
 from .package_review import PackageReviewService
 from .storage import (
@@ -275,10 +283,8 @@ class ArtifactJobRunner:
             handled = await self.run_once(limit=4)
             if handled:
                 continue
-            try:
+            with suppress(TimeoutError):
                 await asyncio.wait_for(self._stopping.wait(), timeout=self.poll_seconds)
-            except TimeoutError:
-                pass
 
     async def run_once(self, *, limit: int = 1) -> int:
         self._heartbeat_capacity = max(1, int(limit))
@@ -496,6 +502,23 @@ class ArtifactJobRunner:
             artifact = await self.repository.get_artifact(artifact_id)
             if artifact and artifact["publication_status"] == PublicationStatus.PUBLISHING.value:
                 await self._mark_publish_failed(artifact, error_code)
+            elif (
+                artifact
+                and not will_retry
+                and artifact["review_status"] == ReviewStatus.QUARANTINED.value
+                and job.get("idempotency_key") == f"cdn-whitelist-publish:{artifact_id}"
+                and error_code in {"review_policy_unavailable", "quarantine_object_missing"}
+            ):
+                payload = job["payload"]
+                try:
+                    await self.repository.prepare_whitelist_publication(
+                        artifact,
+                        None,
+                        expected_repo_version=payload["expected_repo_version"],
+                        expected_cdn_generation=payload["cdn_generation"],
+                    )
+                except CdnPublicationError:
+                    return
             return
         if job_type == JobType.REVOKE.value and not will_retry:
             artifact = await self.repository.get_artifact(artifact_id)
@@ -675,7 +698,110 @@ class ArtifactJobRunner:
         )
 
     async def _run_publish(self, job: Mapping[str, Any]) -> None:
-        artifact = await self._artifact_for_job(job)
+        artifact = await self._artifact_for_job(job, publication=True)
+        payload = job.get("payload") or {}
+        initial = payload.get("inspect_whitelist_archive") is True
+        audit = artifact.get("whitelist_approval")
+        if initial and job.get("idempotency_key") != f"cdn-whitelist-publish:{artifact['id']}":
+            raise JobExecutionError(
+                "invalid_whitelist_job", "白名单发布作业不匹配", retryable=False
+            )
+        if initial and artifact["review_status"] != ReviewStatus.QUARANTINED.value and not audit:
+            return
+        if not (initial or audit) or (
+            artifact["publication_status"] == PublicationStatus.PUBLISHED.value
+        ):
+            await self._publish_approved(job, artifact)
+            return
+
+        generation = int(payload.get("cdn_generation") or 0)
+        repo_version = str(payload.get("expected_repo_version") or "")
+        try:
+            check_publication_cdn(artifact, generation)
+            if audit:
+                check_whitelist_approval(artifact)
+            elif not artifact.get("whitelist_identity"):
+                await self.repository.prepare_whitelist_publication(
+                    artifact,
+                    None,
+                    expected_repo_version=repo_version,
+                    expected_cdn_generation=generation,
+                )
+                return
+            if artifact["repo_version"] != repo_version:
+                raise JobExecutionError("repo_version_changed", "仓库版本已变化", retryable=False)
+            if self.advanced_review_enabled and not audit:
+                snapshot = await self.repository.snapshot_active_review_policy(artifact["id"])
+                policy_id = (snapshot or {}).get("policy_version_id")
+                if not policy_id or not await self.repository.get_review_policy(policy_id):
+                    raise JobExecutionError(
+                        "review_policy_unavailable", "没有可用的审查策略快照", retryable=True
+                    )
+                artifact = {**artifact, "policy_version_id": policy_id}
+            with tempfile.TemporaryDirectory(prefix="artifact-publish-") as directory:
+                path = Path(directory) / "source.zip"
+                await self.storage.download_quarantine(artifact["quarantine_key"], path)
+                try:
+                    inspection = await asyncio.to_thread(
+                        inspect_whitelist_archive, self.prechecker, path, artifact, repo_version
+                    )
+                except PrecheckError as exc:
+                    if not audit:
+                        await self._reject_whitelist_package(artifact, exc)
+                    raise JobExecutionError(exc.code, str(exc), retryable=False) from exc
+                if not audit:
+                    approved = await self.repository.prepare_whitelist_publication(
+                        artifact,
+                        inspection,
+                        expected_repo_version=repo_version,
+                        expected_cdn_generation=generation,
+                    )
+                    if not approved:
+                        return
+                current = await self._artifact_for_job(job, publication=True)
+                if (
+                    not current.get("whitelist_approval")
+                    or current["archive_sha256"] != artifact["archive_sha256"]
+                    or current["size_bytes"] != artifact["size_bytes"]
+                    or current["tree_sha256"] != inspection.tree_sha256
+                    or current["version"] != inspection.version
+                    or current["normalized_version"] != inspection.normalized_version
+                ):
+                    raise JobExecutionError(
+                        "artifact_identity_changed", "核准包已变化", retryable=False
+                    )
+                check_whitelist_approval(current)
+                await self._publish_approved(job, current, verified_archive=path)
+        except (CdnPublicationError, WhitelistPublicationError) as exc:
+            raise JobExecutionError(exc.code, str(exc), retryable=False) from exc
+
+    async def _reject_whitelist_package(
+        self, artifact: Mapping[str, Any], error: PrecheckError
+    ) -> None:
+        critical = error.code in {"path_traversal", "zip_bomb_suspected"}
+        rejected = await self.repository.decide_artifact(
+            artifact["id"],
+            action="auto_reject",
+            target_status=ReviewStatus.REJECTED.value,
+            reason=str(error),
+            reviewer=None,
+            source="system",
+            idempotency_key=f"whitelist-package-reject:{artifact['id']}",
+            rejection_code=error.code,
+            risk_level="critical" if critical else "high",
+        )
+        if rejected:
+            await self._status_event(
+                rejected, "artifact_rejected", "rejected", {"code": error.code}
+            )
+
+    async def _publish_approved(
+        self,
+        job: Mapping[str, Any],
+        artifact: Mapping[str, Any],
+        *,
+        verified_archive: Path | None = None,
+    ) -> None:
         artifact = {
             **artifact,
             "suppress_email": (job.get("payload") or {}).get("suppress_email") is True,
@@ -767,12 +893,20 @@ class ArtifactJobRunner:
             except PublicationAuthorizationError as exc:
                 await self._mark_publish_failed(artifact, exc.code)
                 raise JobExecutionError(exc.code, str(exc), retryable=exc.retryable) from exc
+        if verified_archive is not None:
+            check_verified_repository(artifact["whitelist_approval"], authorization)
         try:
-            published = await self.storage.publish_if_absent(
-                str(artifact["quarantine_key"]),
-                published_key,
-                str(artifact["archive_sha256"]),
-            )
+            if verified_archive is None:
+                published = await self.storage.publish_if_absent(
+                    str(artifact["quarantine_key"]), published_key, str(artifact["archive_sha256"])
+                )
+            else:
+                published = await self.storage.publish_verified_file(
+                    verified_archive,
+                    published_key,
+                    artifact["archive_sha256"],
+                    artifact["size_bytes"],
+                )
             if published.size_bytes != int(artifact["size_bytes"]):
                 raise ArtifactStorageError(
                     "published_size_mismatch", "Published object size does not match artifact"
@@ -783,6 +917,8 @@ class ArtifactJobRunner:
                 expected_cdn_generation=expected_cdn_generation,
                 published_key=published_key,
                 download_url="",
+                verified_archive_sha256=artifact["archive_sha256"] if verified_archive else None,
+                verified_repository=authorization if verified_archive is not None else None,
                 **(
                     {
                         "expected_repo": authorization["repo"],
@@ -877,9 +1013,16 @@ class ArtifactJobRunner:
                 return
         await self.storage.revoke_published(key)
 
-    async def _artifact_for_job(self, job: Mapping[str, Any]) -> dict[str, Any]:
+    async def _artifact_for_job(
+        self, job: Mapping[str, Any], *, publication: bool = False
+    ) -> dict[str, Any]:
         artifact_id = str(job.get("artifact_id") or "")
-        artifact = await self.repository.get_artifact(artifact_id)
+        loader = (
+            self.repository.get_publication_artifact
+            if publication
+            else self.repository.get_artifact
+        )
+        artifact = await loader(artifact_id)
         if not artifact:
             raise JobExecutionError(
                 "artifact_not_found", "Artifact does not exist", retryable=False

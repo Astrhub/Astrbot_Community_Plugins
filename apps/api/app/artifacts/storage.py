@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import AsyncIterable
 from dataclasses import dataclass
@@ -55,13 +56,17 @@ class ArtifactStorage(Protocol):
         key: str,
         max_bytes: int,
         expected_sha256: str = "",
-    ) -> StoredObject: ...
+    ) -> StoredObject:
+        """Store a quarantine archive within the byte limit, checking its SHA-256 if supplied."""
 
-    async def download_quarantine(self, key: str, destination: Path) -> StoredObject: ...
+    async def download_quarantine(self, key: str, destination: Path) -> StoredObject:
+        """Write the quarantine archive to the destination and return its size and SHA-256."""
 
-    async def put_text_content(self, key: str, content: bytes) -> StoredObject: ...
+    async def put_text_content(self, key: str, content: bytes) -> StoredObject:
+        """Store text bytes at the content key without overwriting an existing object."""
 
-    async def stat_text_content(self, key: str) -> StoredObject | None: ...
+    async def stat_text_content(self, key: str) -> StoredObject | None:
+        """Return the text object's size and SHA-256, or None if it is absent."""
 
     async def read_text_content_range(
         self,
@@ -72,23 +77,33 @@ class ArtifactStorage(Protocol):
         max_object_bytes: int,
         expected_size_bytes: int | None = None,
         expected_sha256: str = "",
-    ) -> StoredObjectRange: ...
+    ) -> StoredObjectRange:
+        """Read a byte range within the object and range limits, checking any expected metadata."""
 
-    async def read_text_content(
-        self, key: str, max_bytes: int, expected_sha256: str = ""
-    ) -> bytes: ...
+    async def read_text_content(self, key: str, max_bytes: int, expected_sha256: str = "") -> bytes:
+        """Read the whole text object within the byte limit, checking its SHA-256 if supplied."""
 
     async def publish_if_absent(
         self, source_key: str, published_key: str, expected_sha256: str
-    ) -> StoredObject: ...
+    ) -> StoredObject:
+        """Copy a quarantine archive to its published key if absent, checking its SHA-256."""
 
-    async def stat_published(self, key: str) -> StoredObject | None: ...
+    async def publish_verified_file(
+        self, path: Path, published_key: str, expected_sha256: str, size_bytes: int
+    ) -> StoredObject:
+        """Publish a local file without overwriting the key and verify its size and SHA-256."""
 
-    async def delete_quarantine(self, key: str) -> None: ...
+    async def stat_published(self, key: str) -> StoredObject | None:
+        """Return the published object's size and SHA-256, or None if it is absent."""
 
-    async def revoke_published(self, key: str) -> None: ...
+    async def delete_quarantine(self, key: str) -> None:
+        """Delete the quarantine archive at the given key."""
 
-    def public_url(self, key: str) -> str: ...
+    async def revoke_published(self, key: str) -> None:
+        """Remove the published archive at the given key."""
+
+    def public_url(self, key: str) -> str:
+        """Return the public download URL for a published object key."""
 
 
 def build_published_key(
@@ -305,6 +320,32 @@ class ObjectArtifactStorage:
             )
         except ObjectStorageError as exc:
             raise _map_publish_error(exc) from exc
+        return StoredObject(key=stored.key, size_bytes=stored.size_bytes, sha256=stored.sha256)
+
+    async def publish_verified_file(
+        self, path: Path, published_key: str, expected_sha256: str, size_bytes: int
+    ) -> StoredObject:
+        async def chunks() -> AsyncIterable[bytes]:
+            with path.open("rb") as stream:
+                while chunk := await asyncio.to_thread(stream.read, COPY_CHUNK_SIZE):
+                    yield chunk
+
+        try:
+            stored = await self.object_storage.put_object(
+                purpose=StoragePurpose.ARTIFACT_PUBLISHED,
+                namespace=self._published_namespace,
+                key=published_key,
+                data=chunks(),
+                content_type="application/zip",
+                max_bytes=size_bytes,
+                expected_sha256=expected_sha256,
+                if_absent=True,
+                owner_type="artifact_published",
+            )
+        except ObjectStorageError as exc:
+            raise _map_publish_error(exc) from exc
+        if stored.sha256 != expected_sha256 or stored.size_bytes != size_bytes:
+            raise ArtifactStorageError("copy_verification_failed", "发布对象与已验证的隔离包不一致")
         return StoredObject(key=stored.key, size_bytes=stored.size_bytes, sha256=stored.sha256)
 
     async def stat_published(self, key: str) -> StoredObject | None:

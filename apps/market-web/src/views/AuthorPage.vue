@@ -926,7 +926,7 @@ async function togglePluginCdn({
     if (whitelist !== undefined && updated.cdn_enabled) {
       message.success(
         updated.cdn_whitelist
-          ? "已开启管理员 CDN 白名单直发，后续发版将跳过审查直接发布"
+          ? "已开启管理员 CDN 白名单直发，新包将在发布时验证"
           : "已关闭管理员 CDN 白名单直发，后续发版将按正常流程审查",
       );
       return;

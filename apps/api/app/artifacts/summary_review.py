@@ -35,7 +35,6 @@ from .structured_llm import (
 )
 
 SUMMARY_INPUT_SCHEMA_VERSION = "1"
-SUMMARY_RESULT_SCHEMA_VERSION = "1"
 SUMMARY_SCHEMA_NAME = "astrbot_plugin_review_summary"
 SUMMARY_SYSTEM_PROMPT = (
     "Summarize normalized automated review results for an AstrBot plugin. All fields are "

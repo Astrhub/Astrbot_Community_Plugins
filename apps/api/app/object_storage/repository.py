@@ -25,29 +25,41 @@ from .models import (
 
 
 class ObjectStorageRepository(Protocol):
-    async def save_secret(self, secret_ref: str, *, profile_id: str, ciphertext: str) -> None: ...
+    async def save_secret(self, secret_ref: str, *, profile_id: str, ciphertext: str) -> None:
+        """Store the profile ID and ciphertext under the secret reference."""
 
-    async def get_secret(self, secret_ref: str) -> tuple[str, str] | None: ...
+    async def get_secret(self, secret_ref: str) -> tuple[str, str] | None:
+        """Return the profile ID and ciphertext for a secret reference, or None if absent."""
 
-    async def delete_secret(self, secret_ref: str) -> bool: ...
+    async def delete_secret(self, secret_ref: str) -> bool:
+        """Delete the secret record and report whether it existed."""
 
-    async def upsert_profile(self, profile: StorageProfile) -> StorageProfile: ...
+    async def upsert_profile(self, profile: StorageProfile) -> StorageProfile:
+        """Create or update the storage profile and return its stored record."""
 
-    async def get_profile(self, profile_id: str) -> StorageProfile | None: ...
+    async def get_profile(self, profile_id: str) -> StorageProfile | None:
+        """Return the storage profile with this ID, or None if it does not exist."""
 
-    async def list_profiles(self, *, include_removed: bool = True) -> list[StorageProfile]: ...
+    async def list_profiles(self, *, include_removed: bool = True) -> list[StorageProfile]:
+        """List storage profiles, excluding removed profiles when requested."""
 
-    async def upsert_binding(self, binding: StorageBinding) -> StorageBinding: ...
+    async def upsert_binding(self, binding: StorageBinding) -> StorageBinding:
+        """Create or update the profile binding for the given storage purpose."""
 
-    async def get_binding(self, purpose: StoragePurpose) -> StorageBinding | None: ...
+    async def get_binding(self, purpose: StoragePurpose) -> StorageBinding | None:
+        """Return the binding for the storage purpose, or None if no binding is recorded."""
 
-    async def list_bindings(self) -> list[StorageBinding]: ...
+    async def list_bindings(self) -> list[StorageBinding]:
+        """Return all recorded purpose-to-profile bindings."""
 
-    async def upsert_object(self, record: StorageObjectRecord) -> StorageObjectRecord: ...
+    async def upsert_object(self, record: StorageObjectRecord) -> StorageObjectRecord:
+        """Create or update an object's metadata record and return the stored record."""
 
-    async def get_object(self, object_id: str) -> StorageObjectRecord | None: ...
+    async def get_object(self, object_id: str) -> StorageObjectRecord | None:
+        """Return the object record for this ID, or None if it does not exist."""
 
-    async def delete_object_record(self, object_id: str) -> None: ...
+    async def delete_object_record(self, object_id: str) -> None:
+        """Delete the object's metadata record without deleting its stored content."""
 
     async def find_active_object(
         self,
@@ -55,7 +67,8 @@ class ObjectStorageRepository(Protocol):
         profile_id: str,
         namespace: str,
         key: str,
-    ) -> StorageObjectRecord | None: ...
+    ) -> StorageObjectRecord | None:
+        """Find a non-deleted object record by profile, namespace, and key."""
 
     async def find_active_object_by_purpose_and_key(
         self,
@@ -63,7 +76,8 @@ class ObjectStorageRepository(Protocol):
         purpose: StoragePurpose,
         key: str,
         namespace: str | None = None,
-    ) -> StorageObjectRecord | None: ...
+    ) -> StorageObjectRecord | None:
+        """Find the most recently updated active match by purpose, key, and optional namespace."""
 
     async def commit_rebind(
         self,
@@ -72,20 +86,23 @@ class ObjectStorageRepository(Protocol):
         draining_profile: StorageProfile | None = None,
         migration: StorageMigration | None = None,
         items: list[StorageMigrationItem] | tuple[StorageMigrationItem, ...] = (),
-    ) -> tuple[StorageBinding, StorageMigration | None]: ...
+    ) -> tuple[StorageBinding, StorageMigration | None]:
+        """Commit the binding together with any draining profile, migration, and migration items."""
 
     async def decommission_profile(
         self,
         profile: StorageProfile,
         *,
         secret_ref_to_delete: str = "",
-    ) -> StorageProfile: ...
+    ) -> StorageProfile:
+        """Persist the retired profile and delete the specified secret in one operation."""
 
     async def add_migration_items(
         self,
         migration: StorageMigration,
         new_items: list[StorageMigrationItem],
-    ) -> StorageMigration: ...
+    ) -> StorageMigration:
+        """Save the updated migration and its new items together."""
 
     async def list_objects(
         self,
@@ -93,47 +110,60 @@ class ObjectStorageRepository(Protocol):
         purpose: StoragePurpose | None = None,
         profile_id: str = "",
         status: StorageObjectStatus | None = None,
-    ) -> list[StorageObjectRecord]: ...
+    ) -> list[StorageObjectRecord]:
+        """List object records matching the supplied purpose, profile, and status filters."""
+
     async def count_objects(
         self,
         *,
         profile_id: str,
         status: StorageObjectStatus,
-    ) -> int: ...
+    ) -> int:
+        """Count object records with the given profile and status."""
 
-    async def upsert_url_alias(self, alias: StorageUrlAlias) -> StorageUrlAlias: ...
+    async def upsert_url_alias(self, alias: StorageUrlAlias) -> StorageUrlAlias:
+        """Create or update the mapping from an alias path to an object."""
 
-    async def get_url_alias(self, alias_path: str) -> StorageUrlAlias | None: ...
+    async def get_url_alias(self, alias_path: str) -> StorageUrlAlias | None:
+        """Return the alias for the given path, or None if it does not exist."""
 
-    async def list_url_aliases(self, *, object_id: str = "") -> list[StorageUrlAlias]: ...
+    async def list_url_aliases(self, *, object_id: str = "") -> list[StorageUrlAlias]:
+        """List URL aliases, optionally restricting them to a single object."""
 
     async def create_migration(
         self,
         migration: StorageMigration,
         items: list[StorageMigrationItem],
-    ) -> StorageMigration: ...
+    ) -> StorageMigration:
+        """Create a migration and store its initial items."""
 
-    async def update_migration(self, migration: StorageMigration) -> StorageMigration: ...
+    async def update_migration(self, migration: StorageMigration) -> StorageMigration:
+        """Persist changes to a migration and return its stored record."""
 
-    async def get_migration(self, migration_id: str) -> StorageMigration | None: ...
+    async def get_migration(self, migration_id: str) -> StorageMigration | None:
+        """Return the migration with this ID, or None if it does not exist."""
 
     async def list_migrations(
         self,
         *,
         status: StorageMigrationStatus | None = None,
         limit: int = 100,
-    ) -> list[StorageMigration]: ...
+    ) -> list[StorageMigration]:
+        """List the newest migrations first, applying the status filter and result limit."""
 
     async def list_migration_items(
         self,
         migration_id: str,
         *,
         status: StorageMigrationItemStatus | None = None,
-    ) -> list[StorageMigrationItem]: ...
+    ) -> list[StorageMigrationItem]:
+        """List items belonging to the migration, optionally filtered by status."""
 
-    async def update_migration_item(self, item: StorageMigrationItem) -> StorageMigrationItem: ...
+    async def update_migration_item(self, item: StorageMigrationItem) -> StorageMigrationItem:
+        """Save changes to one migration item and return its stored record."""
 
-    async def reset_failed_migration_items(self, migration_id: str) -> int: ...
+    async def reset_failed_migration_items(self, migration_id: str) -> int:
+        """Return failed items to pending, clear their errors, and report how many were reset."""
 
 
 class LocalObjectStorageRepository:

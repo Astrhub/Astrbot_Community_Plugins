@@ -6,12 +6,21 @@ from decimal import Decimal
 from typing import Any
 
 from ..auth import is_admin
+from ..cdn import (
+    CdnPublicationError,
+    CdnSubscriptions,
+    cdn_enabled,
+    cdn_generation,
+    cdn_whitelist,
+    store_call,
+)
 from ..downloads import build_package_download_url
 from .archive import (
     PrecheckError,
     normalize_github_repo,
     normalize_supported_git_repo,
     normalize_version,
+    resolved_github_repo_url,
     validate_release_version,
 )
 from .comments import ReviewCommentLimits, ReviewCommentService
@@ -28,6 +37,7 @@ from .models import (
 )
 from .repository import ArtifactRepository
 from .storage import ArtifactStorage, build_quarantine_key
+from .whitelist import matches_whitelist_repository
 
 
 class ArtifactServiceError(RuntimeError):
@@ -113,7 +123,8 @@ class ArtifactService:
         source = resolved_source or await self.github.resolve(
             str(plugin.get("repo") or ""), source_ref
         )
-        if source.repo_url != normalize_github_repo(str(plugin.get("repo") or "")):
+        canonical = normalize_github_repo(str(plugin.get("repo") or ""))
+        if resolved_github_repo_url(source.repo_url) != canonical:
             raise ArtifactServiceError(
                 "github_repository_changed", "仓库来源不一致", status_code=409
             )
@@ -570,6 +581,7 @@ class ArtifactService:
                 )
             return public_artifact(existing)
         try:
+            proof = await self._submission_proof(plugin, user)
             artifact = await self.repository.create_artifact(
                 {
                     "id": artifact_id,
@@ -584,10 +596,10 @@ class ArtifactService:
                     "submitted_by": user.get("id"),
                     "submitted_by_snapshot": {
                         "repository_authorization": {
-                            **dict(user.get("_repository_authorization") or {}),
+                            **proof,
                             "plugin_owner_user_id": str(plugin.get("owner_user_id") or ""),
                         }
-                        if user.get("_repository_authorization")
+                        if proof
                         else None,
                         "github_login": user.get("github_login") or "",
                         "nickname": user.get("nickname")
@@ -598,19 +610,15 @@ class ArtifactService:
                     },
                     "base_artifact_id": plugin.get("current_artifact_id"),
                     "supersedes_artifact_id": supersedes_artifact_id,
-                }
+                },
+                submission_generation=cdn_generation(plugin),
             )
             if str(artifact["id"]) != artifact_id:
                 await self.storage.delete_quarantine(quarantine_key)
                 return public_artifact(artifact)
-            await self.repository.enqueue_job(
-                {
-                    "artifact_id": artifact["id"],
-                    "type": "precheck",
-                    "max_attempts": 3,
-                    "idempotency_key": f"precheck:{artifact['id']}",
-                }
-            )
+        except CdnPublicationError as exc:
+            await self.storage.delete_quarantine(quarantine_key)
+            raise ArtifactServiceError(exc.code, "CDN 已关闭或授权已变化", status_code=409) from exc
         except Exception:
             await self.storage.delete_quarantine(quarantine_key)
             raise
@@ -621,9 +629,29 @@ class ArtifactService:
         )
         return public_artifact(artifact)
 
-    async def _require_cdn_enabled(self, plugin: Mapping[str, Any]) -> None:
-        from ..cdn import cdn_enabled, cdn_generation, store_call
+    async def _submission_proof(
+        self, plugin: Mapping[str, Any], user: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        proof = dict(user.get("_repository_authorization") or {})
+        if not (
+            proof.get("mode") == "site_admin"
+            and is_admin(user)
+            and cdn_whitelist(plugin)
+            and proof.get("user_id") == user.get("id") == plugin.get("owner_user_id")
+            and proof.get("normalized_repo") == normalize_supported_git_repo(plugin["repo"])
+        ):
+            return proof
+        subscription = await CdnSubscriptions(self.repository.store).get(plugin["id"])
+        if not subscription or subscription["generation"] != cdn_generation(plugin):
+            return proof
+        bound = subscription["authorization"]
+        if not matches_whitelist_repository(
+            bound, plugin["repo"], user["id"], plugin.get("repo_external_id")
+        ):
+            return proof
+        return {**bound, "mode": "cdn_subscription", "origin": "admin_cdn_submission"}
 
+    async def _require_cdn_enabled(self, plugin: Mapping[str, Any]) -> None:
         store = getattr(self.repository, "store", None)
         current = await store_call(store, "get_plugin", plugin["id"]) if store else plugin
         if (
