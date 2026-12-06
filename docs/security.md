@@ -125,7 +125,8 @@ API Key 面向自动化工具与客户端接入，通过 `Authorization: Bearer 
 - 预检会拒绝路径穿越、绝对路径、符号链接、加密条目、Zip Bomb、超限文件数或体积、重复路径、缺失或重复 metadata、非法版本或插件名、Git LFS、submodule 以及原生可执行制品。
 - 仓库来源仅允许严格白名单内的公开 HTTPS 地址：`github.com`、`gitlab.com`（支持多层子组，深度上限 20）、`gitee.com`、`atomgit.com`（兼容 `gitcode.com` 并归一化为 `atomgit.com`）与 `gitea.com`，拒绝非 HTTPS、内嵌凭据、自定义端口、查询串、片段、路径穿越及任意未知主机。GitHub 优先抓取正式 Release ZIP 资产，其余分支/标签与第三方平台均先解析固定 40 位 commit SHA 后再通过官方归档 HTTPS 端点流式拉取（记录为 `source_type='git'`），重定向仅允许白名单主机且跨主机自动剥离 `Authorization` 请求头。
 - 运行时烟雾测试通过独立 `runtime-runner` 和一次性隔离容器执行，不复用 API 或 `artifact-worker` 进程。
-- **管理员 CDN 白名单直发**：`cdn_whitelist` 仅面向 `admin` / `core_admin` 角色的本人名下插件开放（非管理员请求在绑定前直接返回 `403 cdn_whitelist_admin_only`，对非管理员所有者的插件开启返回 `403 cdn_whitelist_admin_owner_required`）。开启后仍须完整通过 `PrecheckStage` 压缩包安全与 `metadata.yaml` 校验，随后由工作进程实时复核所有者与提交者仍具备管理员角色，写入可审计的 `review_decisions`（`action="auto_approve"`、`source="admin"`、`metadata={"cdn_whitelist": true}`）再进入 `publish`；一旦管理员被降权，自动回退至常规静态与安全审查管线。
+- **管理员 CDN 白名单直发**：仅限管理员本人名下且仓库身份匹配的插件。发布 worker 对同一份隔离文件核对实际 SHA-256 和大小，使用 `ArchivePrechecker.inspect` 执行原有 ZIP 限额、路径、内容、元数据和 Release 标签检查，并比对包版本与仓库版本。只有通过验证的文件才能写入发布存储。
+- 白名单决定与包版本、文件树摘要一起写入事务：`review_decisions.action=auto_approve`、`source=system`、`metadata.cdn_whitelist=true`，不引用预检 run。发布时复核仓库授权，发布事务再次核对仓库 ID、提交者与当前所有者的管理员身份、有效白名单及 CDN 代次。关闭再开启白名单不会恢复旧决定，未发布的包没有 Feed 下载链接。
 - LLM 分析结果仅作为辅助建议展示，不能直接背书或绕过人工决策。
 
 已发布对象路径固定为 `/{author_id}/{repo_name}/{version}/{plugin_name}-{version}-{suffix}.zip`，其中 `suffix` 首次生成后持久化。目标路径已存在时，仅在 SHA-256 完全一致时视为幂等成功，否则发布失败。

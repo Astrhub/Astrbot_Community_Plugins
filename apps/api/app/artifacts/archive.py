@@ -7,6 +7,7 @@ import stat
 import unicodedata
 import zipfile
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -167,6 +168,11 @@ class PrecheckResult:
     tree_sha256: str
     members: tuple[ArchiveMember, ...]
     warnings: tuple[str, ...] = ()
+
+
+def artifact_release_tag(artifact: Mapping[str, Any]) -> str:
+    release = (artifact.get("submitted_by_snapshot") or {}).get("github_release")
+    return str(release.get("tag_name") or "").strip() if isinstance(release, Mapping) else ""
 
 
 class ArchivePrechecker:

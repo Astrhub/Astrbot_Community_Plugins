@@ -4,12 +4,11 @@ import asyncio
 import hashlib
 import logging
 import tempfile
-from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 
-from ..archive import ArchivePrechecker, PrecheckError, read_member
+from ..archive import ArchivePrechecker, PrecheckError, artifact_release_tag, read_member
 from ..models import JobType, ReviewStatus
 from ..storage import build_content_key
 from .base import StageContext, StageOutcome
@@ -90,21 +89,12 @@ class PrecheckStage:
                     "sha256_mismatch",
                     "Quarantine artifact digest changed",
                 )
-            snapshot = context.artifact.get("submitted_by_snapshot")
-            github_release = (
-                snapshot.get("github_release") if isinstance(snapshot, Mapping) else None
-            )
-            expected_release_tag = (
-                str(github_release.get("tag_name") or "").strip()
-                if isinstance(github_release, Mapping)
-                else ""
-            )
             try:
                 result = await asyncio.to_thread(
                     prechecker.inspect,
                     archive_path,
                     expected_repo=str(context.artifact["source_repo"]),
-                    expected_release_tag=expected_release_tag,
+                    expected_release_tag=artifact_release_tag(context.artifact),
                 )
             except PrecheckError as exc:
                 await context.repository.complete_review_run(
@@ -214,35 +204,6 @@ class PrecheckStage:
                     },
                 },
             )
-        refreshed_artifact = await context.repository.get_artifact(str(context.artifact["id"]))
-        if (
-            refreshed_artifact
-            and refreshed_artifact.get("cdn_enabled") is True
-            and refreshed_artifact.get("cdn_whitelist") is True
-            and str(refreshed_artifact.get("owner_role") or "") in {"admin", "core_admin"}
-            and str(refreshed_artifact.get("submitter_role") or "") in {"admin", "core_admin"}
-            and hasattr(context.repository, "whitelist_approve_artifact")
-        ):
-            try:
-                await context.repository.whitelist_approve_artifact(
-                    str(context.artifact["id"]),
-                    reason="管理员 CDN 白名单直发，跳过安全审查",
-                    expected_repo_version=str(refreshed_artifact.get("repo_version") or ""),
-                    expected_normalized_version=result.normalized_version,
-                    expected_version=result.version,
-                    idempotency_key=f"cdn-whitelist-approve:{context.artifact['id']}",
-                    precheck_run_id=str(run["id"]),
-                )
-                return StageOutcome.completed(
-                    "管理员 CDN 白名单直发，已跳过审查并进入发布",
-                    coverage={
-                        "file_count": len(result.members),
-                        "tree_sha256": result.tree_sha256,
-                        "cdn_whitelist": True,
-                    },
-                )
-            except (ValueError, KeyError):
-                pass
         await context.repository.transition_review_status(
             str(context.artifact["id"]), ReviewStatus.SCANNING.value
         )

@@ -915,7 +915,12 @@ def test_overseas_media_proxy_for_gitlab_gitea_and_avatars(tmp_path: Path) -> No
     assert me_avatar.headers["cache-control"] == "private, no-store"
 
 
-def test_cdn_admin_whitelist_bypass_and_fail_closed_checks(tmp_path: Path) -> None:
+def test_cdn_admin_whitelist_bypass_and_fail_closed_checks(tmp_path: Path, monkeypatch) -> None:
+    from functools import partial
+    from types import SimpleNamespace
+
+    from app.artifacts import publication_authorization
+
     commit_sha = "b" * 40
     archive_bytes = _make_plugin_zip(
         name="astrbot_plugin_admin_fast",
@@ -968,12 +973,21 @@ def test_cdn_admin_whitelist_bypass_and_fail_closed_checks(tmp_path: Path) -> No
             ARTIFACT_STORAGE_BACKEND="local",
             ARTIFACT_LOCAL_ROOT=str(tmp_path / "artifacts"),
             ARTIFACT_CDN_BASE_URL="https://cdn.example.test",
+            ARTIFACT_AUTHORIZATION_URL="http://market-api.test",
             ARTIFACT_AUTHORIZATION_TOKEN="worker-secret",
         )
     )
     store = InMemoryMarketStore()
     app = main_module.create_app(settings=cfg, store=store)
     app.state.git_provider_adapter_factory = lambda s, p: _adapter_for(p, s, gitea_handler)
+    monkeypatch.setattr(
+        publication_authorization,
+        "httpx",
+        SimpleNamespace(
+            AsyncClient=partial(httpx.AsyncClient, transport=httpx.ASGITransport(app=app)),
+            HTTPError=httpx.HTTPError,
+        ),
+    )
 
     admin_user = store.create_oauth_user(provider="gitea", provider_login="admin_dev")
     store.update_user_role(admin_user["id"], "admin")
@@ -1041,7 +1055,7 @@ def test_cdn_admin_whitelist_bypass_and_fail_closed_checks(tmp_path: Path) -> No
         assert plugin["cdn_enabled"] is True
         assert plugin["cdn_whitelist"] is True
 
-        # 3. Process CDN review -> precheck skips static scan and directly approves & enqueues publish
+        # A CDN update queues one publish job without releasing the quarantine object.
         processed = asyncio.run(
             process_cdn_reviews(
                 app,
@@ -1054,36 +1068,93 @@ def test_cdn_admin_whitelist_bypass_and_fail_closed_checks(tmp_path: Path) -> No
         assert sub_row is not None and sub_row["state"] == "submitted"
         artifact_id = sub_row["artifact_id"]
 
-        # Run single precheck job via artifact runtime job runner
-        runner = app.state.artifact_runtime.job_runner
-        if runner is None:
-            from app.artifacts.jobs import ArtifactJobRunner
-            from app.artifacts.archive import ArchivePrechecker
-            from app.artifacts.scanner import StaticScanner
+        runtime = app.state.artifact_runtime
+        runner, repo = runtime.job_runner, runtime.repository
+        package_url = f"/packages/{plugin['id']}/{artifact_id}"
+        jobs = asyncio.run(repo.list_artifact_jobs(artifact_id))
+        assert [job["type"] for job in jobs] == ["publish"]
+        assert jobs[0]["payload"]["inspect_whitelist_archive"] is True
+        assert jobs[0]["idempotency_key"] == f"cdn-whitelist-publish:{artifact_id}"
+        assert asyncio.run(repo.get_artifact(artifact_id))["review_status"] == "quarantined"
+        assert client.get(package_url).status_code == 404
+        assert package_url not in client.get("/plugins.json").text
 
-            runner = ArtifactJobRunner(
-                repository=app.state.artifact_runtime.repository,
-                storage=app.state.artifact_runtime.storage,
-                prechecker=ArchivePrechecker(app.state.artifact_runtime.service.limits),
-                scanner=StaticScanner(),
-                cdn_base_url=cfg.artifacts.cdn_base_url,
-            )
-        handled = asyncio.run(runner.run_once(limit=1))
-        assert handled >= 1
+        download = runtime.storage.download_quarantine
 
-        repo = app.state.artifact_runtime.repository
+        async def download_once(key, path):
+            stored = await download(key, path)
+            await runtime.storage.delete_quarantine(key)
+            return stored
+
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime.storage, "download_quarantine", download_once)
+            assert asyncio.run(runner.run_once()) == 1
         artifact = asyncio.run(repo.get_artifact(artifact_id))
-        assert artifact is not None
         assert artifact["review_status"] == "approved"
-        jobs = [job for job in repo.jobs.values() if job["artifact_id"] == artifact_id]
-        job_types = {job["type"] for job in jobs}
-        assert "publish" in job_types
-        assert "static_scan" not in job_types
-        decisions = asyncio.run(repo.list_review_decisions(artifact_id))
+        assert artifact["publication_status"] == "published"
+        assert artifact["normalized_version"] == "1.0.0"
+        assert len(artifact["tree_sha256"]) == 64
+        assert client.get(package_url).content == archive_bytes
         assert any(
-            d["action"] == "auto_approve" and (d.get("metadata") or {}).get("cdn_whitelist") is True
-            for d in decisions
+            item.get("download_url") == cfg.web_url.rstrip("/") + package_url
+            for item in client.get("/plugins.json").json().values()
         )
+        asyncio.run(runner._run_publish(jobs[0]))
+        assert [job["status"] for job in asyncio.run(repo.list_artifact_jobs(artifact_id))] == [
+            "succeeded"
+        ]
+        assert asyncio.run(repo.list_artifact_files(artifact_id)) == []
+        assert asyncio.run(repo.list_review_runs(artifact_id)) == []
+        (decision,) = asyncio.run(repo.list_review_decisions(artifact_id))
+        assert decision["action"] == "auto_approve" and decision["source"] == "system"
+        assert decision["from_status"] == "quarantined" and decision["input_run_ids"] == []
+        assert decision["metadata"]["cdn_whitelist"] is True
+        assert decision["metadata"]["archive_sha256"] == artifact["archive_sha256"]
+
+        store.update_plugin_metadata(plugin["id"], {"repo_external_id": ""})
+        upload_url = f"/v1/plugins/{plugin['id']}/artifacts/upload"
+        v2_zip = _make_plugin_zip(
+            name=plugin["name"], repo=plugin["repo"], author="admin_dev", version="v1.0.1"
+        )
+        mismatched = client.post(upload_url, files={"file": ("plugin.zip", v2_zip)})
+        assert mismatched.status_code == 202
+        rejected_id = mismatched.json()["artifact"]["id"]
+        assert asyncio.run(runner.run_once()) == 1
+        rejected = asyncio.run(repo.get_artifact(rejected_id))
+        assert rejected["review_status"] == "rejected"
+        assert rejected["rejection_code"] == "repo_version_changed"
+        assert asyncio.run(repo.list_review_runs(rejected_id)) == []
+        rejected_url = f"/packages/{plugin['id']}/{rejected_id}"
+        assert client.get(rejected_url).status_code == 404
+        assert rejected_url not in client.get("/plugins.json").text
+
+        store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.0.1"})
+        valid = _make_plugin_zip(
+            name=plugin["name"],
+            repo=plugin["repo"],
+            author="admin_dev",
+            version="v1.0.1",
+            desc="Updated",
+        )
+        manual = client.post(upload_url, files={"file": ("plugin.zip", valid)})
+        assert manual.status_code == 202
+        manual_id = manual.json()["artifact"]["id"]
+        (manual_job,) = asyncio.run(repo.list_artifact_jobs(manual_id))
+        assert manual_job["type"] == "publish"
+        assert asyncio.run(runner.run_once()) == 1
+        assert client.get(f"/packages/{plugin['id']}/{manual_id}").content == valid
+        (manual_decision,) = asyncio.run(repo.list_review_decisions(manual_id))
+        assert manual_decision["metadata"]["repo_external_id"] == "909"
+        assert manual_decision["metadata"]["repo_owner_id"] == "99"
+        assert store.get_plugin(plugin["id"])["repo_external_id"] == ""
+
+        store.update_plugin_metadata(plugin["id"], {"repo_external_id": "910"})
+        denied = client.post(
+            f"/v1/internal/artifacts/{manual_id}/authorize-publication",
+            headers={"Authorization": f"Bearer {cfg.artifact_authorization_token}"},
+        )
+        assert denied.status_code == 403 and denied.json()["code"] == "cdn_whitelist_ineligible"
+        store.update_plugin_metadata(plugin["id"], {"repo_external_id": ""})
 
         # 4. Admin can turn off whitelist via PATCH /v1/plugins/{id}/cdn while keeping CDN enabled
         toggled = client.patch(
@@ -1116,8 +1187,7 @@ def test_cdn_admin_whitelist_bypass_and_fail_closed_checks(tmp_path: Path) -> No
         assert denied_owner.status_code == 403
         assert denied_owner.json()["code"] == "cdn_whitelist_admin_owner_required"
 
-        # 6. Fail-closed: if an admin with cdn_whitelist enabled is demoted before precheck runs,
-        # the new artifact falls back to normal static scanning instead of bypassing review.
+        # Demotion after enqueue hands the artifact back to normal review.
         client.cookies.set(cfg.session_cookie_name, admin_session["token"])
         reenabled = client.patch(
             f"/v1/plugins/{plugin['id']}/cdn",
@@ -1126,45 +1196,32 @@ def test_cdn_admin_whitelist_bypass_and_fail_closed_checks(tmp_path: Path) -> No
         assert reenabled.status_code == 200
         assert reenabled.json()["cdn_whitelist"] is True
 
+        store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.0.2"})
+        v3_zip = _make_plugin_zip(
+            name=plugin["name"], repo=plugin["repo"], author="admin_dev", version="v1.0.2"
+        )
+        uploaded = client.post(upload_url, files={"file": ("plugin.zip", v3_zip)})
+        assert uploaded.status_code == 202
+        pending_id = uploaded.json()["artifact"]["id"]
+        (fast_job,) = asyncio.run(repo.list_artifact_jobs(pending_id))
+        assert fast_job["type"] == "publish"
         store.update_user_role(admin_user["id"], "user")
-        v2_zip = _make_plugin_zip(
-            name="astrbot_plugin_admin_fast",
-            version="v1.0.1",
-            author="admin_dev",
-            desc="Admin whitelist demoted fallback",
-            repo="https://gitea.com/admin_dev/astrbot_plugin_admin_fast",
-        )
-
-        async def _chunks(data: bytes):
-            yield data
-
-        from types import SimpleNamespace
-
-        updated_plugin = store.get_plugin(plugin["id"])
-        demoted_user = store.get_user_by_id(admin_user["id"])
-        assert updated_plugin is not None and demoted_user is not None
-        artifact2 = asyncio.run(
-            app.state.artifact_runtime.service.submit_git(
-                plugin=updated_plugin,
-                user=demoted_user,
-                source=SimpleNamespace(
-                    repo_url=updated_plugin["repo"],
-                    requested_ref="main",
-                    commit_sha="c" * 40,
-                ),
-                archive_chunks=_chunks(v2_zip),
-            )
-        )
-        # Drain artifact1's queued publish job + artifact2's precheck job
-        handled2 = asyncio.run(runner.run_once(limit=2))
-        assert handled2 == 2
-        checked2 = asyncio.run(repo.get_artifact(artifact2["id"]))
-        assert checked2 is not None
-        assert checked2["review_status"] == "scanning"
-        jobs2 = [job for job in repo.jobs.values() if job["artifact_id"] == artifact2["id"]]
-        job_types2 = {job["type"] for job in jobs2}
-        assert "static_scan" in job_types2
-        assert "publish" not in job_types2
+        assert asyncio.run(runner.run_once()) == 1
+        fallback = asyncio.run(repo.list_artifact_jobs(pending_id))
+        assert {(j["type"], j["status"]) for j in fallback} == {
+            ("publish", "succeeded"),
+            ("precheck", "queued"),
+        }
+        assert asyncio.run(repo.list_review_decisions(pending_id)) == []
+        assert asyncio.run(runner.run_once()) == 1
+        assert asyncio.run(repo.get_artifact(pending_id))["review_status"] == "scanning"
+        assert asyncio.run(repo.list_artifact_files(pending_id))
+        assert {j["type"] for j in asyncio.run(repo.list_artifact_jobs(pending_id))} == {
+            "publish",
+            "precheck",
+            "static_scan",
+        }
+        assert f"/packages/{plugin['id']}/{pending_id}" not in client.get("/plugins.json").text
 
 
 def test_malformed_port_and_relative_redirects_handling(tmp_path: Path) -> None:

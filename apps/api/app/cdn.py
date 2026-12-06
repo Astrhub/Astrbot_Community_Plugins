@@ -147,16 +147,23 @@ class CdnSubscriptions:
                         "SELECT * FROM plugin_cdn_subscriptions WHERE plugin_id=$1 FOR UPDATE",
                         plugin_id,
                     )
-                    values = self._configuration(plugin, old, enabled, authorization, queue_review)
+                    values = self._configuration(
+                        plugin, old, enabled, authorization, queue_review, effective_whitelist
+                    )
                     if values.get("unchanged"):
                         if effective_whitelist != cdn_whitelist(plugin):
                             await connection.execute(
+                                'UPDATE plugin_cdn_subscriptions SET "authorization"=$2::jsonb WHERE plugin_id=$1',
+                                plugin_id,
+                                values["authorization"],
+                            )
+                            row = await connection.fetchrow(
                                 """UPDATE market_plugins SET metadata=metadata || $2::jsonb, updated_at=now()
-                                   WHERE id=$1""",
+                                   WHERE id=$1 RETURNING *""",
                                 plugin_id,
                                 {"cdn_whitelist": effective_whitelist},
                             )
-                            return await store_call(self.store, "get_plugin", plugin_id)
+                            return self.store._plugin_from_record(row)
                         return plugin
                     await connection.execute(
                         """UPDATE market_plugins SET metadata=metadata || $2::jsonb, updated_at=now()
@@ -190,10 +197,16 @@ class CdnSubscriptions:
                 plugin, enabled=enabled, actor=actor, whitelist=whitelist
             )
             values = self._configuration(
-                plugin, self.rows.get(plugin_id), enabled, authorization, queue_review
+                plugin,
+                self.rows.get(plugin_id),
+                enabled,
+                authorization,
+                queue_review,
+                effective_whitelist,
             )
             if values.get("unchanged"):
                 if effective_whitelist != cdn_whitelist(plugin):
+                    self.rows[plugin_id]["authorization"] = values["authorization"]
                     return await store_call(
                         self.store,
                         "update_plugin_metadata",
@@ -257,10 +270,13 @@ class CdnSubscriptions:
             raise cdn_error("plugin_owner_changed", "无权管理此插件的 CDN", 403)
 
     @staticmethod
-    def _configuration(plugin, old, enabled, authorization, queue_review):
+    def _configuration(plugin, old, enabled, authorization, queue_review, effective_whitelist):
         generation = cdn_generation(plugin) + int(enabled != cdn_enabled(plugin))
         proof = dict(authorization or (old or {}).get("authorization") or {})
         proof.pop("auth_reference", None)
+        revision = int(((old or {}).get("authorization") or {}).get("whitelist_revision") or 0)
+        revision += int(cdn_whitelist(plugin) and not effective_whitelist)
+        proof["whitelist_revision"] = revision
         if enabled:
             try:
                 proof_repo = normalize_git_repo_url(str(proof.get("repo") or ""))
@@ -293,7 +309,7 @@ class CdnSubscriptions:
             and version_key(old["requested_version"]) == target
             and old["state"] in {"queued", "running", "submitted"}
         ):
-            return {"unchanged": True}
+            return {"unchanged": True, "authorization": proof}
         if old and enabled and cdn_enabled(plugin) and not same_scope:
             generation += 1
         return {
@@ -647,6 +663,15 @@ async def process_cdn_reviews(
                     "unpublished",
                     "publish_failed",
                 }:
+                    jobs = await runtime.repository.list_artifact_jobs(artifact["id"])
+                    if any(
+                        job["type"] == "publish"
+                        and job["status"] in {"queued", "running"}
+                        and (job.get("payload") or {}).get("inspect_whitelist_archive") is True
+                        for job in jobs
+                    ):
+                        await subscriptions.finish(claim, artifact_id=artifact["id"])
+                        return
                     await runtime.repository.enqueue_job(
                         {
                             "artifact_id": artifact["id"],

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import AsyncIterable
 from dataclasses import dataclass
@@ -80,6 +81,10 @@ class ArtifactStorage(Protocol):
 
     async def publish_if_absent(
         self, source_key: str, published_key: str, expected_sha256: str
+    ) -> StoredObject: ...
+
+    async def publish_verified_file(
+        self, path: Path, published_key: str, expected_sha256: str, size_bytes: int
     ) -> StoredObject: ...
 
     async def stat_published(self, key: str) -> StoredObject | None: ...
@@ -305,6 +310,32 @@ class ObjectArtifactStorage:
             )
         except ObjectStorageError as exc:
             raise _map_publish_error(exc) from exc
+        return StoredObject(key=stored.key, size_bytes=stored.size_bytes, sha256=stored.sha256)
+
+    async def publish_verified_file(
+        self, path: Path, published_key: str, expected_sha256: str, size_bytes: int
+    ) -> StoredObject:
+        async def chunks() -> AsyncIterable[bytes]:
+            with path.open("rb") as stream:
+                while chunk := await asyncio.to_thread(stream.read, COPY_CHUNK_SIZE):
+                    yield chunk
+
+        try:
+            stored = await self.object_storage.put_object(
+                purpose=StoragePurpose.ARTIFACT_PUBLISHED,
+                namespace=self._published_namespace,
+                key=published_key,
+                data=chunks(),
+                content_type="application/zip",
+                max_bytes=size_bytes,
+                expected_sha256=expected_sha256,
+                if_absent=True,
+                owner_type="artifact_published",
+            )
+        except ObjectStorageError as exc:
+            raise _map_publish_error(exc) from exc
+        if stored.sha256 != expected_sha256 or stored.size_bytes != size_bytes:
+            raise ArtifactStorageError("copy_verification_failed", "发布对象与已验证的隔离包不一致")
         return StoredObject(key=stored.key, size_bytes=stored.size_bytes, sha256=stored.sha256)
 
     async def stat_published(self, key: str) -> StoredObject | None:
