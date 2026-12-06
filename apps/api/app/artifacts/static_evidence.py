@@ -7,9 +7,29 @@ from dataclasses import dataclass, field
 
 from .static_operands import execution_origin
 from .static_values import (
-    HTTP_OPERATIONS, MAX_ARGS, MAX_LITERAL, UNKNOWN, Arguments, FileKey, OutputFile, PathValue,
-    PendingProcess, PendingRead, Remote, Symbol, Unknown, Value, argument, attribute, awaited,
-    body, call_value, entered, file_key, http_result, selected,
+    HTTP_OPERATIONS,
+    MAX_ARGS,
+    MAX_LITERAL,
+    UNKNOWN,
+    Arguments,
+    FileKey,
+    OutputFile,
+    PathValue,
+    PendingProcess,
+    PendingRead,
+    Remote,
+    Symbol,
+    Unknown,
+    Value,
+    argument,
+    attribute,
+    awaited,
+    body,
+    call_value,
+    entered,
+    file_key,
+    http_result,
+    selected,
 )
 
 _DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
@@ -220,8 +240,10 @@ class _Trace:
                 return left + right if len(left) + len(right) <= MAX_LITERAL else UNKNOWN
             for source, other in ((body(left), right), (body(right), left)):
                 if source and (body(other) or isinstance(other, (str, bytes))):
-                    if not ((isinstance(other, str) and source.kind == "bytes")
-                            or (isinstance(other, bytes) and source.kind == "text")):
+                    if not (
+                        (isinstance(other, str) and source.kind == "bytes")
+                        or (isinstance(other, bytes) and source.kind == "text")
+                    ):
                         return source
         if isinstance(node, ast.Call):
             if len(node.args) + len(node.keywords) > MAX_ARGS:
@@ -259,8 +281,14 @@ class _Trace:
             self.result.hint = node
 
     def call(
-        self, node: ast.Call, state: _State, name: str, receiver: Value, method: str,
-        args: tuple[Value, ...], kwargs: dict[str, Value],
+        self,
+        node: ast.Call,
+        state: _State,
+        name: str,
+        receiver: Value,
+        method: str,
+        args: tuple[Value, ...],
+        kwargs: dict[str, Value],
     ) -> Value:
         if name and name == self.sinks.get(node):
             origin = execution_origin(name, args, kwargs, state.files)
@@ -293,8 +321,13 @@ class _Trace:
         if isinstance(receiver, OutputFile) and method == "write":
             source = body(args[0]) if len(args) == 1 and not kwargs else None
             closing = state.closing_write
-            if not (closing and closing[0] is node and closing[1] is receiver
-                    and source and source.kind in {receiver.kind, "member"}):
+            if not (
+                closing
+                and closing[0] is node
+                and closing[1] is receiver
+                and source
+                and source.kind in {receiver.kind, "member"}
+            ):
                 source = None
             state.write_file(receiver.path, source)
             return UNKNOWN
@@ -324,8 +357,10 @@ class _Trace:
             state.guards.pop(target.id, None)
             state.names[target.id] = Unknown() if value is UNKNOWN else value
         elif (
-            isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, Arguments)
-            and value.items is not None and len(target.elts) == len(value.items)
+            isinstance(target, (ast.Tuple, ast.List))
+            and isinstance(value, Arguments)
+            and value.items is not None
+            and len(target.elts) == len(value.items)
         ):
             for item, part in zip(target.elts, value.items, strict=True):
                 self.bind(item, part, state)
@@ -335,7 +370,11 @@ class _Trace:
             state.files.clear()
 
     def block(
-        self, block: list[ast.stmt], state: _State, unstable: set[str], depth: int = 0,
+        self,
+        block: list[ast.stmt],
+        state: _State,
+        unstable: set[str],
+        depth: int = 0,
         class_outer: dict[str, Value] | None = None,
     ) -> bool:
         for stmt in block:
@@ -363,17 +402,23 @@ class _Trace:
             elif isinstance(stmt, _DEFINITIONS):
                 enclosing = class_outer if class_outer is not None else state.names
                 captured = {
-                    k: v for k, v in enclosing.items()
-                    if k not in unstable and k not in self.rebound and (
-                        isinstance(v, str) or isinstance(v, Symbol) and not v.name.endswith("()")
-                    )
+                    k: v
+                    for k, v in enclosing.items()
+                    if k not in unstable
+                    and k not in self.rebound
+                    and (isinstance(v, str) or isinstance(v, Symbol) and not v.name.endswith("()"))
                 }
                 writes = Counter(_bound_names(stmt.body))
                 local = {k: v for k, v in captured.items() if k not in writes and k != stmt.name}
                 if not isinstance(stmt, ast.ClassDef):
                     local.update({k: Unknown() for k in _bound_names([stmt.args])})
-                self.block(stmt.body, _State(local), {k for k, n in writes.items() if n > 1},
-                           depth + 1, captured if isinstance(stmt, ast.ClassDef) else None)
+                self.block(
+                    stmt.body,
+                    _State(local),
+                    {k for k, n in writes.items() if n > 1},
+                    depth + 1,
+                    captured if isinstance(stmt, ast.ClassDef) else None,
+                )
                 state.forget(stmt.name)
             elif isinstance(stmt, (ast.With, ast.AsyncWith)):
                 handles = []
@@ -390,8 +435,12 @@ class _Trace:
                         handles.extend(_bound_names([item.optional_vars]))
                 # A single write in a known context finishes before the script file is used.
                 state.closing_write = None
-                if (known_contexts and len(outputs) == 1 and len(stmt.body) == 1
-                        and isinstance(stmt.body[0], ast.Expr)):
+                if (
+                    known_contexts
+                    and len(outputs) == 1
+                    and len(stmt.body) == 1
+                    and isinstance(stmt.body[0], ast.Expr)
+                ):
                     state.closing_write = stmt.body[0].value, outputs[0]
                 continues = self.block(stmt.body, state, unstable, depth + 1, class_outer)
                 state.closing_write = None

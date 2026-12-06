@@ -846,12 +846,12 @@ def test_py006_budget_keeps_http_clients_but_not_local_lookups(tmp_path: Path) -
     padding = "".join(f"{i}\n" for i in range(10_001))
     local_check = "import subprocess\nsubprocess.run(['python', '--version'])\n"
     cases = {
-        'configured.py': (
+        "configured.py": (
             "import httpx\ndef labels(url):\n"
             "    with httpx.Client() as client:\n        return client.get(url).text\n"
         ),
-        'local.py': "import httpx\nclient = httpx.Client()\nlabels = {}\nlabels.get('label')\n",
-        'file_uri.py': (
+        "local.py": "import httpx\nclient = httpx.Client()\nlabels = {}\nlabels.get('label')\n",
+        "file_uri.py": (
             "from urllib.request import urlopen\npath = 'file:///labels.txt'\nurlopen(path)\n"
         ),
     }

@@ -6,7 +6,16 @@ import re
 from pathlib import PurePosixPath
 
 from .static_values import (
-    UNKNOWN, Arguments, FileKey, PathValue, Remote, Symbol, Value, argument, body, file_key,
+    UNKNOWN,
+    Arguments,
+    FileKey,
+    PathValue,
+    Remote,
+    Symbol,
+    Value,
+    argument,
+    body,
+    file_key,
 )
 
 INLINE_FLAGS = {
@@ -18,7 +27,10 @@ INLINE_FLAGS = {
 }
 CODE_FLAGS = frozenset(flag for flags in INLINE_FLAGS.values() for flag in flags)
 _SHELL_APIS = {
-    "os.system", "os.popen", "subprocess.getoutput", "subprocess.getstatusoutput",
+    "os.system",
+    "os.popen",
+    "subprocess.getoutput",
+    "subprocess.getstatusoutput",
     "asyncio.create_subprocess_shell",
 }
 

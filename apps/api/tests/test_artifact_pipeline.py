@@ -801,7 +801,12 @@ def test_static_job_redelivery_preserves_prior_reports_and_rejections(tmp_path: 
         await repository.transition_review_status(aid, "prechecking")
         await repository.transition_review_status(aid, "scanning")
         old_run = await repository.create_review_run(
-            {"artifact_id": aid, "type": "static", "status": "succeeded", "ruleset_version": version}
+            {
+                "artifact_id": aid,
+                "type": "static",
+                "status": "succeeded",
+                "ruleset_version": version,
+            }
         )
         old_findings = await repository.replace_findings(
             aid,

@@ -436,7 +436,9 @@ def _is_constant_module_import(node: ast.Call, name: str) -> bool:
     return isinstance(first, ast.Constant) and isinstance(first.value, str) and bool(first.value)
 
 
-def _http_operation_after_cutoff(tree: ast.Module, aliases: dict[str, str], calls: set[str]) -> bool:
+def _http_operation_after_cutoff(
+    tree: ast.Module, aliases: dict[str, str], calls: set[str]
+) -> bool:
     """Recover same-file capabilities after a cutoff, never an execution proof."""
     if calls.isdisjoint(HTTP_CLIENTS) and calls.isdisjoint(HTTP_OPERATIONS):
         return False

@@ -65,8 +65,18 @@ class Arguments:
 
 
 Value = (
-    str | bytes | int | None | Symbol | Remote | Unknown | PathValue | OutputFile
-    | PendingRead | PendingProcess | Arguments
+    str
+    | bytes
+    | int
+    | None
+    | Symbol
+    | Remote
+    | Unknown
+    | PathValue
+    | OutputFile
+    | PendingRead
+    | PendingProcess
+    | Arguments
 )
 MAX_ARGS = 32
 MAX_LITERAL = 4096
@@ -99,20 +109,26 @@ HTTP_CLIENTS = {
 _HTTP_RESULTS = {
     f"{owner}.{method}": kind
     for owner, kind in {
-        "requests": "requests", "requests.api": "requests", "requests()": "requests",
-        "httpx": "httpx", "httpx()": "httpx", "async_httpx()": "await:httpx",
+        "requests": "requests",
+        "requests.api": "requests",
+        "requests()": "requests",
+        "httpx": "httpx",
+        "httpx()": "httpx",
+        "async_httpx()": "await:httpx",
         "aiohttp()": "aiohttp_request",
     }.items()
     for method in _METHODS
 }
-_HTTP_RESULTS.update({
-    "httpx.stream": "with:httpx_stream",
-    "httpx().stream": "with:httpx_stream",
-    "async_httpx().stream": "async_with:httpx_async_stream",
-    "aiohttp.request": "async_with:aiohttp",
-    "urllib.request.urlopen": "reader",
-    "urllib.request.urlretrieve": "download",
-})
+_HTTP_RESULTS.update(
+    {
+        "httpx.stream": "with:httpx_stream",
+        "httpx().stream": "with:httpx_stream",
+        "async_httpx().stream": "async_with:httpx_async_stream",
+        "aiohttp.request": "async_with:aiohttp",
+        "urllib.request.urlopen": "reader",
+        "urllib.request.urlretrieve": "download",
+    }
+)
 HTTP_OPERATIONS = frozenset(_HTTP_RESULTS)
 _HTTP_URL = re.compile(r"^https?://[^/?#\s]+", re.I)
 _SCHEME = re.compile(r"^[a-z][a-z0-9+.-]*:", re.I)
@@ -172,7 +188,11 @@ def attribute(receiver: Value, name: str) -> Value:
         if len(receiver.name) + len(name) < 128:
             return Symbol(f"{receiver.name}.{name}")
     if isinstance(receiver, Remote):
-        if name in {"text", "content"} and receiver.kind in {"requests", "requests_stream", "httpx"}:
+        if name in {"text", "content"} and receiver.kind in {
+            "requests",
+            "requests_stream",
+            "httpx",
+        }:
             return receiver.as_kind("text" if name == "text" else "bytes")
         if receiver.kind == "aiohttp" and name == "content":
             return receiver.as_kind("async_reader")
@@ -182,11 +202,17 @@ def attribute(receiver: Value, name: str) -> Value:
 
 
 _READS = {
-    ("reader", "read"): "bytes", ("httpx", "read"): "bytes", ("httpx", "aread"): "await:bytes",
-    ("httpx_stream", "read"): "bytes", ("requests_stream", "json"): "member",
-    ("async_reader", "read"): "await:bytes", ("aiohttp", "read"): "await:bytes",
-    ("aiohttp", "text"): "await:text", ("aiohttp", "json"): "await:member",
-    ("requests", "json"): "member", ("httpx", "json"): "member",
+    ("reader", "read"): "bytes",
+    ("httpx", "read"): "bytes",
+    ("httpx", "aread"): "await:bytes",
+    ("httpx_stream", "read"): "bytes",
+    ("requests_stream", "json"): "member",
+    ("async_reader", "read"): "await:bytes",
+    ("aiohttp", "read"): "await:bytes",
+    ("aiohttp", "text"): "await:text",
+    ("aiohttp", "json"): "await:member",
+    ("requests", "json"): "member",
+    ("httpx", "json"): "member",
 }
 
 
