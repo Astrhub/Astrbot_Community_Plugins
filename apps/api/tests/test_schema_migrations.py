@@ -310,6 +310,8 @@ async def run_artifact_migrations(database_url: str) -> None:
             "20261126_014_announcement_management",
             "20261126_015_download_tracking",
             "20261127_016_user_uploaded_avatar",
+            "20261127_017_user_sessions",
+            "20261128_018_official_plugin_categories",
         ]
         assert second == []
         table_names = await connection.fetch(
