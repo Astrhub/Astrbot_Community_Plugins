@@ -87,7 +87,7 @@ Compose 默认将 Runner 指向 `/run/user/10001/docker.sock`、UID/GID `10001:1
 
 - 工作台头部的“返回”会回到站内上一页并保留查询条件；切换工作台标签不计入历史，直接打开或没有可返回的站内页面时回到市场首页。
 - **版本摘要与插件用途**：“提交时间”下方的简介和作者取自本版本最近一次未被替代的成功预检。无可用快照时（如白名单直发包），使用市场登记资料并在行内标注来源，缺失项显示暂无。作者优先显示仓库所有者，无法解析时显示署名；两者不同时另列署名，不使用提交者身份。无论有无风险发现，都可在“结构化风险发现”标题下展开“插件用途”查看同一份简介。鉴权详情 `GET /v1/artifacts/{id}` 的 `plugin_metadata` 只返回 `source`、`desc`、`author` 和 `repo`。
-- **PY006 静态分流（`p1.3`）**：网络响应正文进入执行入口时，按 `download_and_execute`（`critical`）拒绝，并标出来源行和执行行。仅在同一文件发现 HTTP(S) 地址、请求操作和危险执行入口时，按 `network_execution_capabilities`（`medium`）提示人工核对，不据此自动批准或拒绝。构造客户端本身不算请求。其他规则和固定策略仍可独立阻断；新规则不改写历史报告或决定。
+- **PY006 静态分流（`p1.4`）**：扫描器追踪 HTTP(S) 正文、JSON 成员、字符串或字节变换、编译结果，以及同一作用域内写入后作为脚本运行的文件。只有来源和实际执行操作数都可确认时，才按 `download_and_execute`（`critical`）拒绝，并标出请求行和执行行。如果只能确认请求与执行能力共现，或追踪达到预算上限但仍有这两种能力，则按 `network_execution_capabilities`（`medium`）转人工。未等待的正文协程、本地文件地址和普通数据参数不构成拒绝依据。其他规则和固定策略仍独立生效。`p1.4` 用于新扫描，存量报告和决定保留原版本。
 - **管理员版本队列**：`GET /v1/admin/artifact-groups` 按市场插件 ID 分组，默认仅列待人工审查的版本，最早提交的在前。`GET /v1/admin/artifact-groups/{plugin_id}/versions` 分页列出组内版本，审批仍针对具体 artifact。两个接口均可按 `risk_level` 筛选；`status=all` 查看历史，`status=exceptions` 查看处理、发布或撤回失败的版本。
 - **人工审查操作**：管理员在扫描中、待审或处理失败状态下均可发表版本评论，并在核对包哈希后提交人工放行；包结构完整性、版本一致性、权限校验与禁止自批规则始终生效。人工评论、审批决定与发布任务在同一事务中持久化，失败或未执行的扫描结果不会被改写为通过。
 - **相关接口**：工作台通过 `GET /v1/artifacts/{id}/review-context` 获取基础版本与决定信息，通过 `POST /v1/admin/artifacts/{id}/review-action` 提交 `comment`、`manual_approve` 或 `retry_review` 操作（需携带理由、包 SHA-256 与幂等键，后两者还需 `confirmed=true`）。上述接口均返回 `private, no-store`。

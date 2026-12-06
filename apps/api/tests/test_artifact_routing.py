@@ -823,6 +823,52 @@ def test_py006_hint_cannot_auto_approve_or_override_independent_blockers(tmp_pat
     asyncio.run(route())
 
 
+def test_py006_stream_and_local_version_check_route_to_manual_review(tmp_path: Path) -> None:
+    source = (
+        "import httpx, subprocess, sys\n"
+        "async def inspect_version():\n"
+        "    async with httpx.AsyncClient() as client:\n"
+        "        async with client.stream('GET', 'https://example.invalid/labels') as reply:\n"
+        "            label = await reply.aread()\n"
+        "    return subprocess.run([sys.executable, '--version'])\n"
+    )
+    findings = _scan_sources(tmp_path, main_source=source)
+    hint = next(item for item in findings if item["rule_id"] == "PY006")
+    assert (hint["severity"], hint["deterministic"], hint["line_start"]) == ("medium", False, 6)
+    evaluation = _evaluate(
+        policy=_policy(auto_approve=True), findings=[{**hint, "run_id": "run-static"}]
+    )
+    assert evaluation.kind is RouteKind.MANUAL_REVIEW
+    assert evaluation.reason_codes == ("finding_requires_manual_review",)
+
+
+def test_py006_budget_keeps_http_clients_but_not_local_lookups(tmp_path: Path) -> None:
+    padding = "".join(f"{i}\n" for i in range(10_001))
+    local_check = "import subprocess\nsubprocess.run(['python', '--version'])\n"
+    cases = {
+        'configured.py': (
+            "import httpx\ndef labels(url):\n"
+            "    with httpx.Client() as client:\n        return client.get(url).text\n"
+        ),
+        'local.py': "import httpx\nclient = httpx.Client()\nlabels = {}\nlabels.get('label')\n",
+        'file_uri.py': (
+            "from urllib.request import urlopen\npath = 'file:///labels.txt'\nurlopen(path)\n"
+        ),
+    }
+    findings = _scan_sources(
+        tmp_path, extra_files={path: padding + src + local_check for path, src in cases.items()}
+    )
+    hints = [item for item in findings if item["rule_id"] == "PY006"]
+    assert [(item["file_path"], item["severity"], item["deterministic"]) for item in hints] == [
+        ("configured.py", "medium", False)
+    ]
+    assert "预算上限" in hints[0]["evidence_excerpt"]
+    route = _evaluate(
+        policy=_policy(auto_approve=True), findings=[{**hints[0], "run_id": "run-static"}]
+    )
+    assert route.kind is RouteKind.MANUAL_REVIEW
+
+
 def test_routing_stage_auto_rejects_deterministic_critical_with_audit_inputs(
     tmp_path: Path,
 ) -> None:

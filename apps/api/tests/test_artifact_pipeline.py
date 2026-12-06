@@ -793,15 +793,15 @@ def test_terminal_precheck_failure_closes_run_and_marks_processing_failed(tmp_pa
     assert jobs[0]["status"] == "failed"
 
 
-def test_static_job_redelivery_keeps_the_p12_report_and_rejection(tmp_path: Path) -> None:
-    async def scenario() -> None:
+def test_static_job_redelivery_preserves_prior_reports_and_rejections(tmp_path: Path) -> None:
+    async def scenario(version: str) -> None:
         repository, owner, plugin = make_repository()
         artifact = await repository.create_artifact(artifact_payload(plugin, owner))
         aid = artifact["id"]
         await repository.transition_review_status(aid, "prechecking")
         await repository.transition_review_status(aid, "scanning")
         old_run = await repository.create_review_run(
-            {"artifact_id": aid, "type": "static", "status": "succeeded", "ruleset_version": "p1.2"}
+            {"artifact_id": aid, "type": "static", "status": "succeeded", "ruleset_version": version}
         )
         old_findings = await repository.replace_findings(
             aid,
@@ -811,8 +811,8 @@ def test_static_job_redelivery_keeps_the_p12_report_and_rejection(tmp_path: Path
                     "rule_id": "PY006",
                     "fingerprint": "old-capability-finding",
                     "severity": "critical",
-                    "message": "旧规则发现同文件共现",
-                    "metadata": {"ruleset_version": "p1.2"},
+                    "message": "旧静态报告的发现",
+                    "metadata": {"ruleset_version": version},
                 }
             ],
         )
@@ -845,7 +845,8 @@ def test_static_job_redelivery_keeps_the_p12_report_and_rejection(tmp_path: Path
         current = await repository.get_artifact(aid)
         assert current and current["review_status"] == "rejected"
 
-    asyncio.run(scenario())
+    for version in ("p1.2", "p1.3"):
+        asyncio.run(scenario(version))
 
 
 def test_p1_precheck_and_static_recover_lost_worker_leases(tmp_path: Path) -> None:
@@ -912,6 +913,7 @@ def test_p1_precheck_and_static_recover_lost_worker_leases(tmp_path: Path) -> No
             findings = await repository.list_findings(submitted["id"])
             hint = next(item for item in findings if item["rule_id"] == "PY006")
             assert (hint["severity"], hint["deterministic"]) == ("medium", False)
+            assert hint["metadata"]["ruleset_version"] == "p1.4"
             assert not await repository.list_review_decisions(submitted["id"])
             return (
                 artifact,
@@ -930,7 +932,9 @@ def test_p1_precheck_and_static_recover_lost_worker_leases(tmp_path: Path) -> No
     assert artifact["review_status"] == "pending_review"
     assert [(run["attempt"], run["status"]) for run in precheck_runs] == [(2, "succeeded")]
     assert [(run["attempt"], run["status"]) for run in static_runs] == [(1, "succeeded")]
-    assert static_runs[0]["ruleset_version"] == "p1.3"
+    assert static_runs[0]["ruleset_version"] == "p1.4"
+    assert static_runs[0]["raw_result"]["ruleset_version"] == "p1.4"
+    assert static_runs[0]["coverage"]["ruleset_version"] == "p1.4"
     assert not any(job["type"] == "publish" for job in jobs)
     assert precheck_job["attempts"] == 2 and precheck_job["status"] == "succeeded"
     assert static_job["attempts"] == 2 and static_job["status"] == "succeeded"
