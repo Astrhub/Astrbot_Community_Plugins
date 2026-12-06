@@ -233,7 +233,8 @@ class StageContext:
 class ReviewStage(Protocol):
     job_type: str
 
-    async def execute(self, context: StageContext) -> StageOutcome: ...
+    async def execute(self, context: StageContext) -> StageOutcome:
+        """Run this review stage for the supplied job and return its outcome."""
 
 
 def _frozen_copy(value: Mapping[str, Any]) -> Mapping[str, Any]:

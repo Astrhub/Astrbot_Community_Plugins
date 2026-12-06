@@ -113,9 +113,11 @@ class DependencyAdvisoryProvider(Protocol):
         packages: Sequence[DependencyPackage],
         *,
         max_age_hours: int,
-    ) -> AdvisoryQueryResult: ...
+    ) -> AdvisoryQueryResult:
+        """Look up package advisories and report snapshot freshness against the age limit."""
 
-    async def close(self) -> None: ...
+    async def close(self) -> None:
+        """Release any resources owned by the advisory provider."""
 
 
 class _SnapshotModel(BaseModel):

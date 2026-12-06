@@ -78,7 +78,8 @@ class RuntimeResultStorage(Protocol):
         key: str,
         max_bytes: int,
         expected_sha256: str = "",
-    ) -> bytes: ...
+    ) -> bytes:
+        """Read a result object within the byte limit, checking its SHA-256 if supplied."""
 
 
 class RuntimeDispatchController:

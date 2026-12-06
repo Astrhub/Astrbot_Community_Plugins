@@ -50,22 +50,27 @@ from .models import (
 class ArtifactRepository(Protocol):
     async def create_artifact(
         self, payload: Mapping[str, Any], *, submission_generation: int | None = None
-    ) -> dict[str, Any]: ...
+    ) -> dict[str, Any]:
+        """Reuse a plugin artifact by hash or create it, queuing a job if given a generation."""
 
-    async def get_artifact(self, artifact_id: str) -> dict[str, Any] | None: ...
+    async def get_artifact(self, artifact_id: str) -> dict[str, Any] | None:
+        """Return an artifact and its plugin details, or None if the artifact is missing."""
 
-    async def get_publication_artifact(self, artifact_id: str) -> dict[str, Any] | None: ...
+    async def get_publication_artifact(self, artifact_id: str) -> dict[str, Any] | None:
+        """Return the artifact with any whitelist identity and approval evidence for publication."""
 
     async def get_artifact_by_published_key(self, published_key: str) -> dict[str, Any] | None:
         """Return an artifact using its unique published key."""
 
     async def get_artifact_by_sha(
         self, plugin_id: str, archive_sha256: str
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Return an artifact by plugin ID and archive SHA-256."""
 
     async def list_user_artifacts(
         self, user_id: str, limit: int, offset: int
-    ) -> list[dict[str, Any]]: ...
+    ) -> list[dict[str, Any]]:
+        """List artifacts submitted by the user or belonging to plugins they own, newest first."""
 
     async def list_review_queue(
         self,
@@ -74,11 +79,13 @@ class ArtifactRepository(Protocol):
         risk_level: str,
         limit: int,
         offset: int,
-    ) -> list[dict[str, Any]]: ...
+    ) -> list[dict[str, Any]]:
+        """List artifacts oldest first, optionally filtered by review status and risk level."""
 
     async def replace_artifact_files(
         self, artifact_id: str, files: Sequence[Mapping[str, Any]], tree_sha256: str
-    ) -> list[dict[str, Any]]: ...
+    ) -> list[dict[str, Any]]:
+        """Replace the artifact's file records and store the corresponding tree SHA-256."""
 
     async def update_artifact_manifest(
         self,
@@ -87,13 +94,17 @@ class ArtifactRepository(Protocol):
         version: str,
         normalized_version: str,
         tree_sha256: str,
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Save the manifest versions and tree SHA-256 while the artifact is in precheck."""
 
-    async def list_artifact_files(self, artifact_id: str) -> list[dict[str, Any]]: ...
+    async def list_artifact_files(self, artifact_id: str) -> list[dict[str, Any]]:
+        """List the artifact's recorded files in path order."""
 
-    async def get_artifact_file(self, artifact_id: str, file_id: str) -> dict[str, Any] | None: ...
+    async def get_artifact_file(self, artifact_id: str, file_id: str) -> dict[str, Any] | None:
+        """Return a file record only if it belongs to the specified artifact."""
 
-    async def get_artifact_category_state(self, artifact_id: str) -> dict[str, Any] | None: ...
+    async def get_artifact_category_state(self, artifact_id: str) -> dict[str, Any] | None:
+        """Return the category, its source, and the latest suggestion for the artifact's plugin."""
 
     async def apply_category_suggestion(
         self,
@@ -103,19 +114,24 @@ class ArtifactRepository(Protocol):
         confidence: float,
         reason: str,
         minimum_confidence: float,
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Save the suggestion; change an eligible category only if confidence meets the cutoff."""
 
     async def create_review_policy(
         self,
         payload: Mapping[str, Any],
         event: Mapping[str, Any] | None = None,
-    ) -> dict[str, Any]: ...
+    ) -> dict[str, Any]:
+        """Create or reuse a matching policy version and record the optional event."""
 
-    async def get_review_policy(self, policy_id: str) -> dict[str, Any] | None: ...
+    async def get_review_policy(self, policy_id: str) -> dict[str, Any] | None:
+        """Return the review policy with the given ID, or None if it is missing."""
 
-    async def get_active_review_policy(self) -> dict[str, Any] | None: ...
+    async def get_active_review_policy(self) -> dict[str, Any] | None:
+        """Return the active default review policy, or None if no default is active."""
 
-    async def list_review_policies(self, limit: int, offset: int) -> list[dict[str, Any]]: ...
+    async def list_review_policies(self, limit: int, offset: int) -> list[dict[str, Any]]:
+        """Return a page of review policies, newest first."""
 
     async def upsert_review_worker_heartbeat(
         self,
@@ -126,17 +142,23 @@ class ArtifactRepository(Protocol):
         ttl_seconds: int,
         capacity: int,
         active_count: int,
-    ) -> dict[str, Any]: ...
+    ) -> dict[str, Any]:
+        """Refresh the worker's component status, capacity, active count, and heartbeat expiry."""
 
-    async def list_review_worker_heartbeats(self, limit: int = 100) -> list[dict[str, Any]]: ...
+    async def list_review_worker_heartbeats(self, limit: int = 100) -> list[dict[str, Any]]:
+        """List worker heartbeats with a flag indicating whether each is still live."""
 
-    async def list_latest_review_tool_runs(self) -> list[dict[str, Any]]: ...
+    async def list_latest_review_tool_runs(self) -> list[dict[str, Any]]:
+        """Return the latest run of each monitored review type."""
 
-    async def get_review_observability_snapshot(self, since: datetime) -> dict[str, Any]: ...
+    async def get_review_observability_snapshot(self, since: datetime) -> dict[str, Any]:
+        """Return current queue and tool status and review metrics since the given time."""
 
-    async def append_review_policy_event(self, payload: Mapping[str, Any]) -> dict[str, Any]: ...
+    async def append_review_policy_event(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Record a policy event once for its idempotency key."""
 
-    async def list_review_policy_events(self, policy_id: str) -> list[dict[str, Any]]: ...
+    async def list_review_policy_events(self, policy_id: str) -> list[dict[str, Any]]:
+        """List events for the review policy in chronological order."""
 
     async def transition_review_policy(
         self,
@@ -147,16 +169,19 @@ class ArtifactRepository(Protocol):
         expected_active_policy_id: str | None,
         validation_summary: Mapping[str, Any] | None,
         event: Mapping[str, Any],
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Apply a policy lifecycle action against the expected state and record its event."""
 
     async def bind_artifact_policy(
         self, artifact_id: str, policy_id: str
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Bind a policy to the artifact without replacing a different policy snapshot."""
 
     async def snapshot_active_review_policy(
         self,
         artifact_id: str,
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Bind the validated active default policy if the artifact has no policy snapshot."""
 
     async def migrate_artifact_policy(
         self,
@@ -167,7 +192,8 @@ class ArtifactRepository(Protocol):
         reason: str,
         request_id: str,
         idempotency_key: str,
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Switch a nonterminal artifact's policy and clear its automated review completion time."""
 
     async def update_artifact_review_coverage(
         self,
@@ -175,7 +201,8 @@ class ArtifactRepository(Protocol):
         coverage: Mapping[str, Any],
         *,
         automated_review_completed: bool = False,
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Save review coverage and optional completion time without overwriting manual approval."""
 
     async def replace_artifact_diffs(
         self,
@@ -185,11 +212,14 @@ class ArtifactRepository(Protocol):
         current_tree_sha256: str,
         base_tree_sha256: str | None,
         diffs: Sequence[Mapping[str, Any]],
-    ) -> list[dict[str, Any]]: ...
+    ) -> list[dict[str, Any]]:
+        """Replace file diffs after verifying the current and optional base tree digests."""
 
-    async def list_artifact_diffs(self, artifact_id: str) -> list[dict[str, Any]]: ...
+    async def list_artifact_diffs(self, artifact_id: str) -> list[dict[str, Any]]:
+        """List the artifact's file diffs in path order with their resolved paths."""
 
-    async def get_artifact_diff(self, artifact_id: str, diff_id: str) -> dict[str, Any] | None: ...
+    async def get_artifact_diff(self, artifact_id: str, diff_id: str) -> dict[str, Any] | None:
+        """Return a file diff for the artifact with its base and current paths."""
 
     async def replace_dependency_edges(
         self,
@@ -197,9 +227,11 @@ class ArtifactRepository(Protocol):
         *,
         tree_sha256: str,
         edges: Sequence[Mapping[str, Any]],
-    ) -> list[dict[str, Any]]: ...
+    ) -> list[dict[str, Any]]:
+        """Replace the artifact's dependency edges if its tree matches the supplied digest."""
 
-    async def list_dependency_edges(self, artifact_id: str) -> list[dict[str, Any]]: ...
+    async def list_dependency_edges(self, artifact_id: str) -> list[dict[str, Any]]:
+        """List the artifact's dependency edges with their source and target paths."""
 
     async def replace_artifact_graph(
         self,
@@ -211,23 +243,29 @@ class ArtifactRepository(Protocol):
         coverage: Mapping[str, Any],
         base_artifact_id: str | None = None,
         base_tree_sha256: str | None = None,
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]: ...
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Save file graph annotations, dependency edges, and coverage for the expected tree."""
 
-    async def create_runtime_dispatch(self, payload: Mapping[str, Any]) -> dict[str, Any]: ...
+    async def create_runtime_dispatch(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Create a dispatch for a runtime review run, reusing a matching dispatch on retry."""
 
-    async def get_runtime_dispatch(self, dispatch_id: str) -> dict[str, Any] | None: ...
+    async def get_runtime_dispatch(self, dispatch_id: str) -> dict[str, Any] | None:
+        """Return the runtime dispatch with the given ID, or None if it is missing."""
 
     async def claim_runtime_dispatches(
         self, runner_id: str, limit: int, lease_seconds: int
-    ) -> list[dict[str, Any]]: ...
+    ) -> list[dict[str, Any]]:
+        """Lease queued dispatches or reclaim expired leases while attempts remain."""
 
     async def renew_runtime_dispatch_lease(
         self, dispatch_id: str, runner_id: str, lease_seconds: int
-    ) -> bool: ...
+    ) -> bool:
+        """Extend the lease only if the runner still owns the running dispatch."""
 
     async def complete_runtime_dispatch(
         self, dispatch_id: str, runner_id: str, payload: Mapping[str, Any]
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Record a terminal result only for a running dispatch leased to the runner."""
 
     async def cancel_runtime_dispatch(
         self,
@@ -235,9 +273,11 @@ class ArtifactRepository(Protocol):
         *,
         error_code: str,
         error_message: str,
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Cancel a queued or running dispatch, recording its error and releasing its lease."""
 
-    async def expire_runtime_dispatches(self, limit: int) -> list[dict[str, Any]]: ...
+    async def expire_runtime_dispatches(self, limit: int) -> list[dict[str, Any]]:
+        """Mark dispatches timed out when their last allowed lease expires."""
 
     async def collect_runtime_dispatch(
         self,
@@ -245,13 +285,16 @@ class ArtifactRepository(Protocol):
         run_payload: Mapping[str, Any] | None = None,
         findings: Sequence[Mapping[str, Any]] = (),
         sbom_payload: Mapping[str, Any] | None = None,
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Collect a terminal dispatch once, storing any supplied run result, findings, and SBOM."""
 
-    async def create_review_comment(self, payload: Mapping[str, Any]) -> dict[str, Any]: ...
+    async def create_review_comment(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Create a review comment thread and record its initial event."""
 
     async def append_review_comment_event(
         self, thread_id: str, payload: Mapping[str, Any]
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Apply a versioned comment event to the thread and return the updated thread."""
 
     async def get_review_comment(
         self,
@@ -259,7 +302,8 @@ class ArtifactRepository(Protocol):
         thread_id: str,
         *,
         event_limit: int = 20,
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Return an artifact's comment thread with its most recent events."""
 
     async def list_review_comments(
         self,
@@ -268,21 +312,27 @@ class ArtifactRepository(Protocol):
         limit: int = 100,
         offset: int = 0,
         event_limit: int = 20,
-    ) -> list[dict[str, Any]]: ...
+    ) -> list[dict[str, Any]]:
+        """Return a page of comment threads with recent events for each thread."""
 
-    async def count_review_comments(self, artifact_id: str) -> int: ...
+    async def count_review_comments(self, artifact_id: str) -> int:
+        """Count the comment threads on the artifact."""
 
-    async def lock_review_comments(self, artifact_id: str) -> int: ...
+    async def lock_review_comments(self, artifact_id: str) -> int:
+        """Lock the artifact's comment threads and return how many were newly locked."""
 
     async def update_finding_state(
         self, finding_id: str, payload: Mapping[str, Any]
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Apply the versioned finding update and record its state transition."""
 
-    async def list_finding_events(self, artifact_id: str) -> list[dict[str, Any]]: ...
+    async def list_finding_events(self, artifact_id: str) -> list[dict[str, Any]]:
+        """List the artifact's finding events in chronological order."""
 
     async def get_review_finding(
         self, artifact_id: str, finding_id: str
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Return the finding only if it belongs to the specified artifact."""
 
     async def list_review_history_records(
         self,
@@ -290,19 +340,25 @@ class ArtifactRepository(Protocol):
         *,
         limit: int,
         after: tuple[datetime, str, str] | None,
-    ) -> list[dict[str, Any]]: ...
+    ) -> list[dict[str, Any]]:
+        """Return a chronological page of artifact review history after the supplied cursor."""
 
-    async def create_artifact_sbom(self, payload: Mapping[str, Any]) -> dict[str, Any]: ...
+    async def create_artifact_sbom(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Record the SBOM digest and object key for a review run belonging to the artifact."""
 
-    async def list_artifact_sboms(self, artifact_id: str) -> list[dict[str, Any]]: ...
+    async def list_artifact_sboms(self, artifact_id: str) -> list[dict[str, Any]]:
+        """List the artifact's SBOM records in chronological order."""
 
-    async def get_review_history_sources(self, artifact_id: str) -> dict[str, Any]: ...
+    async def get_review_history_sources(self, artifact_id: str) -> dict[str, Any]:
+        """Return the artifact, runs, decisions, and events that make up its review history."""
 
-    async def create_review_run(self, payload: Mapping[str, Any]) -> dict[str, Any]: ...
+    async def create_review_run(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Create a review run, reusing a matching run when an idempotency key is supplied."""
 
     async def complete_review_run(
         self, run_id: str, payload: Mapping[str, Any]
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Record the run's final status and results unless manual review already closed it."""
 
     async def review_action(
         self,
@@ -314,9 +370,11 @@ class ArtifactRepository(Protocol):
         archive_sha256: str,
         confirmed: bool,
         idempotency_key: str,
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Apply a manual comment, approval, or review retry to the specified archive."""
 
-    async def list_review_runs(self, artifact_id: str) -> list[dict[str, Any]]: ...
+    async def list_review_runs(self, artifact_id: str) -> list[dict[str, Any]]:
+        """List the artifact's review runs in creation order, excluding superseded runs."""
 
     async def fail_open_review_runs(
         self,
@@ -326,13 +384,16 @@ class ArtifactRepository(Protocol):
         error_code: str,
         summary: str,
         run_id: str = "",
-    ) -> int: ...
+    ) -> int:
+        """Fail matching queued or running reviews and return the number changed."""
 
     async def replace_findings(
         self, artifact_id: str, run_id: str, findings: Sequence[Mapping[str, Any]]
-    ) -> list[dict[str, Any]]: ...
+    ) -> list[dict[str, Any]]:
+        """Replace the run's findings, matching them by artifact and fingerprint."""
 
-    async def list_findings(self, artifact_id: str) -> list[dict[str, Any]]: ...
+    async def list_findings(self, artifact_id: str) -> list[dict[str, Any]]:
+        """List findings in severity order, excluding those from superseded review runs."""
 
     async def transition_review_status(
         self,
@@ -341,23 +402,30 @@ class ArtifactRepository(Protocol):
         *,
         risk_level: str | None = None,
         rejection_code: str | None = None,
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Apply an allowed review transition and any supplied risk level or rejection code."""
 
     async def transition_publication_status(
         self, artifact_id: str, target: str
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Apply an allowed publication status transition to the artifact."""
 
-    async def enqueue_job(self, payload: Mapping[str, Any]) -> dict[str, Any]: ...
+    async def enqueue_job(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Queue a job or return the matching job for its idempotency key."""
 
-    async def list_artifact_jobs(self, artifact_id: str) -> list[dict[str, Any]]: ...
+    async def list_artifact_jobs(self, artifact_id: str) -> list[dict[str, Any]]:
+        """List the artifact's jobs in creation order, excluding superseded jobs."""
 
     async def claim_jobs(
         self, worker_id: str, limit: int, lease_seconds: int
-    ) -> list[dict[str, Any]]: ...
+    ) -> list[dict[str, Any]]:
+        """Lease eligible queued jobs or reclaim jobs whose leases have expired."""
 
-    async def renew_job_lease(self, job_id: str, worker_id: str, lease_seconds: int) -> bool: ...
+    async def renew_job_lease(self, job_id: str, worker_id: str, lease_seconds: int) -> bool:
+        """Extend the lease only if the worker still owns the running job."""
 
-    async def complete_job(self, job_id: str, worker_id: str) -> bool: ...
+    async def complete_job(self, job_id: str, worker_id: str) -> bool:
+        """Mark the worker's running job as succeeded and release its lease."""
 
     async def fail_job(
         self,
@@ -368,7 +436,8 @@ class ArtifactRepository(Protocol):
         error_message: str,
         retry: bool,
         retry_delay_seconds: int = 0,
-    ) -> bool: ...
+    ) -> bool:
+        """Record a leased job's failure and requeue it if a retry is requested and allowed."""
 
     async def decide_artifact(
         self,
@@ -388,7 +457,8 @@ class ArtifactRepository(Protocol):
         metadata: Mapping[str, Any] | None = None,
         risk_level: str | None = None,
         rejection_code: str | None = None,
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Record the decision, apply its review transition, and lock the artifact's comments."""
 
     async def approve_artifact(
         self,
@@ -399,7 +469,8 @@ class ArtifactRepository(Protocol):
         expected_repo_version: str,
         expected_normalized_version: str,
         idempotency_key: str,
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Approve a pending review and queue publication after checking versions and runs."""
 
     async def auto_approve_artifact(
         self,
@@ -416,7 +487,8 @@ class ArtifactRepository(Protocol):
         coverage_sha256: str,
         metadata: Mapping[str, Any],
         risk_level: str,
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Approve a scanning artifact and queue publication when versions and policy runs match."""
 
     async def prepare_whitelist_publication(
         self,
@@ -425,7 +497,8 @@ class ArtifactRepository(Protocol):
         *,
         expected_repo_version: str,
         expected_cdn_generation: int,
-    ) -> bool: ...
+    ) -> bool:
+        """Approve a quarantined release if whitelist checks pass, or queue its regular precheck."""
 
     async def request_revoke_artifact(
         self,
@@ -439,7 +512,8 @@ class ArtifactRepository(Protocol):
         metadata: Mapping[str, Any] | None = None,
         finding_link: Mapping[str, Any] | None = None,
         notification: Mapping[str, Any] | None = None,
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Record the revocation request and queue a revoke job for the current publication."""
 
     async def publish_artifact(
         self,
@@ -453,15 +527,19 @@ class ArtifactRepository(Protocol):
         expected_cdn_generation: int = 0,
         verified_archive_sha256: str | None = None,
         verified_repository: Mapping[str, str] | None = None,
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Make the artifact current after checking the repository version and CDN generation."""
 
-    async def revoke_artifact(self, artifact_id: str) -> dict[str, Any] | None: ...
+    async def revoke_artifact(self, artifact_id: str) -> dict[str, Any] | None:
+        """Mark the release revoked and unlist the plugin if this was its current artifact."""
 
     async def list_current_publications(
         self, plugin_ids: Sequence[str]
-    ) -> dict[str, dict[str, Any]]: ...
+    ) -> dict[str, dict[str, Any]]:
+        """Map the requested plugin IDs to their current publication records."""
 
-    async def list_review_decisions(self, artifact_id: str) -> list[dict[str, Any]]: ...
+    async def list_review_decisions(self, artifact_id: str) -> list[dict[str, Any]]:
+        """List the artifact's review decisions in chronological order."""
 
     async def record_decision(
         self,
@@ -480,17 +558,22 @@ class ArtifactRepository(Protocol):
         input_fingerprints: Sequence[str] = (),
         coverage_sha256: str = "",
         metadata: Mapping[str, Any] | None = None,
-    ) -> dict[str, Any]: ...
+    ) -> dict[str, Any]:
+        """Record a review decision by idempotency key without changing the artifact's status."""
 
-    async def enqueue_outbox(self, payload: Mapping[str, Any]) -> dict[str, Any]: ...
+    async def enqueue_outbox(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Queue an outbox event or return the existing event with the same deduplication key."""
 
-    async def list_pending_outbox(self, limit: int) -> list[dict[str, Any]]: ...
+    async def list_pending_outbox(self, limit: int) -> list[dict[str, Any]]:
+        """List queued or failed outbox events in creation order."""
 
     async def claim_outbox(
         self, worker_id: str, limit: int, lease_seconds: int
-    ) -> list[dict[str, Any]]: ...
+    ) -> list[dict[str, Any]]:
+        """Lease eligible outbox events to the worker, including events with expired leases."""
 
-    async def complete_outbox(self, event_id: str, worker_id: str) -> bool: ...
+    async def complete_outbox(self, event_id: str, worker_id: str) -> bool:
+        """Mark the worker's leased event delivered and release its lease."""
 
     async def fail_outbox(
         self,
@@ -500,9 +583,11 @@ class ArtifactRepository(Protocol):
         error_message: str,
         retry: bool,
         retry_delay_seconds: int = 0,
-    ) -> bool: ...
+    ) -> bool:
+        """Record a failed delivery for retry, or cancel the event when no retry is allowed."""
 
-    async def mark_outbox_delivered(self, event_id: str) -> bool: ...
+    async def mark_outbox_delivered(self, event_id: str) -> bool:
+        """Mark an undelivered event as delivered and report whether its status changed."""
 
 
 class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin):
