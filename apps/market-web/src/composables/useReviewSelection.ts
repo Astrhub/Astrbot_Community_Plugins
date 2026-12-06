@@ -106,6 +106,26 @@ export function buildReviewQuery(
 export function useReviewSelection(route: RouteLocationNormalizedLoaded, router: Router) {
   const selection = computed(() => parseReviewSelection(route.query));
 
+  function resolveLocalPage(path: unknown) {
+    return typeof path === "string" && /^\/(?![/\\])/.test(path) ? router.resolve(path) : null;
+  }
+
+  function goBack() {
+    let target = resolveLocalPage(router.options.history.state.back);
+    if (target?.name === "Home" && target.query.login === "required" && target.query.redirect) {
+      target = resolveLocalPage(target.query.redirect);
+    }
+    if (
+      !target?.matched.length ||
+      target.name === "NotFound" ||
+      target.name === "PluginWorkbench" ||
+      target.name === "AdminPlugins"
+    ) {
+      return router.replace("/");
+    }
+    router.back();
+  }
+
   async function replace(patch: ReviewSelectionPatch): Promise<void> {
     await router.replace({ query: buildReviewQuery(route.query, patch) });
   }
@@ -195,6 +215,7 @@ export function useReviewSelection(route: RouteLocationNormalizedLoaded, router:
 
   return {
     selection,
+    goBack,
     replace,
     setArtifact,
     setView,

@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 
 import { reactive } from "vue";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { createRouter, createWebHistory } from "vue-router";
 import type { LocationQuery, RouteLocationNormalizedLoaded, Router } from "vue-router";
 import { buildReviewQuery, parseReviewSelection, useReviewSelection } from "./useReviewSelection";
 
@@ -93,5 +94,60 @@ describe("review workspace route selection", () => {
       }),
     });
     expect(state.selection.value.lineStart).toBe(24);
+  });
+});
+
+describe("workbench header return", () => {
+  let router: Router;
+
+  beforeEach(() => {
+    window.history.replaceState(null, "", "/");
+    router = createRouter({
+      history: createWebHistory(),
+      routes: [
+        { path: "/", name: "Home", component: {} },
+        { path: "/plugin-workbench", name: "PluginWorkbench", component: {} },
+        { path: "/admin/plugins", name: "AdminPlugins", redirect: { name: "PluginWorkbench" } },
+        { path: "/:pathMatch(.*)*", name: "NotFound", component: {} },
+      ],
+    });
+  });
+
+  afterEach(() => router.options.history.destroy());
+
+  it("restores the original entry and query after changing workbench tabs", async () => {
+    const source = "/?q=calendar&page=3";
+    await router.push(source);
+    const { position } = router.options.history.state;
+    await router.push("/plugin-workbench?artifact=demo");
+    const review = useReviewSelection(router.currentRoute.value, router);
+    await review.setView("files");
+
+    const returned = new Promise<string>((resolve) => {
+      router.afterEach((to) => resolve(to.fullPath));
+    });
+    await review.goBack();
+    expect(await returned).toBe(source);
+    expect(router.options.history.state.position).toBe(position);
+  });
+
+  it.each([
+    null,
+    "https://outside.example/",
+    "//outside.example/",
+    "/\\outside.example/",
+    "/unknown-page",
+    "/plugin-workbench?view=summary",
+    "/admin/plugins",
+    "/?login=required&redirect=%2Fplugin-workbench%3Fartifact%3Ddemo",
+  ])("replaces the current entry with the market when back is %s", async (back) => {
+    await router.push({ path: "/plugin-workbench", state: back === null ? undefined : { back } });
+    const { position } = router.options.history.state;
+    const review = useReviewSelection(router.currentRoute.value, router);
+    await review.setView("history");
+    await review.goBack();
+
+    expect(router.currentRoute.value.fullPath).toBe("/");
+    expect(router.options.history.state.position).toBe(position);
   });
 });

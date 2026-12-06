@@ -691,7 +691,7 @@ onMounted(async () => {
         :refreshing="loadingList || loadingDetail || loadingPolicy"
         :artifact="selectedArtifact?.id === selectedId ? selectedArtifact : null"
         :policy-mode="selection.view === 'policy'"
-        @back="router.back()"
+        @back="reviewRoute.goBack"
         @refresh="refreshAll"
       />
     </template>
