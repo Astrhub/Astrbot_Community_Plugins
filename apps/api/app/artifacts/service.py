@@ -12,6 +12,7 @@ from .archive import (
     normalize_github_repo,
     normalize_supported_git_repo,
     normalize_version,
+    resolved_github_repo_url,
     validate_release_version,
 )
 from .comments import ReviewCommentLimits, ReviewCommentService
@@ -113,7 +114,8 @@ class ArtifactService:
         source = resolved_source or await self.github.resolve(
             str(plugin.get("repo") or ""), source_ref
         )
-        if source.repo_url != normalize_github_repo(str(plugin.get("repo") or "")):
+        canonical = normalize_github_repo(str(plugin.get("repo") or ""))
+        if resolved_github_repo_url(source.repo_url) != canonical:
             raise ArtifactServiceError(
                 "github_repository_changed", "仓库来源不一致", status_code=409
             )

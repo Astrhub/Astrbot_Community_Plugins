@@ -12,7 +12,12 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from .artifacts.archive import PrecheckError, normalize_github_repo, normalize_version
+from .artifacts.archive import (
+    PrecheckError,
+    normalize_github_repo,
+    normalize_version,
+    resolved_github_repo_url,
+)
 from .artifacts.github_source import GithubSourceError
 from .artifacts.storage import ArtifactStorageError
 from .auth import can_configure_plugin_cdn, is_admin
@@ -28,11 +33,12 @@ from .git_sources.registry import ensure_valid_provider_token, get_provider_adap
 PERMANENT_CDN_HTTP_STATUSES = {400, 403, 404, 409, 413, 422}
 
 
-def _canonical_repo_url(repo: str) -> str:
-    try:
-        return normalize_git_repo_url(repo)
-    except GitSourceError:
-        return normalize_github_repo(repo)
+def _same_cdn_repo(left: str | None, right: str | None) -> bool:
+    """Fold GitHub path case and keep exact matching for other providers."""
+    if left == right:
+        return bool(left)
+    canonical = resolved_github_repo_url(left)
+    return canonical is not None and canonical == resolved_github_repo_url(right)
 
 
 def cdn_enabled(plugin: Mapping[str, Any]) -> bool:
@@ -257,26 +263,27 @@ class CdnSubscriptions:
         proof.pop("auth_reference", None)
         if enabled:
             try:
-                proof_repo = _canonical_repo_url(str(proof.get("repo") or ""))
-                plugin_repo = _canonical_repo_url(str(plugin["repo"]))
-            except (PrecheckError, GitSourceError):
-                proof_repo = ""
-                plugin_repo = "mismatch"
-            if not proof or proof_repo != plugin_repo:
+                proof_repo = normalize_git_repo_url(str(proof.get("repo") or ""))
+                plugin_repo = normalize_git_repo_url(str(plugin["repo"]))
+                matches = _same_cdn_repo(proof_repo, plugin_repo)
+            except (ValueError, GitSourceError):
+                matches = False
+            if not matches:
                 raise cdn_error("cdn_authorization_required", "开启 CDN 前需要验证仓库权限", 403)
             proof["plugin_owner_user_id"] = str(plugin["owner_user_id"])
         target = version_key(plugin.get("repo_version") or plugin.get("version"))
         scope = (
             "provider",
-            "repo",
             "id",
             "owner_id",
             "user_id",
             "plugin_owner_user_id",
             "binding_generation",
         )
-        same_scope = old and all(
-            str(proof.get(key)) == str(old["authorization"].get(key)) for key in scope
+        same_scope = (
+            old
+            and _same_cdn_repo(proof.get("repo"), old["authorization"].get("repo"))
+            and all(str(proof.get(key)) == str(old["authorization"].get(key)) for key in scope)
         )
         if (
             old
@@ -545,10 +552,11 @@ async def verify_subscription(
         or current.get("disabled", False) is not False
     ):
         raise cdn_error("cdn_repository_unavailable", "CDN 仅支持公开且未归档的仓库", 403)
+    current_repo = resolved_github_repo_url(f"https://github.com/{current.get('full_name') or ''}")
     if (
         str(current.get("id")) != str(proof["id"])
         or str((current.get("owner") or {}).get("id")) != str(proof["owner_id"])
-        or "https://github.com/" + str(current.get("full_name") or "") != canonical
+        or current_repo != canonical
     ):
         raise cdn_error("cdn_repository_changed", "仓库身份或归属已变化，需要重新授权", 403)
     return user, current
@@ -594,7 +602,7 @@ async def process_cdn_reviews(
                 if (
                     published.get("publication_status") == "published"
                     and version_key(published.get("version")) == claim["requested_version"]
-                    and published.get("source_repo") == plugin["repo"]
+                    and _same_cdn_repo(published.get("source_repo"), plugin["repo"])
                 ):
                     await subscriptions.finish(claim, artifact_id=published["id"])
                     return

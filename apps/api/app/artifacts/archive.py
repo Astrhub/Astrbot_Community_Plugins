@@ -313,10 +313,24 @@ def normalize_github_repo(value: str) -> str:
     if len(parts) != 2:
         raise PrecheckError("repo_invalid", "metadata repo 必须指向 GitHub 仓库根地址")
     owner, repo = parts
-    repo = repo.removesuffix(".git")
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+", owner) or not re.fullmatch(r"[A-Za-z0-9_.-]+", repo):
+    if repo.lower().endswith(".git"):
+        repo = repo[:-4]
+    if any(
+        part in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9_.-]+", part) for part in (owner, repo)
+    ):
         raise PrecheckError("repo_invalid", "metadata repo 地址不合规")
     return f"https://github.com/{owner.lower()}/{repo.lower()}"
+
+
+def resolved_github_repo_url(value: str | None) -> str | None:
+    """Normalize a resolved identity without stripping anything from its owner/repo path."""
+    if not isinstance(value, str) or not value.startswith("https://github.com/"):
+        return None
+    try:
+        canonical = normalize_github_repo(value)
+    except ValueError:
+        return None
+    return canonical if value.lower() == canonical else None
 
 
 def normalize_supported_git_repo(value: str) -> str:

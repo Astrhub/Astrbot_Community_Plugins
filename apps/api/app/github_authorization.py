@@ -14,7 +14,7 @@ import httpx
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import HTTPException, Request
 
-from .artifacts.archive import normalize_github_repo
+from .artifacts.archive import normalize_github_repo, resolved_github_repo_url
 from .auth import is_admin
 from .git_sources.credentials import CredentialStore, oauth_credential_cipher
 from .git_sources.models import (
@@ -659,10 +659,11 @@ async def _verify_admin_publication(
         or current.get("disabled", False) is not False
     ):
         raise auth_error(403, "github_repository_unavailable", "仓库必须公开且未归档或禁用")
+    current_repo = resolved_github_repo_url(f"https://github.com/{current.get('full_name') or ''}")
     if (
         str(current.get("id") or "") != str(proof["id"])
         or str((current.get("owner") or {}).get("id") or "") != str(proof["owner_id"])
-        or "https://github.com/" + str(current.get("full_name") or "") != canonical
+        or current_repo != canonical
     ):
         raise auth_error(409, "github_repository_changed", "GitHub 仓库身份或所属方已变化")
 

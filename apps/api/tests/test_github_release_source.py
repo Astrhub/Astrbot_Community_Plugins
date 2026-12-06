@@ -217,7 +217,7 @@ def test_select_release_zip_asset_disambiguates_and_rejects_untrusted_or_ambiguo
 
 def test_resolve_cdn_source_prefers_latest_release_and_falls_back_on_404(monkeypatch) -> None:
     app = main.create_app(load_settings({}), InMemoryMarketStore())
-    repository = {"full_name": "alice/astrbot_plugin_demo", "default_branch": "main"}
+    repository = {"full_name": "Alice/AstrBot_Plugin_Demo", "default_branch": "main"}
 
     async def scenario() -> tuple[ResolvedGithubSource, ResolvedGithubSource]:
         async def with_release(_app, _repo, *, suffix="", allow_not_found=False):
@@ -258,6 +258,8 @@ def test_resolve_cdn_source_prefers_latest_release_and_falls_back_on_404(monkeyp
         return first, second
 
     release_source, branch_source = asyncio.run(scenario())
+    canonical = "https://github.com/alice/astrbot_plugin_demo"
+    assert release_source.repo_url == branch_source.repo_url == canonical
     assert release_source.release_tag == "v2.0.0"
     assert release_source.archive_url.endswith("astrbot_plugin_demo-v2.0.0.zip")
     assert branch_source.release_tag == ""

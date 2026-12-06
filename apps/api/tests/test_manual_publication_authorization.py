@@ -9,6 +9,7 @@ from fastapi import HTTPException
 
 from app import main
 from app.artifacts.service import ArtifactService
+from app.cdn import CdnSubscriptions
 from app.github_authorization import verify_publication_access
 from app.main import create_app
 from test_github_authorization import authorized, repo, settings
@@ -54,10 +55,18 @@ async def manual_fixture(tmp_path):
     return SimpleNamespace(app=SimpleNamespace(state=state)), store, artifact, decision, proof
 
 
-def test_expired_author_session_does_not_block_active_admin_approval(tmp_path):
+def test_expired_author_session_does_not_block_active_admin_approval(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        httpx.AsyncHTTPTransport,
+        "handle_async_request",
+        AsyncMock(side_effect=AssertionError("Unexpected outbound HTTP request")),
+    )
+
     async def run():
         request, store, artifact, decision, _ = await manual_fixture(tmp_path)
-        loader = AsyncMock(return_value=repo())
+        identity = store.list_oauth_identities(artifact["submitted_by"])[0]
+        assert store.delete_oauth_credential(identity["credential_ref"])
+        loader = AsyncMock(return_value=repo(full_name="My-Org/AstrBot_Plugin_Demo"))
         result = await verify_publication_access(request, "a1", site_repository_loader=loader)
         assert result == {
             "artifact_id": "a1",
@@ -71,6 +80,7 @@ def test_expired_author_session_does_not_block_active_admin_approval(tmp_path):
         decision.update(action="auto_approve", source="policy")
         with pytest.raises(HTTPException) as denied:
             await verify_publication_access(request, "a1", site_repository_loader=loader)
+        assert denied.value.status_code == 409
         assert denied.value.detail["code"] == "github_authorization_required"
         assert loader.await_count == 1
 
@@ -86,17 +96,11 @@ def test_expired_author_session_does_not_block_active_admin_approval(tmp_path):
         ("address", "github_repository_changed"),
         ("github_identity", "github_identity_changed"),
         ("proof", "github_authorization_required"),
-        ("repository_id", "github_repository_changed"),
-        ("owner_id", "github_repository_changed"),
-        ("private", "github_repository_unavailable"),
-        ("archived", "github_repository_unavailable"),
-        ("disabled", "github_repository_unavailable"),
     ],
 )
 def test_site_publication_keeps_approval_identity_and_repository_guards(tmp_path, change, code):
     async def run():
         request, store, artifact, decision, proof = await manual_fixture(tmp_path)
-        current = repo()
         if change == "reviewer":
             store.update_user_role(decision["reviewer_user_id"], "user")
         elif change == "hash":
@@ -109,17 +113,51 @@ def test_site_publication_keeps_approval_identity_and_repository_guards(tmp_path
             proof["github_user_id"] = "other"
         elif change == "proof":
             proof.pop("verified_at")
-        elif change == "repository_id":
-            current["id"] = 90
-        elif change == "owner_id":
-            current["owner"]["id"] = 90
-        else:
-            current[change] = True
         with pytest.raises(HTTPException) as denied:
             await verify_publication_access(
-                request, "a1", site_repository_loader=AsyncMock(return_value=current)
+                request, "a1", site_repository_loader=AsyncMock(return_value=repo())
             )
         assert denied.value.detail["code"] == code
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("patch", "reason"),
+    [
+        ({"id": 90}, "changed"),
+        ({"owner": {"id": 90}}, "changed"),
+        ({"full_name": "my-org/astrbot_plugin_renamed"}, "changed"),
+        ({"full_name": "new-owner/astrbot_plugin_demo"}, "changed"),
+        ({"full_name": ""}, "changed"),
+        ({"full_name": "my-org//astrbot_plugin_demo"}, "changed"),
+        ({"full_name": "my-org/astrbot_plugin_demo?ref=Main"}, "changed"),
+        ({"full_name": "my-org/astrbot_plugin_demo/tree/Main"}, "changed"),
+        ({"private": True}, "unavailable"),
+        ({"archived": True}, "unavailable"),
+        ({"disabled": True}, "unavailable"),
+    ],
+)
+def test_site_and_subscription_rechecks_reject_repository_changes(tmp_path, patch, reason):
+    async def run():
+        request, store, artifact, _, proof = await manual_fixture(tmp_path)
+        loader = AsyncMock(return_value=repo(**patch))
+        with pytest.raises(HTTPException) as manual:
+            await verify_publication_access(request, "a1", site_repository_loader=loader)
+        assert manual.value.status_code == (409 if reason == "changed" else 403)
+        assert manual.value.detail["code"] == f"github_repository_{reason}"
+
+        await CdnSubscriptions(store).configure(
+            artifact["plugin_id"],
+            enabled=True,
+            actor=store.get_user_by_id(artifact["submitted_by"]),
+            authorization=proof,
+        )
+        proof["mode"] = "cdn_subscription"
+        with pytest.raises(HTTPException) as subscribed:
+            await verify_publication_access(request, "a1", site_repository_loader=loader)
+        assert subscribed.value.status_code == 403
+        assert subscribed.value.detail["code"] == f"cdn_repository_{reason}"
 
     asyncio.run(run())
 

@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -239,7 +241,9 @@ async def process(app, store, *, source_error=None):
 
 def test_automatic_review_downloads_once_pins_commit_and_requeues_only_new_versions(market):
     client, app, store, metadata = market
-    plugin = submit(client, cdn_enabled=True).json()
+    plugin = submit(
+        client, cdn_enabled=True, repo="https://github.com/Alice/AstrBot_Plugin_Demo"
+    ).json()
 
     async def run():
         count, _, source_loader = await process(app, store)
@@ -268,6 +272,121 @@ def test_automatic_review_downloads_once_pins_commit_and_requeues_only_new_versi
         assert (await CdnSubscriptions(store).get(plugin["id"]))["requested_version"] == "2.0.0"
 
     asyncio.run(run())
+
+
+def test_mixed_case_github_cdn_resolves_builds_and_reuses_publication(market, monkeypatch):
+    client, app, store, _ = market
+    canonical = "https://github.com/alice/astrbot_plugin_demo"
+    response = submit(client, cdn_enabled=True, repo="https://github.com/ALICE/AstrBot_Plugin_Demo")
+    assert response.status_code == 201
+    plugin = response.json()
+    subscriptions = CdnSubscriptions(store)
+    owner = store.get_user_by_id(plugin["owner_user_id"])
+    store.upsert_options({"GITHUB_API_TOKEN": "fixture-site-token"})
+    bundle = plugin_zip()
+    commit = "a" * 40
+    api = "https://api.github.com/repos/alice/astrbot_plugin_demo"
+    archive_url = f"https://codeload.github.com/alice/astrbot_plugin_demo/zip/{commit}"
+    calls = []
+
+    async def run():
+        row = await subscriptions.get(plugin["id"])
+        proof = {**row["authorization"], "repo": canonical}
+        current = await subscriptions.configure(
+            plugin["id"], enabled=True, actor=owner, authorization=proof
+        )
+        assert current["cdn_generation"] == plugin["cdn_generation"]
+
+        async def github(_transport, request):
+            url = str(request.url)
+            calls.append(url)
+            if url == api:
+                return httpx.Response(
+                    200,
+                    json=github_repo(
+                        id=proof["id"],
+                        owner={"id": proof["owner_id"]},
+                        full_name="Alice/AstrBot_Plugin_DEMO",
+                        default_branch="Main",
+                    ),
+                )
+            if url == f"{api}/releases/latest":
+                return httpx.Response(404)
+            if url == f"{api}/commits/Main":
+                return httpx.Response(200, json={"sha": commit})
+            if url == archive_url:
+                return httpx.Response(200, content=bundle)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", github)
+
+        async def review():
+            count = await process_cdn_reviews(
+                app,
+                repository_loader=lambda repo: main.fetch_publication_repository(app, repo),
+                source_loader=lambda repo: main.resolve_cdn_source(app, repo),
+            )
+            assert count == 1
+            result = await subscriptions.get(plugin["id"])
+            assert result["state"] == "submitted", result["last_error_code"]
+            return result["artifact_id"]
+
+        artifacts = app.state.artifact_runtime.repository.artifacts
+        artifacts["previous"] = {
+            "id": "previous",
+            "plugin_id": plugin["id"],
+            "source_repo": "https://github.com/previous-owner/astrbot_plugin_demo",
+            "archive_sha256": "b" * 64,
+            "version": "v1.0.0",
+            "publication_status": "published",
+        }
+        store.update_plugin_metadata(plugin["id"], {"current_artifact_id": "previous"})
+        artifact_id = await review()
+        assert artifact_id != "previous"
+        artifact = artifacts[artifact_id]
+        assert artifact["source_repo"] == canonical
+        assert artifact["source_ref"] == "Main"
+        assert artifact["source_commit_sha"] == commit
+        assert artifact["archive_sha256"] == sha256(bundle).hexdigest()
+        assert calls == [api, f"{api}/releases/latest", f"{api}/commits/Main", archive_url]
+
+        artifact.update(publication_status="published", version="v1.0.0")
+        store.update_plugin_metadata(plugin["id"], {"current_artifact_id": artifact_id})
+        await subscriptions.configure(plugin["id"], enabled=False, actor=owner)
+        await subscriptions.configure(plugin["id"], enabled=True, actor=owner, authorization=proof)
+        calls.clear()
+        assert await review() == artifact_id
+        assert calls == [api]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "repo_url",
+    [
+        "https://github.com/other/astrbot_plugin_demo",
+        "https://github.com/alice/astrbot_plugin_demo/tree/Main",
+        "https://github.com/alice/astrbot_plugin_demo?ref=Main",
+    ],
+)
+def test_submit_github_rejects_changed_or_invalid_resolved_repo(market, repo_url):
+    client, app, store, _ = market
+    plugin = submit(client, cdn_enabled=True).json()
+    service = app.state.artifact_runtime.service
+    service.github.stream_archive = Mock(side_effect=AssertionError("Unexpected download"))
+    source = ResolvedGithubSource(repo_url, "alice", "astrbot_plugin_demo", "Main", "a" * 40)
+
+    with pytest.raises(ArtifactServiceError) as denied:
+        asyncio.run(
+            service.submit_github(
+                plugin=plugin,
+                user=store.get_user_by_id(plugin["owner_user_id"]),
+                source_ref=source.requested_ref,
+                resolved_source=source,
+            )
+        )
+    assert (denied.value.status_code, denied.value.code) == (409, "github_repository_changed")
+    service.github.stream_archive.assert_not_called()
 
 
 def test_fetch_failure_is_durable_and_expired_leases_recover_without_stale_completion(market):
