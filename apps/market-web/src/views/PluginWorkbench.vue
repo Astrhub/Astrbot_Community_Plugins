@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, shallowRef, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, shallowRef, watch } from "vue";
 import { storeToRefs } from "pinia";
 import { useRoute, useRouter } from "vue-router";
 import { NTabPane, NTabs, useMessage } from "naive-ui";
@@ -15,7 +15,7 @@ import ReviewFileBrowser from "@/components/workbench/ReviewFileBrowser.vue";
 import ReviewHistoryTimeline from "@/components/workbench/ReviewHistoryTimeline.vue";
 import ReviewPolicyPanel from "@/components/workbench/ReviewPolicyPanel.vue";
 import ReviewSummaryPanel from "@/components/workbench/ReviewSummaryPanel.vue";
-import { useReviewSelection } from "@/composables/useReviewSelection";
+import { useReviewSelection, type ReviewSelection } from "@/composables/useReviewSelection";
 import { useArtifactStore } from "@/stores/artifacts";
 import { useReviewWorkspaceStore, WorkspaceApiError } from "@/stores/reviewWorkspace";
 import { usePluginStore } from "@/stores/plugins";
@@ -23,7 +23,7 @@ import { useReviewPolicyStore } from "@/stores/reviewPolicy";
 import type { Plugin } from "@/types";
 import type {
   ArtifactFinding,
-  ArtifactReviewStatus,
+  ArtifactQueueStatus,
   ArtifactRiskLevel,
   ReviewAnchor,
   ReviewCommentCreateInput,
@@ -44,6 +44,7 @@ const reviewRoute = useReviewSelection(route, router);
 const { currentUser } = storeToRefs(pluginStore);
 const {
   items,
+  groups,
   detail,
   loadingList,
   loadingDetail,
@@ -89,6 +90,7 @@ const {
 
 const myPlugins = shallowRef<Plugin[]>([]);
 const initialized = shallowRef(false);
+let disposed = false;
 const drawerOpen = shallowRef(false);
 const submissionSection = shallowRef<HTMLElement | null>(null);
 
@@ -108,10 +110,16 @@ const currentNickname = computed(
         "",
     ) || "当前用户",
 );
+const policyMode = computed(() => selection.value.view === "policy");
+const queueStatus = computed(() => selection.value.status || "pending_review");
+const authorStatus = computed(() => {
+  const status = selection.value.status;
+  return status === "all" || status === "exceptions" ? "" : status;
+});
 const visibleItems = computed(() =>
   items.value.filter(
     (item) =>
-      (!selection.value.status || item.review_status === selection.value.status) &&
+      (!authorStatus.value || item.review_status === authorStatus.value) &&
       (!selection.value.risk || item.risk_level === selection.value.risk),
   ),
 );
@@ -153,18 +161,21 @@ const selectedAnchor = computed<ReviewAnchor | null>(() => {
 });
 
 async function refreshList(): Promise<void> {
-  if (!currentUser.value) return;
+  if (!currentUser.value || policyMode.value) return;
   try {
+    let firstId: string | undefined;
     if (isAdmin.value) {
-      await artifactStore.loadQueue({
-        reviewStatus: selection.value.status,
-        riskLevel: selection.value.risk,
-      });
+      const page = await artifactStore.loadGroups(
+        { status: queueStatus.value, risk: selection.value.risk },
+        selection.value.page,
+      );
+      firstId = page?.items[0]?.first_artifact_id;
     } else {
       await artifactStore.loadMine();
+      firstId = visibleItems.value[0]?.id;
     }
-    if (selection.value.view !== "policy" && !selectedId.value && visibleItems.value[0]) {
-      await reviewRoute.setArtifact(visibleItems.value[0].id);
+    if (firstId && initialized.value && !policyMode.value && !selectedId.value) {
+      await reviewRoute.replace({ artifact: firstId });
     }
   } catch (error) {
     message.error(errorMessage(error, "版本列表加载失败"));
@@ -176,13 +187,12 @@ async function refreshAll(): Promise<void> {
     await loadPolicyWorkspace();
     return;
   }
-  await refreshList();
-  if (selectedId.value) await loadSelected(selectedId.value);
+  await Promise.all([refreshList(), selectedId.value ? loadSelected(selectedId.value) : undefined]);
 }
 
 async function selectArtifact(artifactId: string): Promise<void> {
   drawerOpen.value = false;
-  await reviewRoute.setArtifact(artifactId);
+  if (!isAdmin.value || artifactId !== selectedId.value) await reviewRoute.setArtifact(artifactId);
 }
 
 async function loadSelected(artifactId: string): Promise<void> {
@@ -199,12 +209,31 @@ async function loadSelected(artifactId: string): Promise<void> {
     workspaceStore.loadDiffs(artifactId),
     workspaceStore.loadComments(artifactId),
   ]);
-  if (selectedId.value !== artifactId) return;
+  if (!initialized.value || policyMode.value || selectedId.value !== artifactId) return;
   if (results[0]?.status === "rejected") {
     message.error(errorMessage(results[0].reason, "审查详情加载失败"));
     return;
   }
   await ensureViewData();
+}
+
+const evidenceFields = [
+  "view",
+  "fileId",
+  "diffId",
+  "hunkId",
+  "side",
+  "lineStart",
+  "lineEnd",
+] as const;
+
+function stillViewing(state: ReviewSelection): boolean {
+  const current = selection.value;
+  return (
+    !disposed &&
+    current.artifactId === state.artifactId &&
+    evidenceFields.every((field) => current[field] === state[field])
+  );
 }
 
 async function ensureViewData(): Promise<void> {
@@ -218,6 +247,7 @@ async function ensureViewData(): Promise<void> {
   try {
     if (state.view === "files") {
       const page = files.value || (await workspaceStore.loadFiles(artifactId));
+      if (!stillViewing(state)) return;
       const selected = page?.items.find((item) => item.id === state.fileId);
       if (!state.fileId && page?.items[0]) {
         await reviewRoute.selectFile(page.items[0].id);
@@ -231,6 +261,7 @@ async function ensureViewData(): Promise<void> {
     }
     if (state.view === "diff") {
       const page = diffs.value || (await workspaceStore.loadDiffs(artifactId));
+      if (!stillViewing(state)) return;
       if (!state.diffId && page?.items[0]) {
         await selectDiff(page.items[0].id);
         return;
@@ -258,12 +289,13 @@ async function loadPolicyWorkspace(): Promise<void> {
   }
 }
 
-function changeStatus(status: string): void {
-  void reviewRoute.setStatus(status as ArtifactReviewStatus | "");
+function changeStatus(status: ArtifactQueueStatus | ""): void {
+  if (isAdmin.value) void reviewRoute.setQueueFilters({ status });
+  else if (status !== "all" && status !== "exceptions") void reviewRoute.setStatus(status);
 }
 
 function changeRisk(risk: ArtifactRiskLevel | ""): void {
-  void reviewRoute.setRisk(risk);
+  void reviewRoute.setQueueFilters({ risk });
 }
 
 function changeView(view: string | number): void {
@@ -630,25 +662,28 @@ function errorMessage(error: unknown, fallback: string): string {
   return error instanceof Error && error.message ? error.message : fallback;
 }
 
-watch(selectedId, (artifactId) => {
-  if (initialized.value) void loadSelected(artifactId);
-});
 watch(
-  () => [selection.value.status, selection.value.risk, isAdmin.value] as const,
-  () => {
-    if (initialized.value) void refreshList();
+  () => (policyMode.value ? "" : selectedId.value),
+  (artifactId) => {
+    if (initialized.value) void loadSelected(artifactId);
   },
 );
 watch(
-  () =>
-    [
-      selection.value.view,
-      selection.value.fileId,
-      selection.value.diffId,
-      selection.value.hunkId,
-      selection.value.side,
-      selection.value.lineStart,
-    ] as const,
+  [
+    () => selection.value.status,
+    () => selection.value.risk,
+    () => selection.value.page,
+    isAdmin,
+    policyMode,
+  ],
+  () => {
+    if (!initialized.value) return;
+    if (policyMode.value) artifactStore.resetQueue();
+    else void refreshList();
+  },
+);
+watch(
+  evidenceFields.map((field) => () => selection.value[field]),
   () => {
     if (
       initialized.value &&
@@ -661,20 +696,24 @@ watch(
 
 onMounted(async () => {
   await pluginStore.loadCurrentUser();
-  if (!currentUser.value) return;
+  if (disposed || !currentUser.value) return;
   if (selection.value.view === "policy" && !isAdmin.value) {
     await reviewRoute.setView("summary");
+    if (disposed) return;
   }
   if (!isAdmin.value) {
-    myPlugins.value = await pluginStore.loadMyPlugins().catch(() => []);
+    const plugins = await pluginStore.loadMyPlugins().catch(() => []);
+    if (disposed) return;
+    myPlugins.value = plugins;
   }
   initialized.value = true;
-  await refreshList();
-  if (selection.value.view === "policy") {
-    await loadPolicyWorkspace();
-  } else if (selectedId.value) {
-    await loadSelected(selectedId.value);
-  }
+  await refreshAll();
+});
+
+onBeforeUnmount(() => {
+  disposed = true;
+  initialized.value = false;
+  artifactStore.resetQueue();
 });
 </script>
 
@@ -687,7 +726,7 @@ onMounted(async () => {
     <template #header>
       <PluginReviewHeader
         :is-admin="isAdmin"
-        :item-count="selection.view === 'policy' ? policies.length : visibleItems.length"
+        :item-count="isAdmin ? (groups?.items.length ?? null) : visibleItems.length"
         :refreshing="loadingList || loadingDetail || loadingPolicy"
         :artifact="selectedArtifact?.id === selectedId ? selectedArtifact : null"
         :policy-mode="selection.view === 'policy'"
@@ -700,13 +739,16 @@ onMounted(async () => {
       <PluginReviewSidebar
         :artifacts="visibleItems"
         :selected-id="selectedId"
-        :status-filter="selection.status"
+        :status-filter="isAdmin ? queueStatus : authorStatus"
+        :page="selection.page"
         :risk-filter="selection.risk"
         :loading="loadingList"
         :is-admin="isAdmin"
         @select="selectArtifact"
         @status-change="changeStatus"
         @risk-change="changeRisk"
+        @change-page="reviewRoute.setQueuePage"
+        @retry="refreshList"
       />
     </template>
 

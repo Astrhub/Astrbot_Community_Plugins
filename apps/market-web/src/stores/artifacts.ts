@@ -3,14 +3,19 @@ import { defineStore } from "pinia";
 import type {
   ArtifactDecision,
   ArtifactDetail,
+  ArtifactGroup,
+  ArtifactQueuePage,
+  ArtifactQueueStatus,
   ArtifactRiskLevel,
   PluginArtifact,
 } from "@/types/artifacts";
 import { usePluginStore } from "./plugins";
 
+const PAGE_SIZE = 20;
+
 type QueueFilters = {
-  reviewStatus?: string;
-  riskLevel?: ArtifactRiskLevel | "";
+  status: ArtifactQueueStatus;
+  risk: ArtifactRiskLevel | "";
 };
 
 function errorText(value: unknown): string {
@@ -21,6 +26,15 @@ function errorText(value: unknown): string {
 
 export const useArtifactStore = defineStore("artifacts", () => {
   const items = shallowRef<PluginArtifact[]>([]);
+  const groups = shallowRef<ArtifactQueuePage<ArtifactGroup> | null>(null);
+  const groupError = shallowRef("");
+  const expandedGroupId = shallowRef("");
+  const groupVersions = shallowRef<ArtifactQueuePage<PluginArtifact> | null>(null);
+  const versionPage = shallowRef(1);
+  const loadingVersions = shallowRef(false);
+  const versionError = shallowRef("");
+  let groupQuery = "";
+  let versionsRequest = 0;
   const detail = shallowRef<ArtifactDetail | null>(null);
   const reviewContext = shallowRef<{
     artifact: PluginArtifact;
@@ -66,6 +80,7 @@ export const useArtifactStore = defineStore("artifacts", () => {
   }
 
   async function loadMine(): Promise<PluginArtifact[]> {
+    if (groupQuery) resetQueue();
     const requestId = ++listRequest;
     loadingList.value = true;
     try {
@@ -78,20 +93,87 @@ export const useArtifactStore = defineStore("artifacts", () => {
     }
   }
 
-  async function loadQueue(filters: QueueFilters = {}): Promise<PluginArtifact[]> {
-    const requestId = ++listRequest;
+  function closeGroup(): void {
+    versionsRequest++;
+    expandedGroupId.value = "";
+    groupVersions.value = null;
+    versionPage.value = 1;
+    versionError.value = "";
+    loadingVersions.value = false;
+  }
+
+  function resetQueue(): void {
+    listRequest++;
+    groupQuery = "";
+    groups.value = null;
+    groupError.value = "";
+    loadingList.value = false;
+    closeGroup();
+  }
+
+  async function loadGroupVersions(pluginId: string, page = 1): Promise<void> {
+    if (!groups.value?.items.some((group) => group.plugin_id === pluginId)) return;
+    const id = ++versionsRequest;
+    expandedGroupId.value = pluginId;
+    versionPage.value = page;
+    groupVersions.value = null;
+    versionError.value = "";
+    loadingVersions.value = true;
+    const query = new URLSearchParams(groupQuery);
+    query.set("offset", String((page - 1) * PAGE_SIZE));
+    try {
+      const result = await request<ArtifactQueuePage<PluginArtifact>>(
+        `/v1/admin/artifact-groups/${encodeURIComponent(pluginId)}/versions?${query}`,
+      );
+      if (id === versionsRequest) groupVersions.value = result;
+    } catch (error) {
+      if (id === versionsRequest)
+        versionError.value = error instanceof Error ? error.message : "版本列表加载失败";
+    } finally {
+      if (id === versionsRequest) loadingVersions.value = false;
+    }
+  }
+
+  async function loadGroups(
+    filters: QueueFilters,
+    page: number,
+  ): Promise<ArtifactQueuePage<ArtifactGroup> | null> {
+    const query = new URLSearchParams({
+      status: filters.status,
+      limit: String(PAGE_SIZE),
+      offset: String((page - 1) * PAGE_SIZE),
+    });
+    if (filters.risk) query.set("risk_level", filters.risk);
+    if (query.toString() !== groupQuery) resetQueue();
+    groupQuery = query.toString();
+    const id = ++listRequest;
+    groupError.value = "";
     loadingList.value = true;
     try {
-      const query = new URLSearchParams();
-      if (filters.reviewStatus) query.set("review_status", filters.reviewStatus);
-      if (filters.riskLevel) query.set("risk_level", filters.riskLevel);
-      const suffix = query.size ? `?${query.toString()}` : "";
-      const payload = await request<{ items: PluginArtifact[] }>(`/v1/admin/artifacts${suffix}`);
-      const result = payload.items || [];
-      if (requestId === listRequest) items.value = result;
+      const result = await request<ArtifactQueuePage<ArtifactGroup>>(
+        `/v1/admin/artifact-groups?${query}`,
+      );
+      if (id !== listRequest) return null;
+      groups.value = result;
+      if (expandedGroupId.value) {
+        const group = result.items.find((item) => item.plugin_id === expandedGroupId.value);
+        if (group) {
+          const lastPage = Math.ceil(group.version_count / PAGE_SIZE);
+          void loadGroupVersions(group.plugin_id, Math.min(versionPage.value, lastPage));
+        } else {
+          closeGroup();
+        }
+      }
       return result;
+    } catch (error) {
+      if (id === listRequest) {
+        groupError.value = error instanceof Error ? error.message : "插件队列加载失败";
+        groups.value = null;
+        closeGroup();
+      }
+      return null;
     } finally {
-      if (requestId === listRequest) loadingList.value = false;
+      if (id === listRequest) loadingList.value = false;
     }
   }
 
@@ -303,7 +385,17 @@ export const useArtifactStore = defineStore("artifacts", () => {
     deciding,
     selectedArtifact,
     loadMine,
-    loadQueue,
+    groups,
+    groupError,
+    expandedGroupId,
+    groupVersions,
+    versionPage,
+    loadingVersions,
+    versionError,
+    loadGroups,
+    loadGroupVersions,
+    closeGroup,
+    resetQueue,
     loadDetail,
     submitUpload,
     submitGithub,

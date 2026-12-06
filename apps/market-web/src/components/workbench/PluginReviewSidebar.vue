@@ -1,18 +1,17 @@
 <script setup lang="ts">
-import { NEmpty, NSelect, NSpin, NTag } from "naive-ui";
-import type { ArtifactRiskLevel, PluginArtifact } from "@/types/artifacts";
-import {
-  REVIEW_STATUS_LABELS,
-  RISK_LABELS,
-  formatArtifactTime,
-  reviewTagType,
-  riskTagType,
-} from "@/utils/artifacts";
+import { computed } from "vue";
+import { NButton, NEmpty, NSelect, NSpin } from "naive-ui";
+import type { ArtifactQueueStatus, ArtifactRiskLevel, PluginArtifact } from "@/types/artifacts";
+import { useArtifactStore } from "@/stores/artifacts";
+import { REVIEW_STATUS_LABELS, RISK_LABELS } from "@/utils/artifacts";
+import ReviewQueuePager from "./ReviewQueuePager.vue";
+import ReviewVersionList from "./ReviewVersionList.vue";
 
-defineProps<{
+const props = defineProps<{
   artifacts: PluginArtifact[];
   selectedId: string;
-  statusFilter: string;
+  statusFilter: ArtifactQueueStatus | "";
+  page: number;
   riskFilter: ArtifactRiskLevel | "";
   loading: boolean;
   isAdmin: boolean;
@@ -20,43 +19,45 @@ defineProps<{
 
 defineEmits<{
   select: [artifactId: string];
-  statusChange: [status: string];
+  statusChange: [status: ArtifactQueueStatus | ""];
+  changePage: [page: number];
+  retry: [];
   riskChange: [risk: ArtifactRiskLevel | ""];
 }>();
 
-const statusOptions = [
-  { label: "全部状态", value: "" },
-  { label: "隔离中", value: "quarantined" },
-  { label: "基础校验", value: "prechecking" },
-  { label: "待人工审查", value: "pending_review" },
-  { label: "需要修改", value: "changes_requested" },
-  { label: "处理中", value: "scanning" },
-  { label: "已批准", value: "approved" },
-  { label: "已拒绝", value: "rejected" },
-  { label: "已撤回", value: "withdrawn" },
-  { label: "处理失败", value: "processing_failed" },
-];
+const store = useArtifactStore();
+const statusOptions = computed(() => [
+  { label: "全部状态", value: props.isAdmin ? "all" : "" },
+  ...(props.isAdmin ? [{ label: "异常版本", value: "exceptions" }] : []),
+  ...Object.entries(REVIEW_STATUS_LABELS).map(([value, label]) => ({ value, label })),
+]);
 const riskOptions = [
   { label: "全部风险", value: "" },
-  { label: "严重风险", value: "critical" },
-  { label: "高风险", value: "high" },
-  { label: "中风险", value: "medium" },
-  { label: "低风险", value: "low" },
-  { label: "无命中", value: "none" },
+  ...Object.entries(RISK_LABELS).map(([value, label]) => ({ value, label })),
 ];
+const emptyMessage = computed(() => {
+  if (props.page > 1) return "本页没有匹配的插件";
+  if (props.statusFilter === "pending_review" && !props.riskFilter) return "暂无待人工审查的版本";
+  return "没有符合筛选条件的插件";
+});
+
+function toggleGroup(pluginId: string) {
+  if (store.expandedGroupId === pluginId) store.closeGroup();
+  else void store.loadGroupVersions(pluginId);
+}
 </script>
 
 <template>
   <section class="review-sidebar" aria-label="Artifact 列表">
     <div class="review-sidebar__toolbar">
-      <strong>{{ isAdmin ? "待审队列" : "我的版本" }}</strong>
+      <strong>{{ isAdmin ? "插件队列" : "我的版本" }}</strong>
       <div class="review-sidebar__filters">
         <NSelect
           size="small"
           :value="statusFilter"
           :options="statusOptions"
           aria-label="筛选审查状态"
-          @update:value="$emit('statusChange', String($event || ''))"
+          @update:value="$emit('statusChange', $event as ArtifactQueueStatus | '')"
         />
         <NSelect
           v-if="isAdmin"
@@ -68,36 +69,89 @@ const riskOptions = [
         />
       </div>
     </div>
-    <NSpin :show="loading">
-      <div v-if="artifacts.length" class="review-sidebar__list">
-        <button
-          v-for="artifact in artifacts"
-          :key="artifact.id"
-          type="button"
-          class="artifact-row"
-          :class="{ 'artifact-row--selected': artifact.id === selectedId }"
-          :aria-current="artifact.id === selectedId ? 'true' : undefined"
-          @click="$emit('select', artifact.id)"
-        >
-          <span class="artifact-row__title">
-            {{ artifact.plugin_name || artifact.plugin_id }}
-          </span>
-          <span class="artifact-row__version">
-            {{ artifact.version || "版本待解析" }} · {{ artifact.source_type }}
-          </span>
-          <span class="artifact-row__tags">
-            <NTag size="tiny" :type="reviewTagType(artifact.review_status)">
-              {{ REVIEW_STATUS_LABELS[artifact.review_status] }}
-            </NTag>
-            <NTag size="tiny" :type="riskTagType(artifact.risk_level)">
-              {{ RISK_LABELS[artifact.risk_level] }}
-            </NTag>
-          </span>
-          <time class="artifact-row__time">{{ formatArtifactTime(artifact.created_at) }}</time>
-        </button>
-      </div>
-      <NEmpty v-else class="review-sidebar__empty" description="暂无版本记录" />
-    </NSpin>
+    <div class="review-sidebar__scroll">
+      <NSpin :show="loading">
+        <template v-if="isAdmin">
+          <p v-if="loading && !store.groups" class="review-sidebar__empty" role="status">
+            正在加载插件队列…
+          </p>
+          <NEmpty
+            v-if="store.groupError"
+            class="review-sidebar__empty"
+            :description="store.groupError"
+          >
+            <template #extra><NButton size="small" @click="$emit('retry')">重试</NButton></template>
+          </NEmpty>
+          <section v-for="group in store.groups?.items" :key="group.plugin_id" class="plugin-group">
+            <button
+              type="button"
+              class="plugin-group__toggle"
+              :aria-expanded="store.expandedGroupId === group.plugin_id"
+              @click="toggleGroup(group.plugin_id)"
+            >
+              <strong>{{ group.plugin_name || group.plugin_id }}</strong>
+              <span>{{ group.plugin_repo || group.plugin_id }}</span>
+              <span>
+                {{ group.version_count }} 个匹配版本 ·
+                {{ store.expandedGroupId === group.plugin_id ? "收起" : "展开" }}
+              </span>
+            </button>
+            <div v-if="store.expandedGroupId === group.plugin_id" class="plugin-group__versions">
+              <p v-if="store.loadingVersions" role="status">正在加载版本…</p>
+              <NEmpty v-else-if="store.versionError" :description="store.versionError">
+                <template #extra>
+                  <NButton
+                    size="small"
+                    @click="store.loadGroupVersions(group.plugin_id, store.versionPage)"
+                  >
+                    重试
+                  </NButton>
+                </template>
+              </NEmpty>
+              <ReviewVersionList
+                v-else-if="store.groupVersions?.items.length"
+                :artifacts="store.groupVersions.items"
+                :selected-id="selectedId"
+                grouped
+                @select="$emit('select', $event)"
+              />
+              <p v-else>本页没有匹配的版本</p>
+              <ReviewQueuePager
+                label="版本"
+                :page="store.versionPage"
+                :has-more="store.groupVersions?.has_more ?? false"
+                :loading="store.loadingVersions"
+                @change="store.loadGroupVersions(group.plugin_id, $event)"
+              />
+            </div>
+          </section>
+          <NEmpty
+            v-if="!loading && !store.groupError && !store.groups?.items.length"
+            class="review-sidebar__empty"
+            :description="emptyMessage"
+          >
+            <template v-if="statusFilter !== 'all'" #extra>
+              <NButton size="small" @click="$emit('statusChange', 'all')">查看全部状态</NButton>
+            </template>
+          </NEmpty>
+        </template>
+        <ReviewVersionList
+          v-else-if="artifacts.length"
+          :artifacts="artifacts"
+          :selected-id="selectedId"
+          @select="$emit('select', $event)"
+        />
+        <NEmpty v-else class="review-sidebar__empty" description="暂无版本记录" />
+      </NSpin>
+    </div>
+    <ReviewQueuePager
+      v-if="isAdmin"
+      label="插件"
+      :page="page"
+      :has-more="store.groups?.has_more ?? false"
+      :loading="loading"
+      @change="$emit('changePage', $event)"
+    />
   </section>
 </template>
 
@@ -105,12 +159,15 @@ const riskOptions = [
 .review-sidebar {
   position: sticky;
   top: 72px;
-  max-height: calc(100vh - 72px);
-  overflow-y: auto;
+  display: flex;
+  height: calc(100dvh - 72px);
+  flex-direction: column;
+  overflow: hidden;
 }
 
 .review-sidebar__toolbar {
   display: grid;
+  flex: none;
   gap: 10px;
   padding: 18px;
   border-bottom: 1px solid var(--border-base);
@@ -122,49 +179,41 @@ const riskOptions = [
   gap: 8px;
 }
 
-.review-sidebar__list {
-  display: grid;
+.review-sidebar__scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
-.artifact-row {
+.plugin-group__toggle {
   display: grid;
   width: 100%;
-  gap: 6px;
-  padding: 16px 18px;
+  gap: 4px;
+  padding: 12px 18px;
   border: 0;
   border-bottom: 1px solid var(--border-base);
   background: transparent;
   color: var(--text-primary);
   text-align: left;
+  overflow-wrap: anywhere;
   cursor: pointer;
 }
 
-.artifact-row:hover,
-.artifact-row--selected {
+.plugin-group__toggle:hover,
+.plugin-group__toggle[aria-expanded="true"] {
   background: var(--hover-color);
 }
 
-.artifact-row--selected {
-  box-shadow: inset 3px 0 var(--primary-color);
-}
-
-.artifact-row__title {
-  overflow: hidden;
-  font-weight: 700;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.artifact-row__version,
-.artifact-row__time {
+.plugin-group__toggle span,
+.plugin-group__versions p {
   color: var(--text-secondary);
   font-size: 12px;
 }
 
-.artifact-row__tags {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
+.plugin-group__versions {
+  padding-inline-start: 12px;
+  border-inline-start: 2px solid var(--border-base);
 }
 
 .review-sidebar__empty {
@@ -174,7 +223,7 @@ const riskOptions = [
 @media (max-width: 860px) {
   .review-sidebar {
     position: static;
-    max-height: none;
+    height: 100%;
   }
 }
 </style>

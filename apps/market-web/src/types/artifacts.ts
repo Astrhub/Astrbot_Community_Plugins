@@ -22,6 +22,23 @@ export type ArtifactPublicationStatus =
 
 export type ArtifactRiskLevel = "none" | "low" | "medium" | "high" | "critical";
 
+export type ArtifactQueueStatus = ArtifactReviewStatus | "all" | "exceptions";
+
+export interface ArtifactGroup {
+  plugin_id: string;
+  plugin_name: string;
+  plugin_repo: string;
+  version_count: number;
+  first_artifact_id: string;
+}
+
+export interface ArtifactQueuePage<T> {
+  items: T[];
+  limit: number;
+  offset: number;
+  has_more: boolean;
+}
+
 export interface PluginArtifact {
   id: string;
   plugin_id: string;

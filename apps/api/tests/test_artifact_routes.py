@@ -200,12 +200,23 @@ def test_artifact_routes_enforce_ownership_and_publish_feed(tmp_path: Path) -> N
         still_pending = client.get(f"/v1/artifacts/{artifact_id}", headers=owner_headers).json()
         assert still_pending["artifact"]["review_status"] == "pending_review"
         store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.0.0"})
+        groups_url = "/v1/admin/artifact-groups"
+        reviewer_headers = {"x-dev-github-login": "reviewer"}
+        groups = client.get(groups_url, headers=reviewer_headers).json()["items"]
+        assert [(g["plugin_id"], g["version_count"]) for g in groups] == [(plugin["id"], 1)]
         approved = client.post(
             f"/v1/admin/artifacts/{artifact_id}/approve",
             headers={"x-dev-github-login": "reviewer", "idempotency-key": "approve-route"},
             json={"reason": "manual review passed"},
         )
         assert approved.status_code == 200
+        assert client.get(groups_url, headers=reviewer_headers).json()["items"] == []
+        history = client.get(
+            f"{groups_url}/{plugin['id']}/versions",
+            params={"status": "approved"},
+            headers=reviewer_headers,
+        )
+        assert [item["id"] for item in history.json()["items"]] == [artifact_id]
         asyncio.run(app.state.artifact_runtime.job_runner.run_once())
 
         feed = client.get("/plugins.json").json()

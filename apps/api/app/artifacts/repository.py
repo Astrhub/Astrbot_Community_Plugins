@@ -45,6 +45,16 @@ from .models import (
     validate_publication_transition,
     validate_review_transition,
 )
+from .schemas import ArtifactQueueQuery
+
+_QUEUE_FILTER_SQL = """
+    ($1::text = 'all' OR a.review_status = $1 OR (
+        $1 = 'exceptions' AND (
+            a.review_status = 'processing_failed'
+            OR a.publication_status IN ('publish_failed', 'revoke_failed')
+        )
+    )) AND ($2::text IS NULL OR a.risk_level = $2)
+"""
 
 
 class ArtifactRepository(Protocol):
@@ -84,6 +94,14 @@ class ArtifactRepository(Protocol):
         offset: int,
     ) -> list[dict[str, Any]]:
         """List artifacts oldest first, optionally filtered by review status and risk level."""
+
+    async def list_artifact_groups(self, query: ArtifactQueueQuery) -> list[dict[str, Any]]:
+        """List matching plugin groups in queue order, including one lookahead group."""
+
+    async def list_artifact_group_versions(
+        self, plugin_id: str, query: ArtifactQueueQuery
+    ) -> list[dict[str, Any]]:
+        """List one plugin's matching versions in queue order, including one lookahead version."""
 
     async def replace_artifact_files(
         self, artifact_id: str, files: Sequence[Mapping[str, Any]], tree_sha256: str
@@ -874,6 +892,53 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
             risk_level,
             limit,
             offset,
+        )
+        return [_record(row) for row in rows]
+
+    async def list_artifact_groups(self, query: ArtifactQueueQuery) -> list[dict[str, Any]]:
+        rows = await self._pool().fetch(
+            f"""
+            WITH first_match AS (
+                SELECT DISTINCT ON (a.plugin_id)
+                       a.plugin_id, a.id, a.created_at,
+                       count(*) OVER (PARTITION BY a.plugin_id) AS version_count
+                  FROM plugin_artifacts a
+                 WHERE {_QUEUE_FILTER_SQL}
+              ORDER BY a.plugin_id, a.created_at, a.id COLLATE "C"
+            )
+            SELECT f.plugin_id, p.name AS plugin_name, p.repo AS plugin_repo,
+                   f.version_count, f.id AS first_artifact_id
+              FROM first_match f
+              JOIN market_plugins p ON p.id = f.plugin_id
+          ORDER BY f.created_at, f.plugin_id COLLATE "C"
+             LIMIT $3 OFFSET $4
+            """,
+            query.status,
+            query.risk_level,
+            query.limit + 1,
+            query.offset,
+        )
+        return [_record(row) for row in rows]
+
+    async def list_artifact_group_versions(
+        self, plugin_id: str, query: ArtifactQueueQuery
+    ) -> list[dict[str, Any]]:
+        rows = await self._pool().fetch(
+            f"""
+            SELECT a.*, p.name AS plugin_name, p.repo AS plugin_repo,
+                   p.repo_version, p.owner_user_id, current.version AS published_version
+              FROM plugin_artifacts a
+              JOIN market_plugins p ON p.id = a.plugin_id
+         LEFT JOIN plugin_artifacts current ON current.id = p.current_artifact_id
+             WHERE {_QUEUE_FILTER_SQL} AND a.plugin_id = $3
+          ORDER BY a.created_at, a.id COLLATE "C"
+             LIMIT $4 OFFSET $5
+            """,
+            query.status,
+            query.risk_level,
+            plugin_id,
+            query.limit + 1,
+            query.offset,
         )
         return [_record(row) for row in rows]
 
@@ -2866,6 +2931,50 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
         ]
         items.sort(key=lambda item: item["created_at"])
         return deepcopy(items[offset : offset + limit])
+
+    def _ordered_queue_artifacts(
+        self, query: ArtifactQueueQuery, plugin_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        items = []
+        for artifact in self.artifacts.values():
+            if plugin_id is not None and artifact["plugin_id"] != plugin_id:
+                continue
+            if query.risk_level is not None and artifact["risk_level"] != query.risk_level:
+                continue
+            review_status = artifact["review_status"]
+            if query.status == "exceptions":
+                if review_status != "processing_failed" and artifact["publication_status"] not in {
+                    "publish_failed",
+                    "revoke_failed",
+                }:
+                    continue
+            elif query.status != "all" and review_status != query.status:
+                continue
+            items.append(artifact)
+        return sorted(items, key=lambda a: (_parse_time(a["created_at"]), a["plugin_id"], a["id"]))
+
+    async def list_artifact_groups(self, query: ArtifactQueueQuery) -> list[dict[str, Any]]:
+        groups: dict[str, dict[str, Any]] = {}
+        for artifact in self._ordered_queue_artifacts(query):
+            plugin_id = artifact["plugin_id"]
+            if plugin_id not in groups:
+                first = self._with_plugin(artifact)
+                groups[plugin_id] = {
+                    "plugin_id": plugin_id,
+                    "plugin_name": first["plugin_name"],
+                    "plugin_repo": first["plugin_repo"],
+                    "version_count": 0,
+                    "first_artifact_id": first["id"],
+                }
+            groups[plugin_id]["version_count"] += 1
+        return list(groups.values())[query.offset : query.offset + query.limit + 1]
+
+    async def list_artifact_group_versions(
+        self, plugin_id: str, query: ArtifactQueueQuery
+    ) -> list[dict[str, Any]]:
+        items = self._ordered_queue_artifacts(query, plugin_id)
+        page = items[query.offset : query.offset + query.limit + 1]
+        return [deepcopy(self._with_plugin(item)) for item in page]
 
     async def replace_artifact_files(
         self,

@@ -242,49 +242,76 @@ describe("useArtifactStore", () => {
     expect(requestedUrls[1]).toContain("artifact%2FA/reject");
   });
 
-  it("keeps the newest queue filter result when an older request finishes last", async () => {
-    let resolveOlder: ((response: Response) => void) | undefined;
-    const older = new Promise<Response>((resolve) => {
-      resolveOlder = resolve;
-    });
-    const highRisk = {
-      id: "artifact-high",
-      plugin_id: "astrbot_plugin_demo",
-      version: "v1.0.0",
-      normalized_version: "1.0.0",
-      source_type: "upload",
-      archive_sha256: "a".repeat(64),
-      size_bytes: 128,
-      review_status: "pending_review",
-      publication_status: "unpublished",
-      risk_level: "high",
-      created_at: "2026-07-10T00:00:00Z",
-      updated_at: "2026-07-10T00:00:00Z",
-    };
-    const criticalRisk = { ...highRisk, id: "artifact-critical", risk_level: "critical" };
+  it("keeps the latest group page and sends explicit status and risk filters", async () => {
+    const older = Promise.withResolvers<Response>();
+    const latest = { plugin_id: "current", first_artifact_id: "current-v1" };
     const fetchMock = vi
       .fn()
-      .mockReturnValueOnce(older)
+      .mockReturnValueOnce(older.promise)
       .mockResolvedValueOnce(
-        new Response(JSON.stringify({ items: [criticalRisk] }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        }),
+        Response.json({ items: [latest], limit: 20, offset: 20, has_more: true }),
       );
     vi.stubGlobal("fetch", fetchMock);
     const store = useArtifactStore();
-
-    const olderRequest = store.loadQueue({ riskLevel: "high" });
-    await store.loadQueue({ riskLevel: "critical" });
-    resolveOlder?.(
-      new Response(JSON.stringify({ items: [highRisk] }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      }),
-    );
-    await olderRequest;
-
-    expect(store.items.map((item) => item.id)).toEqual(["artifact-critical"]);
+    const stale = store.loadGroups({ status: "pending_review", risk: "" }, 1);
+    await store.loadGroups({ status: "exceptions", risk: "high" }, 2);
+    older.resolve(Response.json({ items: [], limit: 20, offset: 0, has_more: false }));
+    expect(await stale).toBeNull();
+    expect(store.groups?.items).toEqual([latest]);
+    expect(store.groups?.has_more).toBe(true);
+    const url = new URL(fetchMock.mock.calls[1]![0], "https://market.example");
+    expect(url.pathname).toBe("/v1/admin/artifact-groups");
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      status: "exceptions",
+      risk_level: "high",
+      limit: "20",
+      offset: "20",
+    });
     expect(store.loadingList).toBe(false);
+  });
+
+  it("loads one group's versions on demand and ignores responses after switching or collapsing", async () => {
+    const group = (id: string) => ({
+      plugin_id: id,
+      plugin_name: "同名插件",
+      plugin_repo: id,
+      version_count: 21,
+      first_artifact_id: `${id}-v1`,
+    });
+    const staleGroup = Promise.withResolvers<Response>();
+    const stalePage = Promise.withResolvers<Response>();
+    const page = (items: unknown[], offset = 0) =>
+      Response.json({ items, limit: 20, offset, has_more: false });
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(page([group("one/plugin"), group("two/plugin")]))
+      .mockReturnValueOnce(staleGroup.promise)
+      .mockResolvedValueOnce(page([{ id: "new" }], 20))
+      .mockReturnValueOnce(stalePage.promise);
+    vi.stubGlobal("fetch", fetchMock);
+    const store = useArtifactStore();
+    await store.loadGroups({ status: "all", risk: "high" }, 1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const first = store.loadGroupVersions("one/plugin");
+    await store.loadGroupVersions("two/plugin", 2);
+    staleGroup.resolve(page([{ id: "old" }]));
+    await first;
+    expect(store.expandedGroupId).toBe("two/plugin");
+    expect(store.groupVersions?.items).toEqual([{ id: "new" }]);
+    const url = new URL(fetchMock.mock.calls[2]![0], "https://market.example");
+    expect(url.pathname).toBe("/v1/admin/artifact-groups/two%2Fplugin/versions");
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      status: "all",
+      risk_level: "high",
+      limit: "20",
+      offset: "20",
+    });
+    const late = store.loadGroupVersions("two/plugin");
+    store.closeGroup();
+    stalePage.reject(new Error("late error"));
+    await late;
+    expect(store.groupVersions).toBeNull();
+    expect(store.versionError).toBe("");
+    expect(store.loadingVersions).toBe(false);
   });
 });

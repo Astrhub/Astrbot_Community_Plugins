@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -94,6 +94,31 @@ class PublicArtifact(PublicResponseModel):
     reviewed_at: datetime | None = None
     published_at: datetime | None = None
     revoked_at: datetime | None = None
+
+
+class ArtifactQueueQuery(BaseModel):
+    status: ArtifactReviewStatus | Literal["all", "exceptions"] = "pending_review"
+    risk_level: ArtifactRiskLevel | None = None
+    limit: int = Field(default=20, ge=1, le=100)
+    offset: int = Field(default=0, ge=0)
+
+
+class ArtifactGroup(PublicResponseModel):
+    plugin_id: str
+    plugin_name: str
+    plugin_repo: str
+    version_count: int = Field(ge=1)
+    first_artifact_id: str
+
+
+_QueueItem = TypeVar("_QueueItem")
+
+
+class ArtifactQueuePage(PublicResponseModel, Generic[_QueueItem]):
+    items: list[_QueueItem]
+    limit: int
+    offset: int
+    has_more: bool
 
 
 class PublicReviewRun(PublicResponseModel):

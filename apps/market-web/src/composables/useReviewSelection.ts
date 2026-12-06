@@ -6,6 +6,7 @@ import type {
   RouteLocationNormalizedLoaded,
 } from "vue-router";
 import type {
+  ArtifactQueueStatus,
   ArtifactReviewStatus,
   ArtifactRiskLevel,
   ReviewCommentSide,
@@ -21,7 +22,9 @@ const VIEWS = new Set<ReviewWorkspaceView>([
   "policy",
 ]);
 const SIDES = new Set<ReviewCommentSide>(["base", "current"]);
-const STATUSES = new Set<ArtifactReviewStatus>([
+const STATUSES = new Set<ArtifactQueueStatus>([
+  "all",
+  "exceptions",
   "quarantined",
   "prechecking",
   "scanning",
@@ -43,7 +46,8 @@ export interface ReviewSelection {
   side: ReviewCommentSide;
   lineStart: number | null;
   lineEnd: number | null;
-  status: ArtifactReviewStatus | "";
+  status: ArtifactQueueStatus | "";
+  page: number;
   risk: ArtifactRiskLevel | "";
 }
 
@@ -56,7 +60,8 @@ export interface ReviewSelectionPatch {
   side?: ReviewCommentSide;
   line?: number;
   line_end?: number;
-  status?: ArtifactReviewStatus | "";
+  status?: ArtifactQueueStatus | "";
+  page?: number;
   risk?: ArtifactRiskLevel | "";
 }
 
@@ -74,7 +79,7 @@ function positiveInteger(value: LocationQuery[string]): number | null {
 export function parseReviewSelection(query: LocationQuery): ReviewSelection {
   const view = stringValue(query.view) as ReviewWorkspaceView;
   const side = stringValue(query.side) as ReviewCommentSide;
-  const status = stringValue(query.status) as ArtifactReviewStatus;
+  const status = stringValue(query.status) as ArtifactQueueStatus;
   const risk = stringValue(query.risk) as ArtifactRiskLevel;
   const lineStart = positiveInteger(query.line);
   const rawLineEnd = positiveInteger(query.line_end);
@@ -88,6 +93,7 @@ export function parseReviewSelection(query: LocationQuery): ReviewSelection {
     lineStart,
     lineEnd: rawLineEnd && lineStart ? Math.max(lineStart, rawLineEnd) : lineStart,
     status: STATUSES.has(status) ? status : "",
+    page: positiveInteger(query.page) ?? 1,
     risk: RISKS.has(risk) ? risk : "",
   };
 }
@@ -101,6 +107,20 @@ export function buildReviewQuery(
     query[key] = value === "" || value == null ? undefined : String(value);
   }
   return query;
+}
+
+export function reviewArtifactLocation(route: RouteLocationNormalizedLoaded, artifactId: string) {
+  const query = buildReviewQuery(route.query, {
+    artifact: artifactId,
+    view: "summary",
+    file: "",
+    diff: "",
+    hunk: "",
+    side: "current",
+    line: undefined,
+    line_end: undefined,
+  });
+  return { name: "PluginWorkbench", query, hash: route.hash };
 }
 
 export function useReviewSelection(route: RouteLocationNormalizedLoaded, router: Router) {
@@ -130,17 +150,8 @@ export function useReviewSelection(route: RouteLocationNormalizedLoaded, router:
     await router.replace({ query: buildReviewQuery(route.query, patch) });
   }
 
-  function setArtifact(artifactId: string): Promise<void> {
-    return replace({
-      artifact: artifactId,
-      view: "summary",
-      file: "",
-      diff: "",
-      hunk: "",
-      side: "current",
-      line: undefined,
-      line_end: undefined,
-    });
+  async function setArtifact(artifactId: string): Promise<void> {
+    await router.replace(reviewArtifactLocation(route, artifactId));
   }
 
   function setView(view: ReviewWorkspaceView): Promise<void> {
@@ -160,17 +171,12 @@ export function useReviewSelection(route: RouteLocationNormalizedLoaded, router:
     });
   }
 
-  function setRisk(risk: ArtifactRiskLevel | ""): Promise<void> {
-    return replace({
-      risk,
-      artifact: "",
-      view: "summary",
-      file: "",
-      diff: "",
-      hunk: "",
-      line: undefined,
-      line_end: undefined,
-    });
+  function setQueueFilters(filters: Pick<ReviewSelectionPatch, "status" | "risk">): Promise<void> {
+    return replace({ ...filters, page: undefined });
+  }
+
+  function setQueuePage(page: number): Promise<void> {
+    return replace({ page: page > 1 ? page : undefined });
   }
 
   function selectFile(fileId: string, lineStart?: number, lineEnd?: number): Promise<void> {
@@ -220,7 +226,8 @@ export function useReviewSelection(route: RouteLocationNormalizedLoaded, router:
     setArtifact,
     setView,
     setStatus,
-    setRisk,
+    setQueueFilters,
+    setQueuePage,
     selectFile,
     selectDiff,
     selectLine,

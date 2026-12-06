@@ -5,7 +5,7 @@ import re
 import uuid
 from collections.abc import AsyncIterator, Mapping
 from datetime import UTC, datetime
-from typing import Any, NoReturn
+from typing import Annotated, Any, NoReturn
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Response, UploadFile
 from pydantic import ValidationError
@@ -33,6 +33,10 @@ from .schemas import (
     ArtifactDiffListResponse,
     ArtifactDetailResponse,
     ArtifactEnvelope,
+    ArtifactGroup,
+    ArtifactQueuePage,
+    ArtifactQueueQuery,
+    PublicArtifact,
     ReviewContextResponse,
     ManualReviewPayload,
     ArtifactFileContentResponse,
@@ -843,6 +847,33 @@ def build_artifact_router() -> APIRouter:
         return await request.app.state.artifact_runtime.review_operations_status()
 
     @router.get(
+        "/v1/admin/artifact-groups",
+        tags=["reviews"],
+        summary="按插件查看版本审查队列",
+        response_model=ArtifactQueuePage[ArtifactGroup],
+    )
+    async def admin_artifact_groups(
+        request: Request, query: Annotated[ArtifactQueueQuery, Query()]
+    ) -> dict[str, Any]:
+        await _require_admin(request)
+        rows = await _require_service(request).repository.list_artifact_groups(query)
+        return _queue_page(query, rows)
+
+    @router.get(
+        "/v1/admin/artifact-groups/{plugin_id}/versions",
+        tags=["reviews"],
+        summary="查看插件的匹配版本",
+        response_model=ArtifactQueuePage[PublicArtifact],
+    )
+    async def admin_artifact_group_versions(
+        request: Request, plugin_id: str, query: Annotated[ArtifactQueueQuery, Query()]
+    ) -> dict[str, Any]:
+        await _require_admin(request)
+        repository = _require_service(request).repository
+        rows = await repository.list_artifact_group_versions(plugin_id, query)
+        return _queue_page(query, [public_artifact(row) for row in rows])
+
+    @router.get(
         "/v1/admin/artifacts",
         tags=["reviews"],
         summary="待审 Artifact 队列",
@@ -1024,6 +1055,15 @@ def build_artifact_router() -> APIRouter:
 async def _upload_stream(file: UploadFile) -> AsyncIterator[bytes]:
     while chunk := await file.read(1024 * 1024):
         yield chunk
+
+
+def _queue_page(query: ArtifactQueueQuery, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "items": rows[: query.limit],
+        "limit": query.limit,
+        "offset": query.offset,
+        "has_more": len(rows) > query.limit,
+    }
 
 
 def _require_service(request: Request) -> ArtifactService:

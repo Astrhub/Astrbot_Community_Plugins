@@ -31,6 +31,7 @@ describe("review workspace route selection", () => {
       lineStart: 12,
       lineEnd: 18,
       status: "pending_review",
+      page: 1,
       risk: "critical",
     });
 
@@ -49,6 +50,36 @@ describe("review workspace route selection", () => {
     expect(invalid.status).toBe("");
     expect(invalid.risk).toBe("");
     expect(parseReviewSelection({ view: "policy" }).view).toBe("policy");
+  });
+
+  it("restores queue filters and pages without changing the selected version or evidence", async () => {
+    const evidence = {
+      artifact: "historical",
+      view: "files",
+      file: "config",
+      diff: "change",
+      line: "12",
+    };
+    const router = createRouter({
+      history: createWebHistory(),
+      routes: [{ path: "/plugin-workbench", component: {} }],
+    });
+    try {
+      await router.push({
+        path: "/plugin-workbench",
+        query: { ...evidence, status: "all", page: "3" },
+      });
+      const state = () => useReviewSelection(router.currentRoute.value, router);
+      expect(state().selection.value).toMatchObject({ status: "all", page: 3 });
+      await state().setQueueFilters({ status: "exceptions", risk: "high" });
+      const filtered = { ...evidence, status: "exceptions", risk: "high" };
+      expect(router.currentRoute.value.query).toEqual(filtered);
+      await state().setQueuePage(2);
+      expect(router.currentRoute.value.query).toEqual({ ...filtered, page: "2" });
+      expect(parseReviewSelection({ page: "-3" }).page).toBe(1);
+    } finally {
+      router.options.history.destroy();
+    }
   });
 
   it("merges query state and removes cleared selections", () => {
