@@ -80,9 +80,7 @@ class ArtifactStorage(Protocol):
     ) -> StoredObjectRange:
         """Read a byte range within the object and range limits, checking any expected metadata."""
 
-    async def read_text_content(
-        self, key: str, max_bytes: int, expected_sha256: str = ""
-    ) -> bytes:
+    async def read_text_content(self, key: str, max_bytes: int, expected_sha256: str = "") -> bytes:
         """Read the whole text object within the byte limit, checking its SHA-256 if supplied."""
 
     async def publish_if_absent(

@@ -172,9 +172,7 @@ class ArtifactRepository(Protocol):
     ) -> dict[str, Any] | None:
         """Apply a policy lifecycle action against the expected state and record its event."""
 
-    async def bind_artifact_policy(
-        self, artifact_id: str, policy_id: str
-    ) -> dict[str, Any] | None:
+    async def bind_artifact_policy(self, artifact_id: str, policy_id: str) -> dict[str, Any] | None:
         """Bind a policy to the artifact without replacing a different policy snapshot."""
 
     async def snapshot_active_review_policy(
@@ -329,9 +327,7 @@ class ArtifactRepository(Protocol):
     async def list_finding_events(self, artifact_id: str) -> list[dict[str, Any]]:
         """List the artifact's finding events in chronological order."""
 
-    async def get_review_finding(
-        self, artifact_id: str, finding_id: str
-    ) -> dict[str, Any] | None:
+    async def get_review_finding(self, artifact_id: str, finding_id: str) -> dict[str, Any] | None:
         """Return the finding only if it belongs to the specified artifact."""
 
     async def list_review_history_records(
