@@ -415,7 +415,8 @@ class BaseGitProviderAdapter(ABC):
             ) from exc
 
     @abstractmethod
-    async def fetch_user_profile(self, access_token: str) -> OAuthUserProfile: ...
+    async def fetch_user_profile(self, access_token: str) -> OAuthUserProfile:
+        """Return the provider profile for the account identified by the access token."""
 
     @abstractmethod
     async def list_manageable_repositories(
@@ -424,7 +425,8 @@ class BaseGitProviderAdapter(ABC):
         *,
         page: int = 1,
         submitted_normalized_repos: set[str] | None = None,
-    ) -> dict[str, Any]: ...
+    ) -> dict[str, Any]:
+        """List one page of manageable plugin repositories and mark prior submissions."""
 
     @abstractmethod
     async def verify_repository_access(
@@ -435,7 +437,8 @@ class BaseGitProviderAdapter(ABC):
         token_set: OAuthTokenSet,
         credential_ref: str = "",
         expected_repository_id: str = "",
-    ) -> RepositoryProof: ...
+    ) -> RepositoryProof:
+        """Verify repository identity and return proof of write or management access."""
 
     @abstractmethod
     async def fetch_repository_metadata(
@@ -443,7 +446,8 @@ class BaseGitProviderAdapter(ABC):
         ref: RepositoryRef,
         *,
         access_token: str = "",
-    ) -> dict[str, Any]: ...
+    ) -> dict[str, Any]:
+        """Collect repository details and plugin metadata for the market listing."""
 
     @abstractmethod
     async def fetch_readme_document(
@@ -452,7 +456,8 @@ class BaseGitProviderAdapter(ABC):
         *,
         path: str = "",
         access_token: str = "",
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Return the requested document or default README with its source URL, if found."""
 
     @abstractmethod
     async def resolve_archive_source(
@@ -461,4 +466,5 @@ class BaseGitProviderAdapter(ABC):
         *,
         access_token: str = "",
         requested_ref: str = "",
-    ) -> ResolvedGitArchiveSource: ...
+    ) -> ResolvedGitArchiveSource:
+        """Resolve the requested ref or default branch to a commit-pinned archive source."""

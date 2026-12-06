@@ -19,7 +19,8 @@ class ObjectStorageDriver(Protocol):
     profile_id: str
     backend: StorageBackend
 
-    def capabilities(self) -> StorageCapabilities: ...
+    def capabilities(self) -> StorageCapabilities:
+        """Report which operations this storage backend supports."""
 
     async def put_object(
         self,
@@ -32,9 +33,11 @@ class ObjectStorageDriver(Protocol):
         expected_sha256: str = "",
         if_absent: bool = True,
         metadata: Mapping[str, str] | None = None,
-    ) -> StoredObject: ...
+    ) -> StoredObject:
+        """Store the content under the key and return the stored object's metadata."""
 
-    async def stat_object(self, key: str, *, namespace: str = "") -> StoredObject | None: ...
+    async def stat_object(self, key: str, *, namespace: str = "") -> StoredObject | None:
+        """Return the object's metadata, or None if the key does not exist."""
 
     async def read_object(
         self,
@@ -43,7 +46,8 @@ class ObjectStorageDriver(Protocol):
         namespace: str = "",
         max_bytes: int | None = None,
         expected_sha256: str = "",
-    ) -> bytes: ...
+    ) -> bytes:
+        """Read the object's bytes, enforcing any supplied size limit and expected digest."""
 
     async def read_range(
         self,
@@ -55,7 +59,8 @@ class ObjectStorageDriver(Protocol):
         max_object_bytes: int | None = None,
         expected_size_bytes: int | None = None,
         expected_sha256: str = "",
-    ) -> ObjectRange: ...
+    ) -> ObjectRange:
+        """Return a bounded byte range starting at the given offset, along with object metadata."""
 
     async def download_to_path(
         self,
@@ -63,7 +68,8 @@ class ObjectStorageDriver(Protocol):
         destination: Path,
         *,
         namespace: str = "",
-    ) -> StoredObject: ...
+    ) -> StoredObject:
+        """Write the object's contents to the destination path and return its metadata."""
 
     async def copy_object(
         self,
@@ -75,15 +81,19 @@ class ObjectStorageDriver(Protocol):
         expected_sha256: str = "",
         content_type: str = "",
         if_absent: bool = True,
-    ) -> StoredObject: ...
+    ) -> StoredObject:
+        """Copy the object to the target namespace and key and return the copy's metadata."""
 
-    async def delete_object(self, key: str, *, namespace: str = "") -> None: ...
+    async def delete_object(self, key: str, *, namespace: str = "") -> None:
+        """Remove the object identified by the key and namespace."""
 
-    def public_url(self, key: str, *, namespace: str = "") -> str: ...
+    def public_url(self, key: str, *, namespace: str = "") -> str:
+        """Build the public URL for the object in the given namespace."""
 
     async def list_objects(
         self,
         *,
         namespace: str = "",
         prefix: str = "",
-    ) -> list[ObjectListingEntry]: ...
+    ) -> list[ObjectListingEntry]:
+        """List entries in the namespace whose keys start with the given prefix."""

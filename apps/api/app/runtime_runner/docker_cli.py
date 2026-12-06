@@ -36,9 +36,11 @@ class DockerCommandClient(Protocol):
         stdin: bytes = b"",
         timeout_seconds: float = 30,
         max_output_bytes: int = 1024 * 1024,
-    ) -> DockerCommandResult: ...
+    ) -> DockerCommandResult:
+        """Run a Docker command with the given timeout and bounded stdout and stderr."""
 
-    async def close(self) -> None: ...
+    async def close(self) -> None:
+        """Release resources held by the Docker command client."""
 
 
 class DockerCli:

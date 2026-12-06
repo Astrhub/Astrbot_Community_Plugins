@@ -68,13 +68,17 @@ class AstrBotPluginObservation:
 
 @runtime_checkable
 class AstrBotLifecycleSession(Protocol):
-    async def initialize(self) -> AstrBotPluginObservation: ...
+    async def initialize(self) -> AstrBotPluginObservation:
+        """初始化 AstrBot 并返回目标插件的加载和注册情况。"""
 
-    async def startup(self) -> None: ...
+    async def startup(self) -> None:
+        """启动 AstrBot 并运行已注册的加载完成钩子。"""
 
-    async def terminate_plugin(self) -> None: ...
+    async def terminate_plugin(self) -> None:
+        """如果本次探测加载了目标插件，就执行它的终止流程。"""
 
-    async def close(self) -> None: ...
+    async def close(self) -> None:
+        """释放会话资源，并恢复探测前的运行环境。"""
 
 
 SessionFactory = Callable[
@@ -96,9 +100,7 @@ class AstrBotSmokeProbe:
     ) -> SmokeResult:
         started = time.monotonic()
         session: AstrBotLifecycleSession | None = None
-        observation = AstrBotPluginObservation()
         metadata = _skipped_metadata()
-        import_probe = _skipped_probe()
         instance = _skipped_probe()
         initialize = _skipped_probe()
         startup = _skipped_startup()

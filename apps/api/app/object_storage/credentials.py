@@ -102,11 +102,14 @@ class StorageSecretStore(Protocol):
         profile_id: str,
         secret_payload: Mapping[str, Any],
         secret_ref: str = "",
-    ) -> str: ...
+    ) -> str:
+        """Encrypt the profile's credentials and return the reference used to load them."""
 
-    def load_secret(self, secret_ref: str, *, profile_id: str) -> dict[str, Any] | None: ...
+    def load_secret(self, secret_ref: str, *, profile_id: str) -> dict[str, Any] | None:
+        """Decrypt the referenced credentials for this profile, or return None if absent."""
 
-    def delete_secret(self, secret_ref: str) -> bool: ...
+    def delete_secret(self, secret_ref: str) -> bool:
+        """Delete the referenced secret and report whether it existed."""
 
 
 class InMemoryStorageSecretStore:

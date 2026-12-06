@@ -54,28 +54,32 @@ class RuntimeRunnerRepository(Protocol):
         ttl_seconds: int,
         capacity: int,
         active_count: int,
-    ) -> dict[str, Any]: ...
+    ) -> dict[str, Any]:
+        """Refresh the worker's heartbeat with its capacity, load, and component status."""
 
     async def claim_runtime_dispatches(
         self,
         runner_id: str,
         limit: int,
         lease_seconds: int,
-    ) -> list[dict[str, Any]]: ...
+    ) -> list[dict[str, Any]]:
+        """Lease up to the requested number of available dispatches to this runner."""
 
     async def renew_runtime_dispatch_lease(
         self,
         dispatch_id: str,
         runner_id: str,
         lease_seconds: int,
-    ) -> bool: ...
+    ) -> bool:
+        """Return whether the lease on the runner's active dispatch was extended."""
 
     async def complete_runtime_dispatch(
         self,
         dispatch_id: str,
         runner_id: str,
         payload: Mapping[str, Any],
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """Finish the dispatch, or return None if the runner does not hold its lease."""
 
 
 class RuntimeRunnerQueue:

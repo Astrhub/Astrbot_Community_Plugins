@@ -43,7 +43,8 @@ class CommandRunner(Protocol):
         env: Mapping[str, str] | None,
         timeout_seconds: float,
         max_output_bytes: int,
-    ) -> CommandResult: ...
+    ) -> CommandResult:
+        """Run the probe command in its working directory with a timeout and bounded output."""
 
 
 class SubprocessCommandRunner:

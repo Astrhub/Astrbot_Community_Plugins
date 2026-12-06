@@ -55,15 +55,20 @@ class RuntimeExecutionService(Protocol):
     async def execute(
         self,
         work: RuntimeDispatchWorkItem,
-    ) -> RuntimeExecutionOutput | RuntimeDispatchResult: ...
+    ) -> RuntimeExecutionOutput | RuntimeDispatchResult:
+        """Run the claimed dispatch and return its result with any private output objects."""
 
-    async def abort(self, work: RuntimeDispatchWorkItem) -> None: ...
+    async def abort(self, work: RuntimeDispatchWorkItem) -> None:
+        """Stop execution of the given dispatch if it is running."""
 
-    async def cleanup_dispatch(self, work: RuntimeDispatchWorkItem) -> None: ...
+    async def cleanup_dispatch(self, work: RuntimeDispatchWorkItem) -> None:
+        """Remove runtime resources still associated with the dispatch."""
 
-    async def cleanup_orphans(self) -> int: ...
+    async def cleanup_orphans(self) -> int:
+        """Remove orphaned runtime resources and return the number removed."""
 
-    async def close(self) -> None: ...
+    async def close(self) -> None:
+        """Release resources held by the execution service."""
 
 
 def build_runtime_execution_service(settings: RuntimeRunnerSettings) -> RuntimeExecutionService:
