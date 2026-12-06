@@ -365,8 +365,6 @@ class DiffGraphStage:
 
 def _outcome_from_run(run: Mapping[str, Any]) -> StageOutcome | None:
     status = str(run.get("status") or "")
-    coverage = run.get("coverage")
-    coverage = coverage if isinstance(coverage, Mapping) else {}
     if status == "succeeded":
         return StageOutcome.retryable_failure(
             "diff_recovery_invalid",

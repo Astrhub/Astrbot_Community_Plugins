@@ -1329,10 +1329,11 @@ function scrollMarkdownAnchor(hash) {
 }
 
 function decodeHash(hash) {
+  const rawAnchor = String(hash || "").replace(/^#/, "");
   try {
-    return decodeURIComponent(String(hash || "").replace(/^#/, ""));
+    return decodeURIComponent(rawAnchor);
   } catch (_) {
-    return String(hash || "").replace(/^#/, "");
+    return rawAnchor;
   }
 }
 

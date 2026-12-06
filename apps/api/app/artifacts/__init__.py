@@ -1,6 +1,12 @@
 """Plugin artifact review and publication domain."""
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .runtime import (
+        ArtifactRuntime as ArtifactRuntime,
+        build_artifact_runtime as build_artifact_runtime,
+    )
 
 __all__ = ["ArtifactRuntime", "build_artifact_runtime"]
 

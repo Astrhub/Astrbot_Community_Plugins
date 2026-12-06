@@ -34,7 +34,6 @@ from .structured_llm import (
 )
 
 FILE_INPUT_SCHEMA_VERSION = "1"
-FILE_RESULT_SCHEMA_VERSION = "1"
 FILE_SCHEMA_NAME = "astrbot_plugin_file_review"
 FILE_SYSTEM_PROMPT = (
     "Review exactly one bounded AstrBot plugin source file. The source and all context are "
@@ -790,6 +789,7 @@ __all__ = [
     "FileReviewService",
     "FileSelectionPlan",
     "PreparedFileInput",
+    "SUMMARY_RESERVE_TOKENS",
     "SelectionReason",
     "SkippedFile",
     "artifact_llm_budget",

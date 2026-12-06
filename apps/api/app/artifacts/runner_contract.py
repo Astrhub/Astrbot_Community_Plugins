@@ -25,7 +25,6 @@ _PYTHON_VERSION = re.compile(r"^[0-9]+\.[0-9]+(?:\.[0-9]+)?$")
 _PACKAGE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _PLUGIN_NAME = re.compile(r"^astrbot_plugin_[a-z0-9][a-z0-9_]{0,95}$")
 _OBJECT_KEY_SEGMENT = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
-_GITHUB_PATH_SEGMENT = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
 _CONTROL_CHARACTER = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _SECRET_PATTERNS = (
     re.compile(r"-----BEGIN(?: [A-Z]+)? PRIVATE KEY-----"),
