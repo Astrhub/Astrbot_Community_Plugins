@@ -56,6 +56,9 @@ class ArtifactRepository(Protocol):
     async def get_artifact(self, artifact_id: str) -> dict[str, Any] | None:
         """Return an artifact and its plugin details, or None if the artifact is missing."""
 
+    async def get_registered_plugin_metadata(self, plugin_id: str) -> dict[str, Any] | None:
+        """Return the market description, author and repository for the review detail."""
+
     async def get_publication_artifact(self, artifact_id: str) -> dict[str, Any] | None:
         """Return the artifact with any whitelist identity and approval evidence for publication."""
 
@@ -684,6 +687,13 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
 
     async def get_artifact(self, artifact_id: str) -> dict[str, Any] | None:
         return await self._load_artifact(self._pool(), artifact_id)
+
+    async def get_registered_plugin_metadata(self, plugin_id: str) -> dict[str, Any] | None:
+        row = await self._pool().fetchrow(
+            'SELECT desc_text AS "desc", author, repo FROM market_plugins WHERE id = $1',
+            plugin_id,
+        )
+        return _record(row) if row else None
 
     async def get_publication_artifact(self, artifact_id: str) -> dict[str, Any] | None:
         return await self._load_artifact(self._pool(), artifact_id, publication_context=True)
@@ -2795,6 +2805,10 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
     async def get_artifact(self, artifact_id: str) -> dict[str, Any] | None:
         artifact = self.artifacts.get(artifact_id)
         return deepcopy(self._with_plugin(artifact)) if artifact else None
+
+    async def get_registered_plugin_metadata(self, plugin_id: str) -> dict[str, Any] | None:
+        plugin = self._plugin(plugin_id)
+        return {key: plugin.get(key) for key in ("desc", "author", "repo")} if plugin else None
 
     async def get_publication_artifact(self, artifact_id: str) -> dict[str, Any] | None:
         artifact = self.artifacts.get(artifact_id)

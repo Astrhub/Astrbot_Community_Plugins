@@ -22,6 +22,7 @@ import {
   reviewTagType,
   riskTagType,
 } from "@/utils/artifacts";
+import { resolvePluginCredits } from "@/utils/pluginCredits";
 
 const props = defineProps<{
   detail: ArtifactDetail | null;
@@ -30,6 +31,21 @@ const props = defineProps<{
 defineEmits<{
   openFinding: [finding: ArtifactFinding];
 }>();
+
+const pluginInfo = computed(() => {
+  const metadata = props.detail?.plugin_metadata;
+  const { authorName } = resolvePluginCredits(metadata ?? {});
+  const signature = metadata?.author.trim() || "";
+  const fromPackage = metadata?.source === "precheck";
+  return {
+    description: metadata?.desc || "暂无简介",
+    author:
+      signature && signature.toLowerCase() !== authorName.toLowerCase()
+        ? `${authorName}（${fromPackage ? "包内署名" : "登记署名"}：${signature}）`
+        : authorName || "暂无作者",
+    source: metadata ? `资料来源：${fromPackage ? "候选包预检" : "市场登记"}` : "",
+  };
+});
 
 const sortedFindings = computed(() => {
   const order = { critical: 5, high: 4, medium: 3, low: 2, info: 1 };
@@ -109,6 +125,11 @@ function runTool(run: ArtifactDetail["runs"][number]): string {
           <NDescriptionsItem label="提交时间">
             {{ formatArtifactTime(detail.artifact.created_at) }}
           </NDescriptionsItem>
+          <NDescriptionsItem label="简介" :span="2">
+            <span class="plugin-description">{{ pluginInfo.description }}</span>
+            <small v-if="pluginInfo.source" class="plugin-source">{{ pluginInfo.source }}</small>
+          </NDescriptionsItem>
+          <NDescriptionsItem label="作者" :span="2">{{ pluginInfo.author }}</NDescriptionsItem>
         </NDescriptions>
         <NAlert
           v-if="
@@ -182,6 +203,13 @@ function runTool(run: ArtifactDetail["runs"][number]): string {
       </NCard>
 
       <NCard class="findings-card" title="结构化风险发现" size="small">
+        <details :key="detail.artifact.id" class="finding-purpose">
+          <summary class="finding-purpose__toggle">插件用途</summary>
+          <p>
+            <span class="plugin-description">{{ pluginInfo.description }}</span>
+            <small v-if="pluginInfo.source" class="plugin-source">{{ pluginInfo.source }}</small>
+          </p>
+        </details>
         <div v-if="sortedFindings.length" class="finding-list">
           <article v-for="finding in sortedFindings" :key="finding.id" class="finding-item">
             <div class="finding-item__title">
@@ -264,6 +292,7 @@ function runTool(run: ArtifactDetail["runs"][number]): string {
   border-radius: 8px;
 }
 
+.finding-purpose p,
 .run-item p,
 .finding-item p {
   margin: 8px 0 0;
@@ -281,6 +310,25 @@ function runTool(run: ArtifactDetail["runs"][number]): string {
   margin: 7px 0;
   color: var(--text-secondary);
   font-size: 12px;
+}
+
+.plugin-description {
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+
+.plugin-source {
+  display: inline-block;
+  margin-inline-start: 0.5em;
+  color: var(--text-secondary);
+}
+
+.finding-purpose {
+  margin-bottom: 10px;
+}
+
+.finding-purpose__toggle {
+  cursor: pointer;
 }
 
 .finding-item__evidence {

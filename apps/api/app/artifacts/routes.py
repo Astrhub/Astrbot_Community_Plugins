@@ -284,10 +284,7 @@ def build_artifact_router() -> APIRouter:
         service = _require_service(request)
         user = await _require_user(request)
         artifact = await _visible_artifact(service, artifact_id, user)
-        detail = await service.artifact_detail(str(artifact["id"]))
-        if not detail:
-            raise _http_error(404, "artifact_not_found", "Artifact 不存在")
-        return detail
+        return await service.artifact_detail(artifact)
 
     @router.get(
         "/v1/artifacts/{artifact_id}/runs",

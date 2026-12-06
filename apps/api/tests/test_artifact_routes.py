@@ -4,6 +4,7 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.config import load_settings
@@ -13,7 +14,7 @@ from test_artifact_pipeline import plugin_zip
 from tests.github_access_helpers import install_github_access_double
 
 
-def test_artifact_routes_enforce_ownership_and_publish_feed(tmp_path: Path) -> None:
+def _artifact_app(tmp_path: Path) -> FastAPI:
     settings = load_settings(
         {
             "ENABLE_DEV_AUTH": "true",
@@ -30,6 +31,12 @@ def test_artifact_routes_enforce_ownership_and_publish_feed(tmp_path: Path) -> N
     store = InMemoryMarketStore()
     app = create_app(settings=settings, store=store)
     install_github_access_double(app)
+    return app
+
+
+def test_artifact_routes_enforce_ownership_and_publish_feed(tmp_path: Path) -> None:
+    app = _artifact_app(tmp_path)
+    store = app.state.store
     registration = {
         "name": "astrbot_plugin_demo",
         "display_name": "Demo",
@@ -259,6 +266,89 @@ def test_artifact_routes_enforce_ownership_and_publish_feed(tmp_path: Path) -> N
         assert revoked["artifact"]["publication_status"] == "revoked"
         assert any(item["action"] == "revoke" for item in revoked["decisions"])
         assert plugin_key not in client.get("/plugins.json").json()
+
+
+def test_artifact_detail_uses_latest_successful_precheck_or_market_listing(tmp_path: Path) -> None:
+    app = _artifact_app(tmp_path)
+    headers = {"x-dev-github-login": "alice"}
+    listing = {
+        "desc": "市场登记的简介",
+        "author": "登记署名",
+        "repo": "https://github.com/alice/astrbot_plugin_demo",
+    }
+    with TestClient(app) as client:
+        registered = client.post(
+            "/v1/plugins/registrations",
+            headers=headers,
+            json={"name": "astrbot_plugin_demo", **listing},
+        )
+        assert registered.status_code == 200
+        plugin_id = registered.json()["plugin"]["id"]
+        upload = client.post(
+            f"/v1/plugins/{plugin_id}/artifacts/upload",
+            headers=headers,
+            files={"file": ("plugin.zip", plugin_zip(), "application/zip")},
+        )
+        assert upload.status_code == 202
+        artifact_id = upload.json()["artifact"]["id"]
+        path = f"/v1/artifacts/{artifact_id}"
+        fallback = client.get(path, headers=headers)
+        assert fallback.status_code == 200
+        assert fallback.json()["plugin_metadata"] == {"source": "market", **listing}
+
+        runtime = app.state.artifact_runtime
+        repository = runtime.repository
+
+        def add_run(run_type: str, status: str, metadata: dict[str, object]) -> str:
+            run = asyncio.run(
+                repository.create_review_run(
+                    {
+                        "artifact_id": artifact_id,
+                        "type": run_type,
+                        "status": status,
+                        "raw_result": {"metadata": metadata, "provider_response": "private-report"},
+                        "raw_result_key": "private/precheck.json",
+                    }
+                )
+            )
+            return run["id"]
+
+        add_run("precheck", "succeeded", {"desc": "上一次预检"})
+        asyncio.run(runtime.job_runner.run_once())
+        add_run("precheck", "failed", {"desc": "失败的预检"})
+        replaced = add_run("precheck", "succeeded", {"desc": "被替代的预检"})
+        repository.runs[replaced]["superseded_at"] = datetime.now(UTC).isoformat()
+        add_run("static", "succeeded", {"desc": "其他阶段"})
+
+        assert client.get(path).status_code == 401
+        assert client.get(path, headers={"x-dev-github-login": "mallory"}).status_code == 403
+        detail = client.get(path, headers=headers)
+        assert detail.status_code == 200
+        assert detail.headers["cache-control"] == "private, no-store"
+        assert detail.json()["plugin_metadata"] == {
+            "source": "precheck",
+            "desc": "Demo plugin",
+            "author": "Alice",
+            "repo": listing["repo"],
+        }
+        assert "raw_result" not in detail.text
+        assert "private-report" not in detail.text
+        for other_path in (f"{path}/runs", f"{path}/review-context", "/v1/me/artifacts"):
+            response = client.get(other_path, headers=headers)
+            assert response.status_code == 200
+            assert "plugin_metadata" not in response.text
+            assert "Demo plugin" not in response.text
+
+        add_run("precheck", "succeeded", {"author": "包内署名", "desc": {"log": "private-report"}})
+        partial = client.get(path, headers=headers)
+        assert partial.status_code == 200
+        assert partial.json()["plugin_metadata"] == {
+            "source": "precheck",
+            "author": "包内署名",
+            "desc": "",
+            "repo": "",
+        }
+        assert "private-report" not in partial.text
 
 
 def test_admin_can_idempotently_request_artifact_changes(tmp_path: Path) -> None:

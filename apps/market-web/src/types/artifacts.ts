@@ -138,8 +138,16 @@ export interface ArtifactDecision {
   created_at: string;
 }
 
+export interface ReviewPluginMetadata {
+  source: "precheck" | "market";
+  desc: string;
+  author: string;
+  repo: string;
+}
+
 export interface ArtifactDetail {
   artifact: PluginArtifact;
+  plugin_metadata?: ReviewPluginMetadata | null;
   runs: ArtifactReviewRun[];
   findings: ArtifactFinding[];
   decisions: ArtifactDecision[];

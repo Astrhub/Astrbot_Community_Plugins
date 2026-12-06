@@ -184,8 +184,16 @@ class ManualReviewPayload(BaseModel):
     idempotency_key: str = Field(min_length=1, max_length=200)
 
 
+class ReviewPluginMetadata(PublicResponseModel):
+    source: Literal["precheck", "market"]
+    desc: str = ""
+    author: str = ""
+    repo: str = ""
+
+
 class ArtifactDetailResponse(PublicResponseModel):
     artifact: PublicArtifact
+    plugin_metadata: ReviewPluginMetadata | None = None
     runs: list[PublicReviewRun]
     findings: list[PublicReviewFinding]
     decisions: list[PublicReviewDecision]
