@@ -42,7 +42,7 @@
     "editorconfig": "3.0.2",
     "glob": "14.0.6",
     "js-beautify": "2.0.3",
-    "minimatch": "11.0.8",
+    "minimatch": "11.0.10",
     "vite": "npm:@voidzero-dev/vite-plus-core@1.5.1",
     "vitest": "5.1.0",
     "zod": "4.6.7"
