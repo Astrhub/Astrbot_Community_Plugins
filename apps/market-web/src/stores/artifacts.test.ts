@@ -4,6 +4,10 @@ import { createPinia, setActivePinia } from "pinia";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { useArtifactStore } from "./artifacts";
 
+function queuePage(items: unknown[], offset = 0) {
+  return Response.json({ items, limit: 20, offset, has_more: false });
+}
+
 describe("useArtifactStore", () => {
   beforeEach(() => {
     setActivePinia(createPinia());
@@ -244,7 +248,7 @@ describe("useArtifactStore", () => {
 
   it("keeps the latest group page and sends explicit status and risk filters", async () => {
     const older = Promise.withResolvers<Response>();
-    const latest = { plugin_id: "current", first_artifact_id: "current-v1" };
+    const latest = { plugin_id: "astrbot_plugin_current", first_artifact_id: "current-v1" };
     const fetchMock = vi
       .fn()
       .mockReturnValueOnce(older.promise)
@@ -271,47 +275,62 @@ describe("useArtifactStore", () => {
   });
 
   it("loads one group's versions on demand and ignores responses after switching or collapsing", async () => {
-    const group = (id: string) => ({
-      plugin_id: id,
+    const group = (pluginId: string, repo: string) => ({
+      plugin_id: pluginId,
       plugin_name: "同名插件",
-      plugin_repo: id,
+      plugin_repo: repo,
       version_count: 21,
-      first_artifact_id: `${id}-v1`,
+      first_artifact_id: `${repo}-v1`,
     });
+    const firstGroup = group("astrbot_plugin_one", "one/plugin");
+    const secondGroup = group("astrbot_plugin_two", "two/plugin");
     const staleGroup = Promise.withResolvers<Response>();
     const stalePage = Promise.withResolvers<Response>();
-    const page = (items: unknown[], offset = 0) =>
-      Response.json({ items, limit: 20, offset, has_more: false });
     const fetchMock = vi
       .fn()
-      .mockResolvedValueOnce(page([group("one/plugin"), group("two/plugin")]))
+      .mockResolvedValueOnce(queuePage([firstGroup, secondGroup]))
       .mockReturnValueOnce(staleGroup.promise)
-      .mockResolvedValueOnce(page([{ id: "new" }], 20))
+      .mockResolvedValueOnce(queuePage([{ id: "new" }], 20))
       .mockReturnValueOnce(stalePage.promise);
     vi.stubGlobal("fetch", fetchMock);
     const store = useArtifactStore();
     await store.loadGroups({ status: "all", risk: "high" }, 1);
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    const first = store.loadGroupVersions("one/plugin");
-    await store.loadGroupVersions("two/plugin", 2);
-    staleGroup.resolve(page([{ id: "old" }]));
+    const first = store.loadGroupVersions(firstGroup.plugin_id);
+    await store.loadGroupVersions(secondGroup.plugin_id, 2);
+    staleGroup.resolve(queuePage([{ id: "old" }]));
     await first;
     expect(store.groupVersions?.offset).toBe(20);
     expect(store.groupVersions?.items).toEqual([{ id: "new" }]);
     const url = new URL(fetchMock.mock.calls[2]![0], "https://market.example");
-    expect(url.pathname).toBe("/v1/admin/artifact-groups/two%2Fplugin/versions");
+    expect(url.pathname).toBe("/v1/admin/artifact-groups/astrbot_plugin_two/versions");
     expect(Object.fromEntries(url.searchParams)).toEqual({
       status: "all",
       risk_level: "high",
       limit: "20",
       offset: "20",
     });
-    const late = store.loadGroupVersions("two/plugin");
+    const late = store.loadGroupVersions(secondGroup.plugin_id);
     store.closeGroup();
     stalePage.reject(new Error("late error"));
     await late;
     expect(store.groupVersions).toBeNull();
     expect(store.versionError).toBe("");
     expect(store.loadingVersions).toBe(false);
+  });
+
+  it("encodes an invalid raw plugin ID containing a slash as one path segment", async () => {
+    const rawPluginId = "two/plugin";
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(queuePage([{ plugin_id: rawPluginId }]))
+      .mockResolvedValueOnce(queuePage([]));
+    vi.stubGlobal("fetch", fetchMock);
+    const store = useArtifactStore();
+    await store.loadGroups({ status: "all", risk: "" }, 1);
+    await store.loadGroupVersions(rawPluginId);
+
+    const url = new URL(fetchMock.mock.calls[1]![0], "https://market.example");
+    expect(url.pathname).toBe("/v1/admin/artifact-groups/two%2Fplugin/versions");
   });
 });

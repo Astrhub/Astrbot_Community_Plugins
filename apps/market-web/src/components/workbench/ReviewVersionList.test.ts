@@ -9,7 +9,7 @@ import ReviewVersionList from "./ReviewVersionList.vue";
 function version(id: string): PluginArtifact {
   return {
     id,
-    plugin_id: "calendar",
+    plugin_id: "astrbot_plugin_calendar",
     version: "1.0",
     normalized_version: "1.0",
     source_type: "upload",

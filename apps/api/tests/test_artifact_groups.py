@@ -15,14 +15,15 @@ from test_advanced_artifact_postgres import (
     RepositoryStore,
     begin_isolated_schema,
     database_url,
-    seed_market,
 )
 from test_artifact_routes import _artifact_app
 
 GROUPS = "/v1/admin/artifact-groups"
-VERSIONS = f"{GROUPS}/plugin-1/versions"
+ALICE_PLUGIN_ID = "astrbot_plugin_advanced_alice"
+REVIEWER_PLUGIN_ID = "astrbot_plugin_advanced_reviewer"
+VERSIONS = f"{GROUPS}/{ALICE_PLUGIN_ID}/versions"
 NAME = "astrbot_plugin_advanced"
-OWNERS = {"plugin-1": "alice", "plugin-2": "reviewer"}
+OWNERS = {ALICE_PLUGIN_ID: "alice", REVIEWER_PLUGIN_ID: "reviewer"}
 REPOS = {key: f"https://github.com/{owner}/{NAME}" for key, owner in OWNERS.items()}
 
 
@@ -68,16 +69,16 @@ async def seed_versions(
     db: asyncpg.Connection | None = None,
 ) -> None:
     rows = [
-        ("a-other", "plugin-2", 10, "pending_review", "unpublished", "high"),
-        ("z-second", "plugin-1", 10, "pending_review", "unpublished", "high"),
-        ("z-first", "plugin-1", 10, "pending_review", "unpublished", "low"),
-        ("00-later", "plugin-1", 11, "pending_review", "unpublished", "high"),
-        ("failed-processing", "plugin-1", 2, "processing_failed", "unpublished", "high"),
-        ("failed-publish", "plugin-1", 3, "approved", "publish_failed", "low"),
-        ("failed-revoke", "plugin-2", -250, "approved", "revoke_failed", "high"),
+        ("a-other", REVIEWER_PLUGIN_ID, 10, "pending_review", "unpublished", "high"),
+        ("z-second", ALICE_PLUGIN_ID, 10, "pending_review", "unpublished", "high"),
+        ("z-first", ALICE_PLUGIN_ID, 10, "pending_review", "unpublished", "low"),
+        ("00-later", ALICE_PLUGIN_ID, 11, "pending_review", "unpublished", "high"),
+        ("failed-processing", ALICE_PLUGIN_ID, 2, "processing_failed", "unpublished", "high"),
+        ("failed-publish", ALICE_PLUGIN_ID, 3, "approved", "publish_failed", "low"),
+        ("failed-revoke", REVIEWER_PLUGIN_ID, -250, "approved", "revoke_failed", "high"),
     ]
     rows.extend(
-        (f"history-{i:03}", "plugin-1", i - 200, "rejected", "unpublished", "none")
+        (f"history-{i:03}", ALICE_PLUGIN_ID, i - 200, "rejected", "unpublished", "none")
         for i in reversed(range(105))
     )
     await seed_rows(repository, db, rows)
@@ -124,15 +125,24 @@ async def seed_rows(
 
 async def postgres_queue(db: asyncpg.Connection) -> PgArtifactRepository:
     await apply_schema_migrations(db)
-    await seed_market(db)
+    await db.execute(
+        """INSERT INTO market_users (id, github_id, github_login, github_name, role)
+           VALUES ('owner-1', '100', 'alice', 'Alice', 'user'),
+                  ('reviewer-1', '200', 'reviewer', 'Reviewer', 'admin')"""
+    )
     await db.execute(
         """INSERT INTO market_plugins
                (id, name, display_name, desc_text, author, repo,
                 owner_user_id, owner_github_login, status)
-           VALUES ('plugin-2', $1, 'Advanced', '', 'Reviewer', $2,
+           VALUES ($1, $2, 'Advanced', 'Advanced review fixture', 'Alice', $3,
+                   'owner-1', 'alice', 'pending'),
+                  ($4, $2, 'Advanced', '', 'Reviewer', $5,
                    'reviewer-1', 'reviewer', 'pending')""",
+        ALICE_PLUGIN_ID,
         NAME,
-        REPOS["plugin-2"],
+        REPOS[ALICE_PLUGIN_ID],
+        REVIEWER_PLUGIN_ID,
+        REPOS[REVIEWER_PLUGIN_ID],
     )
     repository = PgArtifactRepository(RepositoryStore(db))
     await seed_versions(repository, db)
@@ -194,8 +204,8 @@ def test_queue_groups_and_versions_page_filtered_results(queue_client: TestClien
         assert response.headers["cache-control"] == "private, no-store"
         return response.json()
 
-    first = group("plugin-1", 3, "z-first")
-    other = group("plugin-2", 1, "a-other")
+    first = group(ALICE_PLUGIN_ID, 3, "z-first")
+    other = group(REVIEWER_PLUGIN_ID, 1, "a-other")
     assert page(GROUPS) == {"items": [first, other], "limit": 20, "offset": 0, "has_more": False}
     assert page(GROUPS, limit=1) == {"items": [first], "limit": 1, "offset": 0, "has_more": True}
     assert page(GROUPS, limit=1, offset=1) == {
@@ -208,33 +218,36 @@ def test_queue_groups_and_versions_page_filtered_results(queue_client: TestClien
     assert version_ids(versions) == ["z-first", "z-second"]
     assert versions["has_more"] is True
     for version in versions["items"]:
-        assert version["plugin_repo"] == REPOS["plugin-1"]
+        assert version["plugin_repo"] == REPOS[ALICE_PLUGIN_ID]
         assert "quarantine_key" not in version
     tail = page(VERSIONS, limit=2, offset=2)
     assert version_ids(tail) == ["00-later"]
     assert (tail["limit"], tail["offset"], tail["has_more"]) == (2, 2, False)
 
-    assert page(GROUPS, risk_level="high")["items"] == [group("plugin-1", 2, "z-second"), other]
+    assert page(GROUPS, risk_level="high")["items"] == [
+        group(ALICE_PLUGIN_ID, 2, "z-second"),
+        other,
+    ]
     assert version_ids(page(VERSIONS, risk_level="high")) == ["z-second", "00-later"]
     assert page(GROUPS, status="exceptions")["items"] == [
-        group("plugin-2", 1, "failed-revoke"),
-        group("plugin-1", 2, "failed-processing"),
+        group(REVIEWER_PLUGIN_ID, 1, "failed-revoke"),
+        group(ALICE_PLUGIN_ID, 2, "failed-processing"),
     ]
     assert version_ids(page(VERSIONS, status="exceptions")) == [
         "failed-processing",
         "failed-publish",
     ]
-    revoked = page(f"{GROUPS}/plugin-2/versions", status="exceptions")
+    revoked = page(f"{GROUPS}/{REVIEWER_PLUGIN_ID}/versions", status="exceptions")
     assert version_ids(revoked) == ["failed-revoke"]
     assert page(GROUPS, status="exceptions", risk_level="low")["items"] == [
-        group("plugin-1", 1, "failed-publish"),
+        group(ALICE_PLUGIN_ID, 1, "failed-publish"),
     ]
     assert version_ids(page(VERSIONS, status="exceptions", risk_level="low")) == ["failed-publish"]
 
-    assert page(GROUPS, status="rejected")["items"] == [group("plugin-1", 105, "history-000")]
+    assert page(GROUPS, status="rejected")["items"] == [group(ALICE_PLUGIN_ID, 105, "history-000")]
     assert page(GROUPS, status="all")["items"] == [
-        group("plugin-2", 2, "failed-revoke"),
-        group("plugin-1", 110, "history-000"),
+        group(REVIEWER_PLUGIN_ID, 2, "failed-revoke"),
+        group(ALICE_PLUGIN_ID, 110, "history-000"),
     ]
     history = page(VERSIONS, status="all", limit=100)
     assert version_ids(history) == [f"history-{i:03}" for i in range(100)]

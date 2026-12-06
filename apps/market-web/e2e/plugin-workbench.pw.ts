@@ -598,7 +598,7 @@ test("queue pagination and filters preserve historical evidence links", async ({
     ...Array.from({ length: 19 }, (_, i) => ({
       ...alpha,
       id: `extra-${i}`,
-      plugin_id: `extra-${i}`,
+      plugin_id: `astrbot_plugin_extra_${i}`,
       plugin_name: `插件 ${i}`,
     })),
     { ...beta, review_status: "approved", publication_status: "publish_failed" },
