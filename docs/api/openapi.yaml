@@ -1104,6 +1104,28 @@ paths:
             description: 固定组件 live/fresh/version 与 queue/stage/manual/routing/revoke 指标；Cache-Control no-store,
           }
         "403": { description: 需要核心管理员权限 }
+  /v1/admin/artifact-groups:
+    get:
+      tags: [Reviews]
+      summary: 按最早匹配版本、插件 ID 顺序分页列出审查组
+      description: after 取上一页末组的 first_artifact_id，before 取下一页首组的 first_artifact_id；after、before、非零 offset 三者只能选一。边界版本审完后仍可定位。支持 status、risk_level 和 limit（1–100，默认 20）。
+      security: [{ cookieAuth: [] }]
+      parameters:
+        - { name: after, in: query, schema: { type: string, minLength: 1, maxLength: 128, pattern: '^[^\x00]+$' } }
+        - { name: before, in: query, schema: { type: string, minLength: 1, maxLength: 128, pattern: '^[^\x00]+$' } }
+      responses:
+        "200": { description: items 按正序返回，offset 是本页起始位置，has_more 表示后面还有组 }
+        "422": { description: 查询参数无效 }
+  /v1/admin/artifact-groups/{plugin_id}/versions:
+    get:
+      tags: [Reviews]
+      summary: 按提交顺序分页列出组内匹配版本
+      description: 支持 status、risk_level、limit（1–100，默认 20）和 offset。
+      security: [{ cookieAuth: [] }]
+      parameters:
+        - { name: plugin_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: 匹配版本及 limit、offset、has_more }
   /v1/admin/artifacts:
     get:
       tags: [Reviews]

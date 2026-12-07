@@ -70,7 +70,7 @@ defineSlots<{
       width="min(88vw, 360px)"
       @update:show="$emit('update:drawerOpen', $event)"
     >
-      <NDrawerContent title="版本队列" closable body-content-style="padding: 0">
+      <NDrawerContent title="版本队列" closable body-content-style="padding: 0; overflow: hidden">
         <slot name="sidebar" />
       </NDrawerContent>
     </NDrawer>

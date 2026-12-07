@@ -1,8 +1,9 @@
 /// <reference types="node" />
 
-import { mkdir, stat } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { expect, test, type Browser, type Page, type Route, type TestInfo } from "@playwright/test";
+import type { ArtifactGroup } from "../src/types/artifacts";
 
 type FixtureMode = "loaded" | "loading" | "empty" | "error";
 
@@ -153,10 +154,70 @@ async function json(route: Route, body: unknown, status = 200): Promise<void> {
   });
 }
 
-async function installApi(page: Page, mode: FixtureMode, unknown: string[]): Promise<void> {
+type QueueRecord = Omit<ReturnType<typeof artifact>, "id"> & { id: string };
+
+function queueResponse(url: URL, records: QueueRecord[], pluginId?: string) {
+  const status = url.searchParams.get("status") ?? "pending_review";
+  const risk = url.searchParams.get("risk_level");
+  const limit = Number(url.searchParams.get("limit") ?? 20);
+  const offset = Number(url.searchParams.get("offset") ?? 0);
+  const matches = records.filter((item) => {
+    const exception =
+      item.review_status === "processing_failed" ||
+      ["publish_failed", "revoke_failed"].includes(item.publication_status);
+    return (
+      (!risk || item.risk_level === risk) &&
+      (status === "all" || (status === "exceptions" ? exception : item.review_status === status))
+    );
+  });
+  const page = <T>(items: T[], start = offset, end = start + limit) => {
+    const slice = items.slice(start, end);
+    return {
+      items: slice,
+      limit,
+      offset: slice.length ? start : offset,
+      has_more: slice.length > 0 && end < items.length,
+    };
+  };
+  if (pluginId !== undefined) return page(matches.filter((item) => item.plugin_id === pluginId));
+  const groups = new Map<string, ArtifactGroup>();
+  for (const { plugin_id, plugin_name, plugin_repo, id } of matches) {
+    const group = groups.get(plugin_id);
+    if (group) {
+      group.version_count++;
+    } else {
+      groups.set(plugin_id, {
+        plugin_id,
+        plugin_name,
+        plugin_repo,
+        version_count: 1,
+        first_artifact_id: id,
+      });
+    }
+  }
+  const ordered = [...groups.values()];
+  const after = url.searchParams.get("after");
+  const before = url.searchParams.get("before");
+  if (!after && !before) return page(ordered);
+  const boundary = records.findIndex((item) => item.id === (after || before));
+  if (boundary < 0) return page([]);
+  const prefix = new Set(records.slice(0, boundary + (after ? 1 : 0)).map((item) => item.id));
+  const preceding = ordered.filter((group) => prefix.has(group.first_artifact_id)).length;
+  return before
+    ? page(ordered, Math.max(0, preceding - limit), preceding)
+    : page(ordered, preceding);
+}
+
+async function installApi(
+  page: Page,
+  mode: FixtureMode,
+  unknown: string[],
+  queue: QueueRecord[],
+): Promise<void> {
   await page.route("**/v1/**", async (route) => {
     const request = route.request();
-    const pathname = new URL(request.url()).pathname;
+    const url = new URL(request.url());
+    const { pathname } = url;
 
     if (pathname === "/v1/site") return json(route, {});
     if (pathname === "/v1/setup/status") {
@@ -180,23 +241,30 @@ async function installApi(page: Page, mode: FixtureMode, unknown: string[]): Pro
         internal_username: "reviewer",
       });
     }
-    if (pathname === "/v1/admin/artifacts") {
+    if (pathname === "/v1/admin/artifact-groups") {
       if (mode === "loading") await new Promise((resolve) => setTimeout(resolve, 2_200));
-      return json(route, {
-        items: mode === "empty" ? [] : [artifact("artifact-alpha"), artifact("artifact-beta")],
-      });
+      return json(route, queueResponse(url, queue));
     }
+    const versions = pathname.match(/^\/v1\/admin\/artifact-groups\/([^/]+)\/versions$/);
+    if (versions) return json(route, queueResponse(url, queue, decodeURIComponent(versions[1]!)));
 
     const contextMatch = pathname.match(
       /^\/v1\/artifacts\/(artifact-(?:alpha|beta))\/review-context$/,
     );
     if (contextMatch) {
       const payload = detail(contextMatch[1] as "artifact-alpha" | "artifact-beta");
-      return json(route, { artifact: payload.artifact, decisions: payload.decisions });
+      return json(route, {
+        artifact: queue.find((item) => item.id === contextMatch[1]) ?? payload.artifact,
+        decisions: payload.decisions,
+      });
     }
     const detailMatch = pathname.match(/^\/v1\/artifacts\/(artifact-(?:alpha|beta))$/);
     if (detailMatch) {
-      return json(route, detail(detailMatch[1] as "artifact-alpha" | "artifact-beta"));
+      const payload = detail(detailMatch[1] as "artifact-alpha" | "artifact-beta");
+      return json(route, {
+        ...payload,
+        artifact: queue.find((item) => item.id === detailMatch[1]) ?? payload.artifact,
+      });
     }
     const filesMatch = pathname.match(/^\/v1\/artifacts\/(artifact-(?:alpha|beta))\/files$/);
     if (filesMatch) {
@@ -271,6 +339,9 @@ async function createPage(
   viewport: { width: number; height: number },
   mode: FixtureMode,
   unknown: string[],
+  queue: QueueRecord[] = mode === "empty"
+    ? [{ ...artifact("artifact-beta"), review_status: "approved" }]
+    : [artifact("artifact-alpha"), artifact("artifact-beta")],
 ) {
   const context = await browser.newContext({ viewport, deviceScaleFactor: 1, locale: "zh-CN" });
   const page = await context.newPage();
@@ -282,7 +353,7 @@ async function createPage(
       problems.push(`console: ${message.text()}`);
     }
   });
-  await installApi(page, mode, unknown);
+  await installApi(page, mode, unknown, queue);
   return { context, page, problems };
 }
 
@@ -350,9 +421,23 @@ async function capture(
     : testInfo.outputPath(`${name}.png`);
   await mkdir(path.dirname(output), { recursive: true });
   await page.screenshot({ path: output, fullPage, animations: "disabled" });
-  expect((await stat(output)).size, `${name}: screenshot must not be blank`).toBeGreaterThan(
-    10_000,
-  );
+  const png = await readFile(output);
+  expect(png.subarray(0, 8).toString("hex"), `${name}: PNG signature`).toBe("89504e470d0a1a0a");
+  const hasMultipleColors = await page.evaluate(async (base64) => {
+    const bytes = Uint8Array.from(atob(base64), (char) => char.charCodeAt(0));
+    const bitmap = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
+    try {
+      const thumbnail = new OffscreenCanvas(64, 64);
+      const context = thumbnail.getContext("2d");
+      if (!context) throw new Error("Cannot read screenshot pixels");
+      context.drawImage(bitmap, 0, 0, thumbnail.width, thumbnail.height);
+      const { data } = context.getImageData(0, 0, thumbnail.width, thumbnail.height);
+      return data.some((channel, i) => channel !== data[i % 4]);
+    } finally {
+      bitmap.close();
+    }
+  }, png.toString("base64"));
+  expect(hasMultipleColors, `${name}: screenshot must not be a solid color`).toBe(true);
 }
 
 test("workbench renders loaded, loading, empty, error, and mobile queue states", async ({
@@ -371,9 +456,9 @@ test("workbench renders loaded, loading, empty, error, and mobile queue states",
     await expect(page.getByRole("heading", { name: "版本审查队列" })).toBeVisible();
     await expect(page.locator(".review-workspace__sidebar .n-spin-body")).toBeVisible();
     await expect(page.locator(".review-workspace__sidebar .artifact-row")).toHaveCount(0);
-    await expect(page.getByText("暂无版本记录", { exact: true })).toBeVisible();
+    await expect(page.getByText("正在加载插件队列…", { exact: true })).toBeVisible();
     await capture(page, testInfo, "workbench-loading-desktop", false);
-    await expect(page.locator(".artifact-row").first()).toBeVisible();
+    await expect(page.locator(".plugin-group__toggle").first()).toBeVisible();
     await expect(page.locator(".review-workspace__sidebar .n-spin-body")).toBeHidden();
     expect(problems).toEqual([]);
     await context.close();
@@ -387,8 +472,10 @@ test("workbench renders loaded, loading, empty, error, and mobile queue states",
       unknown,
     );
     await page.goto("/plugin-workbench", { waitUntil: "domcontentloaded" });
-    const rows = page.locator(".review-workspace__sidebar .artifact-row");
-    await expect(rows.first()).toBeVisible();
+    const sidebar = page.locator(".review-workspace__sidebar");
+    const groups = sidebar.locator(".plugin-group__toggle");
+    await expect(groups).toHaveCount(2);
+    await expect(sidebar.locator(".artifact-row")).toHaveCount(0);
     await expect(page.getByText("入口读取动态主机配置", { exact: false })).toBeVisible();
     await expect(page.getByText("<img", { exact: false })).toBeVisible();
     await expect(page.locator('img[src="x"]')).toHaveCount(0);
@@ -411,7 +498,12 @@ test("workbench renders loaded, loading, empty, error, and mobile queue states",
     await expect(page).toHaveURL(/view=history/);
     await expect(page.getByText("暂无审查历史", { exact: true })).toBeVisible();
 
-    await rows.nth(1).click();
+    await groups.nth(1).click();
+    await expect(sidebar.getByRole("link", { name: /2\.1\.0/ })).toHaveAttribute(
+      "href",
+      /artifact=artifact-beta/,
+    );
+    await sidebar.getByRole("link", { name: /2\.1\.0/ }).click();
     await expect(page).toHaveURL(/artifact=artifact-beta/);
     await expect(page.getByText("2.1.0", { exact: true }).first()).toBeVisible();
     await expectLayout(page, "desktop selection");
@@ -427,9 +519,13 @@ test("workbench renders loaded, loading, empty, error, and mobile queue states",
       unknown,
     );
     await page.goto("/plugin-workbench", { waitUntil: "domcontentloaded" });
-    await expect(page.getByText("暂无版本记录", { exact: true })).toBeVisible();
+    await expect(page.getByText("暂无待人工审查的版本", { exact: true })).toBeVisible();
     await expectLayout(page, "desktop empty");
     await capture(page, testInfo, "workbench-empty-desktop");
+    await page.getByRole("button", { name: "查看全部状态" }).click();
+    await expect(page).toHaveURL(/status=all/);
+    await page.reload();
+    await expect(page.locator(".plugin-group__toggle")).toHaveCount(1);
     expect(problems).toEqual([]);
     await context.close();
   }
@@ -466,10 +562,16 @@ test("workbench renders loaded, loading, empty, error, and mobile queue states",
     await page.getByRole("button", { name: "打开版本队列" }).click();
     const drawer = page.locator(".n-drawer");
     await expect(drawer).toBeVisible();
+    await expect(drawer.getByLabel("筛选审查状态")).toBeVisible();
+    await expect(drawer.getByLabel("筛选风险等级")).toBeVisible();
+    await expect(drawer.getByRole("button", { name: /审查护栏/ })).toBeVisible();
+    await expect(drawer.getByRole("button", { name: /Beta 工具集/ })).toBeVisible();
     await capture(page, testInfo, "workbench-drawer-mobile", false);
-    await drawer.locator(".artifact-row").nth(1).click();
+    await drawer.locator(".plugin-group__toggle").nth(1).click();
+    await drawer.getByRole("link", { name: /2\.1\.0/ }).click();
+    await expect(drawer).toBeHidden();
     await expect(page).toHaveURL(/artifact=artifact-beta/);
-    await expect(page.getByText("2.1.0", { exact: true }).first()).toBeVisible();
+    await expect(page.getByRole("main").getByText("2.1.0", { exact: true }).first()).toBeVisible();
     await expectLayout(page, "mobile selection");
     expect(problems).toEqual([]);
     await context.close();
@@ -478,21 +580,135 @@ test("workbench renders loaded, loading, empty, error, and mobile queue states",
   expect([...new Set(unknown)]).toEqual([]);
 });
 
+test("queue pagination and filters preserve historical evidence links", async ({ browser }) => {
+  const alpha = artifact("artifact-alpha");
+  const beta = {
+    ...artifact("artifact-beta"),
+    plugin_name: alpha.plugin_name,
+    plugin_repo: "https://github.com/another/audit-guard",
+  };
+  const queue: QueueRecord[] = [
+    { ...alpha, id: "candidate-first" },
+    ...Array.from({ length: 20 }, (_, i) => ({
+      ...alpha,
+      id: i === 19 ? alpha.id : `candidate-${i}`,
+      version: `1.4.${i + 1}`,
+    })),
+    { ...beta, id: "other-candidate" },
+    ...Array.from({ length: 19 }, (_, i) => ({
+      ...alpha,
+      id: `extra-${i}`,
+      plugin_id: `astrbot_plugin_extra_${i}`,
+      plugin_name: `插件 ${i}`,
+    })),
+    { ...beta, review_status: "approved", publication_status: "publish_failed" },
+  ];
+  const unknown: string[] = [];
+  const { context, page, problems } = await createPage(
+    browser,
+    { width: 1440, height: 900 },
+    "loaded",
+    unknown,
+    queue,
+  );
+  const versions: string[] = [];
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname.endsWith("/versions")) versions.push(request.url());
+  });
+  try {
+    await page.goto(
+      "/plugin-workbench?artifact=artifact-beta&view=files&file=artifact-beta-main&diff=saved",
+    );
+    const sidebar = page.locator(".review-workspace__sidebar");
+    const groups = sidebar.locator(".plugin-group__toggle");
+    await expect(groups).toHaveCount(20);
+    await expect(page.getByText("本页 20 个插件", { exact: true })).toBeVisible();
+    expect(versions).toHaveLength(0);
+    await expect(groups.nth(0)).toContainText("21 个匹配版本");
+    await expect(groups.nth(1)).toContainText("another/audit-guard");
+    await groups.nth(0).click();
+    await expect(sidebar.getByRole("link")).toHaveCount(20);
+    await sidebar.getByRole("button", { name: "下一页版本" }).click();
+    await expect(sidebar.getByRole("link")).toHaveCount(1);
+    await expect(sidebar.getByRole("link")).toContainText("1.4.20");
+    await page.reload();
+    await expect(groups.first()).toHaveAttribute("aria-expanded", "true");
+    const version = sidebar.getByRole("link");
+    await expect(version).toHaveCount(1);
+    await expect(version).toContainText("1.4.20");
+    const href = new URL((await version.getAttribute("href"))!, page.url());
+    expect(Object.fromEntries(href.searchParams)).toMatchObject({
+      artifact: alpha.id,
+      group: alpha.plugin_id,
+      version_page: "2",
+    });
+    const copy = await context.newPage();
+    await installApi(copy, "loaded", unknown, queue);
+    await copy.goto(href.href);
+    const copied = copy.locator(".review-workspace__sidebar a[aria-current=true]");
+    await expect(copied).toContainText("1.4.20");
+    await expect(copy.locator('.queue-pager[aria-label="版本分页"]')).toContainText("第 2 页");
+    await copy.close();
+    await groups.nth(1).click();
+    await expect(groups.nth(0)).toHaveAttribute("aria-expanded", "false");
+    expect(new URL(page.url()).searchParams.has("version_page")).toBe(false);
+    queue.find((item) => item.id === "extra-0")!.review_status = "approved";
+    await sidebar.getByRole("button", { name: "下一页插件" }).click();
+    await expect(page).toHaveURL(/page=2/);
+    await page.reload();
+    await expect(groups).toHaveCount(1);
+    await expect(groups.first()).toContainText("插件 18");
+    expect(new URL(page.url()).searchParams.get("after")).toBe("extra-17");
+    await sidebar.getByRole("button", { name: "上一页插件" }).click();
+    await expect(groups).toHaveCount(19);
+    expect(new URL(page.url()).searchParams.get("before")).toBe("extra-18");
+    await sidebar.getByRole("button", { name: "下一页插件" }).click();
+    await expect(groups.first()).toContainText("插件 18");
+    queue.find((item) => item.id === "extra-18")!.review_status = "approved";
+    await page.reload();
+    await expect(groups).toHaveCount(19);
+    for (const key of ["after", "before", "page", "group", "version_page"]) {
+      expect(new URL(page.url()).searchParams.has(key)).toBe(false);
+    }
+    await sidebar.getByLabel("筛选审查状态").click();
+    await page.locator(".n-base-select-option").getByText("异常版本", { exact: true }).click();
+    await expect(groups).toHaveCount(1);
+    await expect(groups.first()).toContainText("another/audit-guard");
+    const query = new URL(page.url()).searchParams;
+    expect(Object.fromEntries(query)).toMatchObject({
+      artifact: "artifact-beta",
+      view: "files",
+      file: "artifact-beta-main",
+      diff: "saved",
+      status: "exceptions",
+    });
+    expect(query.has("page")).toBe(false);
+    expect(unknown).toEqual([]);
+    expect(problems).toEqual([]);
+  } finally {
+    await context.close();
+  }
+});
+
 test("manual review remains usable when scan details fail", async ({ browser }, testInfo) => {
   const unknown: string[] = [];
+  const queue = [artifact("artifact-alpha")];
   const { context, page } = await createPage(
     browser,
     { width: 1440, height: 1000 },
     "loaded",
     unknown,
+    queue,
   );
   const commands: Record<string, unknown>[] = [];
   await page.route("**/v1/artifacts/artifact-alpha", (route) =>
     json(route, { detail: "扫描报告加载失败" }, 500),
   );
   await page.route("**/v1/admin/artifacts/artifact-alpha/review-action", (route) => {
-    commands.push(route.request().postDataJSON());
-    return json(route, { artifact: artifact("artifact-alpha") });
+    const command = route.request().postDataJSON();
+    commands.push(command);
+    if (command.action === "manual_approve") queue[0]!.review_status = "approved";
+    return json(route, { artifact: queue[0] });
   });
   await page.goto("/plugin-workbench?artifact=artifact-alpha", { waitUntil: "domcontentloaded" });
   const input = page.getByRole("textbox", { name: "版本级审查意见" });
@@ -511,6 +727,8 @@ test("manual review remains usable when scan details fail", async ({ browser }, 
     confirmed: true,
     archive_sha256: "a".repeat(64),
   });
+  await expect(page.getByText("本页 0 个插件", { exact: true })).toBeVisible();
+  await expect(page).toHaveURL(/artifact=artifact-alpha/);
   await capture(page, testInfo, "workbench-manual-report-failed");
   expect(unknown).toEqual([]);
   await context.close();

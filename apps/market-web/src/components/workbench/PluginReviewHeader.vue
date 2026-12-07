@@ -6,7 +6,7 @@ import type { PluginArtifact } from "@/types/artifacts";
 
 defineProps<{
   isAdmin: boolean;
-  itemCount: number;
+  itemCount: number | null;
   refreshing?: boolean;
   artifact: PluginArtifact | null;
   policyMode?: boolean;
@@ -32,8 +32,14 @@ defineEmits<{
           {{ policyMode ? "审查策略与工具" : isAdmin ? "版本审查队列" : "版本与发布" }}
         </h1>
       </div>
-      <NTag v-if="!policyMode" class="workbench-header__count" size="small" round :bordered="false">
-        {{ itemCount }} 个版本
+      <NTag
+        v-if="!policyMode && itemCount !== null"
+        class="workbench-header__count"
+        size="small"
+        round
+        :bordered="false"
+      >
+        {{ isAdmin ? `本页 ${itemCount} 个插件` : `${itemCount} 个版本` }}
       </NTag>
       <div v-if="artifact && !policyMode" class="workbench-header__context">
         <NTag size="small" type="info">{{ artifact.version || "版本待解析" }}</NTag>

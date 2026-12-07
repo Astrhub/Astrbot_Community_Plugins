@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -96,6 +96,45 @@ class PublicArtifact(PublicResponseModel):
     revoked_at: datetime | None = None
 
 
+class ArtifactQueueQuery(BaseModel):
+    status: ArtifactReviewStatus | Literal["all", "exceptions"] = "pending_review"
+    risk_level: ArtifactRiskLevel | None = None
+    limit: int = Field(default=20, ge=1, le=100)
+    offset: int = Field(default=0, ge=0, le=2**63 - 1)
+
+
+GroupBoundary = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[^\x00]+$")]
+
+
+class ArtifactGroupQuery(ArtifactQueueQuery):
+    after: GroupBoundary | None = None
+    before: GroupBoundary | None = None
+
+    @model_validator(mode="after")
+    def validate_position(self) -> ArtifactGroupQuery:
+        if sum(bool(value) for value in (self.offset, self.after, self.before)) > 1:
+            raise ValueError("use only one of offset, after or before")
+        return self
+
+
+class ArtifactGroup(PublicResponseModel):
+    plugin_id: str
+    plugin_name: str
+    plugin_repo: str
+    version_count: int = Field(ge=1)
+    first_artifact_id: str
+
+
+_QueueItem = TypeVar("_QueueItem")
+
+
+class ArtifactQueuePage(PublicResponseModel, Generic[_QueueItem]):
+    items: list[_QueueItem]
+    limit: int
+    offset: int
+    has_more: bool
+
+
 class PublicReviewRun(PublicResponseModel):
     id: str
     artifact_id: str
@@ -184,8 +223,16 @@ class ManualReviewPayload(BaseModel):
     idempotency_key: str = Field(min_length=1, max_length=200)
 
 
+class ReviewPluginMetadata(PublicResponseModel):
+    source: Literal["precheck", "market"]
+    desc: str = ""
+    author: str = ""
+    repo: str = ""
+
+
 class ArtifactDetailResponse(PublicResponseModel):
     artifact: PublicArtifact
+    plugin_metadata: ReviewPluginMetadata | None = None
     runs: list[PublicReviewRun]
     findings: list[PublicReviewFinding]
     decisions: list[PublicReviewDecision]

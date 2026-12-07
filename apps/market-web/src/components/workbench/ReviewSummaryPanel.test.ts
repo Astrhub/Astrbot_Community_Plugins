@@ -14,6 +14,8 @@ function detailFixture(): ArtifactDetail {
       version: "v1.0.0",
       normalized_version: "1.0.0",
       repo_version: "v1.0.0",
+      submitted_by: "submitter-only",
+      plugin_repo: "https://github.com/listing-owner/demo",
       source_type: "github",
       archive_sha256: "a".repeat(64),
       size_bytes: 128,
@@ -82,6 +84,93 @@ describe("ReviewSummaryPanel", () => {
     expect(wrapper.text()).toContain("manual_review");
     expect(wrapper.text()).toContain("finding_requires_manual_review");
     expect(wrapper.text()).not.toContain("绝对安全");
+  });
+
+  it("places description and author last and shows one purpose above all findings", async () => {
+    const detail = detailFixture();
+    const description = "把群日程同步到日历";
+    detail.plugin_metadata = {
+      source: "precheck",
+      desc: description,
+      author: "日历小组",
+      repo: "https://gitlab.com/tools/calendar/demo",
+    };
+    detail.findings.push({ ...detail.findings[0]!, id: "second-finding" });
+    const wrapper = mount(ReviewSummaryPanel, { props: { detail, loading: false } });
+
+    const rows = wrapper.get("table").findAll("tr");
+    expect(rows.at(-3)?.text()).toContain("提交时间");
+    const descriptionRow = rows.at(-2)!;
+    expect(descriptionRow.text()).toContain("简介");
+    expect(descriptionRow.get(".plugin-description").text()).toBe(description);
+    expect(descriptionRow.get("small").text()).toBe("资料来源：候选包预检");
+    expect(rows.at(-1)?.text()).toContain("作者");
+    expect(rows.at(-1)?.text()).toContain("tools/calendar（包内署名：日历小组）");
+
+    const card = wrapper.get(".findings-card");
+    expect(card.findAll("details, article").map((item) => item.element.tagName)).toEqual([
+      "DETAILS",
+      "ARTICLE",
+      "ARTICLE",
+    ]);
+    const purpose = card.get("details");
+    const toggle = purpose.get("summary");
+    expect(toggle.text()).toBe("插件用途");
+    expect(purpose.attributes("open")).toBeUndefined();
+    await toggle.trigger("click");
+    expect(purpose.attributes("open")).toBeDefined();
+    expect(purpose.get(".plugin-description").text()).toBe(description);
+    expect(purpose.get("small").text()).toBe("资料来源：候选包预检");
+    await toggle.trigger("click");
+    expect(purpose.attributes("open")).toBeUndefined();
+  });
+
+  it("shows one purpose with no findings and clears it for a legacy detail", async () => {
+    const detail = detailFixture();
+    detail.findings = [];
+    detail.plugin_metadata = {
+      source: "market",
+      desc: "市场登记的用途",
+      author: "登记作者",
+      repo: "https://github.com/listing-owner/demo",
+    };
+    const wrapper = mount(ReviewSummaryPanel, { props: { detail, loading: false } });
+    const summary = wrapper.get("table");
+    expect(summary.text()).toContain("市场登记");
+    expect(summary.text()).toContain("listing-owner（登记署名：登记作者）");
+    const card = wrapper.get(".findings-card");
+    expect(card.text()).toContain("当前没有结构化风险命中");
+    expect(card.findAll("details")).toHaveLength(1);
+    const purpose = card.get("details");
+    await purpose.get("summary").trigger("click");
+    expect(purpose.attributes("open")).toBeDefined();
+    expect(purpose.get("small").text()).toBe("资料来源：市场登记");
+    expect(purpose.get(".plugin-description").text()).toBe("市场登记的用途");
+
+    await wrapper.setProps({
+      detail: { ...detailFixture(), artifact: { ...detail.artifact, id: "next-version" } },
+    });
+    expect(summary.text()).toContain("暂无简介");
+    expect(summary.text()).toContain("暂无作者");
+    expect(card.get("details").attributes("open")).toBeUndefined();
+    expect(card.get(".plugin-description").text()).toBe("暂无简介");
+    expect(wrapper.text()).not.toContain("市场登记");
+    expect(wrapper.text()).not.toContain("listing-owner");
+    expect(wrapper.text()).not.toContain("submitter-only");
+  });
+
+  it.each([
+    ["", "包内作者", "包内作者"],
+    ["https://github.com/Upstream/demo", "upstream", "Upstream"],
+  ])("uses the package signature without duplicating the same owner: %s", (repo, author, name) => {
+    const detail = detailFixture();
+    detail.plugin_metadata = { source: "precheck", repo, author, desc: "测试用途" };
+    const wrapper = mount(ReviewSummaryPanel, { props: { detail, loading: false } });
+    const summary = wrapper.get("table");
+    expect(summary.text()).toContain(name);
+    expect(summary.text()).not.toContain("包内署名");
+    expect(summary.text()).not.toContain("listing-owner");
+    expect(summary.text()).not.toContain("submitter-only");
   });
 
   it("emits the structured finding instead of constructing a path client-side", async () => {

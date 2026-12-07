@@ -22,6 +22,28 @@ export type ArtifactPublicationStatus =
 
 export type ArtifactRiskLevel = "none" | "low" | "medium" | "high" | "critical";
 
+export type ArtifactQueueStatus = ArtifactReviewStatus | "all" | "exceptions";
+
+export interface ArtifactGroupBoundary {
+  after?: string;
+  before?: string;
+}
+
+export interface ArtifactGroup {
+  plugin_id: string;
+  plugin_name: string;
+  plugin_repo: string;
+  version_count: number;
+  first_artifact_id: string;
+}
+
+export interface ArtifactQueuePage<T> {
+  items: T[];
+  limit: number;
+  offset: number;
+  has_more: boolean;
+}
+
 export interface PluginArtifact {
   id: string;
   plugin_id: string;
@@ -138,8 +160,16 @@ export interface ArtifactDecision {
   created_at: string;
 }
 
+export interface ReviewPluginMetadata {
+  source: "precheck" | "market";
+  desc: string;
+  author: string;
+  repo: string;
+}
+
 export interface ArtifactDetail {
   artifact: PluginArtifact;
+  plugin_metadata?: ReviewPluginMetadata | null;
   runs: ArtifactReviewRun[];
   findings: ArtifactFinding[];
   decisions: ArtifactDecision[];

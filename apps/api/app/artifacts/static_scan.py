@@ -11,8 +11,11 @@ from typing import Any
 from .archive import ArchiveMember, is_excluded_review_path
 from .models import highest_risk
 from .requirements_parser import RequirementsParseError, parse_requirements
+from .static_evidence import Evidence, import_bindings, network_execution_evidence
+from .static_operands import CODE_FLAGS, INLINE_FLAGS, program_name
+from .static_values import HTTP_CLIENTS, HTTP_OPERATIONS, UNKNOWN, http_result
 
-RULESET_VERSION = "p1.2"
+RULESET_VERSION = "p1.4"
 URL_PATTERN = re.compile(r"https?://", re.IGNORECASE)
 LONG_ENCODED_PATTERN = re.compile(r"[A-Za-z0-9+/]{512,}={0,2}")
 _DATA_URI_PREFIX = re.compile(
@@ -89,25 +92,6 @@ _DECODE_CALL_NAMES = frozenset(
         "codecs.decode",
     }
 )
-_NETWORK_PREFIXES = ("requests.", "httpx.", "urllib.request.", "aiohttp.")
-_SHELL_OR_INTERPRETER_BINS = frozenset(
-    {
-        "sh",
-        "bash",
-        "zsh",
-        "dash",
-        "ash",
-        "cmd",
-        "cmd.exe",
-        "powershell",
-        "pwsh",
-        "python",
-        "python3",
-        "node",
-        "perl",
-        "ruby",
-    }
-)
 
 
 class StaticScanner:
@@ -160,7 +144,7 @@ def _scan_python(path: str, source: str) -> list[dict[str, Any]]:
 
     findings: list[dict[str, Any]] = []
     call_names: set[str] = set()
-    has_dangerous_execute = False
+    execution_calls: dict[ast.Call, str] = {}
     has_dynamic_exec = False
 
     for node in ast.walk(tree):
@@ -178,7 +162,7 @@ def _scan_python(path: str, source: str) -> list[dict[str, Any]]:
                 continue
             has_dynamic_exec = True
             if name not in {"compile", "builtins.compile"}:
-                has_dangerous_execute = True
+                execution_calls[node] = name
             findings.append(
                 _finding(
                     rule_id="PY001",
@@ -193,7 +177,7 @@ def _scan_python(path: str, source: str) -> list[dict[str, Any]]:
             )
         elif name in _PROCESS_EXEC_NAMES:
             if _is_dangerous_process_call(node, name):
-                has_dangerous_execute = True
+                execution_calls[node] = name
             findings.append(
                 _finding(
                     rule_id="PY002",
@@ -236,21 +220,36 @@ def _scan_python(path: str, source: str) -> list[dict[str, Any]]:
             )
 
     literals = _executable_string_literals(tree, docstring_ids)
-    has_url_literal = any(URL_PATTERN.search(value) for _, value in literals)
-    has_network_call = any(
-        name.startswith(prefix) for name in call_names for prefix in _NETWORK_PREFIXES
-    )
-    if has_url_literal and has_network_call and has_dangerous_execute:
+    trace = network_execution_evidence(tree, execution_calls) if execution_calls else Evidence()
+    proof = trace.proof if not trace.limited else None
+    if trace.limited:
+        has_hint = trace.has_request or _http_operation_after_cutoff(tree, aliases, call_names)
+    else:
+        has_http = trace.has_request or not call_names.isdisjoint(HTTP_OPERATIONS)
+        has_hint = has_http and any(URL_PATTERN.search(v) for _, v in literals)
+    if proof or trace.hint or (execution_calls and has_hint):
+        if proof:
+            source_line, call = proof
+            message = "网络响应正文进入代码或命令执行入口"
+            evidence = f"响应来源：第 {source_line} 行；执行入口：第 {call.lineno} 行"
+        else:
+            call = trace.hint or min(execution_calls, key=lambda n: (n.lineno, n.col_offset))
+            message = "同文件包含网络调用和执行入口，需人工核对两者是否相关"
+            evidence = "仅发现两种能力，未确认响应正文进入执行入口"
+            if trace.limited:
+                evidence = "分析达到预算上限；已发现请求和执行入口，未确认正文流向"
         findings.append(
             _finding(
                 rule_id="PY006",
-                severity="critical",
-                category="download_and_execute",
+                severity="critical" if proof else "medium",
+                deterministic=bool(proof),
+                category="download_and_execute" if proof else "network_execution_capabilities",
                 path=path,
-                line=None,
-                message="同一文件同时包含网络下载与代码/命令执行能力",
-                suggestion="禁止执行远程内容；如确有需要，使用固定摘要和显式人工确认",
-                evidence="package-level heuristic: network + execution",
+                line=call.lineno,
+                end_line=call.end_lineno,
+                message=message,
+                suggestion="移除对远端内容的执行" if proof else "核对执行参数的来源和插件用途",
+                evidence=evidence,
             )
         )
 
@@ -366,21 +365,8 @@ def _scan_requirements(path: str, source: str) -> list[dict[str, Any]]:
 def _imported_aliases(tree: ast.AST) -> dict[str, str]:
     aliases: dict[str, str] = {}
     for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                local = alias.asname or alias.name.split(".", 1)[0]
-                target = alias.name if alias.asname else local
-                aliases[local] = target
-        elif isinstance(node, ast.ImportFrom):
-            for alias in node.names:
-                if alias.name == "*":
-                    continue
-                local = alias.asname or alias.name
-                if node.level == 0 and node.module:
-                    aliases[local] = f"{node.module}.{alias.name}"
-                elif node.level > 0:
-                    prefix = "." * node.level + (node.module or "")
-                    aliases[local] = f"{prefix}.{alias.name}"
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            aliases.update(import_bindings(node))
     return aliases
 
 
@@ -450,6 +436,62 @@ def _is_constant_module_import(node: ast.Call, name: str) -> bool:
     return isinstance(first, ast.Constant) and isinstance(first.value, str) and bool(first.value)
 
 
+def _http_operation_after_cutoff(
+    tree: ast.Module, aliases: dict[str, str], calls: set[str]
+) -> bool:
+    """Recover same-file capabilities after a cutoff, never an execution proof."""
+    if calls.isdisjoint(HTTP_CLIENTS) and calls.isdisjoint(HTTP_OPERATIONS):
+        return False
+    clients: dict[str, str] = {}
+    urls: dict[str, str | None] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.withitem):
+            value, targets = node.context_expr, [node.optional_vars]
+        elif isinstance(node, ast.Assign):
+            value, targets = node.value, node.targets
+        elif isinstance(node, ast.AnnAssign):
+            value, targets = node.value, [node.target]
+        else:
+            continue
+        for target in targets:
+            if not isinstance(target, ast.Name):
+                continue
+            if isinstance(value, ast.Call):
+                family = HTTP_CLIENTS.get(_resolve_call_name(value.func, aliases))
+                if family:
+                    clients[target.id] = family
+            elif isinstance(value, ast.Constant) and isinstance(value.value, str):
+                previous = urls.get(target.id, value.value)
+                urls[target.id] = value.value if previous == value.value else None
+
+    def literal(node: ast.expr):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.Name) and (url := urls.get(node.id)) is not None:
+            return url
+        return UNKNOWN
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = _resolve_call_name(node.func, aliases)
+        if isinstance(node.func, ast.Attribute):
+            owner = node.func.value
+            family = None
+            if isinstance(owner, ast.Name):
+                family = clients.get(owner.id)
+            elif isinstance(owner, ast.Call):
+                family = HTTP_CLIENTS.get(_resolve_call_name(owner.func, aliases))
+            if family:
+                name = f"{family}().{node.func.attr}"
+        if name in HTTP_OPERATIONS:
+            args = tuple(literal(arg) for arg in node.args[:2])
+            kwargs = {kw.arg: literal(kw.value) for kw in node.keywords if kw.arg == "url"}
+            if http_result(name, args, kwargs, node.lineno):
+                return True
+    return False
+
+
 def _is_dangerous_process_call(node: ast.Call, name: str) -> bool:
     if name in {
         "os.system",
@@ -460,6 +502,8 @@ def _is_dangerous_process_call(node: ast.Call, name: str) -> bool:
     }:
         return True
     for keyword in node.keywords:
+        if keyword.arg in {None, "executable"}:
+            return True
         if (
             keyword.arg == "shell"
             and isinstance(keyword.value, ast.Constant)
@@ -473,8 +517,10 @@ def _is_dangerous_process_call(node: ast.Call, name: str) -> bool:
         first_elem = cmd.elts[0]
         if not (isinstance(first_elem, ast.Constant) and isinstance(first_elem.value, str)):
             return True
-        program = PurePosixPath(first_elem.value.replace("\\", "/")).name.casefold()
-        return program in _SHELL_OR_INTERPRETER_BINS
+        if program_name(first_elem.value) in INLINE_FLAGS or len(node.args) > 1:
+            return True
+        flag = cmd.elts[1] if len(cmd.elts) > 1 else None
+        return isinstance(flag, ast.Constant) and flag.value in CODE_FLAGS
     return True
 
 
@@ -547,6 +593,8 @@ def _finding(
     message: str,
     suggestion: str,
     evidence: str,
+    deterministic: bool = True,
+    end_line: int | None = None,
 ) -> dict[str, Any]:
     fingerprint_source = f"{rule_id}\x00{path}\x00{line or 0}\x00{message}"
     return {
@@ -554,8 +602,9 @@ def _finding(
         "rule_id": rule_id,
         "file_path": path,
         "line_start": line,
-        "line_end": line,
+        "line_end": end_line or line,
         "severity": severity,
+        "deterministic": deterministic,
         "category": category,
         "message": message,
         "suggestion": suggestion,

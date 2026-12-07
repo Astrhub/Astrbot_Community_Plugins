@@ -198,16 +198,28 @@ class ArtifactService:
             supersedes_artifact_id=supersedes_id,
         )
 
-    async def artifact_detail(self, artifact_id: str) -> dict[str, Any] | None:
-        artifact = await self.repository.get_artifact(artifact_id)
-        if not artifact:
-            return None
+    async def artifact_detail(self, artifact: Mapping[str, Any]) -> dict[str, Any]:
+        artifact_id = str(artifact["id"])
+        runs = await self.repository.list_review_runs(artifact_id)
+        plugin_metadata = None
+        for run in reversed(runs):
+            if run["type"] != "precheck" or run["status"] != "succeeded":
+                continue
+            raw_result = run.get("raw_result")
+            if isinstance(raw_result, Mapping):
+                plugin_metadata = _review_plugin_metadata(
+                    raw_result.get("metadata"), source="precheck"
+                )
+            break
+        if plugin_metadata is None:
+            listing = await self.repository.get_registered_plugin_metadata(
+                str(artifact["plugin_id"])
+            )
+            plugin_metadata = _review_plugin_metadata(listing, source="market")
         return {
             "artifact": public_artifact(artifact),
-            "runs": [
-                public_review_run(run)
-                for run in await self.repository.list_review_runs(artifact_id)
-            ],
+            "plugin_metadata": plugin_metadata,
+            "runs": [public_review_run(run) for run in runs],
             "findings": [
                 public_review_finding(finding)
                 for finding in await self.repository.list_findings(artifact_id)
@@ -893,6 +905,17 @@ def public_artifact(artifact: Mapping[str, Any]) -> dict[str, Any]:
     if "review_coverage" in result:
         result["review_coverage"] = _public_report_value(result["review_coverage"])
     return result
+
+
+def _review_plugin_metadata(value: object, *, source: str) -> dict[str, str] | None:
+    if not isinstance(value, Mapping):
+        return None
+    fields = {
+        key: value[key].strip()
+        for key in ("desc", "author", "repo")
+        if isinstance(value.get(key), str)
+    }
+    return {"source": source, **fields} if any(fields.values()) else None
 
 
 def public_review_run(run: Mapping[str, Any]) -> dict[str, Any]:

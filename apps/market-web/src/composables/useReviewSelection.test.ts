@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 
 import { reactive } from "vue";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { createRouter, createWebHistory } from "vue-router";
 import type { LocationQuery, RouteLocationNormalizedLoaded, Router } from "vue-router";
 import { buildReviewQuery, parseReviewSelection, useReviewSelection } from "./useReviewSelection";
 
@@ -30,6 +31,11 @@ describe("review workspace route selection", () => {
       lineStart: 12,
       lineEnd: 18,
       status: "pending_review",
+      page: 1,
+      after: "",
+      before: "",
+      groupId: "",
+      versionPage: 1,
       risk: "critical",
     });
 
@@ -48,6 +54,43 @@ describe("review workspace route selection", () => {
     expect(invalid.status).toBe("");
     expect(invalid.risk).toBe("");
     expect(parseReviewSelection({ view: "policy" }).view).toBe("policy");
+  });
+
+  it("restores queue filters and pages without changing the selected version or evidence", async () => {
+    const evidence = {
+      artifact: "historical",
+      view: "files",
+      file: "config",
+      diff: "change",
+      line: "12",
+    };
+    const router = createRouter({
+      history: createWebHistory(),
+      routes: [{ path: "/plugin-workbench", component: {} }],
+    });
+    try {
+      await router.push({
+        path: "/plugin-workbench",
+        query: {
+          ...evidence,
+          status: "all",
+          page: "3",
+          before: "v61",
+          group: "astrbot_plugin_demo",
+          version_page: "2",
+        },
+      });
+      const state = () => useReviewSelection(router.currentRoute.value, router);
+      expect(state().selection.value).toMatchObject({ status: "all", page: 3 });
+      await state().setQueueFilters({ status: "exceptions", risk: "high" });
+      const filtered = { ...evidence, status: "exceptions", risk: "high" };
+      expect(router.currentRoute.value.query).toEqual(filtered);
+      await state().setQueuePage(2);
+      expect(router.currentRoute.value.query).toEqual({ ...filtered, page: "2" });
+      expect(parseReviewSelection({ page: "-3" }).page).toBe(1);
+    } finally {
+      router.options.history.destroy();
+    }
   });
 
   it("merges query state and removes cleared selections", () => {
@@ -93,5 +136,60 @@ describe("review workspace route selection", () => {
       }),
     });
     expect(state.selection.value.lineStart).toBe(24);
+  });
+});
+
+describe("workbench header return", () => {
+  let router: Router;
+
+  beforeEach(() => {
+    window.history.replaceState(null, "", "/");
+    router = createRouter({
+      history: createWebHistory(),
+      routes: [
+        { path: "/", name: "Home", component: {} },
+        { path: "/plugin-workbench", name: "PluginWorkbench", component: {} },
+        { path: "/admin/plugins", name: "AdminPlugins", redirect: { name: "PluginWorkbench" } },
+        { path: "/:pathMatch(.*)*", name: "NotFound", component: {} },
+      ],
+    });
+  });
+
+  afterEach(() => router.options.history.destroy());
+
+  it("restores the original entry and query after changing workbench tabs", async () => {
+    const source = "/?q=calendar&page=3";
+    await router.push(source);
+    const { position } = router.options.history.state;
+    await router.push("/plugin-workbench?artifact=demo");
+    const review = useReviewSelection(router.currentRoute.value, router);
+    await review.setView("files");
+
+    const returned = new Promise<string>((resolve) => {
+      router.afterEach((to) => resolve(to.fullPath));
+    });
+    await review.goBack();
+    expect(await returned).toBe(source);
+    expect(router.options.history.state.position).toBe(position);
+  });
+
+  it.each([
+    null,
+    "https://outside.example/",
+    "//outside.example/",
+    "/\\outside.example/",
+    "/unknown-page",
+    "/plugin-workbench?view=summary",
+    "/admin/plugins",
+    "/?login=required&redirect=%2Fplugin-workbench%3Fartifact%3Ddemo",
+  ])("replaces the current entry with the market when back is %s", async (back) => {
+    await router.push({ path: "/plugin-workbench", state: back === null ? undefined : { back } });
+    const { position } = router.options.history.state;
+    const review = useReviewSelection(router.currentRoute.value, router);
+    await review.setView("history");
+    await review.goBack();
+
+    expect(router.currentRoute.value.fullPath).toBe("/");
+    expect(router.options.history.state.position).toBe(position);
   });
 });
