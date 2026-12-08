@@ -75,8 +75,11 @@ def test_sync_pins_release_and_branch_before_download_and_survives_retries(tmp_p
                 },
             )
         if path == repo_path + "/commits/main":
+            assert request.headers.get("authorization") == "Bearer fixture-site-token"
             return httpx.Response(200, json={"sha": head})
         if path == repo_path + "/contents/metadata.yaml":
+            if head == "b" * 40:
+                assert request.headers.get("authorization") == "Bearer fixture-owner-token"
             commit = request.url.params["ref"]
             assert commit in {head, "1" * 40}
             version = "v1.0.0" if commit in {"a" * 40, "1" * 40} else "v2.0.0"
@@ -137,7 +140,9 @@ def test_sync_pins_release_and_branch_before_download_and_survives_retries(tmp_p
             assert await process(1) == 1
             assert (await subscriptions.get(plugin["id"]))["state"] == "error"
             head = "b" * 40
-            updated = await main.refresh_plugin_github_metadata_for_plugin(app, plugin)
+            updated = await main.refresh_plugin_github_metadata_for_plugin(
+                app, plugin, token="fixture-owner-token"
+            )
             second = await subscriptions.get(plugin["id"])
             assert second["source_target"]["kind"] == "default_branch"
             assert second["source_target"]["commit_sha"] == head

@@ -4967,6 +4967,7 @@ async def refresh_plugin_github_metadata_for_plugin(
     raise_errors: bool = False,
 ) -> dict[str, Any] | None:
     fetched_at = isoformat_utc(datetime.now(UTC))
+    capture_source = plugin.get("cdn_enabled") is True
     settings = await runtime_settings_for_app(app)
     try:
         metadata = await fetch_plugin_github_metadata(
@@ -4976,7 +4977,7 @@ async def refresh_plugin_github_metadata_for_plugin(
             token=token,
             store=app.state.store,
             app=app,
-            capture_source=cdn_enabled(plugin),
+            capture_source=capture_source,
         )
     except GithubMetadataError as exc:
         await update_plugin_github_sync_failure(
@@ -4991,7 +4992,7 @@ async def refresh_plugin_github_metadata_for_plugin(
     source_target = metadata.pop("_review_source", None)
     observation = (
         CdnObservation(plugin["repo"], cdn_generation(plugin), repo_version, source_target)
-        if repo_version and cdn_enabled(plugin)
+        if repo_version and capture_source
         else None
     )
     metadata.pop("download_url", None)
@@ -5702,15 +5703,16 @@ async def fetch_plugin_github_metadata(
     token_statuses = parse_github_api_token_statuses(
         runtime_config.get("GITHUB_API_TOKEN_STATUS", "")
     )
-    if capture_source:
-        headers = github_api_headers(settings=settings, token_statuses=token_statuses)
-        status_store = store
-    else:
-        headers = github_api_headers(user, settings, token, token_statuses)
-        uses_system_token = bool(headers.get("authorization")) and not (user or {}).get(
-            "github_token"
-        )
-        status_store = store if uses_system_token else None
+    headers = github_api_headers(user, settings, token, token_statuses)
+    uses_site_token = github_token_from_headers(headers) in parse_github_api_tokens(
+        settings.github_api_token
+    )
+    status_store = store if uses_site_token else None
+    source_headers = (
+        headers
+        if uses_site_token
+        else github_api_headers(settings=settings, token_statuses=token_statuses)
+    )
     try:
         async with httpx.AsyncClient(timeout=10, follow_redirects=True) as client:
             repository = await fetch_github_repository(
@@ -5730,7 +5732,7 @@ async def fetch_plugin_github_metadata(
                 repo_external_id=str(repository.get("id") or ""),
             )
             if capture_source:
-                branch = await _observe_github_commit(client, branch, headers, status_store)
+                branch = await _observe_github_commit(client, branch, source_headers, store)
             metadata_files = await fetch_github_plugin_metadata_files(
                 client,
                 owner,
@@ -5744,7 +5746,7 @@ async def fetch_plugin_github_metadata(
             review_source = None
             if capture_source and metadata.get("version"):
                 review_source = await _observe_github_version(
-                    client, branch, str(metadata["version"]), headers, status_store
+                    client, branch, str(metadata["version"]), source_headers, store
                 )
             root_entries = await fetch_github_repo_directory(
                 client,
