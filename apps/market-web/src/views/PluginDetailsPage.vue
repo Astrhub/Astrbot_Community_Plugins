@@ -908,15 +908,15 @@ async function toggleCommentLike(payload: { comment: Comment; liked: boolean }):
         </aside>
 
         <section class="plugin-tab-body" :aria-label="`插件${activeTab}内容`">
-          <plugin-details
-            v-if="readmeVisited"
-            v-show="activeTab === 'readme'"
-            embedded
-            :show-comments="false"
-            :show-heading="false"
-            :plugin="plugin"
-            @updated="updatePlugin"
-          />
+          <div v-if="readmeVisited" v-show="activeTab === 'readme'">
+            <plugin-details
+              embedded
+              :show-comments="false"
+              :show-heading="false"
+              :plugin="plugin"
+              @updated="updatePlugin"
+            />
+          </div>
 
           <plugin-changelog-panel
             v-if="activeTab === 'changelog'"

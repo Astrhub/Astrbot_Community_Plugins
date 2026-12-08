@@ -4,7 +4,7 @@ import { flushPromises, mount } from "@vue/test-utils";
 import { createPinia, setActivePinia } from "pinia";
 import { createMemoryHistory, createRouter } from "vue-router";
 import { NConfigProvider, NDialogProvider, NMessageProvider } from "naive-ui";
-import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 import PluginDetailsPage from "./PluginDetailsPage.vue";
 import { usePluginStore } from "@/stores/plugins";
 import type { PluginChangelogDocument, PluginDetail, PluginVersionsResponse, User } from "@/types";
@@ -144,7 +144,7 @@ function requestPathname(input: RequestInfo | URL): string {
 
 async function mountPluginDetailsPage(
   pluginOverrides: Partial<PluginDetail> = {},
-  options: { currentUser?: User | null; initialQuery?: string } = {},
+  options: { currentUser?: User | null; initialQuery?: string; attachTo?: HTMLElement } = {},
 ) {
   confirmExternalOpenMock.mockReset();
   const payload: PluginDetail = {
@@ -215,12 +215,20 @@ async function mountPluginDetailsPage(
   });
 
   const wrapper = mount(Host, {
+    attachTo: options.attachTo,
     global: {
       plugins: [pinia, router],
       stubs: {
         AppHeader: { template: "<header data-testid='app-header' />" },
         AppFooter: { template: "<footer data-testid='app-footer' />" },
-        PluginDetails: { template: "<div data-testid='plugin-details-embedded' />" },
+        PluginDetails: {
+          props: ["embedded", "showComments", "showHeading", "plugin"],
+          emits: ["updated"],
+          template: `
+            <div data-testid="plugin-details-embedded" />
+            <div data-testid="plugin-details-refresh-modal" />
+          `,
+        },
         PluginComment: { template: "<div data-testid='plugin-comment-tab' />" },
       },
     },
@@ -318,9 +326,23 @@ describe("PluginDetailsPage", () => {
   });
 
   it("lazily fetches changelog and versions on tab switches and mounts comments tab directly", async () => {
-    const { wrapper, requestedPaths } = await mountPluginDetailsPage();
+    const host = document.body.appendChild(document.createElement("div"));
+    onTestFinished(() => host.remove());
+    const { wrapper, router, requestedPaths } = await mountPluginDetailsPage(
+      {},
+      { attachTo: host },
+    );
+    onTestFinished(() => wrapper.unmount());
 
-    expect(wrapper.find('[data-testid="plugin-details-embedded"]').exists()).toBe(true);
+    const readmeSelector = '[data-testid="plugin-details-embedded"]';
+    const initialReadme = wrapper.get(readmeSelector).element;
+    function expectReadmeVisible(visible: boolean) {
+      const readme = wrapper.get(readmeSelector);
+      expect(readme.element).toBe(initialReadme);
+      expect(readme.isVisible()).toBe(visible);
+    }
+
+    expectReadmeVisible(true);
     expect(requestedPaths).not.toContain("/v1/plugins/plugin-weather/changelog");
     expect(requestedPaths).not.toContain("/v1/plugins/plugin-weather/versions");
 
@@ -331,6 +353,8 @@ describe("PluginDetailsPage", () => {
       expect(requestedPaths).toContain("/v1/plugins/plugin-weather/changelog");
       expect(wrapper.text()).toContain("修复天气缓存");
     });
+    expect(wrapper.get(".changelog-panel").isVisible()).toBe(true);
+    expectReadmeVisible(false);
 
     await tabs[2].trigger("click");
     await flushPromises();
@@ -339,6 +363,8 @@ describe("PluginDetailsPage", () => {
       expect(wrapper.text()).toContain("历史版本");
       expect(wrapper.text()).toContain("展开更新说明");
     });
+    expect(wrapper.get(".versions-panel").isVisible()).toBe(true);
+    expectReadmeVisible(false);
     const expandNotesBtn = wrapper
       .findAll("button")
       .find((btn) => btn.text().includes("展开更新说明"));
@@ -349,10 +375,14 @@ describe("PluginDetailsPage", () => {
     await tabs[3].trigger("click");
     await flushPromises();
     await vi.waitFor(() => {
-      expect(wrapper.find('[data-testid="plugin-comment-tab"]').exists()).toBe(true);
+      expect(wrapper.get('[data-testid="plugin-comment-tab"]').isVisible()).toBe(true);
     });
+    expectReadmeVisible(false);
 
-    wrapper.unmount();
+    await tabs[0].trigger("click");
+    await flushPromises();
+    expect(router.currentRoute.value.query.tab).toBeUndefined();
+    expectReadmeVisible(true);
   });
 
   it("toggles collapsible mobile sidebar info drawer", async () => {
