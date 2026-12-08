@@ -180,8 +180,12 @@ class GithubSourceClient:
             repository.get("private") is not False
             or repository.get("archived") is not False
             or repository.get("disabled", False) is not False
-            or str(repository.get("full_name") or "").casefold() != f"{owner}/{repo_name}".casefold()
-            or (str(repository.get("id") or ""), str((repository.get("owner") or {}).get("id") or ""))
+            or str(repository.get("full_name") or "").casefold()
+            != f"{owner}/{repo_name}".casefold()
+            or (
+                str(repository.get("id") or ""),
+                str((repository.get("owner") or {}).get("id") or ""),
+            )
             != expected_identity
         ):
             raise GithubSourceError("github_repository_changed", "仓库身份、归属或公开状态已变化")

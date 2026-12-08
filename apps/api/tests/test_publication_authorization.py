@@ -38,9 +38,17 @@ def setup_runner():
         "normalized_version": "1.0.0",
         "path_suffix": "0123456789",
         "archive_sha256": "a" * 64,
+        "tree_sha256": "b" * 64,
         "size_bytes": 10,
         "quarantine_key": "a1/source.zip",
-        "submitted_by_snapshot": {"repository_authorization": {"auth_reference": "test"}},
+        "submitted_by": "owner",
+        "submitted_by_snapshot": {
+            "repository_authorization": {
+                "auth_reference": "test",
+                "user_id": "owner",
+                "plugin_owner_user_id": "owner",
+            },
+        },
     }
     storage = SimpleNamespace(
         publish_if_absent=AsyncMock(), public_url=lambda _: "https://cdn.example/plugin.zip"
@@ -82,10 +90,10 @@ def test_repository_change_during_storage_copy_cannot_publish_to_the_new_reposit
 
     async def copy(*_):
         store.state["plugins"][0]["repo"] = "https://github.com/org/other"
-        return SimpleNamespace(size_bytes=10)
+        return SimpleNamespace(size_bytes=10, sha256="a" * 64)
 
     storage.publish_if_absent.side_effect = copy
-    with pytest.raises(ValueError, match="repository_authorization_changed"):
+    with pytest.raises(JobExecutionError, match="repository_authorization_changed"):
         asyncio.run(runner._run_publish(job))
     assert store.state["plugins"][0]["current_artifact_id"] is None
     assert repository.artifacts["a1"]["publication_status"] == "publish_failed"

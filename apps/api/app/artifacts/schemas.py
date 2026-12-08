@@ -68,6 +68,9 @@ class PublicArtifact(PublicResponseModel):
     normalized_version: str = ""
     repo_version: str = ""
     published_version: str = ""
+    current_artifact_id: str | None = None
+    matches_repo_version: bool | None = None
+    can_retry_publish: bool = False
     source_type: Literal["upload", "github", "git"]
     source_repo: str = ""
     source_ref: str = ""
@@ -582,6 +585,10 @@ class ArtifactDecisionPayload(BaseModel):
     @classmethod
     def clean_text(cls, value: str) -> str:
         return value.strip()
+
+
+class ArtifactRevokePayload(ArtifactDecisionPayload):
+    target: Literal["current", "historical"]
 
 
 class StableRiskPayload(BaseModel):

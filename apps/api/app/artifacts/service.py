@@ -39,6 +39,7 @@ from .models import (
     ReviewStatus,
     new_domain_id,
 )
+from .publication import matches_latest_version
 from .repository import ArtifactRepository
 from .review_source import ReviewSource
 from .storage import ArtifactStorage, build_quarantine_key
@@ -408,37 +409,20 @@ class ArtifactService:
         artifact = await self.repository.get_artifact(artifact_id)
         if not artifact:
             raise ArtifactServiceError("artifact_not_found", "Artifact 不存在", status_code=404)
-        repo_version = str(artifact.get("repo_version") or "").strip()
-        if not repo_version:
-            raise ArtifactServiceError(
-                "repo_version_missing",
-                "仓库版本尚未同步，不能发布 CDN 包",
-                status_code=409,
-            )
-        try:
-            normalized_repo_version = normalize_version(repo_version)
-        except PrecheckError as exc:
-            raise ArtifactServiceError(exc.code, str(exc), status_code=409) from exc
-        if normalized_repo_version != str(artifact.get("normalized_version") or ""):
-            raise ArtifactServiceError(
-                "repo_version_changed",
-                "Artifact 版本与当前仓库版本不一致，请重新提交或等待仓库同步",
-                status_code=409,
-            )
         try:
             approved = await self.repository.approve_artifact(
                 artifact_id,
                 reviewer=reviewer,
                 reason=reason,
-                expected_repo_version=repo_version,
-                expected_normalized_version=normalized_repo_version,
+                expected_version=artifact["version"],
+                expected_archive_sha256=artifact["archive_sha256"],
                 idempotency_key=idempotency_key or f"approve:{artifact_id}:{secrets.token_hex(8)}",
             )
         except ArtifactStateError:
             raise
         except ValueError as exc:
             raise ArtifactServiceError(
-                str(exc), "Artifact 状态或仓库版本已变化", status_code=409
+                getattr(exc, "code", str(exc)), "提交包、审查状态或 CDN 授权已变化", status_code=409
             ) from exc
         if not approved:
             raise ArtifactServiceError("artifact_not_found", "Artifact 不存在", status_code=404)
@@ -514,41 +498,20 @@ class ArtifactService:
         reviewer: Mapping[str, Any],
         suppress_email: bool = False,
     ) -> dict[str, Any]:
-        artifact = await self.repository.get_artifact(artifact_id)
-        if not artifact:
+        try:
+            result = await self.repository.retry_publication(
+                artifact_id, reviewer=reviewer, suppress_email=suppress_email
+            )
+        except ValueError as exc:
+            raise ArtifactServiceError(
+                getattr(exc, "code", str(exc)),
+                "没有可重试的发布任务，或原发布授权已变化",
+                status_code=409,
+            ) from exc
+        if result is None:
             raise ArtifactServiceError("artifact_not_found", "Artifact 不存在", status_code=404)
-        if artifact.get("review_status") != ReviewStatus.APPROVED.value:
-            raise ArtifactServiceError(
-                "artifact_not_approved", "仅能重试已批准版本", status_code=409
-            )
-        if artifact.get("publication_status") != PublicationStatus.PUBLISH_FAILED.value:
-            raise ArtifactServiceError(
-                "publish_not_failed", "当前版本不处于发布失败状态", status_code=409
-            )
-        decision_key = f"retry-publish:{artifact_id}:{secrets.token_hex(8)}"
-        await self.repository.record_decision(
-            artifact_id,
-            action="retry_publish",
-            from_status=PublicationStatus.PUBLISH_FAILED.value,
-            to_status=PublicationStatus.PUBLISHING.value,
-            reason="管理员重试 CDN 发布",
-            reviewer=reviewer,
-            idempotency_key=decision_key,
-            metadata={"suppress_email": suppress_email},
-        )
-        job = await self.repository.enqueue_job(
-            {
-                "artifact_id": artifact_id,
-                "type": "publish",
-                "payload": {
-                    "expected_repo_version": artifact.get("repo_version") or "",
-                    "suppress_email": suppress_email,
-                },
-                "max_attempts": 5,
-                "idempotency_key": f"publish-retry:{artifact_id}:{secrets.token_hex(8)}",
-            }
-        )
-        return {"artifact": public_artifact(artifact), "job_id": job["id"]}
+        artifact, job_id = result
+        return {"artifact": public_artifact(artifact), "job_id": job_id}
 
     async def request_revoke(
         self,
@@ -557,6 +520,7 @@ class ArtifactService:
         reason: str,
         idempotency_key: str,
         reviewer: Mapping[str, Any],
+        historical: bool = False,
     ) -> dict[str, Any]:
         if not reason.strip():
             raise ArtifactServiceError("reason_required", "撤回 CDN 版本时必须填写原因")
@@ -570,6 +534,7 @@ class ArtifactService:
                 reason=reason,
                 reviewer=reviewer,
                 idempotency_key=decision_key,
+                historical=historical,
             )
         except ArtifactStateError:
             raise
@@ -857,6 +822,8 @@ _PUBLIC_ARTIFACT_FIELDS = {
     "normalized_version",
     "repo_version",
     "published_version",
+    "current_artifact_id",
+    "can_retry_publish",
     "source_type",
     "source_repo",
     "source_ref",
@@ -997,6 +964,8 @@ _ADVISORY_RUN_TYPES = {"category", "llm_package", "llm_file", "llm_summary"}
 def public_artifact(artifact: Mapping[str, Any]) -> dict[str, Any]:
     result = _pick_fields(artifact, _PUBLIC_ARTIFACT_FIELDS)
     result["published_version"] = result.get("published_version") or ""
+    if result.get("normalized_version") and result.get("repo_version"):
+        result["matches_repo_version"] = matches_latest_version(artifact)
     if isinstance(result.get("submitted_by_snapshot"), dict):
         result["submitted_by_snapshot"] = {
             key: value

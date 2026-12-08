@@ -14,6 +14,7 @@ function pendingArtifact(): PluginArtifact {
     version: "v1.0.0",
     normalized_version: "1.0.0",
     published_version: "v0.9.0",
+    current_artifact_id: "stable-1",
     source_type: "upload",
     archive_sha256: "a".repeat(64),
     size_bytes: 128,
@@ -120,7 +121,27 @@ describe("ReviewDecisionPanel", () => {
     await openAction(wrapper, "重试下架");
     await confirmReason(wrapper, "再次清理公开对象");
 
-    expect(wrapper.emitted("revoke")).toEqual([["再次清理公开对象"]]);
+    expect(wrapper.emitted("revoke")).toEqual([["artifact-1", "historical", "再次清理公开对象"]]);
+  });
+
+  it("does not revoke a different artifact after the confirmation dialog opens", async () => {
+    const historical = { ...pendingArtifact(), publication_status: "published" as const };
+    const wrapper = mountPanel(historical);
+    await openAction(wrapper, "撤回历史 CDN 包");
+    await wrapper.setProps({ artifact: { ...historical, id: "stable-1" } });
+    await confirmReason(wrapper, "只撤历史包");
+    expect(wrapper.emitted("revoke")).toBeUndefined();
+  });
+
+  it("identifies the current package by ID when requesting revocation", async () => {
+    const wrapper = mountPanel({
+      ...pendingArtifact(),
+      id: "stable-1",
+      publication_status: "published",
+    });
+    await openAction(wrapper, "撤回当前 CDN 版本");
+    await confirmReason(wrapper, "撤回所选版本");
+    expect(wrapper.emitted("revoke")).toEqual([["stable-1", "current", "撤回所选版本"]]);
   });
 
   it("requires finding selection, reason, and explicit confirmation for stable risk", async () => {

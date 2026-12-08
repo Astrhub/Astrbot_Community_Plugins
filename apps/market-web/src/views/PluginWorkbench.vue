@@ -657,13 +657,16 @@ async function retryPublish(): Promise<void> {
   }
 }
 
-async function revoke(reason: string): Promise<void> {
-  const artifact = detail.value?.artifact;
-  if (!artifact) return;
+async function revoke(
+  artifactId: string,
+  target: "current" | "historical",
+  reason: string,
+): Promise<void> {
+  if (artifactId !== selectedId.value || commandBusy.value) return;
   try {
-    await artifactStore.revokeRelease(artifact.plugin_id, reason);
-    message.success("当前 CDN 版本正在撤回");
-    await refreshAfterDecision(artifact.id);
+    await artifactStore.revokeRelease(artifactId, target, reason);
+    message.success(target === "current" ? "当前 CDN 版本正在撤回" : "历史 CDN 包正在撤回");
+    await refreshAfterDecision(artifactId);
   } catch (error) {
     message.error(errorMessage(error, "撤回失败"));
   }
@@ -971,6 +974,7 @@ onBeforeUnmount(() => {
 
     <template v-if="selection.view !== 'policy'" #decision>
       <ReviewDecisionPanel
+        :key="selectedId"
         :artifact="selectedArtifact?.id === selectedId ? selectedArtifact : null"
         :findings="detail?.findings || []"
         :is-admin="isAdmin"

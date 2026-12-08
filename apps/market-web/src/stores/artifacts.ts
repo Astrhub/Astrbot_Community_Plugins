@@ -377,13 +377,17 @@ export const useArtifactStore = defineStore("artifacts", () => {
     }
   }
 
-  async function revokeRelease(pluginId: string, reason: string): Promise<void> {
+  async function revokeRelease(
+    artifactId: string,
+    target: "current" | "historical",
+    reason: string,
+  ): Promise<void> {
     deciding.value = true;
     try {
-      await request(`/v1/admin/plugins/${encodeURIComponent(pluginId)}/revoke-release`, {
+      await request(`/v1/admin/artifacts/${encodeURIComponent(artifactId)}/revoke`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ reason }),
+        body: JSON.stringify({ reason, target }),
       });
     } finally {
       deciding.value = false;

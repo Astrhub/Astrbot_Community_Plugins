@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import secrets
 from bisect import bisect_left, bisect_right
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -32,6 +32,17 @@ from .whitelist import (
     whitelist_identity,
 )
 from .manual_review import InMemoryManualReviewMixin, PgManualReviewMixin, REVIEW_JOB_TYPES
+from .publication import (
+    approved_publish_payload,
+    check_package_generation,
+    check_submission_owner,
+    check_publish_payload,
+    check_version_slot,
+    failed_publish_job,
+    retry_publish_job,
+    matches_latest_version,
+    reviewed_package_version,
+)
 from .advanced_repository import (
     InMemoryAdvancedReviewRepositoryMixin,
     PgAdvancedReviewRepositoryMixin,
@@ -51,11 +62,18 @@ from .models import (
 )
 from .schemas import ArtifactGroup, ArtifactGroupQuery, ArtifactQueuePage, ArtifactQueueQuery
 
-_QUEUE_FILTER_SQL = """
+_CAN_RETRY_PUBLISH_SQL = """(a.review_status = 'approved'
+    AND a.publication_status IN ('unpublished', 'publish_failed') AND EXISTS (
+        SELECT 1 FROM artifact_jobs j WHERE j.artifact_id=a.id AND j.type='publish'
+            AND j.superseded_at IS NULL GROUP BY j.artifact_id
+        HAVING bool_or(j.status='failed') AND NOT bool_or(j.status IN ('queued','running'))
+    ))"""
+_QUEUE_FILTER_SQL = f"""
     ($1::text = 'all' OR a.review_status = $1 OR (
         $1 = 'exceptions' AND (
             a.review_status = 'processing_failed'
             OR a.publication_status IN ('publish_failed', 'revoke_failed')
+            OR {_CAN_RETRY_PUBLISH_SQL}
         )
     )) AND ($2::text IS NULL OR a.risk_level = $2)
 """
@@ -79,6 +97,11 @@ class ArtifactRepository(Protocol):
 
     async def get_publication_artifact(self, artifact_id: str) -> dict[str, Any] | None:
         """Return the artifact with any whitelist identity and approval evidence for publication."""
+
+    async def cleanup_orphan(
+        self, artifact_id: str | None, key: str, remove: Callable[[str], Awaitable[None]]
+    ) -> bool:
+        """Remove an unreferenced object or defer while a publish attempt is in flight."""
 
     async def get_artifact_by_published_key(self, published_key: str) -> dict[str, Any] | None:
         """Return an artifact using its unique published key."""
@@ -433,12 +456,17 @@ class ArtifactRepository(Protocol):
         """Apply an allowed review transition and any supplied risk level or rejection code."""
 
     async def transition_publication_status(
-        self, artifact_id: str, target: str
+        self, artifact_id: str, target: str, *, expected_status: str | None = None
     ) -> dict[str, Any] | None:
         """Apply an allowed publication status transition to the artifact."""
 
     async def enqueue_job(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Queue a job or return the matching job for its idempotency key."""
+
+    async def retry_publication(
+        self, artifact_id: str, *, reviewer: Mapping[str, Any], suppress_email: bool
+    ) -> tuple[dict[str, Any], str] | None:
+        """Audit and enqueue one retry for a terminally failed publish job."""
 
     async def list_artifact_jobs(self, artifact_id: str) -> list[dict[str, Any]]:
         """List the artifact's jobs in creation order, excluding superseded jobs."""
@@ -493,8 +521,8 @@ class ArtifactRepository(Protocol):
         *,
         reviewer: Mapping[str, Any],
         reason: str,
-        expected_repo_version: str,
-        expected_normalized_version: str,
+        expected_version: str,
+        expected_archive_sha256: str,
         idempotency_key: str,
     ) -> dict[str, Any] | None:
         """Approve a pending review and queue publication after checking versions and runs."""
@@ -504,8 +532,7 @@ class ArtifactRepository(Protocol):
         artifact_id: str,
         *,
         reason: str,
-        expected_repo_version: str,
-        expected_normalized_version: str,
+        expected_archive_sha256: str,
         expected_version: str,
         idempotency_key: str,
         policy_version_id: str,
@@ -534,19 +561,20 @@ class ArtifactRepository(Protocol):
         reason: str,
         reviewer: Mapping[str, Any],
         idempotency_key: str,
+        historical: bool = False,
         source: str = "admin",
         input_fingerprints: Sequence[str] = (),
         metadata: Mapping[str, Any] | None = None,
         finding_link: Mapping[str, Any] | None = None,
         notification: Mapping[str, Any] | None = None,
     ) -> dict[str, Any] | None:
-        """Record the revocation request and queue a revoke job for the current publication."""
+        """Queue revocation after checking the selected artifact and its expected pointer role."""
 
     async def publish_artifact(
         self,
         artifact_id: str,
         *,
-        expected_repo_version: str,
+        expected_artifact: Mapping[str, Any],
         published_key: str,
         download_url: str,
         expected_repo: str | None = None,
@@ -555,7 +583,7 @@ class ArtifactRepository(Protocol):
         verified_archive_sha256: str | None = None,
         verified_repository: Mapping[str, str] | None = None,
     ) -> dict[str, Any] | None:
-        """Make the artifact current after checking the repository version and CDN generation."""
+        """Publish the reviewed bytes, advancing the listing only for its live repository version."""
 
     async def revoke_artifact(self, artifact_id: str) -> dict[str, Any] | None:
         """Mark the release revoked and unlist the plugin if this was its current artifact."""
@@ -653,7 +681,9 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                         )
                 row = await self._insert_artifact(connection, artifact_id, payload)
                 if row is None:
-                    row = await self._submission_duplicate(connection, payload, submission_generation)
+                    row = await self._submission_duplicate(
+                        connection, payload, submission_generation
+                    )
                     check_review_reuse(row, payload)
                 elif submission_generation is not None:
                     artifact = await self._load_artifact(connection, artifact_id, lock=True)
@@ -762,14 +792,55 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
         return _record(row)
 
     @staticmethod
+    async def _check_version_slot(
+        connection: asyncpg.Connection, artifact: Mapping[str, Any]
+    ) -> None:
+        plugin_id, version = artifact["plugin_id"], artifact["normalized_version"]
+        generation = cdn_generation(artifact)
+        request = await connection.fetchrow(
+            """SELECT artifact_id, source_target FROM plugin_cdn_review_requests
+                 WHERE plugin_id=$1 AND generation=$2 AND requested_version=$3 FOR SHARE""",
+            plugin_id,
+            generation,
+            version,
+        )
+        owner_selection = await connection.fetchval(
+            """SELECT d.metadata FROM review_decisions d JOIN plugin_artifacts a ON a.id=d.artifact_id
+                WHERE a.plugin_id=$1 AND a.normalized_version=$2 AND a.review_status<>'withdrawn'
+                  AND d.action='author_rereview' AND d.metadata->>'artifact_id'=a.id
+                  AND a.submitted_by_snapshot #>> '{review_snapshot,cdn_generation}'=$3
+                ORDER BY d.created_at DESC, d.id DESC LIMIT 1""",
+            plugin_id,
+            version,
+            str(generation),
+        )
+        occupied = await connection.fetchrow(
+            """SELECT bool_or(published_at IS NOT NULL OR published_key IS NOT NULL OR
+                              publication_status IN ('published','revoking','revoked','revoke_failed')) AS published,
+                      bool_or(review_status='approved') AS approved FROM plugin_artifacts
+                WHERE plugin_id=$1 AND normalized_version=$2 AND id<>$3""",
+            plugin_id,
+            version,
+            artifact["id"],
+        )
+        check_version_slot(
+            artifact,
+            request,
+            owner_selection,
+            already_published=bool(occupied["published"]),
+            other_approved=bool(occupied["approved"]),
+        )
+
+    @staticmethod
     async def _insert_initial_job(
         connection: asyncpg.Connection, job: Mapping[str, Any], policy_version_id: str | None
-    ) -> None:
+    ) -> str:
+        job_id = new_domain_id("job")
         await connection.execute(
             """INSERT INTO artifact_jobs (
                    id, artifact_id, type, payload, max_attempts, idempotency_key, policy_version_id
                ) VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7)""",
-            new_domain_id("job"),
+            job_id,
             job["artifact_id"],
             job["type"],
             job["payload"],
@@ -777,6 +848,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
             job["idempotency_key"],
             policy_version_id,
         )
+        return job_id
 
     @staticmethod
     async def _insert_artifact(
@@ -848,7 +920,9 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
     ) -> dict[str, Any] | None:
         row = await connection.fetchrow(
             """
-            SELECT a.*,
+            SELECT a.*, """
+            + _CAN_RETRY_PUBLISH_SQL
+            + """ AS can_retry_publish,
                    p.name AS plugin_name,
                    p.repo AS plugin_repo,
                    p.repo_version,
@@ -878,8 +952,12 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
         artifact = _record(row)
         if not (lock or publication_context):
             return artifact
-        if artifact["cdn_whitelist"] and artifact["owner_user_id"] == artifact["submitted_by"]:
-            if lock:
+        proof = (artifact["submitted_by_snapshot"] or {}).get("repository_authorization") or {}
+        whitelist = (
+            artifact["cdn_whitelist"] and artifact["owner_user_id"] == artifact["submitted_by"]
+        )
+        if whitelist or (artifact["review_status"] == "approved" and _needs_binding_check(proof)):
+            if lock and whitelist:
                 owner = await connection.fetchrow(
                     "SELECT role, github_id FROM market_users WHERE id=$1 FOR SHARE",
                     artifact["owner_user_id"],
@@ -895,41 +973,62 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                 + share_lock,
                 artifact["plugin_id"],
             )
-            if subscription and isinstance(subscription["authorization"], Mapping):
-                repo_key = artifact["source_repo"]
-                binding_filter = " AND revoked_at IS NULL"
-                if subscription["authorization"].get("binding_generation") is None:
-                    binding_filter = " ORDER BY binding_generation DESC LIMIT 1"
-                    if lock:
-                        # Serialize the first binding insert with a legacy unbound publication.
-                        await connection.execute(
-                            "SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))",
-                            f"git_binding:{repo_key.lower()}",
-                        )
-                binding = await connection.fetchrow(
-                    """SELECT user_id, normalized_repo, repo_url, provider, repo_external_id, owner_id,
-                              binding_generation, revoked_at FROM market_git_repository_bindings
-                       WHERE lower(normalized_repo)=lower($1)"""
-                    + binding_filter
-                    + share_lock,
-                    repo_key,
+            repo_key = artifact["source_repo"]
+            if lock:
+                # Serialize a first binding with publication of a legacy unbound GitHub package.
+                await connection.execute(
+                    "SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))",
+                    f"git_binding:{repo_key.lower()}",
                 )
+            binding = await connection.fetchrow(
+                """SELECT user_id, normalized_repo, repo_url, provider, repo_external_id, owner_id,
+                          binding_generation, revoked_at FROM market_git_repository_bindings
+                    WHERE lower(normalized_repo)=lower($1) ORDER BY binding_generation DESC LIMIT 1"""
+                + share_lock,
+                repo_key,
+            )
+            artifact["binding_valid"] = _publication_binding_valid(
+                artifact, proof, subscription, binding
+            )
+            if whitelist:
                 artifact["whitelist_identity"] = whitelist_identity(artifact, subscription, binding)
         if artifact["review_status"] == ReviewStatus.APPROVED.value:
             decision = await connection.fetchrow(
                 """SELECT d.metadata, j.payload AS original_publish_payload
                      FROM review_decisions d
                 LEFT JOIN artifact_jobs j ON j.artifact_id = d.artifact_id
-                      AND j.idempotency_key = 'publish:' || d.artifact_id
-                    WHERE d.artifact_id = $1 AND d.action = 'auto_approve'
-                      AND d.metadata @> '{"cdn_whitelist": true}'::jsonb""",
+                      AND (j.idempotency_key = 'publish:' || d.id
+                           OR j.idempotency_key = 'publish:' || d.artifact_id
+                           OR (d.metadata @> '{"cdn_whitelist": true}'::jsonb
+                               AND j.idempotency_key = 'cdn-whitelist-publish:' || d.artifact_id))
+                    WHERE d.artifact_id = $1 AND d.to_status = 'approved'
+                      AND d.action IN ('approve', 'manual_approve', 'auto_approve')
+                 ORDER BY d.created_at DESC, j.created_at LIMIT 1""",
                 artifact_id,
             )
             if decision:
-                artifact["whitelist_approval"] = _whitelist_audit(
-                    decision["metadata"], decision["original_publish_payload"]
-                )
+                artifact["approval_payload"] = decision["original_publish_payload"]
+                if decision["metadata"].get("cdn_whitelist") is True:
+                    artifact["whitelist_approval"] = _whitelist_audit(
+                        decision["metadata"], decision["original_publish_payload"]
+                    )
         return artifact
+
+    async def cleanup_orphan(
+        self, artifact_id: str | None, key: str, remove: Callable[[str], Awaitable[None]]
+    ) -> bool:
+        async with self._pool().acquire() as connection, connection.transaction():
+            status = await connection.fetchval(
+                "SELECT publication_status FROM plugin_artifacts WHERE id=$1 FOR UPDATE",
+                artifact_id,
+            )
+            if status == "publishing":
+                return False
+            if not await connection.fetchval(
+                "SELECT id FROM plugin_artifacts WHERE published_key=$1", key
+            ):
+                await remove(key)
+            return True
 
     async def get_artifact_by_published_key(self, published_key: str) -> dict[str, Any] | None:
         row = await self._pool().fetchrow(
@@ -1601,7 +1700,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
         return _record(row)
 
     async def transition_publication_status(
-        self, artifact_id: str, target: str
+        self, artifact_id: str, target: str, *, expected_status: str | None = None
     ) -> dict[str, Any] | None:
         async with self._pool().acquire() as connection:
             async with connection.transaction():
@@ -1609,6 +1708,8 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                     "SELECT * FROM plugin_artifacts WHERE id = $1 FOR UPDATE", artifact_id
                 )
                 if not current:
+                    return None
+                if expected_status is not None and current["publication_status"] != expected_status:
                     return None
                 validate_publication_transition(str(current["publication_status"]), target)
                 row = await connection.fetchrow(
@@ -1688,6 +1789,42 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
         ):
             raise ValueError(ArtifactErrorCode.IDEMPOTENCY_KEY_CONFLICT.value)
         return saved
+
+    async def retry_publication(
+        self, artifact_id: str, *, reviewer: Mapping[str, Any], suppress_email: bool
+    ) -> tuple[dict[str, Any], str] | None:
+        async with self._pool().acquire() as connection:
+            async with connection.transaction():
+                artifact = await self._load_artifact(connection, artifact_id, lock=True)
+                if artifact is None:
+                    return None
+                jobs = await connection.fetch(
+                    """SELECT * FROM artifact_jobs WHERE artifact_id=$1 AND type='publish'
+                         AND superseded_at IS NULL ORDER BY created_at, id FOR UPDATE""",
+                    artifact_id,
+                )
+                job = retry_publish_job(artifact, jobs, suppress_email=suppress_email)
+                await self._check_version_slot(connection, artifact)
+                job_id = await self._insert_initial_job(
+                    connection, job, artifact["policy_version_id"]
+                )
+                await connection.execute(
+                    """INSERT INTO review_decisions (
+                        id,artifact_id,action,from_status,to_status,reason,reviewer_user_id,
+                        reviewer_nickname,source,policy_version_id,policy_version,idempotency_key,metadata
+                    ) VALUES ($1,$2,'retry_publish',$3,'publishing','管理员重试 CDN 发布',$4,$5,
+                        'admin',$6,COALESCE((SELECT version FROM review_policies WHERE id=$6),'p1'),
+                        $7,$8::jsonb)""",
+                    new_domain_id("decision"),
+                    artifact_id,
+                    artifact["publication_status"],
+                    reviewer["id"],
+                    _reviewer_name(reviewer),
+                    artifact["policy_version_id"],
+                    job["idempotency_key"],
+                    job["payload"],
+                )
+                return {**artifact, "can_retry_publish": False}, job_id
 
     async def list_artifact_jobs(self, artifact_id: str) -> list[dict[str, Any]]:
         rows = await self._pool().fetch(
@@ -1942,8 +2079,8 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
         *,
         reviewer: Mapping[str, Any],
         reason: str,
-        expected_repo_version: str,
-        expected_normalized_version: str,
+        expected_version: str,
+        expected_archive_sha256: str,
         idempotency_key: str,
     ) -> dict[str, Any] | None:
         async with self._pool().acquire() as connection:
@@ -1960,16 +2097,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                     )
                     return _record(row) if row else None
 
-                current = await connection.fetchrow(
-                    """
-                    SELECT a.*, p.repo_version, p.owner_user_id, p.metadata AS cdn_settings
-                      FROM plugin_artifacts a
-                      JOIN market_plugins p ON p.id = a.plugin_id
-                     WHERE a.id = $1
-                     FOR UPDATE OF a, p
-                    """,
-                    artifact_id,
-                )
+                current = await self._load_artifact(connection, artifact_id, lock=True)
                 if not current:
                     return None
                 existing = await connection.fetchrow(
@@ -1992,10 +2120,13 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                         str(current["review_status"]),
                         ReviewStatus.APPROVED.value,
                     )
-                if str(current["repo_version"] or "") != expected_repo_version:
-                    raise ValueError("repo_version_changed")
-                if str(current["normalized_version"] or "") != expected_normalized_version:
-                    raise ValueError("artifact_version_changed")
+                if (current["version"], current["archive_sha256"]) != (
+                    expected_version,
+                    expected_archive_sha256,
+                ):
+                    raise ValueError("artifact_identity_changed")
+                payload = approved_publish_payload(current)
+                await self._check_version_slot(connection, current)
 
                 effective_policy_id = str(current["policy_version_id"] or "") or None
                 effective_policy_version = "p1"
@@ -2029,11 +2160,11 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                     INSERT INTO review_decisions (
                         id, artifact_id, action, from_status, to_status, reason,
                         reviewer_user_id, reviewer_nickname, policy_version, idempotency_key,
-                        source, policy_version_id
+                        source, policy_version_id, metadata
                     )
                     VALUES (
                         $1, $2, 'approve', $3, 'approved', $4, $5, $6,
-                        $7, $8, 'admin', $9
+                        $7, $8, 'admin', $9, $10::jsonb
                     )
                     """,
                     new_domain_id("decision"),
@@ -2045,6 +2176,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                     effective_policy_version,
                     idempotency_key,
                     effective_policy_id,
+                    payload,
                 )
                 approved = await connection.fetchrow(
                     """
@@ -2080,9 +2212,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                     """,
                     new_domain_id("job"),
                     artifact_id,
-                    publication_payload(
-                        current["cdn_settings"], {"expected_repo_version": expected_repo_version}
-                    ),
+                    payload,
                     f"publish:{artifact_id}",
                     effective_policy_id,
                 )
@@ -2094,8 +2224,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
         artifact_id: str,
         *,
         reason: str,
-        expected_repo_version: str,
-        expected_normalized_version: str,
+        expected_archive_sha256: str,
         expected_version: str,
         idempotency_key: str,
         policy_version_id: str,
@@ -2122,16 +2251,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                     )
                     return _record(row) if row else None
 
-                current = await connection.fetchrow(
-                    """
-                    SELECT a.*, p.repo_version, p.metadata AS cdn_settings
-                      FROM plugin_artifacts a
-                      JOIN market_plugins p ON p.id = a.plugin_id
-                     WHERE a.id = $1
-                     FOR UPDATE OF a, p
-                    """,
-                    artifact_id,
-                )
+                current = await self._load_artifact(connection, artifact_id, lock=True)
                 if not current:
                     return None
                 existing = await connection.fetchrow(
@@ -2160,12 +2280,13 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                 )
                 if not policy_row:
                     raise ValueError(ArtifactErrorCode.REVIEW_POLICY_INVALID.value)
-                if str(current["repo_version"] or "") != expected_repo_version:
-                    raise ValueError("repo_version_changed")
-                if str(current["normalized_version"] or "") != expected_normalized_version:
-                    raise ValueError("artifact_version_changed")
-                if str(current["version"] or "") != expected_version:
-                    raise ValueError("artifact_version_changed")
+                if (current["version"], current["archive_sha256"]) != (
+                    expected_version,
+                    expected_archive_sha256,
+                ):
+                    raise ValueError("artifact_identity_changed")
+                payload = approved_publish_payload(current)
+                await self._check_version_slot(connection, current)
 
                 unique_run_ids = sorted(set(input_run_ids))
                 run_rows = await connection.fetch(
@@ -2209,7 +2330,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                     unique_run_ids,
                     sorted(set(input_fingerprints)),
                     coverage_sha256,
-                    dict(metadata),
+                    {**metadata, **payload},
                 )
                 approved = await connection.fetchrow(
                     """
@@ -2247,9 +2368,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                     """,
                     new_domain_id("job"),
                     artifact_id,
-                    publication_payload(
-                        current["cdn_settings"], {"expected_repo_version": expected_repo_version}
-                    ),
+                    payload,
                     f"publish:{artifact_id}",
                     effective_policy_id,
                 )
@@ -2284,6 +2403,9 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                     )
                     return False
                 assert inspection is not None
+                await self._check_version_slot(
+                    connection, {**current, "normalized_version": inspection.normalized_version}
+                )
                 await connection.execute(
                     """INSERT INTO review_decisions (
                            id, artifact_id, action, from_status, to_status, reason, reviewer_nickname,
@@ -2317,6 +2439,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
         reason: str,
         reviewer: Mapping[str, Any],
         idempotency_key: str,
+        historical: bool = False,
         source: str = "admin",
         input_fingerprints: Sequence[str] = (),
         metadata: Mapping[str, Any] | None = None,
@@ -2324,6 +2447,10 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
         notification: Mapping[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         decision_metadata = dict(metadata or {})
+        if historical:
+            if finding_link:
+                raise ValueError(ArtifactErrorCode.STABLE_RELEASE_CORRELATION_REQUIRED.value)
+            decision_metadata["historical"] = True
         fingerprints = [str(item) for item in input_fingerprints if str(item)]
         link_payload = dict(finding_link or {})
         notification_payload = dict(notification or {})
@@ -2375,7 +2502,10 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                         ):
                             raise ValueError(ArtifactErrorCode.IDEMPOTENCY_KEY_CONFLICT.value)
                     return _record(current)
-                if str(current["current_artifact_id"] or "") != artifact_id:
+                is_current = current["current_artifact_id"] == artifact_id
+                if historical and is_current:
+                    raise ValueError("artifact_is_current_release")
+                if not historical and not is_current:
                     raise ArtifactStateError(
                         "artifact_not_current_release",
                         str(current["publication_status"]),
@@ -2592,7 +2722,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
         self,
         artifact_id: str,
         *,
-        expected_repo_version: str,
+        expected_artifact: Mapping[str, Any],
         published_key: str,
         download_url: str,
         expected_repo: str | None = None,
@@ -2606,21 +2736,20 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                 row = await self._load_artifact(connection, artifact_id, lock=True)
                 if not row:
                     return None
-                check_publication_cdn(row, expected_cdn_generation)
+                check_package_generation(row, expected_cdn_generation)
                 _check_publication_review(
                     row,
+                    expected_artifact,
                     expected_repo,
                     expected_owner_user_id,
                     verified_archive_sha256,
                     verified_repository,
                 )
-                if str(row["repo_version"]) != expected_repo_version:
-                    raise ValueError("repo_version_changed")
-                if (expected_repo is not None and row["plugin_repo"] != expected_repo) or (
-                    expected_owner_user_id is not None
-                    and str(row["owner_user_id"]) != expected_owner_user_id
-                ):
-                    raise ValueError("repository_authorization_changed")
+                if row["publication_status"] == "published":
+                    if row["published_key"] != published_key:
+                        raise ValueError("published_key_changed")
+                    return row
+                await self._check_version_slot(connection, row)
                 validate_publication_transition(
                     str(row["publication_status"]), PublicationStatus.PUBLISHED.value
                 )
@@ -2638,17 +2767,13 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                     artifact_id,
                     published_key,
                 )
-                await connection.execute(
-                    """
-                    UPDATE market_plugins
-                       SET current_artifact_id = $2,
-                           status = 'listed',
-                           updated_at = now()
-                     WHERE id = $1
-                    """,
-                    row["plugin_id"],
-                    artifact_id,
-                )
+                if matches_latest_version(row):
+                    await connection.execute(
+                        """UPDATE market_plugins SET current_artifact_id=$2, status='listed',
+                                  updated_at=now() WHERE id=$1""",
+                        row["plugin_id"],
+                        artifact_id,
+                    )
         return _record(published)
 
     async def revoke_artifact(self, artifact_id: str) -> dict[str, Any] | None:
@@ -3094,6 +3219,17 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
         artifact = self.artifacts.get(artifact_id)
         return deepcopy(self._with_plugin(artifact, publication_context=True)) if artifact else None
 
+    async def cleanup_orphan(
+        self, artifact_id: str | None, key: str, remove: Callable[[str], Awaitable[None]]
+    ) -> bool:
+        async with self._lock:
+            artifact = self.artifacts.get(artifact_id or "")
+            if artifact and artifact["publication_status"] == "publishing":
+                return False
+            if not await self.get_artifact_by_published_key(key):
+                await remove(key)
+            return True
+
     async def get_artifact_by_published_key(self, published_key: str) -> dict[str, Any] | None:
         artifact = next(
             (
@@ -3158,10 +3294,15 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
                 continue
             review_status = artifact["review_status"]
             if query.status == "exceptions":
-                if review_status != "processing_failed" and artifact["publication_status"] not in {
-                    "publish_failed",
-                    "revoke_failed",
-                }:
+                if (
+                    review_status != "processing_failed"
+                    and artifact["publication_status"]
+                    not in {
+                        "publish_failed",
+                        "revoke_failed",
+                    }
+                    and not self._can_retry_publish(artifact)
+                ):
                     continue
             elif query.status != "all" and review_status != query.status:
                 continue
@@ -3618,15 +3759,18 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
         return deepcopy(artifact)
 
     async def transition_publication_status(
-        self, artifact_id: str, target: str
+        self, artifact_id: str, target: str, *, expected_status: str | None = None
     ) -> dict[str, Any] | None:
-        artifact = self.artifacts.get(artifact_id)
-        if not artifact:
-            return None
-        validate_publication_transition(artifact["publication_status"], target)
-        artifact["publication_status"] = target
-        artifact["updated_at"] = _utc_now()
-        return deepcopy(artifact)
+        async with self._lock:
+            artifact = self.artifacts.get(artifact_id)
+            if not artifact:
+                return None
+            if expected_status is not None and artifact["publication_status"] != expected_status:
+                return None
+            validate_publication_transition(artifact["publication_status"], target)
+            artifact["publication_status"] = target
+            artifact["updated_at"] = _utc_now()
+            return deepcopy(artifact)
 
     async def enqueue_job(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         artifact_id = payload.get("artifact_id")
@@ -3678,6 +3822,29 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
         }
         self.jobs[job["id"]] = job
         return deepcopy(job)
+
+    async def retry_publication(
+        self, artifact_id: str, *, reviewer: Mapping[str, Any], suppress_email: bool
+    ) -> tuple[dict[str, Any], str] | None:
+        async with self._lock:
+            artifact = await self.get_publication_artifact(artifact_id)
+            if artifact is None:
+                return None
+            jobs = await self.list_artifact_jobs(artifact_id)
+            job = retry_publish_job(artifact, jobs, suppress_email=suppress_email)
+            self._check_version_slot(artifact)
+            saved = await self.enqueue_job(job)
+            await self.record_decision(
+                artifact_id,
+                action="retry_publish",
+                from_status=artifact["publication_status"],
+                to_status="publishing",
+                reason="管理员重试 CDN 发布",
+                reviewer=reviewer,
+                idempotency_key=job["idempotency_key"],
+                metadata=job["payload"],
+            )
+            return {**artifact, "can_retry_publish": False}, saved["id"]
 
     async def list_artifact_jobs(self, artifact_id: str) -> list[dict[str, Any]]:
         values = [
@@ -3867,8 +4034,8 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
         *,
         reviewer: Mapping[str, Any],
         reason: str,
-        expected_repo_version: str,
-        expected_normalized_version: str,
+        expected_version: str,
+        expected_archive_sha256: str,
         idempotency_key: str,
     ) -> dict[str, Any] | None:
         async with self._lock:
@@ -3894,10 +4061,14 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
                     artifact["review_status"],
                     ReviewStatus.APPROVED.value,
                 )
-            if str(plugin.get("repo_version") or "") != expected_repo_version:
-                raise ValueError("repo_version_changed")
-            if artifact["normalized_version"] != expected_normalized_version:
-                raise ValueError("artifact_version_changed")
+            if (artifact["version"], artifact["archive_sha256"]) != (
+                expected_version,
+                expected_archive_sha256,
+            ):
+                raise ValueError("artifact_identity_changed")
+            current = self._with_plugin(artifact)
+            payload = approved_publish_payload(current)
+            self._check_version_slot(current)
             effective_policy_id = str(artifact.get("policy_version_id") or "") or None
             effective_policy_version = "p1"
             if effective_policy_id:
@@ -3934,7 +4105,7 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
                 "input_run_ids": [],
                 "input_fingerprints": [],
                 "coverage_sha256": "",
-                "metadata": {},
+                "metadata": dict(payload),
                 "idempotency_key": idempotency_key,
                 "created_at": _utc_now(),
             }
@@ -3952,9 +4123,7 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
                 "artifact_id": artifact_id,
                 "type": "publish",
                 "status": JobStatus.QUEUED.value,
-                "payload": publication_payload(
-                    plugin, {"expected_repo_version": expected_repo_version}
-                ),
+                "payload": payload,
                 "attempts": 0,
                 "max_attempts": 5,
                 "available_at": now,
@@ -3979,8 +4148,7 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
         artifact_id: str,
         *,
         reason: str,
-        expected_repo_version: str,
-        expected_normalized_version: str,
+        expected_archive_sha256: str,
         expected_version: str,
         idempotency_key: str,
         policy_version_id: str,
@@ -4015,13 +4183,14 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
             policy = self.policies.get(str(effective_policy_id or ""))
             if not effective_policy_id or not policy:
                 raise ValueError(ArtifactErrorCode.REVIEW_POLICY_INVALID.value)
-            plugin = self._plugin(artifact["plugin_id"]) or {}
-            if str(plugin.get("repo_version") or "") != expected_repo_version:
-                raise ValueError("repo_version_changed")
-            if artifact["normalized_version"] != expected_normalized_version:
-                raise ValueError("artifact_version_changed")
-            if artifact["version"] != expected_version:
-                raise ValueError("artifact_version_changed")
+            if (artifact["version"], artifact["archive_sha256"]) != (
+                expected_version,
+                expected_archive_sha256,
+            ):
+                raise ValueError("artifact_identity_changed")
+            current = self._with_plugin(artifact)
+            payload = approved_publish_payload(current)
+            self._check_version_slot(current)
             unique_run_ids = sorted(set(input_run_ids))
             matching_runs = [self.runs.get(run_id) for run_id in unique_run_ids]
             if any(
@@ -4056,7 +4225,7 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
                 "input_run_ids": unique_run_ids,
                 "input_fingerprints": sorted(set(input_fingerprints)),
                 "coverage_sha256": coverage_sha256,
-                "metadata": dict(metadata),
+                "metadata": {**metadata, **payload},
                 "idempotency_key": idempotency_key,
                 "created_at": now,
             }
@@ -4065,9 +4234,7 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
                 "artifact_id": artifact_id,
                 "type": JobType.PUBLISH.value,
                 "status": JobStatus.QUEUED.value,
-                "payload": publication_payload(
-                    plugin, {"expected_repo_version": expected_repo_version}
-                ),
+                "payload": payload,
                 "attempts": 0,
                 "max_attempts": 5,
                 "available_at": now,
@@ -4121,6 +4288,9 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
                 row.update(review_status=ReviewStatus.PRECHECKING.value, updated_at=_utc_now())
                 return False
             assert inspection is not None
+            self._check_version_slot(
+                {**current, "normalized_version": inspection.normalized_version}
+            )
             now = _utc_now()
             decision_key = f"cdn-whitelist-approve:{artifact_id}"
             if any(item["idempotency_key"] == decision_key for item in self.decisions.values()):
@@ -4155,6 +4325,7 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
         reason: str,
         reviewer: Mapping[str, Any],
         idempotency_key: str,
+        historical: bool = False,
         source: str = "admin",
         input_fingerprints: Sequence[str] = (),
         metadata: Mapping[str, Any] | None = None,
@@ -4162,6 +4333,10 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
         notification: Mapping[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         decision_metadata = dict(metadata or {})
+        if historical:
+            if finding_link:
+                raise ValueError(ArtifactErrorCode.STABLE_RELEASE_CORRELATION_REQUIRED.value)
+            decision_metadata["historical"] = True
         fingerprints = [str(item) for item in input_fingerprints if str(item)]
         link_payload = dict(finding_link or {})
         notification_payload = dict(notification or {})
@@ -4210,7 +4385,12 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
             if not artifact:
                 return None
             plugin = self._plugin(artifact["plugin_id"])
-            if not plugin or plugin.get("current_artifact_id") != artifact_id:
+            if not plugin:
+                return None
+            is_current = plugin.get("current_artifact_id") == artifact_id
+            if historical and is_current:
+                raise ValueError("artifact_is_current_release")
+            if not historical and not is_current:
                 raise ArtifactStateError(
                     "artifact_not_current_release",
                     artifact["publication_status"],
@@ -4346,7 +4526,8 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
             self.decisions[decision["id"]] = decision
             artifact["publication_status"] = PublicationStatus.REVOKING.value
             artifact["updated_at"] = now
-            plugin["status"] = "unlisted"
+            if is_current:
+                plugin["status"] = "unlisted"
             job = {
                 "id": new_domain_id("job"),
                 "artifact_id": artifact_id,
@@ -4396,7 +4577,7 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
         self,
         artifact_id: str,
         *,
-        expected_repo_version: str,
+        expected_artifact: Mapping[str, Any],
         published_key: str,
         download_url: str,
         expected_repo: str | None = None,
@@ -4405,49 +4586,40 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
         verified_archive_sha256: str | None = None,
         verified_repository: Mapping[str, str] | None = None,
     ) -> dict[str, Any] | None:
-        artifact = self.artifacts.get(artifact_id)
-        if not artifact:
-            return None
-        plugin = self._plugin(artifact["plugin_id"])
-        check_publication_cdn(plugin or {}, expected_cdn_generation)
-        current = self._with_plugin(artifact, publication_context=True)
-        _check_publication_review(
-            current,
-            expected_repo,
-            expected_owner_user_id,
-            verified_archive_sha256,
-            verified_repository,
-        )
-        if not plugin or str(plugin.get("repo_version") or "") != expected_repo_version:
-            raise ValueError("repo_version_changed")
-        if (expected_repo is not None and plugin.get("repo") != expected_repo) or (
-            expected_owner_user_id is not None
-            and str(plugin.get("owner_user_id")) != expected_owner_user_id
-        ):
-            raise ValueError("repository_authorization_changed")
-        for other in self.artifacts.values():
-            if (
-                other["id"] != artifact_id
-                and other["plugin_id"] == artifact["plugin_id"]
-                and other["normalized_version"] == artifact["normalized_version"]
-                and other["publication_status"] == PublicationStatus.PUBLISHED.value
-            ):
-                raise ValueError("published_version_conflict")
-        validate_publication_transition(
-            artifact["publication_status"], PublicationStatus.PUBLISHED.value
-        )
-        artifact.update(
-            {
-                "publication_status": PublicationStatus.PUBLISHED.value,
-                "published_key": published_key,
-                "download_url": None,
-                "published_at": _utc_now(),
-                "updated_at": _utc_now(),
-            }
-        )
-        plugin["current_artifact_id"] = artifact_id
-        plugin["status"] = "listed"
-        return deepcopy(artifact)
+        async with self._lock:
+            artifact = self.artifacts.get(artifact_id)
+            if not artifact:
+                return None
+            plugin = self._plugin(artifact["plugin_id"])
+            if not plugin:
+                raise ValueError("repository_authorization_changed")
+            current = self._with_plugin(artifact, publication_context=True)
+            check_package_generation(current, expected_cdn_generation)
+            _check_publication_review(
+                current,
+                expected_artifact,
+                expected_repo,
+                expected_owner_user_id,
+                verified_archive_sha256,
+                verified_repository,
+            )
+            if artifact["publication_status"] == "published":
+                if artifact["published_key"] != published_key:
+                    raise ValueError("published_key_changed")
+                return deepcopy(artifact)
+            self._check_version_slot(current)
+            validate_publication_transition(artifact["publication_status"], "published")
+            now = _utc_now()
+            artifact.update(
+                publication_status="published",
+                published_key=published_key,
+                download_url=None,
+                published_at=now,
+                updated_at=now,
+            )
+            if matches_latest_version(current):
+                plugin.update(current_artifact_id=artifact_id, status="listed", updated_at=now)
+            return deepcopy(artifact)
 
     async def revoke_artifact(self, artifact_id: str) -> dict[str, Any] | None:
         artifact = self.artifacts.get(artifact_id)
@@ -4683,6 +4855,60 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
         event["updated_at"] = _utc_now()
         return True
 
+    def _can_retry_publish(self, artifact: Mapping[str, Any]) -> bool:
+        if artifact["review_status"] != "approved" or artifact["publication_status"] not in {
+            "unpublished",
+            "publish_failed",
+        }:
+            return False
+        jobs = [j for j in self.jobs.values() if j["artifact_id"] == artifact["id"]]
+        return failed_publish_job(artifact, jobs) is not None
+
+    def _check_version_slot(self, artifact: Mapping[str, Any]) -> None:
+        plugin_id, version = artifact["plugin_id"], artifact["normalized_version"]
+        generation = cdn_generation(artifact)
+        request = getattr(self.store, "_cdn_review_requests", {}).get(
+            (plugin_id, generation, version)
+        )
+        owner_selection = None
+        for decision in reversed(self.decisions.values()):
+            if decision["action"] != "author_rereview":
+                continue
+            candidate = self.artifacts.get(decision["artifact_id"])
+            evidence = decision["metadata"]
+            if (
+                candidate
+                and candidate["plugin_id"] == plugin_id
+                and candidate["normalized_version"] == version
+                and candidate["review_status"] != "withdrawn"
+                and evidence.get("artifact_id") == candidate["id"]
+                and (candidate["submitted_by_snapshot"].get("review_snapshot") or {}).get(
+                    "cdn_generation"
+                )
+                == generation
+            ):
+                owner_selection = evidence
+                break
+        others = [
+            a
+            for a in self.artifacts.values()
+            if a["id"] != artifact["id"]
+            and a["plugin_id"] == plugin_id
+            and a.get("normalized_version") == version
+        ]
+        check_version_slot(
+            artifact,
+            request,
+            owner_selection,
+            already_published=any(
+                a.get("published_at")
+                or a.get("published_key")
+                or a["publication_status"] in {"published", "revoking", "revoked", "revoke_failed"}
+                for a in others
+            ),
+            other_approved=any(a["review_status"] == "approved" for a in others),
+        )
+
     def _with_plugin(
         self, artifact: Mapping[str, Any], *, publication_context: bool = False
     ) -> dict[str, Any]:
@@ -4691,23 +4917,30 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
         owner = self._user(str(plugin.get("owner_user_id") or ""))
         submitter = self._user(str(artifact.get("submitted_by") or ""))
         approval = None
+        original = None
         if publication_context and artifact.get("review_status") == ReviewStatus.APPROVED.value:
-            for decision in self.decisions.values():
+            for decision in reversed(list(self.decisions.values())):
                 if (
-                    decision["artifact_id"] == artifact["id"]
-                    and decision["action"] == "auto_approve"
-                    and (decision.get("metadata") or {}).get("cdn_whitelist") is True
+                    decision["artifact_id"] != artifact["id"]
+                    or decision["action"] not in {"approve", "manual_approve", "auto_approve"}
+                    or decision["to_status"] != "approved"
                 ):
-                    original = next(
-                        (
-                            job["payload"]
-                            for job in self.jobs.values()
-                            if job["idempotency_key"] == f"publish:{artifact['id']}"
-                        ),
-                        None,
-                    )
-                    approval = _whitelist_audit(decision["metadata"], original)
-                    break
+                    continue
+                metadata = decision.get("metadata") or {}
+                keys = {f"publish:{artifact['id']}", f"publish:{decision['id']}"}
+                if metadata.get("cdn_whitelist") is True:
+                    keys.add(f"cdn-whitelist-publish:{artifact['id']}")
+                original = next(
+                    (
+                        job["payload"]
+                        for job in self.jobs.values()
+                        if job["idempotency_key"] in keys
+                    ),
+                    None,
+                )
+                if metadata.get("cdn_whitelist") is True:
+                    approval = _whitelist_audit(metadata, original)
+                break
         result = {
             **artifact,
             "cdn_enabled": cdn_enabled(plugin),
@@ -4715,10 +4948,12 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
             "cdn_whitelist": cdn_whitelist(plugin),
             "repo_external_id": plugin.get("repo_external_id"),
             "whitelist_approval": approval,
+            "approval_payload": original,
             "plugin_name": plugin.get("name", artifact["plugin_id"]),
             "plugin_repo": plugin.get("repo", artifact.get("source_repo", "")),
             "repo_version": plugin.get("repo_version", ""),
             "current_artifact_id": plugin.get("current_artifact_id"),
+            "can_retry_publish": self._can_retry_publish(artifact),
             "published_version": current.get("version", ""),
             "owner_user_id": plugin.get("owner_user_id"),
             "owner_github_login": plugin.get("owner_github_login", ""),
@@ -4726,28 +4961,24 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
             "owner_github_id": (owner or {}).get("github_id"),
             "submitter_role": (submitter or {}).get("role", ""),
         }
-        if (
-            publication_context
-            and result["cdn_whitelist"]
-            and result["submitted_by"] == result["owner_user_id"]
-        ):
+        proof = (artifact.get("submitted_by_snapshot") or {}).get("repository_authorization") or {}
+        whitelist = result["cdn_whitelist"] and result["submitted_by"] == result["owner_user_id"]
+        if publication_context and (whitelist or _needs_binding_check(proof)):
             subscription = getattr(self.store, "_cdn_subscriptions", {}).get(artifact["plugin_id"])
-            if subscription and isinstance(subscription["authorization"], Mapping):
-                repo_key = artifact["source_repo"].lower()
-                if subscription["authorization"].get("binding_generation") is not None:
-                    binding = self.store.get_active_git_repository_binding(repo_key)
-                else:
-                    binding = max(
-                        (
-                            item
-                            for item in self.store.list_git_repository_bindings(
-                                include_revoked=True
-                            )
-                            if item["normalized_repo"] == repo_key
-                        ),
-                        key=lambda item: item["binding_generation"],
-                        default=None,
-                    )
+            repo_key = artifact["source_repo"].lower()
+            binding = max(
+                (
+                    item
+                    for item in self.store.list_git_repository_bindings(include_revoked=True)
+                    if item["normalized_repo"].lower() == repo_key
+                ),
+                key=lambda item: item["binding_generation"],
+                default=None,
+            )
+            result["binding_valid"] = _publication_binding_valid(
+                result, proof, subscription, binding
+            )
+            if whitelist:
                 result["whitelist_identity"] = whitelist_identity(result, subscription, binding)
         return result
 
@@ -4786,15 +5017,96 @@ def _whitelist_audit(metadata: Mapping[str, Any], original_job: Mapping[str, Any
     return audit
 
 
+def _needs_binding_check(proof: Mapping[str, Any]) -> bool:
+    return bool(
+        proof.get("id")
+        or proof.get("binding_generation")
+        or proof.get("mode") == "cdn_subscription"
+    )
+
+
+def _publication_binding_valid(
+    artifact: Mapping[str, Any],
+    proof: Mapping[str, Any],
+    subscription: Mapping[str, Any] | None,
+    binding: Mapping[str, Any] | None,
+) -> bool:
+    if not _needs_binding_check(proof):
+        return True
+    if proof.get("mode") == "cdn_subscription":
+        if not subscription or subscription["generation"] != artifact["cdn_generation"]:
+            return False
+        bound = subscription["authorization"]
+        if not bound or any(
+            proof.get(key) != bound.get(key)
+            for key in ("id", "owner_id", "user_id", "plugin_owner_user_id", "binding_generation")
+        ):
+            return False
+    generation = proof.get("binding_generation")
+    if not binding:
+        return generation is None and proof.get("provider", "github") == "github"
+    return (
+        binding["revoked_at"] is None
+        and binding["binding_generation"] == (generation if generation is not None else 1)
+        and binding["user_id"] == proof.get("user_id")
+        and binding["repo_external_id"] == str(proof.get("id") or "")
+        and binding["owner_id"] == str(proof.get("owner_id") or "")
+        and binding["normalized_repo"] == artifact["source_repo"]
+    )
+
+
 def _check_publication_review(
     artifact: Mapping[str, Any],
+    expected_artifact: Mapping[str, Any],
     expected_repo: str | None,
     expected_owner_user_id: str | None,
     verified_archive_sha256: str | None,
     verified_repository: Mapping[str, str] | None,
 ) -> None:
-    if artifact["review_status"] in {ReviewStatus.REJECTED.value, ReviewStatus.WITHDRAWN.value}:
+    if artifact["review_status"] != ReviewStatus.APPROVED.value:
         raise ValueError("artifact_not_approved")
+    reviewed_package_version(artifact)
+    check_submission_owner(artifact)
+    if any(
+        artifact.get(key) != expected_artifact.get(key)
+        for key in (
+            "id",
+            "plugin_id",
+            "archive_sha256",
+            "tree_sha256",
+            "version",
+            "normalized_version",
+            "size_bytes",
+            "path_suffix",
+            "source_repo",
+            "source_ref",
+            "source_commit_sha",
+            "submitted_by",
+            "submitted_by_snapshot",
+            "quarantine_key",
+        )
+    ):
+        raise ValueError("artifact_identity_changed")
+    if artifact.get("approval_payload") is not None:
+        check_publish_payload(artifact, artifact["approval_payload"])
+    proof = (artifact.get("submitted_by_snapshot") or {}).get("repository_authorization")
+    if (
+        normalize_supported_git_repo(artifact["plugin_repo"])
+        != normalize_supported_git_repo(artifact["source_repo"])
+        or (expected_repo is not None and artifact["plugin_repo"] != expected_repo)
+        or (
+            expected_owner_user_id is not None
+            and artifact["owner_user_id"] != expected_owner_user_id
+        )
+        or (proof and (not expected_repo or not expected_owner_user_id))
+        or (
+            proof
+            and proof.get("id")
+            and artifact.get("repo_external_id")
+            and str(proof["id"]) != artifact["repo_external_id"]
+        )
+    ):
+        raise ValueError("repository_authorization_changed")
     if verified_archive_sha256 is not None and not artifact.get("whitelist_approval"):
         raise ValueError("artifact_not_approved")
     if artifact.get("whitelist_approval"):
@@ -4804,6 +5116,8 @@ def _check_publication_review(
             raise ValueError("artifact_identity_changed")
         check_whitelist_approval(artifact)
         check_verified_repository(artifact["whitelist_approval"], verified_repository)
+    if artifact.get("binding_valid") is False:
+        raise ValueError("repository_authorization_changed")
 
 
 def _record(row: Mapping[str, Any]) -> dict[str, Any]:

@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import httpx
@@ -17,7 +16,7 @@ from app.artifacts.github_source import GithubSourceError, ResolvedGithubSource
 from app.artifacts.jobs import JobExecutionError
 from app.artifacts.review_source import ReviewSource
 from app.artifacts.service import ArtifactServiceError
-from app.artifacts.storage import ArtifactStorageError
+from app.artifacts.storage import ArtifactStorageError, LocalArtifactStorage
 from app.cdn import CdnPublicationError, CdnSubscriptions, process_cdn_reviews
 from app.config import load_settings
 from app.github_authorization import verify_publication_access
@@ -617,8 +616,12 @@ def test_new_version_requeues_blocked_cdn_review(market):
 
 
 @pytest.mark.parametrize("when", ["before", "during", "off_then_on"])
-def test_disable_or_toggle_during_publish_cannot_expose_old_job_or_send_failure_mail(when):
-    store, repository, storage, checker, runner, job = setup_runner()
+def test_disable_or_toggle_during_publish_cannot_expose_old_job_or_send_failure_mail(
+    when, tmp_path
+):
+    store, repository, _, checker, runner, job = setup_runner()
+    storage = LocalArtifactStorage(tmp_path, "https://market.example.test/packages")
+    runner.storage = storage
     owner = {"id": "owner", "role": "user"}
     proof = {"repo": store.state["plugins"][0]["repo"], "user_id": "owner"}
     checker.verify.return_value = {"repo": proof["repo"], "owner_user_id": "owner"}
@@ -633,20 +636,37 @@ def test_disable_or_toggle_during_publish_cannot_expose_old_job_or_send_failure_
                     "astrbot_plugin_demo", enabled=True, actor=owner, authorization=proof
                 )
 
-        async def copy(*_):
-            await disable()
-            return SimpleNamespace(size_bytes=10)
+        artifact = repository.artifacts[job["artifact_id"]]
+        saved = await storage.put_quarantine(
+            byte_stream(plugin_zip()), artifact["quarantine_key"], 65536
+        )
+        artifact.update(archive_sha256=saved.sha256, size_bytes=saved.size_bytes)
+        copied = []
+        publish = storage.publish_if_absent
 
+        async def copy_then_disable(source_key, published_key, digest):
+            result = await publish(source_key, published_key, digest)
+            copied.append(result.key)
+            await disable()
+            return result
+
+        storage.publish_if_absent = copy_then_disable
         if when == "before":
             await disable()
-            with pytest.raises(JobExecutionError, match="CDN"):
-                await runner._run_publish(job)
-            storage.publish_if_absent.assert_not_awaited()
+        with pytest.raises(JobExecutionError) as denied:
+            await runner._run_publish(job)
+        assert denied.value.code == "cdn_disabled_or_changed" and not denied.value.retryable
+        assert artifact["publication_status"] == "publish_failed"
+        if when == "before":
+            assert not copied
         else:
-            storage.publish_if_absent.side_effect = copy
-            with pytest.raises(CdnPublicationError):
-                await runner._run_publish(job)
-            assert any(item["type"] == "cleanup_orphan" for item in repository.jobs.values())
+            (key,) = copied
+            assert (await storage.stat_published(key)).sha256 == saved.sha256
+            (cleanup,) = [
+                item for item in repository.jobs.values() if item["type"] == "cleanup_orphan"
+            ]
+            await runner._run_cleanup_orphan(cleanup)
+            assert await storage.stat_published(key) is None
         assert store.state["plugins"][0]["current_artifact_id"] is None
         assert not repository.outbox
 
@@ -831,7 +851,7 @@ def test_postgres_cdn_migration_leases_and_publication_fence(legacy_version):
             with pytest.raises(CdnPublicationError):
                 await repository.publish_artifact(
                     artifact["id"],
-                    expected_repo_version="v1.0.0",
+                    expected_artifact=artifact,
                     published_key="never",
                     download_url="https://cdn.example.test/never",
                     expected_cdn_generation=0,

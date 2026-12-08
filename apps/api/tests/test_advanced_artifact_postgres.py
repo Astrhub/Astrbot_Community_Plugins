@@ -311,13 +311,18 @@ async def run_history_revoke_scenario(url: str) -> None:
             "UPDATE market_plugins SET repo_version = 'v1.0.0' WHERE id = 'plugin-1'"
         )
         repository = PgArtifactRepository(RepositoryStore(connection))
-        stable = await repository.create_artifact(artifact_payload("8"))
+        stable = await repository.create_artifact(
+            {**artifact_payload("8"), "tree_sha256": "8" * 64}
+        )
+        await connection.execute(
+            "UPDATE plugin_artifacts SET review_status='approved' WHERE id=$1", stable["id"]
+        )
         await repository.transition_publication_status(
             stable["id"], PublicationStatus.PUBLISHING.value
         )
         stable = await repository.publish_artifact(
             stable["id"],
-            expected_repo_version="v1.0.0",
+            expected_artifact=stable,
             published_key="owner-1/advanced/v1.0.0/plugin.zip",
             download_url="https://cdn.example.test/owner-1/advanced/v1.0.0/plugin.zip",
         )
@@ -811,7 +816,9 @@ async def run_concurrent_auto_approve_scenario(url: str) -> None:
             idempotency_key="auto-approve-policy-activate",
             reason="Enable concurrent auto approve test",
         )
-        artifact = await repository.create_artifact(artifact_payload("8"))
+        artifact = await repository.create_artifact(
+            {**artifact_payload("8"), "tree_sha256": "8" * 64}
+        )
         artifact = await repository.snapshot_active_review_policy(artifact["id"])
         assert artifact and artifact["policy_version_id"] == policy["id"]
         await repository.transition_review_status(artifact["id"], "prechecking")
@@ -844,8 +851,7 @@ async def run_concurrent_auto_approve_scenario(url: str) -> None:
             return await repository.auto_approve_artifact(
                 artifact["id"],
                 reason="All deterministic review gates passed",
-                expected_repo_version="v1.0.0",
-                expected_normalized_version="1.0.0",
+                expected_archive_sha256=artifact["archive_sha256"],
                 expected_version="v1.0.0",
                 idempotency_key="postgres-auto-approve-once",
                 policy_version_id=policy["id"],
@@ -874,7 +880,14 @@ async def run_concurrent_auto_approve_scenario(url: str) -> None:
                 == 1
             )
 
-        conflict_artifact = await repository.create_artifact(artifact_payload("9"))
+        conflict_artifact = await repository.create_artifact(
+            {
+                **artifact_payload("9"),
+                "version": "v1.1.0",
+                "normalized_version": "1.1.0",
+                "tree_sha256": "9" * 64,
+            }
+        )
         conflict_artifact = await repository.snapshot_active_review_policy(conflict_artifact["id"])
         assert conflict_artifact is not None
         await repository.transition_review_status(conflict_artifact["id"], "prechecking")
@@ -908,9 +921,8 @@ async def run_concurrent_auto_approve_scenario(url: str) -> None:
             await repository.auto_approve_artifact(
                 conflict_artifact["id"],
                 reason="Conflicting publish job must roll back",
-                expected_repo_version="v1.0.0",
-                expected_normalized_version="1.0.0",
-                expected_version="v1.0.0",
+                expected_archive_sha256=conflict_artifact["archive_sha256"],
+                expected_version=conflict_artifact["version"],
                 idempotency_key="postgres-auto-approve-conflict",
                 policy_version_id=policy["id"],
                 input_run_ids=[str(conflict_run["id"])],

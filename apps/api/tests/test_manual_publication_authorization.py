@@ -258,16 +258,26 @@ def test_silent_publish_retry_carries_auditable_mail_suppression(failure):
         checker.verify.side_effect = PublicationAuthorizationError(
             "github_unavailable", "temporary", retryable=True
         )
-    storage.publish_if_absent.return_value = SimpleNamespace(size_bytes=10)
+    storage.publish_if_absent.return_value = SimpleNamespace(size_bytes=10, sha256="a" * 64)
     service = ArtifactService(
         repository=repository, storage=storage, github=None, max_upload_bytes=100
     )
 
     async def run():
+        failed = await repository.enqueue_job(
+            {
+                "artifact_id": "a1",
+                "type": "publish",
+                "idempotency_key": "publish:a1",
+                "payload": {"expected_repo_version": "v1.0.0"},
+            }
+        )
+        repository.jobs[failed["id"]]["status"] = "failed"
         result = await service.retry_publish(
             "a1", reviewer={"id": "admin", "role": "admin"}, suppress_email=True
         )
         job = repository.jobs[result["job_id"]]
+        job["max_attempts"] = 1
         assert job["payload"]["suppress_email"] is True
         assert next(iter(repository.decisions.values()))["metadata"]["suppress_email"] is True
         if failure:

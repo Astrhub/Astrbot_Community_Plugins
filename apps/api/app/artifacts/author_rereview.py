@@ -75,7 +75,8 @@ async def _head_archive(service: ArtifactService, consent: Consent, adapter):
             consent.ref.repo_url,
             default_branch_only=True,
             expected_identity=(
-                str(consent.authorization["id"]), str(consent.authorization["owner_id"])
+                str(consent.authorization["id"]),
+                str(consent.authorization["owner_id"]),
             ),
         )
         return source, service.github.stream_archive(source)

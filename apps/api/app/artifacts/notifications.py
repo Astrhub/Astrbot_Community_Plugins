@@ -74,7 +74,7 @@ STATUS_COPY: dict[str, NotificationCopy] = {
     ),
     "artifact_published": NotificationCopy(
         "[发布结果] 插件 CDN 包已发布",
-        "该版本的 CDN 插件包已发布，插件源将在仓库版本一致时提供下载链接。",
+        "该版本的 CDN 插件包已发布，可在插件版本页下载。",
         "已发布",
         "已发布过审的不可变 CDN 插件包",
     ),
@@ -122,9 +122,9 @@ STATUS_COPY: dict[str, NotificationCopy] = {
     ),
     "artifact_revoked": NotificationCopy(
         "[安全处置] 插件 CDN 包已下架",
-        "管理员已撤回当前 CDN 插件包。请进入站内工作台查看原因。",
+        "管理员已撤回该版本的 CDN 插件包。请进入站内工作台查看原因。",
         "已下架",
-        "当前 CDN 插件包已被管理员撤回",
+        "该版本的 CDN 插件包已被管理员撤回",
     ),
     "artifact_stable_risk_revoking": NotificationCopy(
         "[安全处置] 插件 CDN 包正在紧急撤回",
@@ -134,9 +134,9 @@ STATUS_COPY: dict[str, NotificationCopy] = {
     ),
     "artifact_revoke_failed": NotificationCopy(
         "[安全处置] 插件 CDN 包撤回失败",
-        "插件仍保持从插件源隐藏，但 CDN 对象撤回失败。请进入站内工作台处理。",
+        "该版本的 CDN 对象撤回失败。请进入站内工作台处理。",
         "撤回失败",
-        "插件源已隐藏，但 CDN 对象撤回未完成",
+        "该版本的 CDN 对象撤回未完成",
     ),
     "review_policy_activated": NotificationCopy(
         "[审查策略] 新策略已启用",

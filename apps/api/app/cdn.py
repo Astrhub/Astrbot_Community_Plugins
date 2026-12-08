@@ -61,7 +61,9 @@ class CdnPublicationError(ValueError):
 
 def publication_payload(plugin: Mapping[str, Any], payload: Mapping[str, Any]) -> dict[str, Any]:
     result = dict(payload)
-    if cdn_generation(plugin):
+    if "cdn_generation" in result:
+        check_publication_cdn(plugin, result["cdn_generation"])
+    elif cdn_generation(plugin):
         result["cdn_generation"] = cdn_generation(plugin)
     return result
 
@@ -815,6 +817,7 @@ async def process_cdn_reviews(
     repository_loader: Callable[[str], Awaitable[Mapping[str, Any]]],
     limit: int = 2,
 ) -> int:
+    from .artifacts.publication import retry_publish_job
     from .artifacts.service import ArtifactServiceError  # Avoid the repository/CDN import cycle.
 
     runtime = app.state.artifact_runtime
@@ -895,27 +898,21 @@ async def process_cdn_reviews(
                     "unpublished",
                     "publish_failed",
                 }:
-                    if version_key(plugin.get("repo_version")) != claim["requested_version"]:
-                        await subscriptions.finish(claim, artifact_id=artifact["id"])
-                        return
                     jobs = await runtime.repository.list_artifact_jobs(artifact["id"])
-                    if any(
-                        job["type"] == "publish"
-                        and job["status"] in {"queued", "running"}
-                        and (job.get("payload") or {}).get("inspect_whitelist_archive") is True
+                    if not any(
+                        job["type"] == "publish" and job["status"] in {"queued", "running"}
                         for job in jobs
                     ):
-                        await subscriptions.finish(claim, artifact_id=artifact["id"])
-                        return
-                    await runtime.repository.enqueue_job(
-                        {
-                            "artifact_id": artifact["id"],
-                            "type": "publish",
-                            "payload": {"expected_repo_version": plugin.get("repo_version") or ""},
-                            "max_attempts": 5,
-                            "idempotency_key": f"cdn-resume:{artifact['id']}:{claim['generation']}",
-                        }
-                    )
+                        approved = await runtime.repository.get_publication_artifact(artifact["id"])
+                        if approved is None:
+                            raise cdn_error("artifact_not_found", "已批准的审查包不存在", 404)
+                        try:
+                            job = retry_publish_job(approved, jobs, suppress_email=False)
+                        except ValueError as exc:
+                            raise cdn_error(
+                                getattr(exc, "code", str(exc)), "原发布任务或授权不允许重试"
+                            ) from exc
+                        await runtime.repository.enqueue_job(job)
                 await subscriptions.finish(claim, artifact_id=artifact["id"])
         except HTTPException as exc:
             code = (
@@ -932,7 +929,7 @@ async def process_cdn_reviews(
                     and not exc.retryable
                     and exc.status_code in PERMANENT_CDN_HTTP_STATUSES
                 )
-                or isinstance(exc, PrecheckError)
+                or isinstance(exc, (PrecheckError, CdnPublicationError))
                 or (isinstance(exc, ArtifactStorageError) and exc.code == "archive_too_large")
                 or (
                     isinstance(exc, ArtifactServiceError)

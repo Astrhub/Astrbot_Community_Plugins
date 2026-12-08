@@ -42,7 +42,7 @@ defineEmits<{
         {{ isAdmin ? `本页 ${itemCount} 个插件` : `${itemCount} 个版本` }}
       </NTag>
       <div v-if="artifact && !policyMode" class="workbench-header__context">
-        <NTag size="small" type="info">{{ artifact.version || "版本待解析" }}</NTag>
+        <NTag size="small" type="info">候选 {{ artifact.version || "待解析" }}</NTag>
         <span :title="artifact.source_commit_sha || artifact.source_ref || ''">
           {{ artifact.source_type }} ·
           {{ (artifact.source_commit_sha || artifact.source_ref || "本地上传").slice(0, 12) }}
@@ -50,7 +50,8 @@ defineEmits<{
         <span :title="artifact.policy_version_id || ''">
           policy {{ (artifact.policy_version_id || "未固定").slice(0, 12) }}
         </span>
-        <span>稳定版本 {{ artifact.published_version || "未发布" }}</span>
+        <span>仓库最新 {{ artifact.repo_version || "尚未同步" }}</span>
+        <span>当前 CDN {{ artifact.published_version || "未发布" }}</span>
       </div>
     </div>
     <div class="workbench-header__actions">

@@ -106,10 +106,10 @@ function runTool(run: ArtifactDetail["runs"][number]): string {
           <NDescriptionsItem label="候选版本">
             {{ detail.artifact.version || "待解析" }}
           </NDescriptionsItem>
-          <NDescriptionsItem label="仓库版本">
+          <NDescriptionsItem label="仓库最新版本">
             {{ detail.artifact.repo_version || "尚未同步" }}
           </NDescriptionsItem>
-          <NDescriptionsItem label="CDN 版本">
+          <NDescriptionsItem label="当前 CDN 版本">
             {{ detail.artifact.published_version || "未发布" }}
           </NDescriptionsItem>
           <NDescriptionsItem label="来源">
@@ -121,6 +121,12 @@ function runTool(run: ArtifactDetail["runs"][number]): string {
           </NDescriptionsItem>
           <NDescriptionsItem label="发布状态">
             {{ PUBLICATION_STATUS_LABELS[detail.artifact.publication_status] }}
+            <template v-if="detail.artifact.publication_status === 'published'">
+              （{{
+                detail.artifact.id === detail.artifact.current_artifact_id ? "当前 CDN" : "历史包"
+              }}）
+            </template>
+            <template v-if="detail.artifact.can_retry_publish">（发布任务失败，可重试）</template>
           </NDescriptionsItem>
           <NDescriptionsItem label="提交时间">
             {{ formatArtifactTime(detail.artifact.created_at) }}
@@ -132,14 +138,12 @@ function runTool(run: ArtifactDetail["runs"][number]): string {
           <NDescriptionsItem label="作者" :span="2">{{ pluginInfo.author }}</NDescriptionsItem>
         </NDescriptions>
         <NAlert
-          v-if="
-            detail.artifact.repo_version && detail.artifact.version !== detail.artifact.repo_version
-          "
+          v-if="detail.artifact.matches_repo_version === false"
           class="version-warning"
           type="warning"
           :bordered="false"
         >
-          仓库版本与候选包版本不同。该版本即使完成审查，也不会覆盖稳定 CDN 链接。
+          本包版本与仓库最新版本不同。审查使用选中的包，发布历史版本不会替换当前 CDN 版本。
         </NAlert>
         <NAlert
           v-if="detail.artifact.suggested_category"

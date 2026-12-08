@@ -62,6 +62,9 @@ export interface PluginArtifact {
   normalized_version: string;
   repo_version?: string;
   published_version?: string;
+  current_artifact_id?: string | null;
+  matches_repo_version?: boolean | null;
+  can_retry_publish?: boolean;
   source_type: ArtifactSourceType;
   source_ref?: string;
   source_commit_sha?: string;

@@ -61,7 +61,9 @@ def _artifact(**updates: Any) -> dict[str, Any]:
         "plugin_id": "astrbot_plugin_demo",
         "version": "v1.0.0",
         "normalized_version": "1.0.0",
-        "repo_version": "v1.0.0",
+        "repo_version": "v2.0.0",
+        "archive_sha256": "a" * 64,
+        "tree_sha256": "b" * 64,
         "policy_version_id": POLICY_ID,
         "review_status": ReviewStatus.SCANNING.value,
         "risk_level": "none",
@@ -236,7 +238,7 @@ def test_only_deterministic_critical_can_auto_reject() -> None:
         ("degraded", "required_stage_degraded"),
         ("incomplete", "required_stage_incomplete"),
         ("missing", "required_stage_missing"),
-        ("version", "artifact_repo_version_mismatch"),
+        ("version", "artifact_review_version_mismatch"),
     ],
 )
 def test_incomplete_or_drifted_inputs_never_auto_approve(
@@ -257,7 +259,7 @@ def test_incomplete_or_drifted_inputs_never_auto_approve(
     elif mutation == "missing":
         runs = runs[:1]
     else:
-        artifact["repo_version"] = "v1.1.0"
+        artifact["normalized_version"] = "1.1.0"
 
     result = _evaluate(
         policy=_policy(auto_approve=True),
@@ -646,13 +648,13 @@ def _stage_context(
 def test_atomic_auto_approve_is_idempotent_and_enqueues_existing_publish_job() -> None:
     async def scenario() -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
         repository, artifact, policy, evaluation = await _repository_fixture()
+        repository.store.update_plugin_metadata(artifact["plugin_id"], {"repo_version": "v2.0.0"})
         results = await asyncio.gather(
             *(
                 repository.auto_approve_artifact(
                     artifact["id"],
                     reason=evaluation.summary,
-                    expected_repo_version="v1.0.0",
-                    expected_normalized_version="1.0.0",
+                    expected_archive_sha256=artifact["archive_sha256"],
                     expected_version="v1.0.0",
                     idempotency_key="routing-auto-approve-once",
                     policy_version_id=policy["id"],
@@ -681,18 +683,22 @@ def test_atomic_auto_approve_is_idempotent_and_enqueues_existing_publish_job() -
     assert len(decisions[0]["coverage_sha256"]) == 64
     assert [item["type"] for item in jobs] == ["publish"]
     assert jobs[0]["idempotency_key"].startswith("publish:")
-    assert jobs[0]["payload"] == {"expected_repo_version": "v1.0.0"}
+    assert jobs[0]["payload"] == {
+        "expected_repo_version": "v1.0.0",
+        "archive_sha256": "a" * 64,
+        "tree_sha256": "b" * 64,
+        "cdn_generation": 0,
+    }
 
 
-def test_atomic_auto_approve_rejects_version_drift_without_partial_state() -> None:
+def test_atomic_auto_approve_rejects_hash_drift_without_partial_state() -> None:
     async def scenario() -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
         repository, artifact, policy, evaluation = await _repository_fixture()
-        with pytest.raises(ValueError, match="repo_version_changed"):
+        with pytest.raises(ValueError, match="artifact_identity_changed"):
             await repository.auto_approve_artifact(
                 artifact["id"],
                 reason=evaluation.summary,
-                expected_repo_version="v1.1.0",
-                expected_normalized_version="1.0.0",
+                expected_archive_sha256="c" * 64,
                 expected_version="v1.0.0",
                 idempotency_key="routing-auto-approve-drift",
                 policy_version_id=policy["id"],
@@ -724,8 +730,7 @@ def test_concurrent_auto_approve_and_admin_reject_have_one_legal_winner() -> Non
             repository.auto_approve_artifact(
                 artifact["id"],
                 reason=evaluation.summary,
-                expected_repo_version="v1.0.0",
-                expected_normalized_version="1.0.0",
+                expected_archive_sha256=artifact["archive_sha256"],
                 expected_version="v1.0.0",
                 idempotency_key="routing-auto-approve-race",
                 policy_version_id=policy["id"],
@@ -976,8 +981,7 @@ def test_routing_stage_recovers_crash_after_decision_before_run_completion(tmp_p
         await repository.auto_approve_artifact(
             artifact["id"],
             reason=evaluation.summary,
-            expected_repo_version="v1.0.0",
-            expected_normalized_version="1.0.0",
+            expected_archive_sha256=artifact["archive_sha256"],
             expected_version="v1.0.0",
             idempotency_key=decision_key,
             policy_version_id=policy["id"],

@@ -582,8 +582,8 @@ def test_whitelist_revoked_before_approval_returns_to_ordinary_review(tmp_path):
                 artifact["id"],
                 reviewer=await repo.store.get_user_by_id("reviewer-1"),
                 reason="复核通过",
-                expected_repo_version="v1.0.0",
-                expected_normalized_version="1.0.0",
+                expected_version="v1.0.0",
+                expected_archive_sha256=artifact["archive_sha256"],
                 idempotency_key="manual-review",
             )
             assert await worker.run_once() == 1
@@ -621,8 +621,8 @@ def test_ordinary_approval_keeps_real_publish_policy_conflict(tmp_path):
                     artifact["id"],
                     reviewer=await repo.store.get_user_by_id("reviewer-1"),
                     reason="复核通过",
-                    expected_repo_version="v1.0.0",
-                    expected_normalized_version="1.0.0",
+                    expected_version="v1.0.0",
+                    expected_archive_sha256=artifact["archive_sha256"],
                     idempotency_key="approve-with-conflict",
                 )
             current = await repo.get_artifact(artifact["id"])
@@ -664,7 +664,7 @@ def test_whitelist_commit_requires_matching_platform_receipt(tmp_path, receipt):
             with pytest.raises(ValueError, match="^cdn_whitelist_ineligible$"):
                 await repo.publish_artifact(
                     artifact["id"],
-                    expected_repo_version="v1.0.0",
+                    expected_artifact=await repo.get_publication_artifact(artifact["id"]),
                     expected_cdn_generation=7,
                     published_key="uncommitted.zip",
                     download_url="",

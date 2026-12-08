@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
-from .archive import PrecheckError, normalize_version
+from .publication import reviewed_package_version
 from .models import FindingSeverity, ReviewStatus, risk_rank
 from .policy import ReviewPolicyStage, ReviewPolicyV1, ToolFailureAction
 
@@ -184,7 +184,7 @@ class RoutingEvaluator:
                 "advisory_stage_degraded" if advisory_degraded else "",
                 "advisory_stage_blocked" if advisory_blocked else "",
                 "required_stage_incomplete" if incomplete else "",
-                "artifact_repo_version_mismatch" if not version_match else "",
+                "artifact_review_version_mismatch" if not version_match else "",
                 "finding_requires_manual_review" if manual_findings else "",
             )
         elif not policy.routing.auto_approve:
@@ -326,14 +326,10 @@ def _latest_unit_run(
 
 
 def _version_match(artifact: Mapping[str, Any]) -> bool:
-    version = str(artifact.get("version") or "").strip()
-    repo_version = str(artifact.get("repo_version") or "").strip()
-    normalized = str(artifact.get("normalized_version") or "").strip()
-    if not version or not repo_version or not normalized or version != repo_version:
-        return False
     try:
-        return normalize_version(version) == normalized == normalize_version(repo_version)
-    except PrecheckError:
+        reviewed_package_version(artifact)
+        return True
+    except ValueError:
         return False
 
 
