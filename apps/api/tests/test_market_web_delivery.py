@@ -141,6 +141,7 @@ def test_market_web_files_routes_and_real_404(tmp_path: Path, monkeypatch) -> No
 def test_cache_control_classification() -> None:
     cache_control_for_path = main_module.cache_control_for_path
     assert cache_control_for_path("/v1/plugins") == "public, max-age=60"
+    assert cache_control_for_path("/v1/plugins/search") == "private, no-store"
     assert cache_control_for_path("/v1/site") == "public, max-age=60"
     assert cache_control_for_path("/v1/authors") == "public, max-age=60"
     assert cache_control_for_path("/v1/plugins/demo") == "private, no-store"

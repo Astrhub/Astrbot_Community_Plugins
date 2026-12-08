@@ -29,6 +29,7 @@ _PUBLIC_SECTION = """\
 
 ### 浏览
 - 获取已上架插件列表：GET /v1/plugins
+- 搜索已上架插件（BM25 相关性排序）：GET /v1/plugins/search
 - 获取插件详情：GET /v1/plugins/{plugin_id}
 - 获取公开作者列表：GET /v1/authors
 - 获取作者已上架插件：GET /v1/authors/{username}/plugins

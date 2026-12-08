@@ -8,10 +8,6 @@ import SearchToolbar from "./SearchToolbar.vue";
 function mountToolbar(props: Record<string, unknown> = {}) {
   return mount(SearchToolbar, {
     props: {
-      categoryOptions: [
-        { label: "全部分类", value: "all" },
-        { label: "实用工具", value: "utility" },
-      ],
       ...props,
     },
     global: {
@@ -21,17 +17,32 @@ function mountToolbar(props: Record<string, unknown> = {}) {
 }
 
 describe("SearchToolbar", () => {
-  it("keeps the exact and fuzzy modes next to the search input with explicit labels", async () => {
-    const wrapper = mountToolbar({ fuzzySearchEnabled: false });
-    const cluster = wrapper.get(".search-cluster");
-    const exactButton = cluster.get('button[aria-label="使用精确搜索"]');
-    const fuzzyButton = cluster.get('button[aria-label="使用模糊搜索"]');
+  it("omits category dropdown and fuzzy mode toggle while handling search input and clear", async () => {
+    const wrapper = mountToolbar({ searchQuery: "天气", currentPage: 3 });
 
-    expect(exactButton.attributes("aria-pressed")).toBe("true");
-    expect(fuzzyButton.attributes("aria-pressed")).toBe("false");
+    expect(wrapper.find(".search-mode").exists()).toBe(false);
+    expect(wrapper.find(".category-select").exists()).toBe(false);
+    expect(wrapper.find('button[aria-label="使用模糊搜索"]').exists()).toBe(false);
 
-    await fuzzyButton.trigger("click");
-    expect(wrapper.emitted("update:fuzzySearchEnabled")).toEqual([[true]]);
+    const input = wrapper.get('input[name="plugin-search"]');
+    expect(input.attributes("maxlength")).toBe("128");
+    await input.setValue("翻译");
+    expect(wrapper.emitted("update:searchQuery")).toEqual([["翻译"]]);
+    expect(wrapper.emitted("update:currentPage")).toEqual([[1]]);
+
+    await input.trigger("compositionstart");
+    (input.element as HTMLInputElement).value = "tian";
+    await input.trigger("input");
+    expect(wrapper.emitted("update:searchQuery")).toEqual([["翻译"]]);
+
+    (input.element as HTMLInputElement).value = "天气";
+    await input.trigger("compositionend");
+    expect(wrapper.emitted("update:searchQuery")).toEqual([["翻译"], ["天气"]]);
+
+    await wrapper.get('button[aria-label="清除搜索"]').trigger("click");
+    expect(wrapper.emitted("update:searchQuery")?.at(-1)).toEqual([""]);
+
+    wrapper.unmount();
   });
 
   it("reuses the direction button as the random refresh action", async () => {
@@ -44,5 +55,7 @@ describe("SearchToolbar", () => {
     await wrapper.setProps({ sortBy: "stars" });
     await wrapper.get('button[aria-label="切换为倒序"]').trigger("click");
     expect(wrapper.emitted("update:sortDirection")).toEqual([["desc"]]);
+
+    wrapper.unmount();
   });
 });

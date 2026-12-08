@@ -9,7 +9,7 @@ import AppHeader from "../components/AppHeader.vue";
 import AppPagination from "../components/AppPagination.vue";
 import PluginCard from "../components/PluginCard.vue";
 import PluginMasonry from "../components/PluginMasonry.vue";
-import TagFilter from "../components/TagFilter.vue";
+import CategoryFilter from "../components/CategoryFilter.vue";
 import SearchToolbar from "../components/SearchToolbar.vue";
 import { normalizePluginCategory, usePluginStore } from "../stores/plugins";
 import { useSeo, useSeoContext } from "../composables/useSeo";
@@ -21,17 +21,15 @@ const router = useRouter();
 const message = useMessage();
 const {
   searchQuery,
-  selectedTags,
   selectedCategory,
   currentPage,
   sortBy,
   sortDirection,
-  fuzzySearchEnabled,
-  tagOptions,
   categoryOptions,
   totalPages,
   paginatedPlugins,
   isLoading,
+  isServerSearching,
   filteredPlugins,
   randomSeed,
   siteConfig,
@@ -72,7 +70,8 @@ useSeo({
 });
 
 const { refreshRandomOrder } = store;
-const FILTER_QUERY_KEYS = ["q", "tag", "category", "page", "sort", "direction", "fuzzy", "view"];
+const FILTER_QUERY_KEYS = ["q", "category", "page", "sort", "direction", "view"];
+const OBSOLETE_QUERY_KEYS = ["tag", "fuzzy"] as const;
 const SORT_VALUES = new Set([
   "default",
   "random",
@@ -108,12 +107,38 @@ let preloadObserver: IntersectionObserver | undefined;
 let appending = false;
 let mounted = false;
 
+function cleanBaseQuery(): Record<string, unknown> {
+  const query: Record<string, unknown> = { ...route.query };
+  for (const key of OBSOLETE_QUERY_KEYS) {
+    delete query[key];
+  }
+  return query;
+}
+
 function modeQuery(mode: string) {
   return {
     path: "/",
-    query: { ...route.query, view: mode === "waterfall" ? mode : undefined, page: undefined },
+    query: { ...cleanBaseQuery(), view: mode === "waterfall" ? mode : undefined, page: undefined },
   };
 }
+
+function categoryQuery(category: string) {
+  return {
+    path: "/",
+    query: {
+      ...cleanBaseQuery(),
+      category: category && category !== "all" ? category : undefined,
+      page: undefined,
+    },
+  };
+}
+
+const categoryNavOptions = computed(() =>
+  categoryOptions.value.map((option) => ({
+    ...option,
+    to: categoryQuery(option.value),
+  })),
+);
 
 function setupObservers(): void {
   appendObserver?.disconnect();
@@ -175,18 +200,7 @@ const nextPageHref = computed(
 );
 
 watch(() => route.query, applyQueryState, { immediate: true });
-watch(
-  [
-    searchQuery,
-    selectedTags,
-    selectedCategory,
-    currentPage,
-    sortBy,
-    sortDirection,
-    fuzzySearchEnabled,
-  ],
-  syncRouteQuery,
-);
+watch([searchQuery, selectedCategory, currentPage, sortBy, sortDirection], syncRouteQuery);
 watch(
   totalPages,
   (pages) => {
@@ -198,6 +212,9 @@ watch(
 onMounted(() => {
   mounted = true;
   store.loadPlugins();
+  if (searchQuery.value.trim()) {
+    void store.searchPluginsRemote(searchQuery.value, { immediate: true });
+  }
   void nextTick(setupObservers);
 });
 watch([viewMode, sentinel, isLoading], () => {
@@ -240,14 +257,11 @@ function applyQueryState(): void {
   const categoryValue = firstQueryValue(query.category);
 
   searchQuery.value = firstQueryValue(query.q);
-  const tags = queryValues(query.tag);
-  if (JSON.stringify(selectedTags.value) !== JSON.stringify(tags)) selectedTags.value = tags;
   selectedCategory.value =
     categoryValue && categoryValue !== "all" ? normalizePluginCategory(categoryValue) : "all";
   currentPage.value = parsePage(firstQueryValue(query.page));
   sortBy.value = SORT_VALUES.has(sortValue) ? sortValue : "default";
   sortDirection.value = directionValue === "desc" ? "desc" : "asc";
-  fuzzySearchEnabled.value = ["1", "true"].includes(firstQueryValue(query.fuzzy));
   applyingRouteQuery = false;
 }
 
@@ -259,17 +273,15 @@ function syncRouteQuery(): void {
 }
 
 function mergedFilterQuery(): Record<string, unknown> {
-  const query: Record<string, unknown> = { ...route.query };
+  const query = cleanBaseQuery();
   FILTER_QUERY_KEYS.forEach((key) => delete query[key]);
   if (searchQuery.value.trim()) query.q = searchQuery.value.trim();
-  if (selectedTags.value.length) query.tag = selectedTags.value;
   if (selectedCategory.value && selectedCategory.value !== "all") {
     query.category = selectedCategory.value;
   }
   if (currentPage.value > 1) query.page = String(currentPage.value);
   if (sortBy.value !== "default") query.sort = sortBy.value;
   if (sortDirection.value !== "asc") query.direction = sortDirection.value;
-  if (fuzzySearchEnabled.value) query.fuzzy = "1";
   if (viewMode.value === "waterfall") query.view = "waterfall";
   return query;
 }
@@ -341,12 +353,9 @@ function normalizeQuery(query: Record<string, unknown>): Record<string, string> 
     <section class="market-toolbar" aria-label="插件筛选与操作">
       <search-toolbar
         v-model:search-query="searchQuery"
-        v-model:selected-category="selectedCategory"
         v-model:current-page="currentPage"
         v-model:sort-by="sortBy"
         v-model:sort-direction="sortDirection"
-        v-model:fuzzy-search-enabled="fuzzySearchEnabled"
-        :category-options="categoryOptions"
         :on-header="true"
         @refresh-random="refreshRandomOrder"
       />
@@ -362,19 +371,20 @@ function normalizeQuery(query: Record<string, unknown>): Record<string, string> 
       </div>
     </section>
 
-    <tag-filter
-      class="market-tags"
-      :model-value="selectedTags"
-      :options="tagOptions"
-      @update:model-value="store.setSelectedTags"
+    <category-filter
+      class="market-categories"
+      :model-value="selectedCategory"
+      :options="categoryNavOptions"
     />
 
     <div class="browse-toolbar">
-      <span>{{
-        viewMode === "waterfall"
-          ? `已显示 ${visiblePlugins.length} / ${pluginCount} 个插件`
-          : `共 ${pluginCount} 个插件`
-      }}</span>
+      <span
+        >{{
+          viewMode === "waterfall"
+            ? `已显示 ${visiblePlugins.length} / ${pluginCount} 个插件`
+            : `共 ${pluginCount} 个插件`
+        }}<template v-if="isServerSearching"> · 正在深度检索...</template></span
+      >
       <nav class="view-switch" aria-label="插件浏览方式">
         <router-link
           :to="modeQuery('paged')"
@@ -403,7 +413,9 @@ function normalizeQuery(query: Record<string, unknown>): Record<string, string> 
         <h2>没有找到相关插件</h2>
         <p>
           {{
-            searchQuery || selectedTags.length ? "请调整搜索或筛选条件" : "当前没有可用的插件数据"
+            searchQuery || selectedCategory !== "all"
+              ? "请调整搜索或筛选条件"
+              : "当前没有可用的插件数据"
           }}
         </p>
       </div>
@@ -446,7 +458,7 @@ function normalizeQuery(query: Record<string, unknown>): Record<string, string> 
 .market-toolbar,
 .plugins-grid,
 .plugins-waterfall,
-.market-tags,
+.market-categories,
 .browse-toolbar {
   width: min(1824px, calc(100% - 96px));
   margin-right: auto;
@@ -687,7 +699,7 @@ function normalizeQuery(query: Record<string, unknown>): Record<string, string> 
   .market-toolbar,
   .plugins-grid,
   .plugins-waterfall,
-  .market-tags,
+  .market-categories,
   .browse-toolbar {
     width: min(100% - 48px, 1824px);
   }
@@ -730,7 +742,7 @@ function normalizeQuery(query: Record<string, unknown>): Record<string, string> 
   .market-summary,
   .market-toolbar,
   .plugins-grid,
-  .market-tags {
+  .market-categories {
     width: 100%;
   }
 

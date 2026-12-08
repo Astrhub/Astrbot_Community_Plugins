@@ -37,6 +37,7 @@ import {
   writeCachedSiteConfig,
   writeCachedUserPreview,
 } from "@/utils/bootstrapCache";
+import { MAX_SEARCH_QUERY_LENGTH, quickSearchPlugins } from "@/utils/pluginSearch";
 
 const normalizeBaseUrl = (value: string | undefined): string =>
   String(value ?? "")
@@ -302,13 +303,6 @@ export const usePluginStore = defineStore("plugins", () => {
   });
   const siteConfig = ref<SiteConfig>(normalizeSiteConfig(readCachedSiteConfig() || {}));
   const searchQuery = shallowRef("");
-  const selectedTags = shallowRef<string[]>([]);
-  const selectedTag = computed({
-    get: () => selectedTags.value[0] || null,
-    set: (value: string | null) => {
-      selectedTags.value = value ? [value] : [];
-    },
-  });
   const selectedCategory = shallowRef("all");
   const currentPage = shallowRef(1);
   const pageSize = shallowRef(12);
@@ -350,8 +344,10 @@ export const usePluginStore = defineStore("plugins", () => {
   const isLoading = shallowRef(true);
   const sortBy = shallowRef<PluginSortBy>("default");
   const sortDirection = shallowRef<SortDirection>("asc");
-  const fuzzySearchEnabled = shallowRef(false);
   const randomSeed = shallowRef(0);
+  const serverSearchQuery = shallowRef("");
+  const serverSearchScores = shallowRef<Map<string, number> | null>(null);
+  const isServerSearching = shallowRef(false);
   const irisMaskActive = shallowRef(false);
   const irisMaskPosition = ref({ x: window.innerWidth / 2, y: window.innerHeight / 2 });
 
@@ -370,6 +366,9 @@ export const usePluginStore = defineStore("plugins", () => {
   let loadPluginsVersion = 0;
   let loadAnnouncementsPromise: Promise<Announcement[]> | null = null;
   let loadCurrentUserPromise: Promise<void> | null = null;
+  let serverSearchTimer: ReturnType<typeof setTimeout> | null = null;
+  let serverSearchController: AbortController | null = null;
+  let serverSearchSeq = 0;
 
   function applyThemeFromSystem(): void {
     if (themeMode.value === "system") {
@@ -435,42 +434,6 @@ export const usePluginStore = defineStore("plugins", () => {
       .toLowerCase();
   }
 
-  function pluginSearchText(plugin: Plugin): string {
-    return [
-      plugin.name,
-      plugin.display_name,
-      plugin.id,
-      plugin.desc,
-      plugin.short_desc,
-      plugin.author,
-      plugin.owner_username,
-      plugin.owner_github_login,
-      plugin.repo,
-      plugin.category,
-      getPluginCategoryLabel(plugin.category),
-      ...normalizePluginTags(plugin.tags),
-    ]
-      .filter(Boolean)
-      .join(" ")
-      .toLowerCase();
-  }
-
-  function fuzzyIncludes(text: string, query: string): boolean {
-    let index = 0;
-    for (const char of query) {
-      index = text.indexOf(char, index);
-      if (index === -1) return false;
-      index += 1;
-    }
-    return true;
-  }
-
-  function pluginMatchesSearch(plugin: Plugin, searchValue: string): boolean {
-    const text = pluginSearchText(plugin);
-    if (!fuzzySearchEnabled.value) return text.includes(searchValue);
-    return fuzzyIncludes(text, searchValue);
-  }
-
   function compareValues(a: number, b: number): number {
     if (a > b) return 1;
     if (a < b) return -1;
@@ -510,25 +473,6 @@ export const usePluginStore = defineStore("plugins", () => {
     return direction * compareValues(getPluginSortValue(a), getPluginSortValue(b));
   }
 
-  const allTags = computed(() => {
-    const tags = new Set<string>();
-    plugins.value.forEach((plugin) => {
-      normalizePluginTags(plugin.tags).forEach((tag) => tags.add(tag));
-    });
-    return Array.from(tags).sort();
-  });
-
-  const tagOptions = computed(() => {
-    const counts = new Map<string, number>();
-    for (const plugin of plugins.value) {
-      for (const tag of normalizePluginTags(plugin.tags))
-        counts.set(tag, (counts.get(tag) || 0) + 1);
-    }
-    return allTags.value
-      .map((tag) => ({ label: tag, value: tag, count: counts.get(tag) || 0 }))
-      .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label, "zh-CN"));
-  });
-
   const categoryOptions = computed(() => {
     const counts = plugins.value.reduce<Record<string, number>>(
       (acc, plugin) => {
@@ -538,35 +482,148 @@ export const usePluginStore = defineStore("plugins", () => {
       },
       { all: plugins.value.length },
     );
-    const options: { label: string; value: string }[] = [
-      { label: `全部 (${counts.all || 0})`, value: "all" },
-      ...PLUGIN_CATEGORY_OPTIONS.filter((option) => counts[option.value]).map((option) => ({
-        label: `${option.label} (${counts[option.value] || 0})`,
+    return [
+      { label: "全部", value: "all", count: counts.all || 0 },
+      ...PLUGIN_CATEGORY_OPTIONS.map((option) => ({
+        label: option.label,
         value: option.value,
+        count: counts[option.value] || 0,
       })),
+      {
+        label: PLUGIN_CATEGORY_LABELS.other,
+        value: "other",
+        count: counts.other || 0,
+      },
     ];
-    if (counts.other) {
-      options.push({ label: `${PLUGIN_CATEGORY_LABELS.other} (${counts.other})`, value: "other" });
-    }
-    return options;
   });
 
+  function cancelServerSearch(): void {
+    if (serverSearchTimer !== null) {
+      clearTimeout(serverSearchTimer);
+      serverSearchTimer = null;
+    }
+    if (serverSearchController) {
+      serverSearchController.abort();
+      serverSearchController = null;
+    }
+  }
+
+  async function searchPluginsRemote(
+    rawQuery: string,
+    options: { immediate?: boolean } = {},
+  ): Promise<void> {
+    const normalized = normalizeSearchValue(rawQuery).slice(0, MAX_SEARCH_QUERY_LENGTH);
+    cancelServerSearch();
+    const requestSeq = ++serverSearchSeq;
+
+    if (!normalized) {
+      serverSearchQuery.value = "";
+      serverSearchScores.value = null;
+      isServerSearching.value = false;
+      return;
+    }
+
+    const execute = async (): Promise<void> => {
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      serverSearchController = controller;
+      isServerSearching.value = true;
+      try {
+        const response = await fetch(
+          `${apiBaseUrl}/v1/plugins/search?q=${encodeURIComponent(normalized)}`,
+          controller ? { signal: controller.signal } : undefined,
+        );
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = await response.json();
+        const activeQuery = normalizeSearchValue(searchQuery.value).slice(
+          0,
+          MAX_SEARCH_QUERY_LENGTH,
+        );
+        if (requestSeq !== serverSearchSeq || activeQuery !== normalized) {
+          return;
+        }
+        const rawItems: unknown[] = Array.isArray(data?.items) ? data.items : [];
+        const nextScores = new Map<string, number>();
+        for (const item of rawItems) {
+          if (!item || typeof item !== "object") continue;
+          const record = item as { id?: unknown; score?: unknown };
+          const id =
+            typeof record.id === "string" || typeof record.id === "number"
+              ? String(record.id).trim()
+              : "";
+          if (!id) continue;
+          nextScores.set(id, Number(record.score || 0));
+        }
+        serverSearchQuery.value = normalized;
+        serverSearchScores.value = nextScores;
+      } catch (error) {
+        if (error instanceof DOMException && error.name === "AbortError") {
+          return;
+        }
+        if (requestSeq === serverSearchSeq) {
+          serverSearchQuery.value = "";
+          serverSearchScores.value = null;
+        }
+      } finally {
+        if (serverSearchController === controller) {
+          serverSearchController = null;
+        }
+        if (requestSeq === serverSearchSeq) {
+          isServerSearching.value = false;
+        }
+      }
+    };
+
+    if (options.immediate) {
+      await execute();
+      return;
+    }
+
+    isServerSearching.value = true;
+    serverSearchTimer = setTimeout(() => {
+      serverSearchTimer = null;
+      void execute();
+    }, 200);
+  }
+
+  watch(
+    searchQuery,
+    (value) => {
+      void searchPluginsRemote(value);
+    },
+    { flush: "sync" },
+  );
+
   const filteredPlugins = computed(() => {
-    const searchValue = normalizeSearchValue(searchQuery.value);
+    const searchValue = normalizeSearchValue(searchQuery.value).slice(0, MAX_SEARCH_QUERY_LENGTH);
+    const category = selectedCategory.value || "all";
+
+    let scoreLookup: ((plugin: Plugin) => number | undefined) | null = null;
+    if (searchValue) {
+      if (serverSearchScores.value !== null && serverSearchQuery.value === searchValue) {
+        const remoteScores = serverSearchScores.value;
+        scoreLookup = (plugin) => remoteScores.get(String(plugin.id || "").trim());
+      } else {
+        const localScores = quickSearchPlugins(plugins.value, searchValue);
+        scoreLookup = (plugin) => localScores.get(plugin);
+      }
+    }
+
     const filtered = plugins.value.filter((plugin) => {
-      const category = selectedCategory.value || "all";
       const matchesCategory =
         category === "all" || normalizePluginCategory(plugin.category) === category;
       if (!matchesCategory) return false;
-      if (!searchValue && !selectedTags.value.length) return true;
-      const matchesSearch = !searchValue || pluginMatchesSearch(plugin, searchValue);
-      const tags = normalizePluginTags(plugin.tags);
-      const matchesTag =
-        !selectedTags.value.length || selectedTags.value.some((tag) => tags.includes(tag));
-      return matchesSearch && matchesTag;
+      return !scoreLookup || scoreLookup(plugin) !== undefined;
     });
 
-    filtered.sort(comparePlugins);
+    filtered.sort((a, b) => {
+      if (scoreLookup && sortBy.value === "default") {
+        const scoreDiff = (scoreLookup(b) || 0) - (scoreLookup(a) || 0);
+        if (scoreDiff !== 0) return scoreDiff;
+      }
+      const baseOrder = comparePlugins(a, b);
+      if (baseOrder !== 0 || !scoreLookup) return baseOrder;
+      return (scoreLookup(b) || 0) - (scoreLookup(a) || 0);
+    });
 
     return filtered;
   });
@@ -1821,17 +1878,9 @@ export const usePluginStore = defineStore("plugins", () => {
     searchQuery.value = query;
   }
 
-  function setSelectedTag(tag: string | null): void {
-    selectedTag.value = tag;
-  }
-
-  function setSelectedTags(tags: string[]): void {
-    selectedTags.value = normalizePluginTags(tags);
-    currentPage.value = 1;
-  }
-
   function setSelectedCategory(category: string): void {
     selectedCategory.value = category || "all";
+    currentPage.value = 1;
   }
 
   function setCurrentPage(page: number): void {
@@ -1849,19 +1898,17 @@ export const usePluginStore = defineStore("plugins", () => {
     currentPage.value = 1;
   }
 
-  function setFuzzySearchEnabled(value: boolean): void {
-    fuzzySearchEnabled.value = Boolean(value);
-    currentPage.value = 1;
-  }
-
   function resetPluginFilters(): void {
+    cancelServerSearch();
+    serverSearchSeq += 1;
+    serverSearchQuery.value = "";
+    serverSearchScores.value = null;
+    isServerSearching.value = false;
     searchQuery.value = "";
-    selectedTag.value = null;
     selectedCategory.value = "all";
     currentPage.value = 1;
     sortBy.value = "updated";
     sortDirection.value = "desc";
-    fuzzySearchEnabled.value = false;
   }
 
   function refreshRandomOrder(): void {
@@ -1892,8 +1939,6 @@ export const usePluginStore = defineStore("plugins", () => {
     setupStatus,
     siteConfig,
     searchQuery,
-    selectedTag,
-    selectedTags,
     selectedCategory,
     currentPage,
     pageSize,
@@ -1901,16 +1946,14 @@ export const usePluginStore = defineStore("plugins", () => {
     themeMode,
     sortBy,
     sortDirection,
-    fuzzySearchEnabled,
     isLoading,
+    isServerSearching,
     randomSeed,
     apiBaseUrl,
     pluginSourceUrl,
     communityRepoUrl,
     irisMaskActive,
     irisMaskPosition,
-    allTags,
-    tagOptions,
     categoryOptions,
     filteredPlugins,
     totalPages,
@@ -1989,13 +2032,11 @@ export const usePluginStore = defineStore("plugins", () => {
     loadGithubRepositories,
     loadProviderRepositories,
     setSearchQuery,
-    setSelectedTag,
-    setSelectedTags,
     setSelectedCategory,
     setCurrentPage,
     setSortBy,
     setSortDirection,
-    setFuzzySearchEnabled,
+    searchPluginsRemote,
     updatePluginInList,
     resetPluginFilters,
     setThemeMode,
