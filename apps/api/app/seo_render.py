@@ -78,8 +78,8 @@ LEGACY_PLUGIN_CATEGORY_LABELS: dict[str, str] = {
 
 PROJECT_LINK_LABELS: dict[str, str] = {
     "homepage": "项目主页",
-    "issues": "问题跟踪",
     "documentation": "文档",
+    "issues": "反馈",
     "community": "社区",
 }
 
@@ -595,15 +595,16 @@ def build_plugin_detail_page(ctx: SiteSeoContext, plugin: Mapping[str, Any]) -> 
         facts.append(f"<span>贡献者：{escape_html('、'.join(contributor_names))}</span>")
     project_links = _plugin_project_links(plugin)
     homepage_url = next((url for label, url in project_links if label == "项目主页"), "")
+    related_links_html = [_external_https_anchor(url, label) for label, url in project_links]
     social_link = safe_https_url(plugin.get("social_link"))
     if (
         social_link
         and not same_https_url(social_link, author_git_url)
         and not same_https_url(social_link, homepage_url)
     ):
-        facts.append(f"<span>作者主页：{_external_https_anchor(social_link, social_link)}</span>")
-    for label, url in project_links:
-        facts.append(f"<span>{escape_html(label)}：{_external_https_anchor(url, url)}</span>")
+        related_links_html.append(_external_https_anchor(social_link, "作者主页"))
+    if related_links_html:
+        facts.append(f"<span>相关链接：{'、'.join(related_links_html)}</span>")
     funding_html = "、".join(
         _external_https_anchor(url, label) for label, url in _plugin_funding_links(plugin)
     )

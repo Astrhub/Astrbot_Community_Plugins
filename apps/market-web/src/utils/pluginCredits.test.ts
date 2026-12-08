@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
+  PROJECT_LINK_LABELS,
   httpsCreditUrl,
   pluginPublisherHandle,
   pluginPublisherPath,
@@ -73,10 +74,26 @@ describe("resolvePluginCredits", () => {
       { name: "Bob", email: "bob@example.com", homepage: "https://bob.example.com" },
       { name: "AlicePublic", email: "", homepage: "" },
     ]);
+    expect(PROJECT_LINK_LABELS.issues).toBe("反馈");
     expect(credits.projectLinks.map((link) => link.key)).toEqual([
       "homepage",
       "documentation",
       "community",
+    ]);
+    expect(
+      resolvePluginCredits({
+        links: {
+          homepage: "https://plugin.example.com",
+          issues: "https://issues.example.com",
+          documentation: "https://docs.example.com",
+          community: "https://community.example.com",
+        },
+      }).projectLinks,
+    ).toEqual([
+      { key: "homepage", label: "项目主页", url: "https://plugin.example.com" },
+      { key: "documentation", label: "文档", url: "https://docs.example.com" },
+      { key: "issues", label: "反馈", url: "https://issues.example.com" },
+      { key: "community", label: "社区", url: "https://community.example.com" },
     ]);
     expect(credits.fundingLinks).toEqual([
       { key: "github", label: "GitHub Sponsors", url: "https://github.com/sponsors/alice" },

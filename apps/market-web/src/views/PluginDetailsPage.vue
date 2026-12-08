@@ -1,14 +1,30 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, shallowRef, watch } from "vue";
+import { computed, defineAsyncComponent, shallowRef, watch, type Component } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { storeToRefs } from "pinia";
-import { NAlert, NButton, NCard, NIcon, NResult, NSpin, NTag, useMessage } from "naive-ui";
+import {
+  NAlert,
+  NButton,
+  NCard,
+  NIcon,
+  NResult,
+  NSpin,
+  NTag,
+  NTooltip,
+  useMessage,
+} from "naive-ui";
 import {
   ArrowBackOutline,
+  BookOutline,
+  ChatboxEllipsesOutline,
   ChatbubbleEllipsesOutline,
   CloudDownloadOutline,
-  CopyOutline,
+  GlobeOutline,
   HeartOutline,
+  MailOutline,
+  OpenOutline,
+  PeopleOutline,
+  PersonOutline,
   StarSharp,
 } from "@vicons/ionicons5";
 import { PLUGIN_CATEGORY_LABELS, usePluginStore } from "../stores/plugins";
@@ -39,7 +55,14 @@ const plugin = shallowRef<PluginDetail | null>(null);
 const loading = shallowRef(true);
 const notFound = shallowRef(false);
 const liking = shallowRef(false);
-const copied = shallowRef(false);
+
+const RELATED_LINK_ICONS: Record<string, Component> = {
+  homepage: GlobeOutline,
+  documentation: BookOutline,
+  issues: ChatboxEllipsesOutline,
+  community: PeopleOutline,
+  author_homepage: PersonOutline,
+};
 
 const pluginName = computed(() => String(route.params.name || ""));
 const pluginUsername = computed(() => String(route.params.username || ""));
@@ -65,6 +88,51 @@ const showDirectCloneVersionHint = computed(
 );
 const likesEnabled = computed(() => Boolean(siteConfig.value.market?.likes_enabled));
 const credits = computed(() => resolvePluginCredits(plugin.value || {}));
+const relatedLinks = computed(() => {
+  const items = credits.value.projectLinks.map((link) => ({
+    ...link,
+    icon: RELATED_LINK_ICONS[link.key] || GlobeOutline,
+  }));
+  if (credits.value.authorHomepageUrl) {
+    items.push({
+      key: "author_homepage",
+      label: "作者主页",
+      url: credits.value.authorHomepageUrl,
+      icon: RELATED_LINK_ICONS.author_homepage,
+    });
+  }
+  return items;
+});
+const metricItems = computed(() => [
+  {
+    key: "star",
+    label: "星标数",
+    value: plugin.value?.stars || 0,
+    modifier: "plugin-metric--star",
+    icon: StarSharp,
+  },
+  {
+    key: "like",
+    label: "喜欢数",
+    value: plugin.value?.likes || 0,
+    modifier: "plugin-metric--like",
+    icon: HeartOutline,
+  },
+  {
+    key: "comment",
+    label: "评论数",
+    value: plugin.value?.comments_count || 0,
+    modifier: "plugin-metric--comment",
+    icon: ChatbubbleEllipsesOutline,
+  },
+  {
+    key: "download",
+    label: "下载次数",
+    value: plugin.value?.download_count || 0,
+    modifier: "plugin-metric--download",
+    icon: CloudDownloadOutline,
+  },
+]);
 const { absoluteSiteUrl } = useSeoContext();
 const jsonLd = computed(() => {
   if (!plugin.value) return null;
@@ -182,28 +250,13 @@ async function toggleLike(): Promise<void> {
   }
 }
 
-async function copyRepo(): Promise<void> {
-  const repo = String(plugin.value?.repo || "");
-  if (!repo) return;
-  try {
-    if (navigator.clipboard?.writeText && window.isSecureContext) {
-      await navigator.clipboard.writeText(repo);
-    } else {
-      const input = document.createElement("textarea");
-      input.value = repo;
-      input.setAttribute("readonly", "");
-      input.style.position = "fixed";
-      input.style.opacity = "0";
-      document.body.appendChild(input);
-      input.select();
-      document.execCommand("copy");
-      input.remove();
-    }
-    copied.value = true;
-    window.setTimeout(() => (copied.value = false), 1600);
-  } catch {
-    message.error("复制仓库地址失败");
+function handleExternalLinkClick(url: string | undefined, event: MouseEvent): void {
+  if (!url) return;
+  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) {
+    return;
   }
+  event.preventDefault();
+  confirmExternalOpen(url);
 }
 
 function updatePlugin(updated: PluginDetail): void {
@@ -226,71 +279,72 @@ function updatePlugin(updated: PluginDetail): void {
         <template #footer><router-link to="/">浏览其他插件</router-link></template>
       </n-result>
       <div v-else-if="plugin" class="plugin-layout">
-        <main class="plugin-main">
-          <section class="plugin-intro" aria-labelledby="plugin-title">
-            <div class="plugin-intro__identity">
-              <img
-                :src="resolvePluginLogoUrl(plugin, store.apiBaseUrl)"
-                :alt="`${displayName} 插件图标`"
-                width="88"
-                height="88"
-                referrerpolicy="no-referrer"
-                @error="setDefaultPluginLogo"
-              />
-              <div class="plugin-intro__copy">
-                <p class="plugin-kicker">AstrBot 社区插件</p>
-                <h1 id="plugin-title">{{ displayName }}</h1>
-                <p class="plugin-id">
-                  {{ plugin.owner_username || plugin.owner_github_login }} / {{ plugin.name }}
-                </p>
-              </div>
+        <section class="plugin-intro" aria-labelledby="plugin-title">
+          <div class="plugin-intro__identity">
+            <img
+              class="plugin-intro__logo"
+              :src="resolvePluginLogoUrl(plugin, store.apiBaseUrl)"
+              :alt="`${displayName} 插件图标`"
+              width="88"
+              height="88"
+              referrerpolicy="no-referrer"
+              @error="setDefaultPluginLogo"
+            />
+            <div class="plugin-intro__copy">
+              <p class="plugin-kicker">AstrBot 社区插件</p>
+              <h1 id="plugin-title" class="plugin-intro__title">{{ displayName }}</h1>
+              <p class="plugin-id">
+                {{ plugin.owner_username || plugin.owner_github_login }} / {{ plugin.name }}
+              </p>
             </div>
-            <p class="plugin-description">{{ description }}</p>
-            <div class="plugin-tags">
-              <n-tag v-for="tag in plugin.tags" :key="tag" size="small" :bordered="false">
-                {{ tag }}
-              </n-tag>
-            </div>
-          </section>
-
-          <section class="plugin-readme-section" aria-label="README 与评论">
-            <plugin-details embedded :plugin="plugin" @updated="updatePlugin" />
-          </section>
-        </main>
+          </div>
+          <p class="plugin-description">{{ description }}</p>
+          <div v-if="plugin.tags?.length" class="plugin-tags">
+            <n-tag v-for="tag in plugin.tags" :key="tag" size="small" :bordered="false">
+              {{ tag }}
+            </n-tag>
+          </div>
+        </section>
 
         <aside class="plugin-sidebar" aria-label="插件信息">
           <n-card class="plugin-info-card" :bordered="false">
             <dl class="plugin-facts">
-              <div>
-                <dt>版本</dt>
-                <dd>{{ plugin.version || "未知" }}</dd>
+              <div class="plugin-fact-row">
+                <dt class="plugin-fact-label">版本</dt>
+                <dd class="plugin-fact-value">{{ plugin.version || "未知" }}</dd>
               </div>
-              <div v-if="credits.publisherHandle">
-                <dt>发布者</dt>
-                <dd>
+              <div class="plugin-fact-row">
+                <dt class="plugin-fact-label">分类</dt>
+                <dd class="plugin-fact-value">{{ categoryLabel }}</dd>
+              </div>
+              <div v-if="credits.publisherHandle" class="plugin-fact-row">
+                <dt class="plugin-fact-label">发布者</dt>
+                <dd class="plugin-fact-value">
                   <router-link class="author-profile-link" :to="credits.publisherPath">
                     {{ credits.publisherHandle }}
                   </router-link>
                 </dd>
               </div>
-              <div v-if="credits.authorName">
-                <dt>作者</dt>
-                <dd>
+              <div v-if="credits.authorName" class="plugin-fact-row">
+                <dt class="plugin-fact-label">作者</dt>
+                <dd class="plugin-fact-value">
                   <a
                     v-if="credits.authorGitUrl"
                     class="plugin-fact-link"
                     :href="credits.authorGitUrl"
                     rel="noopener noreferrer"
                     target="_blank"
+                    @click="handleExternalLinkClick(credits.authorGitUrl, $event)"
                   >
-                    {{ credits.authorName }}
+                    <span>{{ credits.authorName }}</span>
+                    <n-icon class="plugin-fact-icon" :size="12"><open-outline /></n-icon>
                   </a>
-                  <template v-else>{{ credits.authorName }}</template>
+                  <span v-else class="plugin-fact-plain">{{ credits.authorName }}</span>
                 </dd>
               </div>
-              <div v-if="credits.contributors.length">
-                <dt>贡献者</dt>
-                <dd>
+              <div v-if="credits.contributors.length" class="plugin-fact-row">
+                <dt class="plugin-fact-label">贡献者</dt>
+                <dd class="plugin-fact-value">
                   <template
                     v-for="(contributor, index) in credits.contributors"
                     :key="`${contributor.name}-${index}`"
@@ -301,82 +355,47 @@ function updatePlugin(updated: PluginDetail): void {
                       :href="contributor.homepage"
                       rel="noopener noreferrer"
                       target="_blank"
+                      @click="handleExternalLinkClick(contributor.homepage, $event)"
                     >
-                      {{ contributor.name }}
+                      <span>{{ contributor.name }}</span>
+                      <n-icon class="plugin-fact-icon" :size="12"><open-outline /></n-icon>
                     </a>
                     <a
                       v-else-if="contributor.email"
                       class="plugin-fact-link"
                       :href="`mailto:${contributor.email}`"
                     >
-                      {{ contributor.name }}
+                      <span>{{ contributor.name }}</span>
+                      <n-icon class="plugin-fact-icon" :size="12"><mail-outline /></n-icon>
                     </a>
-                    <template v-else>{{ contributor.name }}</template>
-                    <template v-if="index < credits.contributors.length - 1">、</template>
-                  </template>
-                </dd>
-              </div>
-              <div v-if="credits.authorHomepageUrl">
-                <dt>作者主页</dt>
-                <dd>
-                  <a
-                    class="plugin-fact-link"
-                    :href="credits.authorHomepageUrl"
-                    rel="noopener noreferrer"
-                    target="_blank"
-                  >
-                    {{ credits.authorHomepageUrl }}
-                  </a>
-                </dd>
-              </div>
-              <div v-for="link in credits.projectLinks" :key="link.key">
-                <dt>{{ link.label }}</dt>
-                <dd>
-                  <a
-                    class="plugin-fact-link"
-                    :href="link.url"
-                    rel="noopener noreferrer"
-                    target="_blank"
-                  >
-                    {{ link.url }}
-                  </a>
-                </dd>
-              </div>
-              <div v-if="credits.fundingLinks.length">
-                <dt>赞助</dt>
-                <dd>
-                  <template v-for="(link, index) in credits.fundingLinks" :key="link.key">
-                    <a
-                      class="plugin-fact-link"
-                      :href="link.url"
-                      rel="noopener noreferrer"
-                      target="_blank"
+                    <span v-else class="plugin-fact-plain">{{ contributor.name }}</span>
+                    <span v-if="index < credits.contributors.length - 1" class="fact-separator"
+                      >、</span
                     >
-                      {{ link.label }}
-                    </a>
-                    <template v-if="index < credits.fundingLinks.length - 1">、</template>
                   </template>
                 </dd>
-              </div>
-              <div>
-                <dt>分类</dt>
-                <dd>{{ categoryLabel }}</dd>
               </div>
             </dl>
 
             <div class="plugin-metrics" aria-label="插件互动数据">
-              <span class="plugin-metric plugin-metric--star">
-                <n-icon><star-sharp /></n-icon>{{ plugin.stars || 0 }}
-              </span>
-              <span class="plugin-metric plugin-metric--like">
-                <n-icon><heart-outline /></n-icon>{{ plugin.likes || 0 }}
-              </span>
-              <span class="plugin-metric plugin-metric--comment">
-                <n-icon><chatbubble-ellipses-outline /></n-icon>{{ plugin.comments_count || 0 }}
-              </span>
-              <span class="plugin-metric plugin-metric--download">
-                <n-icon><cloud-download-outline /></n-icon>{{ plugin.download_count || 0 }}
-              </span>
+              <n-tooltip
+                v-for="item in metricItems"
+                :key="item.key"
+                trigger="hover"
+                placement="top"
+              >
+                <template #trigger>
+                  <span
+                    :class="['plugin-metric', item.modifier]"
+                    :aria-label="`${item.label}：${item.value}`"
+                    :title="`${item.label}：${item.value}`"
+                  >
+                    <n-icon><component :is="item.icon" /></n-icon>
+                    {{ item.value }}
+                  </span>
+                </template>
+                {{ item.label }}：{{ item.value }}
+              </n-tooltip>
             </div>
 
             <div class="plugin-sidebar-actions">
@@ -387,7 +406,15 @@ function updatePlugin(updated: PluginDetail): void {
                 {{ plugin.liked ? "取消喜欢" : "喜欢" }}
               </n-button>
               <span v-else class="sidebar-muted">点赞已关闭</span>
-              <n-button v-if="plugin.repo" secondary @click="confirmExternalOpen(plugin.repo)">
+              <n-button
+                v-if="plugin.repo"
+                tag="a"
+                :href="plugin.repo"
+                target="_blank"
+                rel="noopener noreferrer"
+                secondary
+                @click="handleExternalLinkClick(plugin.repo, $event)"
+              >
                 <template #icon>
                   <git-provider-icon :provider="repoProvider" :size="16" />
                 </template>
@@ -405,21 +432,53 @@ function updatePlugin(updated: PluginDetail): void {
               v4.27.0 及以上版本。
             </n-alert>
 
-            <div v-if="plugin.repo" class="repo-copy">
-              <code>{{ plugin.repo }}</code>
-              <n-button
-                circle
-                quaternary
-                :aria-label="copied ? '已复制' : '复制仓库地址'"
-                @click="copyRepo"
+            <div v-if="relatedLinks.length" class="plugin-sidebar-section">
+              <p class="sidebar-section-title">相关链接</p>
+              <div
+                class="plugin-link-grid"
+                :class="{ 'plugin-link-grid--single': relatedLinks.length === 1 }"
               >
-                <template #icon
-                  ><n-icon><copy-outline /></n-icon
-                ></template>
-              </n-button>
+                <a
+                  v-for="link in relatedLinks"
+                  :key="link.key"
+                  class="plugin-link-button"
+                  :href="link.url"
+                  rel="noopener noreferrer"
+                  target="_blank"
+                  @click="handleExternalLinkClick(link.url, $event)"
+                >
+                  <span class="plugin-link-button__label">
+                    <n-icon :size="15"><component :is="link.icon" /></n-icon>
+                    <span>{{ link.label }}</span>
+                  </span>
+                  <n-icon class="plugin-link-button__external" :size="13"><open-outline /></n-icon>
+                </a>
+              </div>
+            </div>
+
+            <div v-if="credits.fundingLinks.length" class="plugin-sidebar-section">
+              <p class="sidebar-section-title">赞助</p>
+              <div class="plugin-funding-list">
+                <a
+                  v-for="link in credits.fundingLinks"
+                  :key="link.key"
+                  class="plugin-funding-link"
+                  :href="link.url"
+                  rel="noopener noreferrer"
+                  target="_blank"
+                  @click="handleExternalLinkClick(link.url, $event)"
+                >
+                  <span>{{ link.label }}</span>
+                  <n-icon :size="12"><open-outline /></n-icon>
+                </a>
+              </div>
             </div>
           </n-card>
         </aside>
+
+        <section class="plugin-readme-section" aria-label="README 与评论">
+          <plugin-details embedded :plugin="plugin" @updated="updatePlugin" />
+        </section>
       </div>
     </main>
     <app-footer />
@@ -429,15 +488,37 @@ function updatePlugin(updated: PluginDetail): void {
 <style scoped>
 .author-profile-link,
 .plugin-fact-link {
-  color: inherit;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--primary-color);
   text-decoration: none;
   transition: color 0.2s ease;
 }
 
 .author-profile-link:hover,
-.plugin-fact-link:hover {
-  color: var(--primary-color);
+.author-profile-link:focus-visible,
+.plugin-fact-link:hover,
+.plugin-fact-link:focus-visible {
+  color: var(--primary-hover);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  outline: none;
 }
+
+.plugin-fact-icon {
+  opacity: 0.78;
+  flex-shrink: 0;
+}
+
+.plugin-fact-plain {
+  color: var(--text-primary);
+}
+
+.fact-separator {
+  color: var(--text-tertiary);
+}
+
 .plugin-page-shell {
   min-height: 100vh;
   color: var(--text-primary);
@@ -449,6 +530,7 @@ function updatePlugin(updated: PluginDetail): void {
   margin: 0 auto;
   padding: 42px 0 24px;
 }
+
 .back-link {
   display: inline-flex;
   align-items: center;
@@ -458,23 +540,28 @@ function updatePlugin(updated: PluginDetail): void {
   text-decoration: none;
   margin-bottom: 30px;
 }
+
 .plugin-state {
   min-height: 60vh;
   display: grid;
   place-items: center;
 }
+
 .plugin-layout {
   display: grid;
   grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
-  gap: 46px;
+  grid-template-rows: auto 1fr;
+  grid-template-areas:
+    "intro sidebar"
+    "body sidebar";
+  column-gap: 46px;
+  row-gap: 0;
   align-items: start;
 }
 
-.plugin-main {
-  min-width: 0;
-}
-
 .plugin-intro {
+  grid-area: intro;
+  min-width: 0;
   padding-bottom: 22px;
   border-bottom: 1px solid var(--border-base);
 }
@@ -485,7 +572,7 @@ function updatePlugin(updated: PluginDetail): void {
   gap: 16px;
 }
 
-.plugin-intro__identity img {
+.plugin-intro__logo {
   border-radius: 8px;
   object-fit: cover;
   border: 1px solid var(--border-base);
@@ -503,7 +590,7 @@ function updatePlugin(updated: PluginDetail): void {
   overflow-wrap: anywhere;
 }
 
-.plugin-intro h1 {
+.plugin-intro__title {
   margin: 4px 0;
   color: var(--text-primary);
   font-size: 32px;
@@ -525,11 +612,13 @@ function updatePlugin(updated: PluginDetail): void {
 }
 
 .plugin-readme-section {
+  grid-area: body;
   min-width: 0;
   padding-top: 24px;
 }
 
 .plugin-sidebar {
+  grid-area: sidebar;
   position: sticky;
   top: 84px;
   min-width: 0;
@@ -548,22 +637,22 @@ function updatePlugin(updated: PluginDetail): void {
   margin: 0;
 }
 
-.plugin-facts div {
+.plugin-fact-row {
   display: grid;
   grid-template-columns: 72px minmax(0, 1fr);
   gap: 12px;
   align-items: baseline;
 }
 
-.plugin-facts dt {
+.plugin-fact-label {
   color: var(--text-tertiary);
   font-size: 13px;
 }
 
-.plugin-facts dd {
+.plugin-fact-value {
   margin: 0;
   color: var(--text-primary);
-  font-weight: 700;
+  font-weight: 500;
   overflow-wrap: anywhere;
 }
 
@@ -587,11 +676,17 @@ function updatePlugin(updated: PluginDetail): void {
 .plugin-metric--star {
   color: var(--metric-star);
 }
+
 .plugin-metric--like {
   color: var(--metric-like);
 }
+
 .plugin-metric--comment {
   color: var(--metric-comment);
+}
+
+.plugin-metric--download {
+  color: var(--accent-teal);
 }
 
 .plugin-sidebar-actions {
@@ -609,36 +704,127 @@ function updatePlugin(updated: PluginDetail): void {
   font-size: 12px;
 }
 
-.repo-copy {
-  min-width: 0;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 34px;
-  align-items: center;
-  gap: 8px;
-  margin-top: 14px;
-  padding: 8px 8px 8px 10px;
-  border: 1px solid var(--border-base);
-  border-radius: 6px;
-  background: var(--bg-hover);
+.plugin-sidebar-section {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border-base);
 }
 
-.repo-copy code {
-  min-width: 0;
-  color: var(--text-secondary);
+.sidebar-section-title {
+  margin: 0 0 10px;
+  color: var(--text-tertiary);
   font-size: 12px;
+  font-weight: 600;
+}
+
+.plugin-link-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.plugin-link-grid--single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.plugin-link-button {
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 11px;
+  color: var(--text-primary);
+  background: var(--bg-base);
+  border: 1px solid var(--border-base);
+  border-radius: 7px;
+  font-size: 13px;
+  font-weight: 500;
+  text-decoration: none;
+  transition:
+    color 0.2s ease,
+    border-color 0.2s ease,
+    background-color 0.2s ease;
+}
+
+.plugin-link-button:hover,
+.plugin-link-button:focus-visible {
+  color: var(--primary-color);
+  border-color: var(--primary-color);
+  background: var(--primary-light);
+  outline: none;
+}
+
+.plugin-link-button__label {
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+.plugin-link-button__external {
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+  transition: color 0.2s ease;
+}
+
+.plugin-link-button:hover .plugin-link-button__external,
+.plugin-link-button:focus-visible .plugin-link-button__external {
+  color: var(--primary-color);
+}
+
+.plugin-funding-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.plugin-funding-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  color: var(--text-secondary);
+  background: var(--bg-hover);
+  border: 1px solid var(--border-base);
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  text-decoration: none;
+  transition:
+    color 0.2s ease,
+    border-color 0.2s ease,
+    background-color 0.2s ease;
+}
+
+.plugin-funding-link:hover,
+.plugin-funding-link:focus-visible {
+  color: var(--primary-color);
+  border-color: var(--primary-color);
+  background: var(--primary-light);
+  outline: none;
+}
+
 @media (max-width: 900px) {
   .plugin-layout {
     grid-template-columns: 1fr;
+    grid-template-rows: auto;
+    grid-template-areas:
+      "intro"
+      "sidebar"
+      "body";
+    row-gap: 24px;
   }
 
   .plugin-sidebar {
     position: static;
-    order: -1;
+  }
+
+  .plugin-readme-section {
+    padding-top: 0;
   }
 }
 
@@ -648,17 +834,21 @@ function updatePlugin(updated: PluginDetail): void {
     padding-top: 18px;
   }
 
-  .plugin-intro__identity img {
+  .plugin-intro__logo {
     width: 72px;
     height: 72px;
   }
 
-  .plugin-intro h1 {
+  .plugin-intro__title {
     font-size: 26px;
   }
 
   .plugin-description {
     font-size: 15px;
+  }
+
+  .plugin-link-grid {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 </style>

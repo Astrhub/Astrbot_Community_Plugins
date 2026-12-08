@@ -1416,10 +1416,6 @@ function updateCommentInDetail(updated) {
   display: block;
 }
 
-.plugin-details--embedded .plugin-details__content {
-  min-width: 0;
-}
-
 .field-label {
   display: inline-flex;
   align-items: center;
@@ -1816,6 +1812,14 @@ function updateCommentInDetail(updated) {
   .plugin-details__content {
     max-height: calc(70vh - 140px);
   }
+}
+
+.plugin-details--embedded .plugin-details__content {
+  min-width: 0;
+  padding: 0;
+  margin-right: 0;
+  overflow: visible;
+  max-height: none;
 }
 
 @media (max-width: 480px) {
