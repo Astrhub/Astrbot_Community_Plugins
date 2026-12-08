@@ -12,13 +12,16 @@ from typing import Any, Protocol
 import asyncpg
 
 from ..cdn import (
+    CdnPublicationError,
+    CdnSubscriptions,
     cdn_enabled,
     cdn_generation,
     cdn_whitelist,
     check_publication_cdn,
     publication_payload,
 )
-from .archive import PrecheckResult
+from .archive import PrecheckError, PrecheckResult, normalize_supported_git_repo
+from .review_source import check_review_reuse
 from .whitelist import (
     approval_metadata,
     check_whitelist_approval,
@@ -60,7 +63,11 @@ _QUEUE_FILTER_SQL = """
 
 class ArtifactRepository(Protocol):
     async def create_artifact(
-        self, payload: Mapping[str, Any], *, submission_generation: int | None = None
+        self,
+        payload: Mapping[str, Any],
+        *,
+        submission_generation: int | None = None,
+        review_claim: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Reuse a plugin artifact by hash or create it, queuing a job if given a generation."""
 
@@ -623,11 +630,17 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
         self.store = store
 
     async def create_artifact(
-        self, payload: Mapping[str, Any], *, submission_generation: int | None = None
+        self,
+        payload: Mapping[str, Any],
+        *,
+        submission_generation: int | None = None,
+        review_claim: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         artifact_id = str(payload.get("id") or new_domain_id("artifact"))
         async with self._pool().acquire() as connection:
             async with connection.transaction():
+                if review_claim:
+                    await self._lock_review_claim(connection, review_claim, payload)
                 row = await self._insert_artifact(connection, artifact_id, payload)
                 if row is None:
                     existing = await connection.fetchrow(
@@ -637,8 +650,9 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                     )
                     if not existing:
                         raise ValueError("artifact_state_changed")
-                    return _record(existing)
-                if submission_generation is not None:
+                    check_review_reuse(existing, payload)
+                    row = existing
+                elif submission_generation is not None:
                     artifact = await self._load_artifact(connection, artifact_id, lock=True)
                     assert artifact is not None
                     await self._insert_initial_job(
@@ -646,7 +660,55 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                         initial_job(artifact, submission_generation),
                         artifact["policy_version_id"],
                     )
+                if review_claim:
+                    await connection.execute(
+                        """UPDATE plugin_cdn_review_requests SET artifact_id=$4
+                           WHERE plugin_id=$1 AND generation=$2 AND requested_version=$3""",
+                        *CdnSubscriptions.key(review_claim),
+                        row["id"],
+                    )
                 return _record(row)
+
+    @staticmethod
+    async def _lock_review_claim(connection, claim, payload) -> None:
+        plugin = await connection.fetchrow(
+            "SELECT owner_user_id,repo,metadata FROM market_plugins WHERE id=$1 FOR NO KEY UPDATE",
+            payload["plugin_id"],
+        )
+        if (
+            not plugin
+            or plugin["owner_user_id"] != claim["authorization"]["plugin_owner_user_id"]
+            or normalize_supported_git_repo(plugin["repo"]) != payload["source_repo"]
+            or payload["plugin_id"] != claim["plugin_id"]
+        ):
+            raise CdnPublicationError()
+        check_publication_cdn(plugin["metadata"], claim["generation"])
+        row = await connection.fetchrow(
+            """SELECT r.artifact_id FROM plugin_cdn_subscriptions s JOIN plugin_cdn_review_requests r
+                 USING (plugin_id,generation) WHERE r.plugin_id=$1 AND r.generation=$2
+                 AND r.requested_version=$3 AND r.lease_id=$4 AND r.lease_until>now() AND r.state='running'
+                 AND s.state<>'disabled' AND s.\"authorization\"=$5 AND r.source_target=$6
+                 FOR SHARE OF s FOR UPDATE OF r""",
+            *CdnSubscriptions.key(claim),
+            claim["lease_id"],
+            claim["authorization"],
+            claim["source_target"],
+        )
+        if not row or row["artifact_id"] is not None:
+            raise CdnPublicationError()
+        repo = payload["source_repo"]
+        await CdnSubscriptions.lock_binding(connection, claim["authorization"], repo)
+        conflict = await connection.fetchval(
+            """SELECT EXISTS(SELECT 1 FROM plugin_artifacts WHERE plugin_id=$1 AND source_repo=$2
+               AND archive_sha256<>$3 AND (normalized_version=$4 OR
+               submitted_by_snapshot->'review_snapshot'->>'normalized_package_version'=$4))""",
+            claim["plugin_id"],
+            repo,
+            payload["archive_sha256"],
+            claim["requested_version"],
+        )
+        if conflict:
+            raise PrecheckError("review_source_conflict", "此版本已送审其他 ZIP，不能自动替换")
 
     @staticmethod
     async def _insert_initial_job(
@@ -2856,14 +2918,58 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
         self.store = store
 
     async def create_artifact(
-        self, payload: Mapping[str, Any], *, submission_generation: int | None = None
+        self,
+        payload: Mapping[str, Any],
+        *,
+        submission_generation: int | None = None,
+        review_claim: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         async with self._lock:
+            request = None
+            if review_claim:
+                subscriptions = CdnSubscriptions(self.store)
+                request = subscriptions.active_request(review_claim)
+                plugin = self._plugin(str(payload["plugin_id"])) or {}
+                check_publication_cdn(plugin, review_claim["generation"])
+                if (
+                    request["artifact_id"]
+                    or request["source_target"] != review_claim["source_target"]
+                    or subscriptions.rows[review_claim["plugin_id"]]["authorization"]
+                    != review_claim["authorization"]
+                    or plugin.get("id") != review_claim["plugin_id"]
+                    or plugin.get("normalized_repo") != payload["source_repo"]
+                    or plugin.get("owner_user_id")
+                    != review_claim["authorization"]["plugin_owner_user_id"]
+                ):
+                    raise CdnPublicationError()
+                subscriptions.check_memory_binding(
+                    review_claim["authorization"], payload["source_repo"]
+                )
+                for previous in self.artifacts.values():
+                    evidence = (previous.get("submitted_by_snapshot") or {}).get(
+                        "review_snapshot"
+                    ) or {}
+                    if (
+                        previous["plugin_id"] == payload["plugin_id"]
+                        and previous["source_repo"] == payload["source_repo"]
+                        and previous["archive_sha256"] != payload["archive_sha256"]
+                        and review_claim["requested_version"]
+                        in (
+                            previous.get("normalized_version"),
+                            evidence.get("normalized_package_version"),
+                        )
+                    ):
+                        raise PrecheckError(
+                            "review_source_conflict", "此版本已送审其他 ZIP，不能自动替换"
+                        )
             for artifact in self.artifacts.values():
                 if (
                     artifact["plugin_id"] == payload["plugin_id"]
                     and artifact["archive_sha256"] == payload["archive_sha256"]
                 ):
+                    check_review_reuse(artifact, payload)
+                    if request is not None:
+                        request["artifact_id"] = artifact["id"]
                     return deepcopy(artifact)
             now = _utc_now()
             artifact = {
@@ -2912,6 +3018,8 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
             self.artifacts[artifact["id"]] = artifact
             if job is not None:
                 await self.enqueue_job(job)
+            if request is not None:
+                request["artifact_id"] = artifact["id"]
             return deepcopy(artifact)
 
     async def get_artifact(self, artifact_id: str) -> dict[str, Any] | None:

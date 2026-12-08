@@ -2162,7 +2162,10 @@ async def run_category_migration_scenario(url: str) -> None:
     connection, transaction = await begin_isolated_schema(url)
     try:
         migrations = discover_schema_migrations()
-        await apply_schema_migrations(connection, migrations[:-1])
+        category_migration = "20261128_018_official_plugin_categories"
+        await apply_schema_migrations(
+            connection, [item for item in migrations if item.version < category_migration]
+        )
         await seed_market(connection)
         await connection.execute(
             "UPDATE market_plugins SET category = 'utilities', suggested_category = 'ai_tools',"

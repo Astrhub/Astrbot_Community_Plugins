@@ -346,6 +346,7 @@ class _V5GitAdapter(BaseGitProviderAdapter):
         ref: RepositoryRef,
         *,
         access_token: str = "",
+        metadata_ref: str = "",
     ) -> dict[str, Any]:
         resp = await self.safe_request(
             "GET",
@@ -360,11 +361,11 @@ class _V5GitAdapter(BaseGitProviderAdapter):
         repo = resp.json()
         default_branch = str(repo.get("default_branch") or "master").strip() or "master"
         raw_meta, _ = await self._fetch_file_bytes(
-            ref, "metadata.yaml", default_branch, access_token
+            ref, "metadata.yaml", metadata_ref or default_branch, access_token
         )
         if raw_meta is None:
             raw_meta, _ = await self._fetch_file_bytes(
-                ref, "metadata.yml", default_branch, access_token
+                ref, "metadata.yml", metadata_ref or default_branch, access_token
             )
         parsed_meta = parse_metadata_yaml_bytes(raw_meta or b"")
         root_entries = await self._fetch_content_entry(ref, "", default_branch, access_token)
@@ -562,13 +563,12 @@ class _V5GitAdapter(BaseGitProviderAdapter):
         self,
         ref: RepositoryRef,
         *,
-        access_token: str = "",
         requested_ref: str = "",
     ) -> ResolvedGitArchiveSource:
         resp = await self.safe_request(
             "GET",
             self._api(f"/repos/{quote(ref.owner, safe='')}/{quote(ref.repo_name, safe='')}"),
-            headers=self._headers(access_token),
+            headers=self._headers(),
         )
         self._check_response_errors(resp, not_found_message=f"{self.label} 仓库不存在或无法访问")
         if resp.status_code != 200:
@@ -597,7 +597,7 @@ class _V5GitAdapter(BaseGitProviderAdapter):
                 f"/repos/{quote(ref.owner, safe='')}/{quote(ref.repo_name, safe='')}"
                 f"/commits/{quote(target_ref, safe='')}"
             ),
-            headers=self._headers(access_token),
+            headers=self._headers(),
         )
         self._check_response_errors(commit_resp, not_found_message=f"{self.label} 提交不存在")
         if commit_resp.status_code != 200:
@@ -613,18 +613,11 @@ class _V5GitAdapter(BaseGitProviderAdapter):
             )
         full_name = str(repo.get("full_name") or ref.full_path).strip()
         canonical_ref = parse_repository_ref(f"{self.web_origin}/{full_name}")
-        headers = {"Authorization": f"Bearer {access_token}"} if access_token else {}
-        return ResolvedGitArchiveSource(
-            provider=self.provider,
-            repo_url=canonical_ref.repo_url,
-            normalized_repo=canonical_ref.normalized_repo,
-            full_path=canonical_ref.full_path,
-            repo_name=canonical_ref.repo_name,
-            requested_ref=target_ref,
-            commit_sha=commit_sha,
-            archive_url=self._archive_url(canonical_ref, commit_sha),
+        return self.archive_at_commit(
+            canonical_ref,
+            target_ref,
+            commit_sha,
             repo_external_id=str(repo.get("id") or ""),
-            headers=headers,
         )
 
 

@@ -297,6 +297,32 @@ class ArchivePrechecker:
             )
 
 
+def read_package_version(archive_path: Path, *, expected_repo: str) -> str:
+    """Read only the bounded root metadata entry before associating a ZIP with a review."""
+    try:
+        with zipfile.ZipFile(archive_path) as archive:
+            files = [item for item in archive.infolist() if not item.is_dir()]
+            paths = [_normalize_member_path(item.filename) for item in files]
+            prefix = _common_wrapper_prefix(paths)
+            entries = [
+                item
+                for item, path in zip(files, paths, strict=True)
+                if _strip_prefix(path, prefix) in {"metadata.yaml", "metadata.yml"}
+            ]
+            if not entries:
+                raise PrecheckError("metadata_missing", "插件包根目录缺少 metadata.yaml/yml")
+            if len(entries) != 1:
+                raise PrecheckError("metadata_ambiguous", "插件包根目录包含多个元数据文件")
+            if entries[0].file_size > MAX_METADATA_BYTES:
+                raise PrecheckError("metadata_too_large", "metadata.yaml 超过大小限制")
+            with archive.open(entries[0]) as stream:
+                metadata = parse_plugin_metadata_bytes(stream.read(MAX_METADATA_BYTES + 1))
+    except (zipfile.BadZipFile, RuntimeError, OSError) as exc:
+        raise PrecheckError("invalid_zip", "插件包不是可读取的 ZIP 文件") from exc
+    version, _ = _validate_metadata(metadata, expected_repo=expected_repo)
+    return version
+
+
 def read_member(archive_path: Path, source_name: str) -> bytes:
     with zipfile.ZipFile(archive_path) as archive:
         return archive.read(source_name)

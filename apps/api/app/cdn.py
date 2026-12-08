@@ -7,6 +7,7 @@ import inspect
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -19,6 +20,7 @@ from .artifacts.archive import (
     resolved_github_repo_url,
 )
 from .artifacts.github_source import GithubSourceError
+from .artifacts.review_source import ReviewSource, pinned_review_version, matches_review_source
 from .artifacts.storage import ArtifactStorageError
 from .auth import can_configure_plugin_cdn, is_admin
 from .git_sources.models import (
@@ -100,23 +102,50 @@ def ensure_cdn_submission_allowed(user: Mapping[str, Any]) -> None:
         raise cdn_error("user_muted", "账号禁言期间不能提交插件版本", 403)
 
 
+@dataclass(frozen=True, slots=True)
+class CdnObservation:
+    repo: str
+    generation: int
+    version: str
+    source_target: ReviewSource | None
+
+    def matches(self, plugin: Mapping[str, Any]) -> bool:
+        return (
+            cdn_enabled(plugin)
+            and cdn_generation(plugin) == self.generation
+            and _same_cdn_repo(self.repo, plugin.get("repo"))
+        )
+
+
 class CdnSubscriptions:
     def __init__(self, store: Any) -> None:
         self.store = store
         if not hasattr(store, "_pool"):
             if not hasattr(store, "_cdn_subscriptions"):
                 store._cdn_subscriptions = {}
+                store._cdn_review_requests = {}
                 store._cdn_lock = asyncio.Lock()
             self.rows = store._cdn_subscriptions
+            self.requests = store._cdn_review_requests
             self.lock = store._cdn_lock
 
     async def get(self, plugin_id: str) -> dict[str, Any] | None:
         if hasattr(self.store, "_pool"):
             row = await self.store._pool().fetchrow(
-                "SELECT * FROM plugin_cdn_subscriptions WHERE plugin_id=$1", plugin_id
+                """SELECT s.plugin_id, s.generation, s.\"authorization\", s.requested_version,
+                          COALESCE(r.state,s.state) AS state, r.artifact_id, r.observed_version, r.observed_at,
+                          r.source_target, r.available_at, r.lease_id, r.lease_until, r.last_error_code
+                   FROM plugin_cdn_subscriptions s LEFT JOIN plugin_cdn_review_requests r
+                     USING (plugin_id,generation,requested_version) WHERE s.plugin_id=$1""",
+                plugin_id,
             )
             return dict(row) if row else None
-        return deepcopy(self.rows.get(plugin_id))
+        sub = self.rows.get(plugin_id)
+        return deepcopy({**sub, **self.requests.get(self.key(sub), {})}) if sub else None
+
+    @staticmethod
+    def key(row: Mapping[str, Any]) -> tuple[str, int, str]:
+        return row["plugin_id"], row["generation"], row["requested_version"]
 
     async def configure(
         self,
@@ -126,6 +155,8 @@ class CdnSubscriptions:
         actor: Mapping[str, Any],
         authorization: Mapping[str, Any] | None = None,
         queue_review: bool = True,
+        source_target: ReviewSource | None = None,
+        observed_version: str = "",
         whitelist: bool | None = None,
     ) -> dict[str, Any]:
         if enabled:
@@ -140,6 +171,10 @@ class CdnSubscriptions:
                     )
                     plugin = self.store._plugin_from_record(row) if row else None
                     self._check_actor(plugin, actor)
+                    if source_target and version_key(observed_version) != version_key(
+                        plugin.get("repo_version") or plugin.get("version")
+                    ):
+                        source_target = None
                     effective_whitelist = await self._resolve_whitelist(
                         plugin, enabled=enabled, actor=actor, whitelist=whitelist
                     )
@@ -151,6 +186,10 @@ class CdnSubscriptions:
                         plugin, old, enabled, authorization, queue_review, effective_whitelist
                     )
                     if values.get("unchanged"):
+                        if source_target:
+                            await self.queue_on_connection(
+                                connection, plugin, old["generation"], source_target
+                            )
                         if effective_whitelist != cdn_whitelist(plugin):
                             await connection.execute(
                                 'UPDATE plugin_cdn_subscriptions SET "authorization"=$2::jsonb WHERE plugin_id=$1',
@@ -181,18 +220,26 @@ class CdnSubscriptions:
                             VALUES ($1,$2::jsonb,$3,$4,$5)
                             ON CONFLICT (plugin_id) DO UPDATE SET "authorization"=EXCLUDED."authorization",
                             generation=EXCLUDED.generation, requested_version=EXCLUDED.requested_version,
-                            state=EXCLUDED.state, lease_id='', lease_until=NULL,
-                            available_at=now(), last_error_code='', updated_at=now()""",
+                            state=EXCLUDED.state, artifact_id=NULL, lease_id='', lease_until=NULL,
+                            last_error_code='', available_at=now(), updated_at=now()""",
                         plugin_id,
                         values["authorization"],
                         values["generation"],
                         values["requested_version"],
                         values["state"],
                     )
+                    if values["state"] == "queued":
+                        await self.queue_on_connection(
+                            connection, plugin, values["generation"], source_target
+                        )
             return await store_call(self.store, "get_plugin", plugin_id)
         async with self.lock:
             plugin = await store_call(self.store, "get_plugin", plugin_id)
             self._check_actor(plugin, actor)
+            if source_target and version_key(observed_version) != version_key(
+                plugin.get("repo_version") or plugin.get("version")
+            ):
+                source_target = None
             effective_whitelist = await self._resolve_whitelist(
                 plugin, enabled=enabled, actor=actor, whitelist=whitelist
             )
@@ -205,6 +252,8 @@ class CdnSubscriptions:
                 effective_whitelist,
             )
             if values.get("unchanged"):
+                if source_target:
+                    self.queue_in_memory(plugin, cdn_generation(plugin), source_target)
                 if effective_whitelist != cdn_whitelist(plugin):
                     self.rows[plugin_id]["authorization"] = values["authorization"]
                     return await store_call(
@@ -217,11 +266,9 @@ class CdnSubscriptions:
             self.rows[plugin_id] = {
                 **values,
                 "plugin_id": plugin_id,
-                "available_at": datetime.now(UTC),
-                "lease_id": "",
-                "lease_until": None,
-                "last_error_code": "",
             }
+            if values["state"] == "queued":
+                self.queue_in_memory(plugin, values["generation"], source_target)
             return await store_call(
                 self.store,
                 "update_plugin_metadata",
@@ -315,69 +362,150 @@ class CdnSubscriptions:
         return {
             "generation": generation,
             "authorization": proof,
-            "requested_version": version_key(plugin.get("repo_version") or plugin.get("version")),
+            "requested_version": target,
             "state": ("queued" if queue_review else "idle") if enabled else "disabled",
-            "artifact_id": (old or {}).get("artifact_id"),
         }
 
-    async def queue_version(self, plugin: Mapping[str, Any]) -> None:
+    @staticmethod
+    async def queue_on_connection(
+        connection: Any,
+        plugin: Mapping[str, Any],
+        generation: int,
+        source_target: ReviewSource | None,
+    ) -> None:
+        """Enqueue an accepted observation while the market plugin row is locked."""
+        observed = str(plugin.get("repo_version") or plugin.get("version") or "").strip()
+        version = version_key(observed)
+        if source_target and not source_target.is_observed:
+            source_target = None
+        if not version:
+            return
+        sub = await connection.fetchrow(
+            "SELECT * FROM plugin_cdn_subscriptions WHERE plugin_id=$1 AND generation=$2 FOR UPDATE",
+            plugin["id"],
+            generation,
+        )
+        if not sub or sub["state"] == "disabled":
+            return
+        await connection.execute(
+            """INSERT INTO plugin_cdn_review_requests
+                   (plugin_id,generation,requested_version,observed_version,source_target,state)
+               VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (plugin_id,generation,requested_version)
+               DO UPDATE SET source_target=EXCLUDED.source_target, state='queued',
+                             observed_version=EXCLUDED.observed_version, observed_at=now(), available_at=now(),
+                             last_error_code=''
+               WHERE plugin_cdn_review_requests.state='awaiting_observation' AND EXCLUDED.state='queued'""",
+            plugin["id"],
+            generation,
+            version,
+            observed,
+            source_target.as_dict() if source_target else {},
+            "queued" if source_target else "awaiting_observation",
+        )
+        await connection.execute(
+            """UPDATE plugin_cdn_subscriptions s SET requested_version=$3,
+                   state=CASE WHEN r.state='awaiting_observation' THEN 'queued' ELSE r.state END,
+                   artifact_id=r.artifact_id, lease_id=r.lease_id, lease_until=r.lease_until,
+                   available_at=r.available_at, last_error_code=r.last_error_code, updated_at=now()
+               FROM plugin_cdn_review_requests r WHERE s.plugin_id=$1 AND s.generation=$2
+               AND r.plugin_id=s.plugin_id AND r.generation=s.generation AND r.requested_version=$3""",
+            plugin["id"],
+            generation,
+            version,
+        )
+
+    def queue_in_memory(
+        self, plugin: Mapping[str, Any], generation: int, source_target: ReviewSource | None
+    ) -> None:
+        sub = self.rows.get(plugin["id"])
+        observed = str(plugin.get("repo_version") or plugin.get("version") or "").strip()
+        if not sub or sub["state"] == "disabled" or sub["generation"] != generation or not observed:
+            return
+        if source_target and not source_target.is_observed:
+            source_target = None
+        key = plugin["id"], generation, version_key(observed)
+        row = self.requests.setdefault(
+            key,
+            {
+                "plugin_id": key[0],
+                "generation": generation,
+                "requested_version": key[2],
+                "observed_version": observed,
+                "observed_at": datetime.now(UTC),
+                "state": "awaiting_observation",
+                "source_target": {},
+                "artifact_id": None,
+                "lease_id": "",
+                "lease_until": None,
+                "available_at": datetime.now(UTC),
+                "last_error_code": "",
+            },
+        )
+        if source_target and row["state"] == "awaiting_observation":
+            row.update(
+                state="queued",
+                observed_at=datetime.now(UTC),
+                observed_version=observed,
+                source_target=source_target.as_dict(),
+                last_error_code="",
+            )
+        sub.update(
+            requested_version=key[2],
+            state="queued" if row["state"] == "awaiting_observation" else row["state"],
+        )
+
+    async def queue_version(
+        self, plugin: Mapping[str, Any], source_target: ReviewSource | None = None
+    ) -> None:
         if not cdn_enabled(plugin):
             return
-        target = version_key(plugin.get("repo_version") or plugin.get("version"))
         if hasattr(self.store, "_pool"):
-            await self.store._pool().execute(
-                """UPDATE plugin_cdn_subscriptions s SET requested_version=$2, state='queued',
-                    artifact_id=NULL, lease_id='', lease_until=NULL, available_at=now(),
-                    last_error_code='', updated_at=now()
-                    FROM market_plugins p WHERE s.plugin_id=$1 AND p.id=s.plugin_id
-                    AND p.metadata->>'cdn_enabled'='true'
-                    AND COALESCE((p.metadata->>'cdn_generation')::int,0)=s.generation
-                    AND COALESCE(p.repo_version,'')=$3
-                    AND (s.requested_version<>$2 OR s.state='idle')""",
-                plugin["id"],
-                target,
-                plugin.get("repo_version") or "",
-            )
+            async with self.store._pool().acquire() as connection, connection.transaction():
+                record = await connection.fetchrow(
+                    "SELECT * FROM market_plugins WHERE id=$1 FOR UPDATE", plugin["id"]
+                )
+                current = self.store._plugin_from_record(record) if record else None
+                if self._same_observation(current, plugin):
+                    await self.queue_on_connection(
+                        connection, plugin, cdn_generation(plugin), source_target
+                    )
             return
         async with self.lock:
             current = await store_call(self.store, "get_plugin", plugin["id"])
-            if (
-                not current
-                or version_key(current.get("repo_version") or current.get("version")) != target
-            ):
-                return
-            row = self.rows.get(plugin["id"])
-            if (
-                row
-                and current
-                and cdn_enabled(current)
-                and row["generation"] == cdn_generation(current)
-            ):
-                if row["requested_version"] != target or row["state"] == "idle":
-                    row.update(
-                        requested_version=target,
-                        state="queued",
-                        artifact_id=None,
-                        lease_id="",
-                        lease_until=None,
-                        available_at=datetime.now(UTC),
-                        last_error_code="",
-                    )
+            if self._same_observation(current, plugin):
+                self.queue_in_memory(plugin, cdn_generation(plugin), source_target)
+
+    @staticmethod
+    def _same_observation(current: Mapping[str, Any] | None, plugin: Mapping[str, Any]) -> bool:
+        return bool(
+            current
+            and cdn_enabled(current)
+            and cdn_generation(current) == cdn_generation(plugin)
+            and current.get("repo") == plugin.get("repo")
+            and current.get("repo_version") == plugin.get("repo_version")
+        )
 
     async def claim(self, limit: int) -> list[dict[str, Any]]:
         lease_id = uuid.uuid4().hex
         if hasattr(self.store, "_pool"):
             rows = await self.store._pool().fetch(
                 """WITH candidates AS (
-                    SELECT s.plugin_id FROM plugin_cdn_subscriptions s JOIN market_plugins p ON p.id=s.plugin_id
-                    WHERE s.state IN ('queued','error','running') AND s.available_at<=now()
-                    AND (s.lease_until IS NULL OR s.lease_until<now())
+                    SELECT r.plugin_id,r.generation,r.requested_version,s.\"authorization\"
+                    FROM plugin_cdn_review_requests r JOIN plugin_cdn_subscriptions s USING (plugin_id,generation)
+                    JOIN market_plugins p ON p.id=r.plugin_id
+                    WHERE r.state IN ('queued','error','running') AND r.available_at<=now()
+                    AND (r.lease_until IS NULL OR r.lease_until<now()) AND s.state<>'disabled'
                     AND p.metadata->>'cdn_enabled'='true'
-                    AND COALESCE((p.metadata->>'cdn_generation')::int,0)=s.generation
-                    ORDER BY s.available_at LIMIT $1 FOR UPDATE OF s SKIP LOCKED
-                ) UPDATE plugin_cdn_subscriptions s SET state='running', lease_id=$2,
-                  lease_until=now()+interval '5 minutes', updated_at=now()
-                  FROM candidates c WHERE s.plugin_id=c.plugin_id RETURNING s.*""",
+                    AND COALESCE((p.metadata->>'cdn_generation')::int,0)=r.generation
+                    ORDER BY r.available_at, r.observed_at LIMIT $1 FOR UPDATE OF s,r SKIP LOCKED
+                ), claimed AS (UPDATE plugin_cdn_review_requests r SET state='running', lease_id=$2,
+                  lease_until=now()+interval '5 minutes' FROM candidates c
+                  WHERE (r.plugin_id,r.generation,r.requested_version)=(c.plugin_id,c.generation,c.requested_version)
+                  RETURNING r.*,c.\"authorization\"
+                ), head AS (UPDATE plugin_cdn_subscriptions s SET state='running', lease_id=c.lease_id,
+                   lease_until=c.lease_until, updated_at=now() FROM claimed c
+                   WHERE (s.plugin_id,s.generation,s.requested_version)=(c.plugin_id,c.generation,c.requested_version))
+                SELECT * FROM claimed""",
                 limit,
                 lease_id,
             )
@@ -385,25 +513,67 @@ class CdnSubscriptions:
         async with self.lock:
             result = []
             now = datetime.now(UTC)
-            for row in self.rows.values():
+            for row in self.requests.values():
                 if len(result) >= limit:
                     break
                 if row["state"] not in {"queued", "error", "running"} or row["available_at"] > now:
                     continue
                 if row.get("lease_until") and row["lease_until"] >= now:
                     continue
+                sub = self.rows[row["plugin_id"]]
                 plugin = await store_call(self.store, "get_plugin", row["plugin_id"])
                 if (
                     not plugin
                     or not cdn_enabled(plugin)
+                    or sub["state"] == "disabled"
+                    or sub["generation"] != row["generation"]
                     or cdn_generation(plugin) != row["generation"]
                 ):
                     continue
                 row.update(
                     state="running", lease_id=lease_id, lease_until=now + timedelta(minutes=5)
                 )
-                result.append(deepcopy(row))
+                if sub["requested_version"] == row["requested_version"]:
+                    sub["state"] = "running"
+                result.append(deepcopy({**row, "authorization": sub["authorization"]}))
             return result
+
+    @staticmethod
+    async def lock_binding(connection: Any, proof: Mapping[str, Any], repo: str) -> None:
+        await connection.execute(
+            "SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))", f"git_binding:{repo}"
+        )
+        binding = await connection.fetchrow(
+            """SELECT user_id,repo_external_id,owner_id,binding_generation,revoked_at
+               FROM market_git_repository_bindings WHERE lower(normalized_repo)=$1
+               ORDER BY binding_generation DESC LIMIT 1 FOR SHARE""",
+            repo,
+        )
+        _check_review_binding(proof, binding)
+
+    def check_memory_binding(self, proof: Mapping[str, Any], repo: str) -> None:
+        history = self.store.list_git_repository_bindings(include_revoked=True)
+        binding = max(
+            (item for item in history if item["normalized_repo"] == repo),
+            key=lambda item: item["binding_generation"],
+            default=None,
+        )
+        _check_review_binding(proof, binding)
+
+    def active_request(self, claim: Mapping[str, Any]) -> dict[str, Any]:
+        row = self.requests.get(self.key(claim))
+        sub = self.rows.get(claim["plugin_id"])
+        if (
+            not row
+            or not sub
+            or sub["generation"] != claim["generation"]
+            or sub["state"] == "disabled"
+            or row["state"] != "running"
+            or row["lease_id"] != claim["lease_id"]
+            or row["lease_until"] <= datetime.now(UTC)
+        ):
+            raise CdnPublicationError()
+        return row
 
     async def finish(
         self,
@@ -415,29 +585,91 @@ class CdnSubscriptions:
     ) -> None:
         state = "blocked" if blocked else ("error" if error_code else "submitted")
         if hasattr(self.store, "_pool"):
-            await self.store._pool().execute(
-                """UPDATE plugin_cdn_subscriptions SET state=$3, artifact_id=$4,
-                    last_error_code=$5, lease_until=NULL, lease_id='',
-                    available_at=now()+interval '5 minutes', updated_at=now()
-                    WHERE plugin_id=$1 AND lease_id=$2 AND state='running'""",
-                claim["plugin_id"],
-                claim["lease_id"],
-                state,
-                artifact_id,
-                error_code,
-            )
+            async with self.store._pool().acquire() as connection, connection.transaction():
+                sub = await connection.fetchrow(
+                    "SELECT * FROM plugin_cdn_subscriptions WHERE plugin_id=$1 AND generation=$2 FOR UPDATE",
+                    claim["plugin_id"],
+                    claim["generation"],
+                )
+                if not sub or sub["state"] == "disabled":
+                    return
+                if state == "submitted":
+                    if not artifact_id or sub["authorization"] != claim["authorization"]:
+                        return
+                    await self.lock_binding(
+                        connection,
+                        sub["authorization"],
+                        normalize_git_repo_key(sub["authorization"]["repo"]),
+                    )
+                updated = await connection.fetchval(
+                    """UPDATE plugin_cdn_review_requests SET state=$5, artifact_id=COALESCE(artifact_id,$6),
+                       last_error_code=$7, lease_until=NULL, lease_id='', available_at=now()+interval '5 minutes'
+                       WHERE plugin_id=$1 AND generation=$2 AND requested_version=$3 AND lease_id=$4
+                       AND state='running' AND lease_until>now() AND ($5<>'submitted' OR artifact_id=$6 OR
+                         (artifact_id IS NULL AND EXISTS (SELECT 1 FROM market_plugins p JOIN plugin_artifacts a
+                           ON a.id=p.current_artifact_id WHERE p.id=$1 AND a.plugin_id=$1 AND a.id=$6
+                           AND a.publication_status='published' AND a.normalized_version=$3))) RETURNING true""",
+                    *self.key(claim),
+                    claim["lease_id"],
+                    state,
+                    artifact_id,
+                    error_code,
+                )
+                if updated and sub["requested_version"] == claim["requested_version"]:
+                    await connection.execute(
+                        """UPDATE plugin_cdn_subscriptions s SET state=r.state, artifact_id=r.artifact_id,
+                               lease_id='', lease_until=NULL, last_error_code=r.last_error_code,
+                               available_at=r.available_at, updated_at=now() FROM plugin_cdn_review_requests r
+                           WHERE (r.plugin_id,r.generation,r.requested_version)=($1,$2,$3) AND s.plugin_id=$1""",
+                        *self.key(claim),
+                    )
             return
         async with self.lock:
-            row = self.rows.get(claim["plugin_id"])
-            if row and row["lease_id"] == claim["lease_id"] and row["state"] == "running":
-                row.update(
-                    state=state,
-                    artifact_id=artifact_id,
-                    last_error_code=error_code,
-                    lease_id="",
-                    lease_until=None,
-                    available_at=datetime.now(UTC) + timedelta(minutes=5),
+            try:
+                row = self.active_request(claim)
+            except CdnPublicationError:
+                return
+            if state == "submitted":
+                sub = self.rows[claim["plugin_id"]]
+                if not artifact_id or sub["authorization"] != claim["authorization"]:
+                    return
+                self.check_memory_binding(
+                    sub["authorization"], normalize_git_repo_key(sub["authorization"]["repo"])
                 )
+                if row["artifact_id"] != artifact_id:
+                    plugin = await store_call(self.store, "get_plugin", claim["plugin_id"])
+                    if (
+                        row["artifact_id"]
+                        or not plugin
+                        or plugin.get("current_artifact_id") != artifact_id
+                    ):
+                        return
+            row.update(
+                state=state,
+                artifact_id=row["artifact_id"] or artifact_id,
+                last_error_code=error_code,
+                lease_id="",
+                lease_until=None,
+                available_at=datetime.now(UTC) + timedelta(minutes=5),
+            )
+            sub = self.rows[claim["plugin_id"]]
+            if sub["requested_version"] == claim["requested_version"]:
+                sub["state"] = state
+
+
+def _check_review_binding(proof: Mapping[str, Any], binding: Mapping[str, Any] | None) -> None:
+    generation = proof.get("binding_generation")
+    if binding is None and generation is None and (proof.get("provider") or "github") == "github":
+        return
+    if (
+        not binding
+        or binding["revoked_at"] is not None
+        or binding["user_id"] != proof["user_id"]
+        or binding["binding_generation"] != (generation if generation is not None else 1)
+        or str(binding["repo_external_id"]) != str(proof["id"])
+        or str(binding["owner_id"]) != str(proof["owner_id"])
+    ):
+        raise PrecheckError("git_binding_changed", "仓库归属绑定已撤销或变更")
 
 
 def _same_repo_key(raw_repo: Any, expected_normalized: str) -> bool:
@@ -543,7 +775,6 @@ async def verify_subscription(
             "provider": ref.provider,
             "ref": ref,
             "proof": current_proof,
-            "access_token": token_set.access_token,
             "adapter": adapter,
         }
 
@@ -582,7 +813,6 @@ async def process_cdn_reviews(
     app: Any,
     *,
     repository_loader: Callable[[str], Awaitable[Mapping[str, Any]]],
-    source_loader: Callable[[Mapping[str, Any]], Awaitable[Any]],
     limit: int = 2,
 ) -> int:
     from .artifacts.service import ArtifactServiceError  # Avoid the repository/CDN import cycle.
@@ -599,11 +829,6 @@ async def process_cdn_reviews(
                 plugin = await store_call(app.state.store, "get_plugin", claim["plugin_id"])
                 if not plugin:
                     raise cdn_error("plugin_not_found", "插件不存在", 404)
-                if (
-                    version_key(plugin.get("repo_version") or plugin.get("version"))
-                    != claim["requested_version"]
-                ):
-                    raise cdn_error("cdn_version_changed", "仓库版本已变化，等待新的审查任务")
                 user, repository = await verify_subscription(
                     app.state.store,
                     plugin,
@@ -613,6 +838,15 @@ async def process_cdn_reviews(
                     adapter_factory=getattr(app.state, "git_provider_adapter_factory", None),
                 )
                 ensure_cdn_submission_allowed(user)
+                target = ReviewSource(**claim["source_target"])
+                if not _same_repo_key(target.repo, normalize_git_repo_key(plugin["repo"])) or (
+                    target.repo_external_id != str(claim["authorization"]["id"])
+                ):
+                    raise cdn_error("cdn_repository_changed", "送审目标与已授权仓库不一致", 403)
+                if claim["artifact_id"]:
+                    # The artifact and its first job committed before the previous lease finished.
+                    await subscriptions.finish(claim, artifact_id=claim["artifact_id"])
+                    return
                 publications = await runtime.repository.list_current_publications([plugin["id"]])
                 published = publications.get(plugin["id"], {})
                 if (
@@ -620,6 +854,20 @@ async def process_cdn_reviews(
                     and version_key(published.get("version")) == claim["requested_version"]
                     and _same_cdn_repo(published.get("source_repo"), plugin["repo"])
                 ):
+                    if pinned_review_version(published) != claim["requested_version"]:
+                        raise cdn_error("review_version_mismatch", "已发布包与送审版本不一致")
+                    if not matches_review_source(published, target):
+                        raise cdn_error(
+                            "review_source_conflict", "此版本已发布，源码目标与原包不一致"
+                        )
+                    original = (published.get("submitted_by_snapshot") or {}).get(
+                        "repository_authorization"
+                    ) or {}
+                    if any(
+                        str(original.get(key)) != str(claim["authorization"].get(key))
+                        for key in ("id", "owner_id", "plugin_owner_user_id", "binding_generation")
+                    ):
+                        raise cdn_error("cdn_repository_changed", "已发布版本的仓库授权不一致", 403)
                     await subscriptions.finish(claim, artifact_id=published["id"])
                     return
                 actor = {
@@ -630,39 +878,26 @@ async def process_cdn_reviews(
                         "origin": "automatic_cdn_update",
                     },
                 }
-                if repository.get("provider") in THIRD_PARTY_PROVIDERS:
-                    adapter = repository["adapter"]
-                    ref = repository["ref"]
-                    access_token = str(repository.get("access_token") or "")
-                    source = await adapter.resolve_archive_source(ref, access_token=access_token)
-                    artifact = await runtime.service.submit_git(
-                        plugin=plugin,
-                        user=actor,
-                        source=source,
-                        archive_chunks=adapter.stream_archive(source),
-                    )
-                else:
-                    source = await source_loader(repository)
-                    artifact = await runtime.service.submit_github(
-                        plugin=plugin,
-                        user=actor,
-                        source_ref=source.requested_ref,
-                        resolved_source=source,
-                    )
-                    if (
-                        getattr(source, "release_tag", "")
-                        and artifact.get("version")
-                        and version_key(artifact.get("version")) != claim["requested_version"]
-                    ):
-                        raise cdn_error(
-                            "release_version_mismatch",
-                            "最新 GitHub Release 版本与仓库当前版本不一致",
-                            503,
-                        )
+                if (
+                    target.kind.startswith("release_")
+                    and version_key(target.ref) != claim["requested_version"]
+                ):
+                    raise cdn_error("release_version_mismatch", "GitHub Release 与送审版本不一致")
+                artifact = await runtime.service.submit_review_source(
+                    plugin=plugin,
+                    user=actor,
+                    target=target,
+                    observed_version=claim["observed_version"],
+                    git_adapter=repository.get("adapter"),
+                    review_claim=claim,
+                )
                 if artifact["review_status"] == "approved" and artifact["publication_status"] in {
                     "unpublished",
                     "publish_failed",
                 }:
+                    if version_key(plugin.get("repo_version")) != claim["requested_version"]:
+                        await subscriptions.finish(claim, artifact_id=artifact["id"])
+                        return
                     jobs = await runtime.repository.list_artifact_jobs(artifact["id"])
                     if any(
                         job["type"] == "publish"
@@ -692,7 +927,11 @@ async def process_cdn_reviews(
         except Exception as exc:
             blocked = (
                 (isinstance(exc, GithubSourceError) and not exc.retryable)
-                or (isinstance(exc, GitSourceError) and not exc.retryable)
+                or (
+                    isinstance(exc, GitSourceError)
+                    and not exc.retryable
+                    and exc.status_code in PERMANENT_CDN_HTTP_STATUSES
+                )
                 or isinstance(exc, PrecheckError)
                 or (isinstance(exc, ArtifactStorageError) and exc.code == "archive_too_large")
                 or (

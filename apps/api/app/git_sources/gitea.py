@@ -273,6 +273,7 @@ class GiteaAdapter(BaseGitProviderAdapter):
         ref: RepositoryRef,
         *,
         access_token: str = "",
+        metadata_ref: str = "",
     ) -> dict[str, Any]:
         resp = await self.safe_request(
             "GET",
@@ -286,9 +287,10 @@ class GiteaAdapter(BaseGitProviderAdapter):
             return {}
         repo = resp.json()
         default_branch = str(repo.get("default_branch") or "main").strip() or "main"
-        raw_meta = await self._fetch_raw_file(ref, "metadata.yaml", default_branch, access_token)
+        version_ref = metadata_ref or default_branch
+        raw_meta = await self._fetch_raw_file(ref, "metadata.yaml", version_ref, access_token)
         if raw_meta is None:
-            raw_meta = await self._fetch_raw_file(ref, "metadata.yml", default_branch, access_token)
+            raw_meta = await self._fetch_raw_file(ref, "metadata.yml", version_ref, access_token)
         parsed_meta = parse_metadata_yaml_bytes(raw_meta or b"")
         root_entries = await self._fetch_contents_dir(ref, "", default_branch, access_token)
         root_files = {
@@ -488,13 +490,12 @@ class GiteaAdapter(BaseGitProviderAdapter):
         self,
         ref: RepositoryRef,
         *,
-        access_token: str = "",
         requested_ref: str = "",
     ) -> ResolvedGitArchiveSource:
         resp = await self.safe_request(
             "GET",
             f"{self.api_base}/repos/{quote(ref.owner, safe='')}/{quote(ref.repo_name, safe='')}",
-            headers=self._headers(access_token),
+            headers=self._headers(),
         )
         self._check_response_errors(resp, not_found_message="Gitea 仓库不存在或无法访问")
         if resp.status_code != 200:
@@ -515,7 +516,7 @@ class GiteaAdapter(BaseGitProviderAdapter):
             "GET",
             f"{self.api_base}/repos/{quote(ref.owner, safe='')}/{quote(ref.repo_name, safe='')}"
             f"/git/commits/{quote(target_ref, safe='')}",
-            headers=self._headers(access_token),
+            headers=self._headers(),
         )
         self._check_response_errors(commit_resp, not_found_message="Gitea 提交不存在")
         if commit_resp.status_code != 200:
@@ -527,19 +528,15 @@ class GiteaAdapter(BaseGitProviderAdapter):
             )
         full_name = str(repo.get("full_name") or ref.full_path).strip()
         canonical_ref = parse_repository_ref(f"https://gitea.com/{full_name}")
-        headers = {"Authorization": f"Bearer {access_token}"} if access_token else {}
-        return ResolvedGitArchiveSource(
-            provider=self.provider,
-            repo_url=canonical_ref.repo_url,
-            normalized_repo=canonical_ref.normalized_repo,
-            full_path=canonical_ref.full_path,
-            repo_name=canonical_ref.repo_name,
-            requested_ref=target_ref,
-            commit_sha=commit_sha,
-            archive_url=(
-                f"{self.api_base}/repos/{quote(canonical_ref.owner, safe='')}"
-                f"/{quote(canonical_ref.repo_name, safe='')}/archive/{commit_sha}.zip"
-            ),
+        return self.archive_at_commit(
+            canonical_ref,
+            target_ref,
+            commit_sha,
             repo_external_id=str(repo.get("id") or ""),
-            headers=headers,
+        )
+
+    def _archive_url(self, ref: RepositoryRef, commit_sha: str) -> str:
+        return (
+            f"{self.api_base}/repos/{quote(ref.owner, safe='')}/{quote(ref.repo_name, safe='')}"
+            f"/archive/{commit_sha}.zip"
         )

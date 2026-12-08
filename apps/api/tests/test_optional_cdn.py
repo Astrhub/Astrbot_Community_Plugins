@@ -15,6 +15,7 @@ from app import main
 from app.artifacts.archive import PrecheckError
 from app.artifacts.github_source import GithubSourceError, ResolvedGithubSource
 from app.artifacts.jobs import JobExecutionError
+from app.artifacts.review_source import ReviewSource
 from app.artifacts.service import ArtifactServiceError
 from app.artifacts.storage import ArtifactStorageError
 from app.cdn import CdnPublicationError, CdnSubscriptions, process_cdn_reviews
@@ -47,7 +48,18 @@ def market(tmp_path, monkeypatch):
     store = InMemoryMarketStore()
     app = main.create_app(cfg, store)
     install_github_access_double(app)
-    metadata = AsyncMock(return_value={"version": "v1.0.0"})
+    metadata = AsyncMock(
+        return_value={
+            "version": "v1.0.0",
+            "_review_source": ReviewSource(
+                "https://github.com/Alice/AstrBot_Plugin_Demo",
+                "default_branch",
+                "Main",
+                "a" * 40,
+                repo_external_id="repo-fixture",
+            ),
+        }
+    )
     monkeypatch.setattr(main, "fetch_plugin_github_metadata", metadata)
     with TestClient(app) as client:
         yield client, app, store, metadata
@@ -214,7 +226,7 @@ def test_cdn_preference_allows_owner_or_core_admin_not_other_admins(market):
     )
 
 
-async def process(app, store, *, source_error=None):
+async def process(app, store, *, source_error=None, stream_archive=None):
     plugin = store.get_plugin("astrbot_plugin_demo")
     subscription = await CdnSubscriptions(store).get(plugin["id"])
     proof = subscription["authorization"]
@@ -228,15 +240,106 @@ async def process(app, store, *, source_error=None):
             "default_branch": "main",
         }
     )
-    source = ResolvedGithubSource(plugin["repo"], "alice", "astrbot_plugin_demo", "main", "a" * 40)
-    source_loader = (
-        AsyncMock(side_effect=source_error)
-        if source_error is not None
-        else AsyncMock(return_value=source)
+    download = Mock(
+        side_effect=source_error or stream_archive or (lambda _: byte_stream(plugin_zip()))
     )
-    app.state.artifact_runtime.service.github.stream_archive = lambda _: byte_stream(plugin_zip())
-    count = await process_cdn_reviews(app, repository_loader=loader, source_loader=source_loader)
-    return count, loader, source_loader
+    app.state.artifact_runtime.service.github.stream_archive = download
+    count = await process_cdn_reviews(app, repository_loader=loader)
+    return count, loader, download
+
+
+def test_release_asset_digest_must_match_before_admission(market):
+    client, app, store, _ = market
+    plugin = submit(client, cdn_enabled=True).json()
+    service = app.state.artifact_runtime.service
+    package = plugin_zip()
+    target = ReviewSource(
+        plugin["repo"],
+        "release_asset",
+        "v1.0.0",
+        "a" * 40,
+        asset_id=41,
+        asset_name="demo.zip",
+        asset_sha256="f" * 64,
+    )
+    service.github.stream_archive = lambda _: byte_stream(package)
+
+    async def run():
+        with pytest.raises(ArtifactServiceError) as mismatch:
+            await service.submit_review_source(
+                plugin=plugin,
+                user=store.get_user_by_id(plugin["owner_user_id"]),
+                target=target,
+                observed_version="v1.0.0",
+            )
+        assert mismatch.value.code == "sha256_mismatch"
+        assert not service.repository.artifacts and not service.repository.jobs
+
+    asyncio.run(run())
+
+
+def test_cdn_retry_uses_first_resolved_sha_and_rechecks_access(market):
+    client, app, store, _ = market
+    plugin = submit(client, cdn_enabled=True).json()
+    calls = []
+
+    async def stream(source):
+        calls.append(source.commit_sha)
+        if len(calls) == 1:
+            raise GithubSourceError("github_archive_timeout", "timeout", retryable=True)
+        yield plugin_zip()
+
+    async def run():
+        await process(app, store, stream_archive=stream)
+        subs = CdnSubscriptions(store)
+        row = await subs.get(plugin["id"])
+        assert row["state"] == "error" and row["source_target"]["commit_sha"] == "a" * 40
+        subs.requests[subs.key(row)]["available_at"] = datetime.now(UTC)
+        _, auth, download = await process(app, store, stream_archive=stream)
+        auth.assert_awaited_once()
+        download.assert_called_once()
+        assert calls == ["a" * 40] * 2
+        assert (await subs.get(plugin["id"]))["state"] == "submitted"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("same_bytes", [True, False])
+def test_automatic_review_cannot_replace_or_relabel_an_existing_version(market, same_bytes):
+    client, app, store, _ = market
+    plugin = submit(client, cdn_enabled=True).json()
+    service = app.state.artifact_runtime.service
+    archive = plugin_zip()
+
+    async def run():
+        subs = CdnSubscriptions(store)
+        row = await subs.get(plugin["id"])
+        user = {
+            **store.get_user_by_id(plugin["owner_user_id"]),
+            "_repository_authorization": row["authorization"],
+        }
+        original = ResolvedGithubSource(plugin["repo"], "alice", plugin["name"], "main", "c" * 40)
+        service.github.stream_archive = lambda _: byte_stream(archive)
+        saved = await service.submit_github(
+            plugin=plugin,
+            user=user,
+            source_ref="main",
+            resolved_source=original,
+            observed_version="v1.0.0",
+        )
+        before = await service.repository.get_artifact(saved["id"])
+        assert before["version"] == ""
+        data = archive if same_bytes else plugin_zip(main_source="NEW = True\n")
+        await process(app, store, stream_archive=lambda _: byte_stream(data))
+        result = await subs.get(plugin["id"])
+        assert (
+            result["state"] == "blocked" and result["last_error_code"] == "review_source_conflict"
+        )
+        assert result["artifact_id"] is None
+        assert await service.repository.get_artifact(saved["id"]) == before
+        assert len(service.repository.artifacts) == len(service.repository.jobs) == 1
+
+    asyncio.run(run())
 
 
 def test_automatic_review_downloads_once_pins_commit_and_requeues_only_new_versions(market):
@@ -246,13 +349,21 @@ def test_automatic_review_downloads_once_pins_commit_and_requeues_only_new_versi
     ).json()
 
     async def run():
-        count, _, source_loader = await process(app, store)
+        count, _, download = await process(app, store)
         assert count == 1
-        source_loader.assert_awaited_once()
+        download.assert_called_once()
         repo = app.state.artifact_runtime.repository
         assert len(repo.artifacts) == 1
         artifact = next(iter(repo.artifacts.values()))
         assert artifact["source_commit_sha"] == "a" * 40
+        snapshot = artifact["submitted_by_snapshot"]["review_snapshot"]
+        assert (
+            snapshot["source_target"]
+            == (await CdnSubscriptions(store).get(plugin["id"]))["source_target"]
+        )
+        assert (
+            snapshot["source_repo"] == snapshot["source_target"]["repo"] == plugin["repo"].lower()
+        )
         proof = artifact["submitted_by_snapshot"]["repository_authorization"]
         assert proof["mode"] == "cdn_subscription"
         assert proof["origin"] == "automatic_cdn_update"
@@ -260,7 +371,12 @@ def test_automatic_review_downloads_once_pins_commit_and_requeues_only_new_versi
         await CdnSubscriptions(store).queue_version(plugin)
         assert (await process(app, store))[0] == 0
         assert len(repo.artifacts) == 1
-        metadata.return_value = {"version": "v2.0.0"}
+        metadata.return_value = {
+            "version": "v2.0.0",
+            "_review_source": ReviewSource(
+                plugin["repo"], "default_branch", "Main", "b" * 40, repo_external_id="repo-fixture"
+            ),
+        }
         updated = await main.refresh_plugin_github_metadata_for_plugin(app, plugin)
         row = await CdnSubscriptions(store).get(plugin["id"])
         assert row["requested_version"] == "2.0.0" and row["state"] == "queued"
@@ -310,10 +426,6 @@ def test_mixed_case_github_cdn_resolves_builds_and_reuses_publication(market, mo
                         default_branch="Main",
                     ),
                 )
-            if url == f"{api}/releases/latest":
-                return httpx.Response(404)
-            if url == f"{api}/commits/Main":
-                return httpx.Response(200, json={"sha": commit})
             if url == archive_url:
                 return httpx.Response(200, content=bundle)
             raise AssertionError(f"Unexpected URL: {url}")
@@ -324,7 +436,6 @@ def test_mixed_case_github_cdn_resolves_builds_and_reuses_publication(market, mo
             count = await process_cdn_reviews(
                 app,
                 repository_loader=lambda repo: main.fetch_publication_repository(app, repo),
-                source_loader=lambda repo: main.resolve_cdn_source(app, repo),
             )
             assert count == 1
             result = await subscriptions.get(plugin["id"])
@@ -348,12 +459,19 @@ def test_mixed_case_github_cdn_resolves_builds_and_reuses_publication(market, mo
         assert artifact["source_ref"] == "Main"
         assert artifact["source_commit_sha"] == commit
         assert artifact["archive_sha256"] == sha256(bundle).hexdigest()
-        assert calls == [api, f"{api}/releases/latest", f"{api}/commits/Main", archive_url]
+        assert calls == [api, archive_url]
 
         artifact.update(publication_status="published", version="v1.0.0")
         store.update_plugin_metadata(plugin["id"], {"current_artifact_id": artifact_id})
         await subscriptions.configure(plugin["id"], enabled=False, actor=owner)
-        await subscriptions.configure(plugin["id"], enabled=True, actor=owner, authorization=proof)
+        await subscriptions.configure(
+            plugin["id"],
+            enabled=True,
+            actor=owner,
+            authorization=proof,
+            source_target=ReviewSource(**row["source_target"]),
+            observed_version="v1.0.0",
+        )
         calls.clear()
         assert await review() == artifact_id
         assert calls == [api]
@@ -396,16 +514,17 @@ def test_fetch_failure_is_durable_and_expired_leases_recover_without_stale_compl
     async def run():
         subscriptions = CdnSubscriptions(store)
         unavailable = AsyncMock(side_effect=HTTPException(503, {"code": "github_unavailable"}))
-        assert (
-            await process_cdn_reviews(app, repository_loader=unavailable, source_loader=AsyncMock())
-            == 1
-        )
+        assert await process_cdn_reviews(app, repository_loader=unavailable) == 1
         row = await subscriptions.get(plugin["id"])
         assert row["state"] == "error" and row["last_error_code"] == "github_unavailable"
         assert not app.state.artifact_runtime.repository.artifacts
-        subscriptions.rows[plugin["id"]]["available_at"] = datetime.now(UTC) - timedelta(seconds=1)
+        subscriptions.requests[subscriptions.key(row)]["available_at"] = datetime.now(
+            UTC
+        ) - timedelta(seconds=1)
         first = (await subscriptions.claim(1))[0]
-        subscriptions.rows[plugin["id"]]["lease_until"] = datetime.now(UTC) - timedelta(seconds=1)
+        subscriptions.requests[subscriptions.key(first)]["lease_until"] = datetime.now(
+            UTC
+        ) - timedelta(seconds=1)
         second = (await subscriptions.claim(1))[0]
         await subscriptions.finish(first, error_code="old_failure")
         assert (await subscriptions.get(plugin["id"]))["lease_id"] == second["lease_id"]
@@ -453,8 +572,8 @@ def test_cdn_review_classifies_permanent_and_transient_failures(market, failure,
 
     async def run():
         if isinstance(failure, GithubSourceError):
-            count, _, source_loader = await process(app, store, source_error=failure)
-            source_loader.assert_awaited_once()
+            count, _, download = await process(app, store, source_error=failure)
+            download.assert_called_once()
         else:
             service = app.state.artifact_runtime.service
             service.submit_github = AsyncMock(side_effect=failure)
@@ -464,7 +583,9 @@ def test_cdn_review_classifies_permanent_and_transient_failures(market, failure,
         subscriptions = CdnSubscriptions(store)
         row = await subscriptions.get(plugin["id"])
         assert row["state"] == state and row["last_error_code"] == code
-        subscriptions.rows[plugin["id"]]["available_at"] = datetime.now(UTC) - timedelta(seconds=1)
+        subscriptions.requests[subscriptions.key(row)]["available_at"] = datetime.now(
+            UTC
+        ) - timedelta(seconds=1)
         assert bool(await subscriptions.claim(1)) is (state == "error")
 
     asyncio.run(run())
@@ -482,7 +603,12 @@ def test_new_version_requeues_blocked_cdn_review(market):
         assert (await process(app, store))[0] == 1
         assert (await subscriptions.get(plugin["id"]))["state"] == "blocked"
         updated = store.update_plugin_metadata(plugin["id"], {"repo_version": "v2.0.0"})
-        await subscriptions.queue_version(updated)
+        await subscriptions.queue_version(
+            updated,
+            ReviewSource(
+                updated["repo"], "default_branch", "main", "b" * 40, repo_external_id="repo-fixture"
+            ),
+        )
         row = await subscriptions.get(plugin["id"])
         assert row["state"] == "queued" and row["requested_version"] == "2.0.0"
         assert len(await subscriptions.claim(1)) == 1
@@ -598,7 +724,8 @@ def test_feed_never_exposes_disabled_or_unreviewed_new_version(market):
     assert app.state.artifact_runtime.repository.artifacts[publication["id"]] == publication
 
 
-def test_postgres_cdn_migration_leases_and_publication_fence():
+@pytest.mark.parametrize("legacy_version", ["v1.0.0", "v2.0.0"])
+def test_postgres_cdn_migration_leases_and_publication_fence(legacy_version):
     from app.artifacts.repository import PgArtifactRepository
     from app.schema_migrations import apply_schema_migrations, discover_schema_migrations
     from app.store import PgRedisMarketStore
@@ -615,9 +742,14 @@ def test_postgres_cdn_migration_leases_and_publication_fence():
         try:
             migrations = discover_schema_migrations()
             cdn_migration = "20260927_007_optional_cdn"
+            request_migration = "20261209_019_cdn_review_requests"
             await apply_schema_migrations(
                 connection,
-                [item for item in migrations if item.version != cdn_migration],
+                [
+                    item
+                    for item in migrations
+                    if item.version not in {cdn_migration, request_migration}
+                ],
             )
             await seed_market(connection)
             store = PgRedisMarketStore("postgresql://unused", "redis://unused", 60)
@@ -658,8 +790,32 @@ def test_postgres_cdn_migration_leases_and_publication_fence():
                     "author": "Alice",
                 },
             )
-            assert await apply_schema_migrations(connection, migrations) == [cdn_migration]
+            assert await apply_schema_migrations(
+                connection, [item for item in migrations if item.version != request_migration]
+            ) == [cdn_migration]
+            await connection.execute(
+                "UPDATE plugin_cdn_subscriptions SET requested_version=$1 WHERE plugin_id='plugin-1'",
+                legacy_version,
+            )
+            before = await repository.get_artifact(artifact["id"])
+            assert await apply_schema_migrations(connection, migrations) == [request_migration]
             subscription = CdnSubscriptions(store)
+            migrated = await subscription.get("plugin-1")
+            if legacy_version == "v1.0.0":
+                assert (
+                    migrated["state"] == "submitted" and migrated["artifact_id"] == artifact["id"]
+                )
+            else:
+                assert (
+                    migrated["state"] == "awaiting_observation" and migrated["artifact_id"] is None
+                )
+            assert (await repository.get_artifact(artifact["id"])) == before
+            old_head = await connection.fetchrow(
+                """SELECT requested_version,state,artifact_id,lease_id,lease_until,available_at,last_error_code
+                   FROM plugin_cdn_subscriptions WHERE plugin_id='plugin-1'"""
+            )
+            assert old_head["artifact_id"] == migrated["artifact_id"]
+            assert old_head["state"] == ("submitted" if legacy_version == "v1.0.0" else "queued")
             assert (await store.get_plugin("plugin-1"))["cdn_enabled"] is True
             assert (await store.get_plugin("astrbot_plugin_plain"))["cdn_enabled"] is False
             assert "auth_reference" not in (await subscription.get("plugin-1"))["authorization"]
@@ -689,10 +845,21 @@ def test_postgres_cdn_migration_leases_and_publication_fence():
                 }
             )
             assert job["payload"]["cdn_generation"] == 2
+            await subscription.queue_version(
+                enabled,
+                ReviewSource(
+                    plugin["repo"], "default_branch", "main", "a" * 40, repo_external_id=proof["id"]
+                ),
+            )
             first = (await subscription.claim(2))[0]
             assert not await subscription.claim(2)
             updated = await store.update_plugin_metadata("plugin-1", {"repo_version": "v2.0.0"})
-            await subscription.queue_version(updated)
+            await subscription.queue_version(
+                updated,
+                ReviewSource(
+                    plugin["repo"], "default_branch", "main", "b" * 40, repo_external_id=proof["id"]
+                ),
+            )
             await subscription.finish(first, artifact_id=artifact["id"])
             second = (await subscription.claim(2))[0]
             assert second["requested_version"] == "2.0.0"

@@ -416,6 +416,32 @@ class BaseGitProviderAdapter(ABC):
             expires_at=expires_at_from_seconds(payload.get("expires_in")),
         )
 
+    @abstractmethod
+    def _archive_url(self, ref: RepositoryRef, commit_sha: str) -> str:
+        """Build the provider's archive URL for an immutable commit."""
+
+    def archive_at_commit(
+        self,
+        ref: RepositoryRef,
+        requested_ref: str,
+        commit_sha: str,
+        *,
+        repo_external_id: str = "",
+    ) -> ResolvedGitArchiveSource:
+        if ref.provider != self.provider or not COMMIT_SHA_PATTERN.fullmatch(commit_sha):
+            raise GitSourceError("git_source_invalid", "Git 归档来源或提交无效", status_code=409)
+        return ResolvedGitArchiveSource(
+            provider=ref.provider,
+            repo_url=ref.repo_url,
+            normalized_repo=ref.normalized_repo,
+            full_path=ref.full_path,
+            repo_name=ref.repo_name,
+            requested_ref=requested_ref,
+            commit_sha=commit_sha,
+            archive_url=self._archive_url(ref, commit_sha),
+            repo_external_id=repo_external_id,
+        )
+
     async def stream_archive(
         self,
         source: ResolvedGitArchiveSource,
@@ -423,8 +449,7 @@ class BaseGitProviderAdapter(ABC):
         chunk_size: int = 1024 * 1024,
     ) -> AsyncIterator[bytes]:
         current_url = self._validate_target_url(source.archive_url)
-        current_headers = {"User-Agent": "Astrhub-ArtifactWorker", **source.headers}
-        initial_host = (urlsplit(current_url).hostname or "").lower()
+        current_headers = {"User-Agent": "Astrhub-ArtifactWorker"}
         try:
             async with httpx.AsyncClient(
                 transport=self.transport,
@@ -438,11 +463,7 @@ class BaseGitProviderAdapter(ABC):
                             if not location:
                                 break
                             location = urljoin(current_url, location)
-                            next_url = self._validate_target_url(location)
-                            if (urlsplit(next_url).hostname or "").lower() != initial_host:
-                                current_headers.pop("Authorization", None)
-                                current_headers.pop("authorization", None)
-                            current_url = next_url
+                            current_url = self._validate_target_url(location)
                             continue
                         if resp.status_code == 401:
                             raise GitSourceError(
@@ -522,6 +543,7 @@ class BaseGitProviderAdapter(ABC):
         ref: RepositoryRef,
         *,
         access_token: str = "",
+        metadata_ref: str = "",
     ) -> dict[str, Any]:
         """Collect repository details and plugin metadata for the market listing."""
 
@@ -560,7 +582,6 @@ class BaseGitProviderAdapter(ABC):
         self,
         ref: RepositoryRef,
         *,
-        access_token: str = "",
         requested_ref: str = "",
     ) -> ResolvedGitArchiveSource:
         """Resolve the requested ref or default branch to a commit-pinned archive source."""

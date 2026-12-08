@@ -33,9 +33,15 @@ class ResolvedGithubSource:
     download_url: str = ""
     release_tag: str = ""
     release_asset_name: str = ""
+    release_asset_id: int = 0
+    asset_sha256: str = ""
+    repo_external_id: str = ""
+    ref_kind: str = "default_branch"
 
     @property
     def archive_url(self) -> str:
+        if self.release_asset_id:
+            return f"{GITHUB_API_BASE}/repos/{self.owner}/{self.repo_name}/releases/assets/{self.release_asset_id}"
         if self.download_url:
             return self.download_url
         owner = quote(self.owner, safe="")
@@ -99,6 +105,23 @@ def select_release_zip_asset(
     )
 
 
+def release_asset_pin(release: Mapping[str, Any], selected: tuple[str, str]) -> tuple[int, str]:
+    for item in release["assets"]:
+        if (
+            not isinstance(item, Mapping)
+            or (item.get("browser_download_url"), item.get("name")) != selected
+        ):
+            continue
+        asset_id = item.get("id")
+        if type(asset_id) is not int or asset_id <= 0:
+            break
+        digest = item.get("digest")
+        if digest and not re.fullmatch(r"sha256:[0-9a-f]{64}", str(digest)):
+            raise GithubSourceError("github_asset_digest_invalid", "GitHub Release 附件摘要无效")
+        return asset_id, str(digest or "").removeprefix("sha256:")
+    raise GithubSourceError("github_asset_invalid", "GitHub Release 附件缺少固定 ID")
+
+
 def _is_valid_release_asset_url(url: str, *, owner: str, repo_name: str) -> bool:
     parsed = urlparse(url)
     if parsed.scheme != "https" or (parsed.hostname or "").lower() not in GITHUB_DOWNLOAD_HOSTS:
@@ -140,17 +163,26 @@ class GithubSourceClient:
             await self.client.aclose()
         await self.archive_client.aclose()
 
-    async def resolve(self, repo_url: str, requested_ref: str = "") -> ResolvedGithubSource:
+    async def resolve(
+        self, repo_url: str, requested_ref: str = "", *, default_branch_only: bool = False
+    ) -> ResolvedGithubSource:
+        if default_branch_only and requested_ref:
+            raise ValueError("a fresh default branch cannot use a requested ref")
         canonical = normalize_github_repo(repo_url)
         owner, repo_name = canonical.removeprefix("https://github.com/").split("/", 1)
         repository = await self._get_json(f"/repos/{owner}/{repo_name}")
         if bool(repository.get("private")):
             raise GithubSourceError("private_repo_not_supported", "P1 仅支持公开 GitHub 仓库")
+        repo_id = str(repository.get("id") or "")
         explicit_ref = requested_ref.strip()
         if not explicit_ref:
-            release = await self._get_optional_json(f"/repos/{owner}/{repo_name}/releases/latest")
+            release = (
+                None
+                if default_branch_only
+                else await self._get_optional_json(f"/repos/{owner}/{repo_name}/releases/latest")
+            )
             if release and is_formal_release(release):
-                return await self._resolve_release(canonical, owner, repo_name, release)
+                return await self._resolve_release(canonical, owner, repo_name, release, repo_id)
             default_branch = str(repository.get("default_branch") or "").strip()
             if not default_branch:
                 raise GithubSourceError("github_default_branch_missing", "GitHub 仓库缺少默认分支")
@@ -161,6 +193,7 @@ class GithubSourceClient:
                 repo_name=repo_name,
                 requested_ref=default_branch,
                 commit_sha=commit_sha,
+                repo_external_id=repo_id,
             )
 
         if not COMMIT_PATTERN.fullmatch(explicit_ref.lower()):
@@ -172,7 +205,7 @@ class GithubSourceClient:
                 and str(release.get("tag_name") or "").strip()
                 and not bool(release.get("draft"))
             ):
-                return await self._resolve_release(canonical, owner, repo_name, release)
+                return await self._resolve_release(canonical, owner, repo_name, release, repo_id)
 
         commit_sha = await self._resolve_commit_sha(owner, repo_name, explicit_ref)
         return ResolvedGithubSource(
@@ -180,7 +213,9 @@ class GithubSourceClient:
             owner=owner,
             repo_name=repo_name,
             requested_ref=explicit_ref,
+            ref_kind="git_ref",
             commit_sha=commit_sha,
+            repo_external_id=repo_id,
         )
 
     async def _resolve_release(
@@ -189,11 +224,13 @@ class GithubSourceClient:
         owner: str,
         repo_name: str,
         release: Mapping[str, Any],
+        repo_id: str,
     ) -> ResolvedGithubSource:
         tag_name = str(release["tag_name"]).strip()
         commit_sha = await self._resolve_commit_sha(owner, repo_name, tag_name)
         selected = select_release_zip_asset(release, owner=owner, repo_name=repo_name)
         download_url, asset_name = selected or ("", "")
+        asset_id, digest = release_asset_pin(release, selected) if selected else (0, "")
         return ResolvedGithubSource(
             repo_url=canonical,
             owner=owner,
@@ -203,6 +240,9 @@ class GithubSourceClient:
             download_url=download_url,
             release_tag=tag_name,
             release_asset_name=asset_name,
+            release_asset_id=asset_id,
+            asset_sha256=digest,
+            repo_external_id=repo_id,
         )
 
     async def _resolve_commit_sha(self, owner: str, repo_name: str, ref: str) -> str:
@@ -216,7 +256,10 @@ class GithubSourceClient:
         self, source: ResolvedGithubSource, *, chunk_size: int = 1024 * 1024
     ) -> AsyncIterator[bytes]:
         try:
-            async with self.archive_client.stream("GET", source.archive_url) as response:
+            headers = {"accept": "application/octet-stream"} if source.release_asset_id else {}
+            async with self.archive_client.stream(
+                "GET", source.archive_url, headers=headers
+            ) as response:
                 _raise_for_status(response)
                 async for chunk in response.aiter_bytes(chunk_size):
                     if chunk:
