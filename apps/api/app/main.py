@@ -4030,13 +4030,16 @@ async def plugin_changelog_response(
         releases_error,
     ) = await get_cached_plugin_releases(request, plugin, refresh=False)
     if releases:
-        releases_page_url = f"{repo.rstrip('/')}/releases" if repo else ""
         try:
             ref = parse_repository_ref(repo)
-            if ref.provider == "gitlab":
-                releases_page_url = f"{repo.rstrip('/')}/-/releases"
         except GitSourceError:
-            pass
+            ref = None
+        if ref is not None and ref.provider == "gitlab":
+            releases_page_url = f"{ref.repo_url}/-/releases"
+        elif ref is not None:
+            releases_page_url = f"{ref.repo_url}/releases"
+        else:
+            releases_page_url = f"{repo.rstrip('/')}/releases" if repo else ""
         payload = {
             "source": "releases",
             "content": "",
