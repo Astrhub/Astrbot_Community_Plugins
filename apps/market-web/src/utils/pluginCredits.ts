@@ -2,10 +2,12 @@ import { gitOwnerProfileUrl, parseGitRepository } from "./github";
 
 export const PROJECT_LINK_LABELS = {
   homepage: "项目主页",
-  issues: "问题跟踪",
   documentation: "文档",
+  issues: "反馈",
   community: "社区",
 } as const;
+
+export type ProjectLinkKey = keyof typeof PROJECT_LINK_LABELS;
 
 export const FUNDING_LINK_LABELS = {
   github: "GitHub Sponsors",
@@ -16,7 +18,12 @@ export const FUNDING_LINK_LABELS = {
   ko_fi: "Ko-fi",
 } as const;
 
-const PROJECT_LINK_KEYS = ["homepage", "issues", "documentation", "community"] as const;
+const PROJECT_LINK_KEYS: readonly ProjectLinkKey[] = [
+  "homepage",
+  "documentation",
+  "issues",
+  "community",
+];
 const FUNDING_LINK_KEYS = [
   "github",
   "afdian",

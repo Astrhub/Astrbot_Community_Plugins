@@ -1361,6 +1361,9 @@ function handleMarkdownClick(event) {
     scrollMarkdownAnchor(href);
     return;
   }
+  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) {
+    return;
+  }
   event.preventDefault();
   confirmExternalOpen(link.href);
 }
@@ -1414,10 +1417,6 @@ function updateCommentInDetail(updated) {
 .plugin-details--embedded {
   min-width: 0;
   display: block;
-}
-
-.plugin-details--embedded .plugin-details__content {
-  min-width: 0;
 }
 
 .field-label {
@@ -1816,6 +1815,14 @@ function updateCommentInDetail(updated) {
   .plugin-details__content {
     max-height: calc(70vh - 140px);
   }
+}
+
+.plugin-details--embedded .plugin-details__content {
+  min-width: 0;
+  padding: 0;
+  margin-right: 0;
+  overflow: visible;
+  max-height: none;
 }
 
 @media (max-width: 480px) {

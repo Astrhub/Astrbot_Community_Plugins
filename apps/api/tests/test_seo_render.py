@@ -329,17 +329,16 @@ def test_plugin_detail_ssr_splits_publisher_and_filters_repo_owner_contributor()
     )
     assert "<span>贡献者：Bob、AlicePublic</span>" in page.body_html
     assert (
-        '<span>作者主页：<a href="https://alice.example.com" rel="noopener noreferrer">'
-        "https://alice.example.com</a></span>" in page.body_html
+        '<span>相关链接：<a href="https://plugin.example.com" rel="noopener noreferrer">'
+        '项目主页</a>、<a href="https://alice.example.com" rel="noopener noreferrer">'
+        "作者主页</a></span>" in page.body_html
     )
     assert "<span>贡献者：Bob、Bob</span>" not in page.body_html
     assert "Alice Name" not in page.body_html
     assert "http://issues.example.com" not in page.body_html
     assert "http://afdian.example.com" not in page.body_html
-    assert (
-        '<a href="https://plugin.example.com" rel="noopener noreferrer">'
-        "https://plugin.example.com</a>" in page.body_html
-    )
+    assert ">https://plugin.example.com<" not in page.body_html
+    assert ">https://alice.example.com<" not in page.body_html
     assert (
         '<a href="https://github.com/sponsors/alice" rel="noopener noreferrer">'
         "GitHub Sponsors</a>" in page.body_html
@@ -355,6 +354,29 @@ def test_plugin_detail_ssr_splits_publisher_and_filters_repo_owner_contributor()
         "name": "AliceGH",
         "url": "https://github.com/AliceGH",
     }
+
+    with_https_issues = build_plugin_detail_page(
+        ctx,
+        {
+            **plugin,
+            "links": {
+                "homepage": "https://plugin.example.com",
+                "documentation": "https://docs.example.com",
+                "issues": "https://issues.example.com",
+                "community": "https://community.example.com",
+            },
+            "social_link": "https://alice.example.com",
+        },
+    )
+    assert (
+        '<span>相关链接：<a href="https://plugin.example.com" rel="noopener noreferrer">项目主页</a>'
+        '、<a href="https://docs.example.com" rel="noopener noreferrer">文档</a>'
+        '、<a href="https://issues.example.com" rel="noopener noreferrer">反馈</a>'
+        '、<a href="https://community.example.com" rel="noopener noreferrer">社区</a>'
+        '、<a href="https://alice.example.com" rel="noopener noreferrer">作者主页</a></span>'
+        in with_https_issues.body_html
+    )
+    assert "问题跟踪" not in with_https_issues.body_html
 
     fallback = build_plugin_detail_page(
         ctx,
