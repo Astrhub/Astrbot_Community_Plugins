@@ -289,16 +289,13 @@ useSeo({
 });
 
 function tabRoute(tab: PluginDetailTab): RouteLocationRaw {
-  const nextQuery: Record<string, string | (string | null)[]> = {};
-  for (const [key, value] of Object.entries(route.query)) {
-    if (key !== "tab" && value !== undefined) {
-      nextQuery[key] = value as string | (string | null)[];
-    }
-  }
-  if (tab !== "readme") {
-    nextQuery.tab = tab;
-  }
-  return { path: canonicalPath.value, query: nextQuery };
+  return {
+    path: canonicalPath.value,
+    query: {
+      ...route.query,
+      tab: tab === "readme" ? undefined : tab,
+    },
+  };
 }
 
 let detailRequest = 0;
