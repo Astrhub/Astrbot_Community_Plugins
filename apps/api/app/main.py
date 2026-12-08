@@ -3852,9 +3852,12 @@ async def delete_plugin_readme_cache(request: Request, cache_key: str) -> None:
     await delete_store_redis_cache(get_store(request), cache_key)
 
 
-def plugin_changelog_cache_key(plugin_id: str, repo: str) -> str:
-    digest = hashlib.sha256(f"{plugin_id}\0{repo}".encode("utf-8")).hexdigest()
-    return f"market:plugin-changelog:v1:{digest}"
+def plugin_changelog_cache_key(plugin: Mapping[str, Any]) -> str:
+    plugin_id = str(plugin.get("id") or "")
+    repo = str(plugin.get("repo") or "").strip()
+    changelog_url = str(plugin.get("changelog_url") or "").strip()
+    digest = hashlib.sha256(f"{plugin_id}\0{repo}\0{changelog_url}".encode("utf-8")).hexdigest()
+    return f"market:plugin-changelog:v2:{digest}"
 
 
 def plugin_releases_cache_key(plugin_id: str, repo: str) -> str:
@@ -3913,7 +3916,7 @@ async def invalidate_plugin_document_caches(store: Any, plugin: Mapping[str, Any
     repo = str(plugin.get("repo") or "")
     if not plugin_id or not repo:
         return
-    await delete_store_redis_cache(store, plugin_changelog_cache_key(plugin_id, repo))
+    await delete_store_redis_cache(store, plugin_changelog_cache_key(plugin))
     await delete_store_redis_cache(store, plugin_releases_cache_key(plugin_id, repo))
 
 
@@ -3982,7 +3985,7 @@ async def plugin_changelog_response(
     store = get_store(request)
     plugin_id = str(plugin.get("id") or "")
     repo = str(plugin.get("repo") or "").strip()
-    cache_key = plugin_changelog_cache_key(plugin_id, repo)
+    cache_key = plugin_changelog_cache_key(plugin)
     releases_cache_key = plugin_releases_cache_key(plugin_id, repo)
     if refresh:
         await delete_store_redis_cache(store, cache_key)

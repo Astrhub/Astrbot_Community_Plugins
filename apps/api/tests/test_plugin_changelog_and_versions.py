@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import base64
-from dataclasses import replace
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 import httpx
@@ -106,55 +107,70 @@ def test_github_changelog_uses_redis_cache_and_refreshes(monkeypatch) -> None:
     store, plugin = _make_store(tokens="token-a")
     redis = FakeRedis()
     store.redis = redis
+    contents_url = "https://api.github.com/repos/alice/astrbot_plugin_demo/contents"
+    raw_root = "https://raw.githubusercontent.com/alice/astrbot_plugin_demo/main"
+    files = {"CHANGELOG.md": "# Original notes", "changelog.md": "# New notes"}
     calls: list[str] = []
-    changelog_text = "# Changelog\n\n## v1.2.0\n- Added tab layout\n"
 
     def handler(url: str, headers: dict[str, str]) -> httpx.Response:
         calls.append(url)
-        if url.endswith("/contents"):
-            return _response(
-                url,
-                200,
-                json=[
-                    {"type": "file", "name": "README.md"},
-                    {"type": "file", "name": "CHANGELOG.md"},
-                ],
-            )
-        if url.endswith("/contents/CHANGELOG.md"):
-            return _response(
-                url,
-                200,
-                json={
-                    "type": "file",
-                    "encoding": "base64",
-                    "content": base64.b64encode(changelog_text.encode()).decode(),
-                    "download_url": (
-                        "https://raw.githubusercontent.com/alice/"
-                        "astrbot_plugin_demo/main/CHANGELOG.md"
-                    ),
-                },
-            )
-        return _response(url, 404, json={"message": "Not Found"})
+        if url == contents_url:
+            return _response(url, 200, json=[{"type": "file", "name": name} for name in files])
+        name = url.removeprefix(f"{contents_url}/")
+        if name not in files:
+            return _response(url, 404, json={"message": "Not Found"})
+        return _response(
+            url,
+            200,
+            json={
+                "type": "file",
+                "encoding": "base64",
+                "content": base64.b64encode(files[name].encode()).decode(),
+                "download_url": f"{raw_root}/{name}",
+            },
+        )
+
+    def assert_file(response: httpx.Response, name: str, *, cached: bool) -> None:
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "private, no-store"
+        body = response.json()
+        assert body["source"] == "file"
+        assert body["file_path"] == name
+        assert body["content"] == files[name]
+        assert body["cached"] is cached
 
     monkeypatch.setattr(main_module.httpx, "AsyncClient", _fake_async_client(handler))
-
+    plugin_id = plugin["id"]
+    endpoint = f"/v1/plugins/{plugin_id}/changelog"
+    lower_url = f"{raw_root}/changelog.md"
     with _make_client(store) as client:
-        first = client.get(f"/v1/plugins/{plugin['id']}/changelog")
-        second = client.get(f"/v1/plugins/{plugin['id']}/changelog")
-        refreshed = client.post(f"/v1/plugins/{plugin['id']}/changelog/refresh")
+        store.update_plugin_metadata(plugin_id, {"changelog_url": f"{raw_root}/CHANGELOG.md"})
+        assert_file(client.get(endpoint), "CHANGELOG.md", cached=False)
 
-    assert first.status_code == 200
-    assert first.headers["cache-control"] == "private, no-store"
-    body = first.json()
-    assert body["source"] == "file"
-    assert body["file_path"] == "CHANGELOG.md"
-    assert body["content"] == changelog_text
-    assert body["cached"] is False
-    assert second.json()["cached"] is True
-    assert refreshed.json()["cached"] is False
-    # 2 API calls on first fetch (dir + file), 0 on second (Redis hit), 2 on refresh
-    assert len(calls) == 4
-    assert redis.deleted
+        store.update_plugin_metadata(plugin_id, {"changelog_url": lower_url})
+        assert_file(client.get(endpoint), "changelog.md", cached=False)
+        current = store.update_plugin_metadata(plugin_id, {"changelog_url": f" {lower_url} "})
+        assert current is not None
+        assert_file(client.get(endpoint), "changelog.md", cached=True)
+        assert calls == [f"{contents_url}/CHANGELOG.md", f"{contents_url}/changelog.md"]
+        calls.clear()
+
+        files["changelog.md"] = "# Refreshed notes"
+        assert_file(client.post(f"{endpoint}/refresh"), "changelog.md", cached=False)
+        assert main_module.plugin_changelog_cache_key(current) in redis.deleted
+        assert_file(client.get(endpoint), "changelog.md", cached=True)
+
+        asyncio.run(main_module.invalidate_plugin_document_caches(store, current))
+        assert_file(client.get(endpoint), "changelog.md", cached=False)
+        assert calls == [f"{contents_url}/changelog.md"] * 2
+        calls.clear()
+
+        store.update_plugin_metadata(plugin_id, {"changelog_url": ""})
+        assert_file(client.get(endpoint), "CHANGELOG.md", cached=False)
+        assert_file(client.get(endpoint), "CHANGELOG.md", cached=True)
+        assert_file(client.post(f"{endpoint}/refresh"), "CHANGELOG.md", cached=False)
+
+    assert calls == [contents_url, f"{contents_url}/CHANGELOG.md"] * 2
 
 
 def test_github_changelog_falls_back_to_releases_and_caches_empty_state(monkeypatch) -> None:
@@ -192,13 +208,20 @@ def test_github_changelog_falls_back_to_releases_and_caches_empty_state(monkeypa
 
     monkeypatch.setattr(main_module.httpx, "AsyncClient", _fake_async_client(release_handler))
 
-    with _make_client(store) as client:
+    with _make_client(store, enable_artifacts=False) as client:
         fallback = client.get(f"/v1/plugins/{plugin['id']}/changelog")
         assert fallback.status_code == 200
         payload = fallback.json()
         assert payload["source"] == "releases"
         assert len(payload["releases"]) == 1
         assert payload["releases"][0]["tag_name"] == "v1.2.0"
+
+        store.update_plugin_metadata(
+            plugin["id"], {"changelog_url": f"{plugin['repo']}/raw/main/CHANGELOG.md"}
+        )
+        versions = client.get(f"/v1/plugins/{plugin['id']}/versions")
+        assert versions.status_code == 200
+        assert versions.json()["cached"] is True
 
     # Now test empty state when neither CHANGELOG.md nor Releases exist
     store2, plugin2 = _make_store()
@@ -522,8 +545,6 @@ def test_third_party_git_adapters_fetch_changelog_and_releases() -> None:
         assert gt_doc is not None and "Gitea release" in gt_doc["content"]
         gt_releases = await gt.fetch_releases(gt_ref)
         assert len(gt_releases) == 1 and gt_releases[0]["provider"] == "gitea"
-
-    import asyncio
 
     asyncio.run(run_checks())
 
