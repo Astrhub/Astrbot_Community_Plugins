@@ -69,10 +69,14 @@ const basePlugin: PluginDetail = {
   cdn_enabled: true,
 };
 
-function requestUrl(input: RequestInfo | URL): string {
-  if (typeof input === "string") return input;
-  if (input instanceof URL) return input.toString();
-  return input.url;
+function requestPathname(input: RequestInfo | URL): string {
+  const url =
+    typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+  try {
+    return new URL(url, "https://market.example").pathname;
+  } catch {
+    return url;
+  }
 }
 
 async function mountPluginDetailsPage(pluginOverrides: Partial<PluginDetail> = {}) {
@@ -81,12 +85,16 @@ async function mountPluginDetailsPage(pluginOverrides: Partial<PluginDetail> = {
     ...basePlugin,
     ...pluginOverrides,
   };
+  const expectedUsername = payload.owner_username || payload.owner_github_login || "AlicePublic";
+  const expectedPath = `/v1/plugins/by-author/${encodeURIComponent(expectedUsername)}/${encodeURIComponent(payload.name)}`;
+  const requestedPaths: string[] = [];
 
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: RequestInfo | URL) => {
-      const url = requestUrl(input);
-      if (url.includes("/v1/plugins/by-author/")) {
+      const pathname = requestPathname(input);
+      requestedPaths.push(pathname);
+      if (pathname === expectedPath) {
         return new Response(JSON.stringify(payload), { status: 200 });
       }
       return new Response("{}", { status: 404 });
@@ -107,7 +115,9 @@ async function mountPluginDetailsPage(pluginOverrides: Partial<PluginDetail> = {
     ],
   });
 
-  await router.push(`/plugin/${payload.owner_username || "AlicePublic"}/${payload.name}`);
+  await router.push(
+    `/plugin/${encodeURIComponent(expectedUsername)}/${encodeURIComponent(payload.name)}`,
+  );
   await router.isReady();
 
   const Host = defineComponent({
@@ -140,6 +150,7 @@ async function mountPluginDetailsPage(pluginOverrides: Partial<PluginDetail> = {
   });
 
   await flushPromises();
+  expect(requestedPaths).toContain(expectedPath);
   return { wrapper, router };
 }
 

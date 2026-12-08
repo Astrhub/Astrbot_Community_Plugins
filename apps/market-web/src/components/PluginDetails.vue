@@ -1361,6 +1361,9 @@ function handleMarkdownClick(event) {
     scrollMarkdownAnchor(href);
     return;
   }
+  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) {
+    return;
+  }
   event.preventDefault();
   confirmExternalOpen(link.href);
 }
