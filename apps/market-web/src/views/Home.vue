@@ -29,6 +29,7 @@ const {
   totalPages,
   paginatedPlugins,
   isLoading,
+  isServerSearching,
   filteredPlugins,
   randomSeed,
   siteConfig,
@@ -70,6 +71,7 @@ useSeo({
 
 const { refreshRandomOrder } = store;
 const FILTER_QUERY_KEYS = ["q", "category", "page", "sort", "direction", "view"];
+const OBSOLETE_QUERY_KEYS = ["tag", "fuzzy"] as const;
 const SORT_VALUES = new Set([
   "default",
   "random",
@@ -105,10 +107,18 @@ let preloadObserver: IntersectionObserver | undefined;
 let appending = false;
 let mounted = false;
 
+function cleanBaseQuery(): Record<string, unknown> {
+  const query: Record<string, unknown> = { ...route.query };
+  for (const key of OBSOLETE_QUERY_KEYS) {
+    delete query[key];
+  }
+  return query;
+}
+
 function modeQuery(mode: string) {
   return {
     path: "/",
-    query: { ...route.query, view: mode === "waterfall" ? mode : undefined, page: undefined },
+    query: { ...cleanBaseQuery(), view: mode === "waterfall" ? mode : undefined, page: undefined },
   };
 }
 
@@ -116,7 +126,7 @@ function categoryQuery(category: string) {
   return {
     path: "/",
     query: {
-      ...route.query,
+      ...cleanBaseQuery(),
       category: category && category !== "all" ? category : undefined,
       page: undefined,
     },
@@ -202,6 +212,9 @@ watch(
 onMounted(() => {
   mounted = true;
   store.loadPlugins();
+  if (searchQuery.value.trim()) {
+    void store.searchPluginsRemote(searchQuery.value, { immediate: true });
+  }
   void nextTick(setupObservers);
 });
 watch([viewMode, sentinel, isLoading], () => {
@@ -260,7 +273,7 @@ function syncRouteQuery(): void {
 }
 
 function mergedFilterQuery(): Record<string, unknown> {
-  const query: Record<string, unknown> = { ...route.query };
+  const query = cleanBaseQuery();
   FILTER_QUERY_KEYS.forEach((key) => delete query[key]);
   if (searchQuery.value.trim()) query.q = searchQuery.value.trim();
   if (selectedCategory.value && selectedCategory.value !== "all") {
@@ -365,11 +378,13 @@ function normalizeQuery(query: Record<string, unknown>): Record<string, string> 
     />
 
     <div class="browse-toolbar">
-      <span>{{
-        viewMode === "waterfall"
-          ? `已显示 ${visiblePlugins.length} / ${pluginCount} 个插件`
-          : `共 ${pluginCount} 个插件`
-      }}</span>
+      <span
+        >{{
+          viewMode === "waterfall"
+            ? `已显示 ${visiblePlugins.length} / ${pluginCount} 个插件`
+            : `共 ${pluginCount} 个插件`
+        }}<template v-if="isServerSearching"> · 正在深度检索...</template></span
+      >
       <nav class="view-switch" aria-label="插件浏览方式">
         <router-link
           :to="modeQuery('paged')"

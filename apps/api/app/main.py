@@ -138,6 +138,11 @@ from .object_storage import (
 from .object_storage.models import ObjectStorageError, StoragePurpose
 from .media_proxy import detect_safe_image_mime
 from .plugin_identity import PluginIdentityConflict, plugin_canonical_path
+from .plugin_search import (
+    MAX_QUERY_LENGTH,
+    PluginSearchIndex,
+    compute_plugins_search_fingerprint,
+)
 from .seo_render import (
     CRAWLER_CACHE_CONTROL,
     HTML_CACHE_CONTROL,
@@ -472,6 +477,7 @@ def create_app(
     app.state.github_api_token_index = 0
     app.state.rate_limit_counters = {}
     app.state._seo_sitemap_cache_generation = 0
+    app.state.plugin_search_cache = None
 
     app.add_middleware(
         CORSMiddleware,
@@ -1629,6 +1635,34 @@ def register_routes(app: FastAPI) -> None:
     async def list_plugins(request: Request) -> dict[str, list[dict[str, Any]]]:
         plugins = await list_public_plugins_with_artifacts(request)
         return {"items": [public_market_plugin(plugin) for plugin in plugins]}
+
+    @app.get(
+        "/v1/plugins/search",
+        tags=["plugins"],
+        summary="搜索已上架插件",
+        description="使用服务端多字段 BM25 索引检索已上架插件，按相关性得分排序。",
+        responses={200: {"description": "检索命中列表"}},
+    )
+    async def search_plugins(
+        request: Request,
+        q: str = "",
+        category: str = "",
+    ) -> dict[str, Any]:
+        query_text = str(q or "").strip()[:MAX_QUERY_LENGTH]
+        if not query_text:
+            return {"query": "", "total": 0, "items": []}
+
+        plugins = await call_store(request, "list_public_plugins")
+        fingerprint = compute_plugins_search_fingerprint(plugins)
+        cached = getattr(request.app.state, "plugin_search_cache", None)
+        if cached is not None and cached[0] == fingerprint:
+            index = cached[1]
+        else:
+            index = PluginSearchIndex(plugins)
+            request.app.state.plugin_search_cache = (fingerprint, index)
+
+        items = index.search(query_text, category=category)
+        return {"query": query_text, "total": len(items), "items": items}
 
     @app.get(
         "/v1/authors",

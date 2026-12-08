@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, shallowRef } from "vue";
 import { NButton, NIcon, NSelect } from "naive-ui";
 import type { SelectOption } from "naive-ui";
 import {
@@ -53,11 +53,20 @@ const sortOptions: SelectOption[] = [
   { label: "按评论", value: "comments" },
 ];
 
+const isComposing = shallowRef(false);
+
 function resetPage(): void {
   if (props.currentPage > 1) emit("update:currentPage", 1);
 }
 
 function updateSearch(event: Event): void {
+  if (isComposing.value) return;
+  emit("update:searchQuery", (event.target as HTMLInputElement).value);
+  resetPage();
+}
+
+function handleCompositionEnd(event: CompositionEvent): void {
+  isComposing.value = false;
   emit("update:searchQuery", (event.target as HTMLInputElement).value);
   resetPage();
 }
@@ -97,10 +106,13 @@ function handleDirectionAction(): void {
         :value="searchQuery"
         type="search"
         name="plugin-search"
+        maxlength="128"
         :placeholder="searchPlaceholder"
         aria-label="搜索插件"
         autocomplete="off"
         spellcheck="false"
+        @compositionstart="isComposing = true"
+        @compositionend="handleCompositionEnd"
         @input="updateSearch"
       />
       <button

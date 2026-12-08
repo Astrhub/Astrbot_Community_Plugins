@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import type { Plugin } from "@/types";
-import { createPluginSearchIndex, tokenizeDocumentText, tokenizeQueryClause } from "./pluginSearch";
+import { MAX_QUICK_DESC_CHARS, MAX_SEARCH_QUERY_LENGTH, quickSearchPlugins } from "./pluginSearch";
 
 function makePlugin(overrides: Partial<Plugin> & { id: string }): Plugin {
   return {
@@ -22,116 +22,68 @@ function makePlugin(overrides: Partial<Plugin> & { id: string }): Plugin {
   };
 }
 
-describe("pluginSearch", () => {
-  it("matches Chinese compound words without splitting multi-char queries into unigram noise", () => {
-    const weather = makePlugin({ id: "weather", display_name: "天气预报助手" });
-    const unrelated = makePlugin({ id: "mood", display_name: "今天生气了" });
-    const index = createPluginSearchIndex([weather, unrelated]);
-
-    const results = index.search("天气");
-    expect(Array.from(results.keys())).toEqual([weather]);
-    expect(tokenizeQueryClause("天气")).not.toContain("天");
-    expect(tokenizeQueryClause("天")).toEqual(["天"]);
-    expect(tokenizeDocumentText("天气预报").terms).toContain("天气");
-  });
-
-  it("supports single-character Chinese queries", () => {
-    const poem = makePlugin({ id: "poem", display_name: "每日诗句" });
-    const other = makePlugin({ id: "calc", display_name: "计算器" });
-    const index = createPluginSearchIndex([poem, other]);
-
-    const results = index.search("诗");
-    expect(Array.from(results.keys())).toEqual([poem]);
-  });
-
-  it("matches multi-term space-separated queries and ranks full matches highest", () => {
+describe("quickSearchPlugins", () => {
+  it("matches multi-term space-separated queries across public fields", () => {
     const both = makePlugin({
       id: "both",
-      display_name: "群管助手",
-      desc: "自动清理刷屏消息并禁言",
+      display_name: "课表助手",
+      desc: "支持群内自动提醒上课",
     });
     const onlyOne = makePlugin({
       id: "one",
-      display_name: "天气推送",
-      desc: "支持群内自动播报天气",
+      display_name: "课表查询",
+      desc: "查看每日安排",
     });
-    const index = createPluginSearchIndex([onlyOne, both]);
 
-    const ranked = Array.from(index.search("群管 自动").entries())
-      .sort((a, b) => b[1] - a[1])
-      .map(([plugin]) => plugin.id);
-
-    expect(ranked[0]).toBe("both");
-    expect(ranked).toContain("one");
+    const results = quickSearchPlugins([onlyOne, both], "课表 提醒");
+    expect(Array.from(results.keys())).toEqual([both]);
   });
 
-  it("ranks display_name > tags > desc by field weight", () => {
-    const inTitle = makePlugin({ id: "title", display_name: "翻译小助手", desc: "辅助插件" });
-    const inTag = makePlugin({
-      id: "tag",
+  it("scores display_name > name/id > tags > desc and matches public plugin.id", () => {
+    const inTitle = makePlugin({ id: "a", display_name: "翻译小助手", desc: "辅助插件" });
+    const inId = makePlugin({
+      id: "plugin_translate_99",
+      name: "astrbot_plugin_generic",
       display_name: "通用工具",
+    });
+    const inTag = makePlugin({
+      id: "c",
+      display_name: "日常工具",
       tags: ["翻译"],
       desc: "辅助插件",
     });
     const inDesc = makePlugin({
-      id: "desc",
-      display_name: "日常工具",
-      desc: "内置翻译功能用于转换语种",
+      id: "d",
+      display_name: "文本工具",
+      desc: "内置翻译功能",
     });
-    const index = createPluginSearchIndex([inDesc, inTag, inTitle]);
 
-    const ranked = Array.from(index.search("翻译").entries())
-      .sort((a, b) => b[1] - a[1])
+    const ranked = Array.from(quickSearchPlugins([inDesc, inTag, inTitle], "翻译").entries())
+      .sort((left, right) => right[1] - left[1])
       .map(([plugin]) => plugin.id);
+    expect(ranked).toEqual(["a", "c", "d"]);
 
-    expect(ranked).toEqual(["title", "tag", "desc"]);
+    const idMatches = quickSearchPlugins([inTitle, inId], "plugin_translate_99");
+    expect(Array.from(idMatches.keys())).toEqual([inId]);
   });
 
-  it("supports English prefix matching and ranks exact hits higher", () => {
-    const exact = makePlugin({ id: "exact", display_name: "Trans Tool", name: "astrbot_trans" });
-    const prefixed = makePlugin({
-      id: "prefixed",
-      display_name: "Translator",
-      desc: "Translate text messages",
-    });
-    const index = createPluginSearchIndex([prefixed, exact]);
-
-    const scores = index.search("trans");
-    expect(scores.has(exact)).toBe(true);
-    expect(scores.has(prefixed)).toBe(true);
-    expect((scores.get(exact) || 0) > (scores.get(prefixed) || 0)).toBe(true);
-  });
-
-  it("expands community synonyms while preferring direct hits over synonym-only hits", () => {
-    const direct = makePlugin({ id: "direct", display_name: "AI 画图生成器" });
-    const synonym = makePlugin({ id: "synonym", display_name: "Stable Diffusion 生图插件" });
-    const index = createPluginSearchIndex([synonym, direct]);
-
-    const scores = index.search("画图");
-    expect(scores.has(direct)).toBe(true);
-    expect(scores.has(synonym)).toBe(true);
-    expect((scores.get(direct) || 0) > (scores.get(synonym) || 0)).toBe(true);
-  });
-
-  it("keeps positive BM25 scores when corpus has only one plugin", () => {
-    const single = makePlugin({ id: "single", display_name: "唯一天气插件" });
-    const index = createPluginSearchIndex([single]);
-
-    const scores = index.search("天气");
-    expect(scores.get(single)).toBeGreaterThan(0);
-  });
-
-  it("never matches internal owner_user_id or repo URL noise", () => {
+  it("clips oversized queries and descriptions and ignores owner_user_id and repo URLs", () => {
     const plugin = makePlugin({
       id: "p1",
-      display_name: "天气插件",
+      display_name: "课表插件",
+      desc: `${"简介内容".repeat(120)}尾部秘密词`,
       owner_user_id: "usr_internal_secret_999",
       repo: "https://github.com/secretorg/astrbot_plugin_hiddenurl",
     });
-    const index = createPluginSearchIndex([plugin]);
 
-    expect(index.search("usr_internal_secret_999").size).toBe(0);
-    expect(index.search("hiddenurl").size).toBe(0);
-    expect(index.search("github").size).toBe(0);
+    expect(plugin.desc!.length).toBeGreaterThan(MAX_QUICK_DESC_CHARS);
+    expect(quickSearchPlugins([plugin], "尾部秘密词").size).toBe(0);
+    expect(quickSearchPlugins([plugin], "usr_internal_secret_999").size).toBe(0);
+    expect(quickSearchPlugins([plugin], "hiddenurl").size).toBe(0);
+    expect(quickSearchPlugins([plugin], "github").size).toBe(0);
+
+    const longQuery = `${"课表 ".repeat(60)}`;
+    expect(longQuery.length).toBeGreaterThan(MAX_SEARCH_QUERY_LENGTH);
+    expect(Array.from(quickSearchPlugins([plugin], longQuery).keys())).toEqual([plugin]);
   });
 });

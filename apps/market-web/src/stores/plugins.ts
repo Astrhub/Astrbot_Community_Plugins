@@ -37,7 +37,7 @@ import {
   writeCachedSiteConfig,
   writeCachedUserPreview,
 } from "@/utils/bootstrapCache";
-import { createPluginSearchIndex } from "@/utils/pluginSearch";
+import { MAX_SEARCH_QUERY_LENGTH, quickSearchPlugins } from "@/utils/pluginSearch";
 
 const normalizeBaseUrl = (value: string | undefined): string =>
   String(value ?? "")
@@ -345,6 +345,9 @@ export const usePluginStore = defineStore("plugins", () => {
   const sortBy = shallowRef<PluginSortBy>("default");
   const sortDirection = shallowRef<SortDirection>("asc");
   const randomSeed = shallowRef(0);
+  const serverSearchQuery = shallowRef("");
+  const serverSearchScores = shallowRef<Map<string, number> | null>(null);
+  const isServerSearching = shallowRef(false);
   const irisMaskActive = shallowRef(false);
   const irisMaskPosition = ref({ x: window.innerWidth / 2, y: window.innerHeight / 2 });
 
@@ -363,6 +366,9 @@ export const usePluginStore = defineStore("plugins", () => {
   let loadPluginsVersion = 0;
   let loadAnnouncementsPromise: Promise<Announcement[]> | null = null;
   let loadCurrentUserPromise: Promise<void> | null = null;
+  let serverSearchTimer: ReturnType<typeof setTimeout> | null = null;
+  let serverSearchController: AbortController | null = null;
+  let serverSearchSeq = 0;
 
   function applyThemeFromSystem(): void {
     if (themeMode.value === "system") {
@@ -476,47 +482,147 @@ export const usePluginStore = defineStore("plugins", () => {
       },
       { all: plugins.value.length },
     );
-    const options: { label: string; value: string; count: number }[] = [
+    return [
       { label: "全部", value: "all", count: counts.all || 0 },
-      ...PLUGIN_CATEGORY_OPTIONS.filter((option) => counts[option.value]).map((option) => ({
+      ...PLUGIN_CATEGORY_OPTIONS.map((option) => ({
         label: option.label,
         value: option.value,
         count: counts[option.value] || 0,
       })),
-    ];
-    if (counts.other) {
-      options.push({
+      {
         label: PLUGIN_CATEGORY_LABELS.other,
         value: "other",
-        count: counts.other,
-      });
-    }
-    return options;
+        count: counts.other || 0,
+      },
+    ];
   });
 
-  const searchIndex = computed(() => createPluginSearchIndex(plugins.value));
+  function cancelServerSearch(): void {
+    if (serverSearchTimer !== null) {
+      clearTimeout(serverSearchTimer);
+      serverSearchTimer = null;
+    }
+    if (serverSearchController) {
+      serverSearchController.abort();
+      serverSearchController = null;
+    }
+  }
+
+  async function searchPluginsRemote(
+    rawQuery: string,
+    options: { immediate?: boolean } = {},
+  ): Promise<void> {
+    const normalized = normalizeSearchValue(rawQuery).slice(0, MAX_SEARCH_QUERY_LENGTH);
+    cancelServerSearch();
+    const requestSeq = ++serverSearchSeq;
+
+    if (!normalized) {
+      serverSearchQuery.value = "";
+      serverSearchScores.value = null;
+      isServerSearching.value = false;
+      return;
+    }
+
+    const execute = async (): Promise<void> => {
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      serverSearchController = controller;
+      isServerSearching.value = true;
+      try {
+        const response = await fetch(
+          `${apiBaseUrl}/v1/plugins/search?q=${encodeURIComponent(normalized)}`,
+          controller ? { signal: controller.signal } : undefined,
+        );
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = await response.json();
+        const activeQuery = normalizeSearchValue(searchQuery.value).slice(
+          0,
+          MAX_SEARCH_QUERY_LENGTH,
+        );
+        if (requestSeq !== serverSearchSeq || activeQuery !== normalized) {
+          return;
+        }
+        const rawItems: unknown[] = Array.isArray(data?.items) ? data.items : [];
+        const nextScores = new Map<string, number>();
+        for (const item of rawItems) {
+          if (!item || typeof item !== "object") continue;
+          const record = item as { id?: unknown; score?: unknown };
+          const id =
+            typeof record.id === "string" || typeof record.id === "number"
+              ? String(record.id).trim()
+              : "";
+          if (!id) continue;
+          nextScores.set(id, Number(record.score || 0));
+        }
+        serverSearchQuery.value = normalized;
+        serverSearchScores.value = nextScores;
+      } catch (error) {
+        if (error instanceof DOMException && error.name === "AbortError") {
+          return;
+        }
+        if (requestSeq === serverSearchSeq) {
+          serverSearchQuery.value = "";
+          serverSearchScores.value = null;
+        }
+      } finally {
+        if (serverSearchController === controller) {
+          serverSearchController = null;
+        }
+        if (requestSeq === serverSearchSeq) {
+          isServerSearching.value = false;
+        }
+      }
+    };
+
+    if (options.immediate) {
+      await execute();
+      return;
+    }
+
+    isServerSearching.value = true;
+    serverSearchTimer = setTimeout(() => {
+      serverSearchTimer = null;
+      void execute();
+    }, 200);
+  }
+
+  watch(
+    searchQuery,
+    (value) => {
+      void searchPluginsRemote(value);
+    },
+    { flush: "sync" },
+  );
 
   const filteredPlugins = computed(() => {
-    const searchValue = normalizeSearchValue(searchQuery.value);
+    const searchValue = normalizeSearchValue(searchQuery.value).slice(0, MAX_SEARCH_QUERY_LENGTH);
     const category = selectedCategory.value || "all";
-    const scoreMap = searchValue ? searchIndex.value.search(searchValue) : null;
+
+    let scoreLookup: ((plugin: Plugin) => number | undefined) | null = null;
+    if (searchValue) {
+      if (serverSearchScores.value !== null && serverSearchQuery.value === searchValue) {
+        const remoteScores = serverSearchScores.value;
+        scoreLookup = (plugin) => remoteScores.get(String(plugin.id || "").trim());
+      } else {
+        const localScores = quickSearchPlugins(plugins.value, searchValue);
+        scoreLookup = (plugin) => localScores.get(plugin);
+      }
+    }
 
     const filtered = plugins.value.filter((plugin) => {
       const matchesCategory =
         category === "all" || normalizePluginCategory(plugin.category) === category;
       if (!matchesCategory) return false;
-      return !scoreMap || scoreMap.has(plugin);
+      return !scoreLookup || scoreLookup(plugin) !== undefined;
     });
 
-    const direction = sortDirection.value === "asc" ? 1 : -1;
     filtered.sort((a, b) => {
-      if (scoreMap && sortBy.value === "default") {
-        const scoreDiff = (scoreMap.get(b) || 0) - (scoreMap.get(a) || 0);
-        if (scoreDiff !== 0) return direction * scoreDiff;
+      if (scoreLookup && sortBy.value === "default") {
+        const scoreDiff = (scoreLookup(b) || 0) - (scoreLookup(a) || 0);
+        if (scoreDiff !== 0) return scoreDiff;
       }
       const baseOrder = comparePlugins(a, b);
-      if (baseOrder !== 0 || !scoreMap) return baseOrder;
-      return (scoreMap.get(b) || 0) - (scoreMap.get(a) || 0);
+      if (baseOrder !== 0 || !scoreLookup) return baseOrder;
+      return (scoreLookup(b) || 0) - (scoreLookup(a) || 0);
     });
 
     return filtered;
@@ -1793,6 +1899,11 @@ export const usePluginStore = defineStore("plugins", () => {
   }
 
   function resetPluginFilters(): void {
+    cancelServerSearch();
+    serverSearchSeq += 1;
+    serverSearchQuery.value = "";
+    serverSearchScores.value = null;
+    isServerSearching.value = false;
     searchQuery.value = "";
     selectedCategory.value = "all";
     currentPage.value = 1;
@@ -1836,6 +1947,7 @@ export const usePluginStore = defineStore("plugins", () => {
     sortBy,
     sortDirection,
     isLoading,
+    isServerSearching,
     randomSeed,
     apiBaseUrl,
     pluginSourceUrl,
@@ -1924,6 +2036,7 @@ export const usePluginStore = defineStore("plugins", () => {
     setCurrentPage,
     setSortBy,
     setSortDirection,
+    searchPluginsRemote,
     updatePluginInList,
     resetPluginFilters,
     setThemeMode,
