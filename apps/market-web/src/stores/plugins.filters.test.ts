@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import type { Plugin } from "../types";
 import { usePluginStore } from "./plugins";
 
-describe("multi-tag filtering", () => {
+describe("plugin search and category filtering", () => {
   it("preserves an explicit display name even if it equals desc and leaves missing names empty", async () => {
     setActivePinia(createPinia());
     vi.stubGlobal(
@@ -27,29 +27,121 @@ describe("multi-tag filtering", () => {
       vi.unstubAllGlobals();
     }
   });
-  it("matches any chosen tag once and restores all plugins when cleared", () => {
+
+  it("matches tags in BM25 search and ranks higher-relevance hits first", () => {
     setActivePinia(createPinia());
     const store = usePluginStore();
-    store.plugins = [["工具"], ["娱乐"], ["工具", "娱乐"], ["其他"]].map(
-      (tags, index) =>
-        ({
-          id: String(index),
-          name: `astrbot_plugin_${index}`,
-          display_name: String(index),
-          tags,
-          category: "other",
-          stars: 0,
-          likes: 0,
-          comments_count: 0,
-          list_index: index,
-        }) as Plugin,
-    );
+    store.plugins = [
+      {
+        id: "desc-only",
+        name: "astrbot_plugin_helper",
+        display_name: "日常助手",
+        version: "1.0.0",
+        logo: "",
+        desc: "包含一些绘图说明文字",
+        tags: [],
+        category: "utility",
+        stars: 50,
+        likes: 0,
+        comments_count: 0,
+        list_index: 0,
+      },
+      {
+        id: "tag-hit",
+        name: "astrbot_plugin_palette",
+        display_name: "调色盘",
+        version: "1.0.0",
+        logo: "",
+        desc: "辅助插件",
+        tags: ["绘图"],
+        category: "media",
+        stars: 1,
+        likes: 0,
+        comments_count: 0,
+        list_index: 1,
+      },
+      {
+        id: "title-hit",
+        name: "astrbot_plugin_draw",
+        display_name: "绘图工坊",
+        version: "1.0.0",
+        logo: "",
+        desc: "辅助插件",
+        tags: ["绘图"],
+        category: "media",
+        stars: 2,
+        likes: 0,
+        comments_count: 0,
+        list_index: 2,
+      },
+    ];
+
+    store.searchQuery = "绘图";
+    expect(store.filteredPlugins.map((plugin) => plugin.id)).toEqual([
+      "title-hit",
+      "tag-hit",
+      "desc-only",
+    ]);
+
+    store.searchQuery = "画图";
+    expect(store.filteredPlugins.map((plugin) => plugin.id)).toEqual([
+      "title-hit",
+      "tag-hit",
+      "desc-only",
+    ]);
+  });
+
+  it("filters by official category, resets page, and combines with multi-term BM25 search", () => {
+    setActivePinia(createPinia());
+    const store = usePluginStore();
+    store.plugins = [
+      {
+        id: "util-weather",
+        name: "astrbot_plugin_weather",
+        display_name: "天气预报",
+        version: "1.0.0",
+        logo: "",
+        desc: "支持群聊定时播报天气",
+        tags: ["天气"],
+        category: "utility",
+        stars: 10,
+        likes: 0,
+        comments_count: 0,
+        list_index: 0,
+      },
+      {
+        id: "media-weather",
+        name: "astrbot_plugin_weather_card",
+        display_name: "天气卡片",
+        version: "1.0.0",
+        logo: "",
+        desc: "生成天气图片卡片",
+        tags: ["天气"],
+        category: "media",
+        stars: 20,
+        likes: 0,
+        comments_count: 0,
+        list_index: 1,
+      },
+    ];
+
+    expect(store.categoryOptions).toEqual([
+      { label: "全部", value: "all", count: 2 },
+      { label: "实用工具", value: "utility", count: 1 },
+      { label: "媒体", value: "media", count: 1 },
+    ]);
+
     store.currentPage = 3;
-    store.setSelectedTags(["工具", "娱乐"]);
+    store.setSelectedCategory("utility");
     expect(store.currentPage).toBe(1);
-    expect(store.filteredPlugins.map((plugin) => plugin.id)).toEqual(["0", "1", "2"]);
-    store.setSelectedTags([]);
-    expect(store.filteredPlugins).toHaveLength(4);
+    store.searchQuery = "天气 播报";
+    expect(store.filteredPlugins.map((plugin) => plugin.id)).toEqual(["util-weather"]);
+
+    store.setSelectedCategory("all");
+    expect(store.filteredPlugins.map((plugin) => plugin.id)).toEqual([
+      "util-weather",
+      "media-weather",
+    ]);
   });
   it("does not match internal owner_user_id during public plugin search", () => {
     setActivePinia(createPinia());

@@ -352,7 +352,7 @@ create_app(settings, store)
 
 ### 关键组件
 
-- 公共与市场视图：`AppHeader`、`AppFooter`、`GitProviderIcon`、`PluginCard`、`PluginEditModal`、`PluginDetails`（含站内 README 渲染与仓库文件导航）、`PluginComment`、`SearchToolbar`、`AppPagination`、`ThemeModeButton`、`IrisMask`。
+- 公共与市场视图：`AppHeader`、`AppFooter`、`GitProviderIcon`、`PluginCard`、`PluginEditModal`、`PluginDetails`（含站内 README 渲染与仓库文件导航）、`PluginComment`、`SearchToolbar`、`CategoryFilter`、`AppPagination`、`ThemeModeButton`、`IrisMask`。
 - 个人与后台设置（`components/settings/`）：`AccessKeyManager`、`AdminUserManagement`、`NotificationPreferencesSection`、`ProfileAccountSection`。
 - 审查工作台（`components/workbench/`）：`ArtifactSubmissionPanel`、`PluginReviewWorkspace`、`ReviewSummaryPanel`、`ReviewFileBrowser`、`ReviewDiffViewer`、`ReviewCommentThread`、`ReviewManualPanel`、`ReviewDecisionPanel`、`ReviewHistoryTimeline`、`ReviewPolicyPanel`。
 

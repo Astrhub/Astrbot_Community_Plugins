@@ -16,26 +16,18 @@ const props = withDefaults(
     currentPage?: number;
     sortBy?: string;
     sortDirection?: string;
-    fuzzySearchEnabled?: boolean;
-    selectedCategory?: string;
-    categoryOptions?: SelectOption[];
     compact?: boolean;
     onHeader?: boolean;
     mobile?: boolean;
-    showCategoryFilter?: boolean;
   }>(),
   {
     searchQuery: "",
     currentPage: 1,
     sortBy: "default",
     sortDirection: "asc",
-    fuzzySearchEnabled: false,
-    selectedCategory: "all",
-    categoryOptions: () => [],
     compact: false,
     onHeader: false,
     mobile: false,
-    showCategoryFilter: true,
   },
 );
 
@@ -44,15 +36,12 @@ const emit = defineEmits<{
   "update:currentPage": [value: number];
   "update:sortBy": [value: string];
   "update:sortDirection": [value: string];
-  "update:fuzzySearchEnabled": [value: boolean];
-  "update:selectedCategory": [value: string];
   refreshRandom: [];
 }>();
 
-const hasCategoryFilters = computed(() =>
-  props.categoryOptions.some((option) => option.value !== "all" && option.value !== "other"),
+const searchPlaceholder = computed(() =>
+  props.mobile ? "搜索插件" : "搜索插件、标签、作者、描述...",
 );
-const searchPlaceholder = computed(() => (props.mobile ? "搜索插件" : "搜索插件、作者、描述..."));
 const isRandomSort = computed(() => props.sortBy === "random");
 const sortOptions: SelectOption[] = [
   { label: "默认排序", value: "default" },
@@ -78,19 +67,8 @@ function clearSearch(): void {
   resetPage();
 }
 
-function updateCategory(value: string | null): void {
-  emit("update:selectedCategory", value || "all");
-  resetPage();
-}
-
 function updateSort(value: string): void {
   emit("update:sortBy", value);
-  resetPage();
-}
-
-function updateSearchMode(value: boolean): void {
-  if (value === props.fuzzySearchEnabled) return;
-  emit("update:fuzzySearchEnabled", value);
   resetPage();
 }
 
@@ -111,63 +89,31 @@ function handleDirectionAction(): void {
       'search-toolbar--compact': compact,
       'search-toolbar--header': onHeader,
       'search-toolbar--mobile': mobile,
-      'search-toolbar--with-category': showCategoryFilter && hasCategoryFilters,
     }"
   >
-    <div class="search-cluster">
-      <label class="search-field">
-        <n-icon class="search-icon"><search-outline /></n-icon>
-        <input
-          :value="searchQuery"
-          type="search"
-          name="plugin-search"
-          :placeholder="searchPlaceholder"
-          aria-label="搜索插件"
-          autocomplete="off"
-          spellcheck="false"
-          @input="updateSearch"
-        />
-        <button
-          v-if="searchQuery"
-          type="button"
-          class="clear-button"
-          aria-label="清除搜索"
-          @click="clearSearch"
-        >
-          <n-icon><close-circle /></n-icon>
-        </button>
-      </label>
+    <label class="search-field">
+      <n-icon class="search-icon"><search-outline /></n-icon>
+      <input
+        :value="searchQuery"
+        type="search"
+        name="plugin-search"
+        :placeholder="searchPlaceholder"
+        aria-label="搜索插件"
+        autocomplete="off"
+        spellcheck="false"
+        @input="updateSearch"
+      />
+      <button
+        v-if="searchQuery"
+        type="button"
+        class="clear-button"
+        aria-label="清除搜索"
+        @click="clearSearch"
+      >
+        <n-icon><close-circle /></n-icon>
+      </button>
+    </label>
 
-      <div class="search-mode" role="group" aria-label="搜索匹配方式">
-        <button
-          type="button"
-          :class="{ active: !fuzzySearchEnabled }"
-          :aria-pressed="!fuzzySearchEnabled"
-          aria-label="使用精确搜索"
-          @click="updateSearchMode(false)"
-        >
-          精确
-        </button>
-        <button
-          type="button"
-          :class="{ active: fuzzySearchEnabled }"
-          :aria-pressed="fuzzySearchEnabled"
-          aria-label="使用模糊搜索"
-          @click="updateSearchMode(true)"
-        >
-          模糊
-        </button>
-      </div>
-    </div>
-
-    <n-select
-      v-if="showCategoryFilter && hasCategoryFilters"
-      :value="selectedCategory"
-      :options="categoryOptions"
-      aria-label="插件官方分类"
-      class="toolbar-select category-select"
-      @update:value="updateCategory"
-    />
     <n-select
       :value="sortBy"
       :options="sortOptions"
@@ -207,15 +153,6 @@ function handleDirectionAction(): void {
   background: var(--bg-card);
 }
 
-.search-toolbar--with-category {
-  grid-template-columns: minmax(0, 1fr) 148px 142px 52px;
-  grid-template-areas: "search category sort direction";
-}
-
-.category-select {
-  grid-area: category;
-}
-
 .sort-select {
   grid-area: sort;
 }
@@ -224,15 +161,8 @@ function handleDirectionAction(): void {
   grid-area: direction;
 }
 
-.search-cluster {
-  grid-area: search;
-  min-width: 0;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-}
-
 .search-field {
+  grid-area: search;
   min-width: 0;
   height: 50px;
   display: flex;
@@ -296,44 +226,6 @@ function handleDirectionAction(): void {
   outline: 0;
 }
 
-.search-mode {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  margin-right: 10px;
-  padding: 3px;
-  background: var(--bg-hover);
-  border: 1px solid var(--border-base);
-  border-radius: 6px;
-}
-
-.search-mode button {
-  min-width: 46px;
-  height: 28px;
-  padding: 0 8px;
-  color: var(--text-tertiary);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 650;
-  background: transparent;
-  border: 0;
-  border-radius: 4px;
-  cursor: pointer;
-}
-
-.search-mode button:hover,
-.search-mode button:focus-visible {
-  color: var(--text-primary);
-  outline: 2px solid color-mix(in srgb, var(--primary-color) 48%, transparent);
-  outline-offset: -2px;
-}
-
-.search-mode button.active {
-  color: var(--primary-color);
-  background: var(--bg-card);
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary-color) 38%, var(--border-base));
-}
-
 .toolbar-select,
 .direction-button {
   min-width: 0;
@@ -381,10 +273,6 @@ function handleDirectionAction(): void {
   .search-toolbar {
     grid-template-columns: minmax(0, 1fr) 124px 48px;
   }
-
-  .search-toolbar--with-category {
-    grid-template-columns: minmax(0, 1fr) 132px 124px 48px;
-  }
 }
 
 @media (max-width: 820px) {
@@ -396,24 +284,13 @@ function handleDirectionAction(): void {
     border: 1px solid var(--border-base);
   }
 
-  .search-toolbar--with-category {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 46px;
-    grid-template-areas:
-      "search search search"
-      "category sort direction";
-  }
-
-  .search-cluster {
+  .search-field {
     border-bottom: 1px solid var(--border-base);
-  }
-
-  .category-select,
-  .search-toolbar:not(.search-toolbar--with-category) .sort-select {
-    border-left: 0;
   }
 
   .sort-select {
     border-top: 0;
+    border-left: 0;
   }
 }
 
@@ -422,34 +299,9 @@ function handleDirectionAction(): void {
     grid-template-columns: minmax(0, 1fr) 44px;
   }
 
-  .search-toolbar--with-category {
-    grid-template-areas:
-      "search search"
-      "category direction"
-      "sort direction";
-  }
-
-  .search-toolbar--with-category .sort-select {
-    border-top: 1px solid var(--border-base);
-    border-left: 0;
-  }
-
-  .search-toolbar--with-category .direction-button {
-    height: 100%;
-  }
-
   .search-field {
     padding-right: 10px;
     padding-left: 12px;
-  }
-
-  .search-mode {
-    margin-right: 8px;
-  }
-
-  .search-mode button {
-    min-width: 40px;
-    padding: 0 6px;
   }
 }
 </style>

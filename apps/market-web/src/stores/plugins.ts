@@ -37,6 +37,7 @@ import {
   writeCachedSiteConfig,
   writeCachedUserPreview,
 } from "@/utils/bootstrapCache";
+import { createPluginSearchIndex } from "@/utils/pluginSearch";
 
 const normalizeBaseUrl = (value: string | undefined): string =>
   String(value ?? "")
@@ -302,13 +303,6 @@ export const usePluginStore = defineStore("plugins", () => {
   });
   const siteConfig = ref<SiteConfig>(normalizeSiteConfig(readCachedSiteConfig() || {}));
   const searchQuery = shallowRef("");
-  const selectedTags = shallowRef<string[]>([]);
-  const selectedTag = computed({
-    get: () => selectedTags.value[0] || null,
-    set: (value: string | null) => {
-      selectedTags.value = value ? [value] : [];
-    },
-  });
   const selectedCategory = shallowRef("all");
   const currentPage = shallowRef(1);
   const pageSize = shallowRef(12);
@@ -350,7 +344,6 @@ export const usePluginStore = defineStore("plugins", () => {
   const isLoading = shallowRef(true);
   const sortBy = shallowRef<PluginSortBy>("default");
   const sortDirection = shallowRef<SortDirection>("asc");
-  const fuzzySearchEnabled = shallowRef(false);
   const randomSeed = shallowRef(0);
   const irisMaskActive = shallowRef(false);
   const irisMaskPosition = ref({ x: window.innerWidth / 2, y: window.innerHeight / 2 });
@@ -435,42 +428,6 @@ export const usePluginStore = defineStore("plugins", () => {
       .toLowerCase();
   }
 
-  function pluginSearchText(plugin: Plugin): string {
-    return [
-      plugin.name,
-      plugin.display_name,
-      plugin.id,
-      plugin.desc,
-      plugin.short_desc,
-      plugin.author,
-      plugin.owner_username,
-      plugin.owner_github_login,
-      plugin.repo,
-      plugin.category,
-      getPluginCategoryLabel(plugin.category),
-      ...normalizePluginTags(plugin.tags),
-    ]
-      .filter(Boolean)
-      .join(" ")
-      .toLowerCase();
-  }
-
-  function fuzzyIncludes(text: string, query: string): boolean {
-    let index = 0;
-    for (const char of query) {
-      index = text.indexOf(char, index);
-      if (index === -1) return false;
-      index += 1;
-    }
-    return true;
-  }
-
-  function pluginMatchesSearch(plugin: Plugin, searchValue: string): boolean {
-    const text = pluginSearchText(plugin);
-    if (!fuzzySearchEnabled.value) return text.includes(searchValue);
-    return fuzzyIncludes(text, searchValue);
-  }
-
   function compareValues(a: number, b: number): number {
     if (a > b) return 1;
     if (a < b) return -1;
@@ -510,25 +467,6 @@ export const usePluginStore = defineStore("plugins", () => {
     return direction * compareValues(getPluginSortValue(a), getPluginSortValue(b));
   }
 
-  const allTags = computed(() => {
-    const tags = new Set<string>();
-    plugins.value.forEach((plugin) => {
-      normalizePluginTags(plugin.tags).forEach((tag) => tags.add(tag));
-    });
-    return Array.from(tags).sort();
-  });
-
-  const tagOptions = computed(() => {
-    const counts = new Map<string, number>();
-    for (const plugin of plugins.value) {
-      for (const tag of normalizePluginTags(plugin.tags))
-        counts.set(tag, (counts.get(tag) || 0) + 1);
-    }
-    return allTags.value
-      .map((tag) => ({ label: tag, value: tag, count: counts.get(tag) || 0 }))
-      .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label, "zh-CN"));
-  });
-
   const categoryOptions = computed(() => {
     const counts = plugins.value.reduce<Record<string, number>>(
       (acc, plugin) => {
@@ -538,35 +476,48 @@ export const usePluginStore = defineStore("plugins", () => {
       },
       { all: plugins.value.length },
     );
-    const options: { label: string; value: string }[] = [
-      { label: `全部 (${counts.all || 0})`, value: "all" },
+    const options: { label: string; value: string; count: number }[] = [
+      { label: "全部", value: "all", count: counts.all || 0 },
       ...PLUGIN_CATEGORY_OPTIONS.filter((option) => counts[option.value]).map((option) => ({
-        label: `${option.label} (${counts[option.value] || 0})`,
+        label: option.label,
         value: option.value,
+        count: counts[option.value] || 0,
       })),
     ];
     if (counts.other) {
-      options.push({ label: `${PLUGIN_CATEGORY_LABELS.other} (${counts.other})`, value: "other" });
+      options.push({
+        label: PLUGIN_CATEGORY_LABELS.other,
+        value: "other",
+        count: counts.other,
+      });
     }
     return options;
   });
 
+  const searchIndex = computed(() => createPluginSearchIndex(plugins.value));
+
   const filteredPlugins = computed(() => {
     const searchValue = normalizeSearchValue(searchQuery.value);
+    const category = selectedCategory.value || "all";
+    const scoreMap = searchValue ? searchIndex.value.search(searchValue) : null;
+
     const filtered = plugins.value.filter((plugin) => {
-      const category = selectedCategory.value || "all";
       const matchesCategory =
         category === "all" || normalizePluginCategory(plugin.category) === category;
       if (!matchesCategory) return false;
-      if (!searchValue && !selectedTags.value.length) return true;
-      const matchesSearch = !searchValue || pluginMatchesSearch(plugin, searchValue);
-      const tags = normalizePluginTags(plugin.tags);
-      const matchesTag =
-        !selectedTags.value.length || selectedTags.value.some((tag) => tags.includes(tag));
-      return matchesSearch && matchesTag;
+      return !scoreMap || scoreMap.has(plugin);
     });
 
-    filtered.sort(comparePlugins);
+    const direction = sortDirection.value === "asc" ? 1 : -1;
+    filtered.sort((a, b) => {
+      if (scoreMap && sortBy.value === "default") {
+        const scoreDiff = (scoreMap.get(b) || 0) - (scoreMap.get(a) || 0);
+        if (scoreDiff !== 0) return direction * scoreDiff;
+      }
+      const baseOrder = comparePlugins(a, b);
+      if (baseOrder !== 0 || !scoreMap) return baseOrder;
+      return (scoreMap.get(b) || 0) - (scoreMap.get(a) || 0);
+    });
 
     return filtered;
   });
@@ -1821,17 +1772,9 @@ export const usePluginStore = defineStore("plugins", () => {
     searchQuery.value = query;
   }
 
-  function setSelectedTag(tag: string | null): void {
-    selectedTag.value = tag;
-  }
-
-  function setSelectedTags(tags: string[]): void {
-    selectedTags.value = normalizePluginTags(tags);
-    currentPage.value = 1;
-  }
-
   function setSelectedCategory(category: string): void {
     selectedCategory.value = category || "all";
+    currentPage.value = 1;
   }
 
   function setCurrentPage(page: number): void {
@@ -1849,19 +1792,12 @@ export const usePluginStore = defineStore("plugins", () => {
     currentPage.value = 1;
   }
 
-  function setFuzzySearchEnabled(value: boolean): void {
-    fuzzySearchEnabled.value = Boolean(value);
-    currentPage.value = 1;
-  }
-
   function resetPluginFilters(): void {
     searchQuery.value = "";
-    selectedTag.value = null;
     selectedCategory.value = "all";
     currentPage.value = 1;
     sortBy.value = "updated";
     sortDirection.value = "desc";
-    fuzzySearchEnabled.value = false;
   }
 
   function refreshRandomOrder(): void {
@@ -1892,8 +1828,6 @@ export const usePluginStore = defineStore("plugins", () => {
     setupStatus,
     siteConfig,
     searchQuery,
-    selectedTag,
-    selectedTags,
     selectedCategory,
     currentPage,
     pageSize,
@@ -1901,7 +1835,6 @@ export const usePluginStore = defineStore("plugins", () => {
     themeMode,
     sortBy,
     sortDirection,
-    fuzzySearchEnabled,
     isLoading,
     randomSeed,
     apiBaseUrl,
@@ -1909,8 +1842,6 @@ export const usePluginStore = defineStore("plugins", () => {
     communityRepoUrl,
     irisMaskActive,
     irisMaskPosition,
-    allTags,
-    tagOptions,
     categoryOptions,
     filteredPlugins,
     totalPages,
@@ -1989,13 +1920,10 @@ export const usePluginStore = defineStore("plugins", () => {
     loadGithubRepositories,
     loadProviderRepositories,
     setSearchQuery,
-    setSelectedTag,
-    setSelectedTags,
     setSelectedCategory,
     setCurrentPage,
     setSortBy,
     setSortDirection,
-    setFuzzySearchEnabled,
     updatePluginInList,
     resetPluginFilters,
     setThemeMode,
