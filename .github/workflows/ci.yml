@@ -162,7 +162,7 @@ jobs:
           cache-dependency-path: apps/market-web/package-lock.json
 
       - name: Install Vite+ CLI
-        run: npm install --global vite-plus@1.5.1
+        run: npm install --global vite-plus@1.9.0
 
       - name: Install web dependencies
         working-directory: apps/market-web

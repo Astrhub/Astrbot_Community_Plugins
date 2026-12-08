@@ -363,6 +363,8 @@ vp check          # 格式、Lint 与类型检查
 vp test --run     # 前端单元测试
 ```
 
+升级 Vite+ 时，先在 `apps/market-web` 安装现有锁定依赖，再运行 `vp migrate --no-interactive --no-agent --no-editor --no-hooks`，按新版依赖固定 `overrides.vitest`，用 npm 更新并提交该目录的 `package-lock.json`，同时将 CI 的 Vite+ CLI 升到同一版本。
+
 安装本地 Git hooks（前端在 `pre-commit` 自动运行 `vp staged`，后端在 `pre-push` 运行 Ruff 检查）：
 
 ```bash

@@ -511,8 +511,7 @@
           即将把 <strong>{{ purposeLabel(pendingBindPurpose) }}</strong> 的存储配置从
           <code>{{ currentBindingProfileId(pendingBindPurpose) || "未绑定" }}</code>
           切换为
-          <code>{{ bindingDrafts[pendingBindPurpose] }}</code
-          >。
+          <code>{{ bindingDrafts[pendingBindPurpose] }}</code>。
         </p>
         <p>
           切换后，新的写入会立即路由到目标配置；源配置上已有的活动对象将自动进入后台迁移队列，并保留历史公开链接的兼容访问。

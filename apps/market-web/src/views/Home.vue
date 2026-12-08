@@ -338,13 +338,9 @@ function normalizeQuery(query: Record<string, unknown>): Record<string, string> 
         <p>{{ marketSubtitle }}</p>
       </div>
       <div class="market-stats" aria-label="插件市场统计">
-        <span
-          ><strong>{{ pluginCount }}</strong> 个插件</span
-        >
+        <span><strong>{{ pluginCount }}</strong> 个插件</span>
         <i aria-hidden="true"></i>
-        <span
-          ><strong>{{ authorCount }}</strong> 位作者</span
-        >
+        <span><strong>{{ authorCount }}</strong> 位作者</span>
         <i aria-hidden="true"></i>
         <span class="market-stats__open">开源驱动</span>
       </div>
