@@ -558,6 +558,11 @@ class ArtifactRepository(Protocol):
     ) -> dict[str, dict[str, Any]]:
         """Map the requested plugin IDs to their current publication records."""
 
+    async def list_published_artifacts(
+        self, plugin_id: str, *, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        """List published artifacts for a single plugin, newest published first."""
+
     async def list_review_decisions(self, artifact_id: str) -> list[dict[str, Any]]:
         """List the artifact's review decisions in chronological order."""
 
@@ -2579,6 +2584,24 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
         )
         return {str(row["plugin_id"]): _record(row) for row in rows}
 
+    async def list_published_artifacts(
+        self, plugin_id: str, *, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        clamped = max(1, min(int(limit), 100))
+        rows = await self._pool().fetch(
+            """
+            SELECT *
+              FROM plugin_artifacts
+             WHERE plugin_id = $1
+               AND publication_status = 'published'
+             ORDER BY COALESCE(published_at, created_at) DESC, created_at DESC
+             LIMIT $2
+            """,
+            plugin_id,
+            clamped,
+        )
+        return [_record(row) for row in rows]
+
     async def list_review_decisions(self, artifact_id: str) -> list[dict[str, Any]]:
         rows = await self._pool().fetch(
             "SELECT * FROM review_decisions WHERE artifact_id = $1 ORDER BY created_at",
@@ -4295,6 +4318,25 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
                     }
                 )
         return publications
+
+    async def list_published_artifacts(
+        self, plugin_id: str, *, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        clamped = max(1, min(int(limit), 100))
+        matching = [
+            artifact
+            for artifact in self.artifacts.values()
+            if str(artifact.get("plugin_id") or "") == str(plugin_id)
+            and artifact.get("publication_status") == "published"
+        ]
+        matching.sort(
+            key=lambda item: (
+                str(item.get("published_at") or item.get("created_at") or ""),
+                str(item.get("created_at") or ""),
+            ),
+            reverse=True,
+        )
+        return deepcopy(matching[:clamped])
 
     async def list_review_decisions(self, artifact_id: str) -> list[dict[str, Any]]:
         values = [

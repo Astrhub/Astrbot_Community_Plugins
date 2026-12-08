@@ -9,10 +9,14 @@ from urllib.parse import quote
 from .base import (
     CHANGELOG_CANDIDATES,
     COMMIT_SHA_PATTERN,
+    MAX_RELEASES_LIMIT,
     PLUGIN_I18N_LOCALE_PATTERN,
     PLUGIN_I18N_MAX_FILES,
     README_CANDIDATES,
     BaseGitProviderAdapter,
+    clamp_releases_limit,
+    match_changelog_filename,
+    normalize_release_entry,
     parse_i18n_metadata_json,
     parse_metadata_yaml_bytes,
     utc_now_iso,
@@ -389,6 +393,96 @@ class GiteaAdapter(BaseGitProviderAdapter):
                     "cached": False,
                 }
         return None
+
+    async def fetch_changelog_document(
+        self,
+        ref: RepositoryRef,
+        *,
+        preferred_path: str = "",
+        access_token: str = "",
+    ) -> dict[str, Any] | None:
+        resp = await self.safe_request(
+            "GET",
+            f"{self.api_base}/repos/{quote(ref.owner, safe='')}/{quote(ref.repo_name, safe='')}",
+            headers=self._headers(access_token),
+        )
+        if resp.status_code == 404:
+            return None
+        self._check_response_errors(resp)
+        if resp.status_code != 200 or not isinstance(resp.json(), dict):
+            return None
+        branch = str(resp.json().get("default_branch") or "main").strip() or "main"
+        filename = preferred_path.strip()
+        if not filename:
+            root_entries = await self._fetch_contents_dir(ref, "", branch, access_token)
+            file_names = [
+                str(item.get("name") or "")
+                for item in root_entries
+                if item.get("type") == "file" and item.get("name")
+            ]
+            filename = match_changelog_filename(file_names) or ""
+        if not filename:
+            return None
+        raw = await self._fetch_raw_file(ref, filename, branch, access_token)
+        if not raw:
+            return None
+        return {
+            "content": raw.decode("utf-8", errors="replace"),
+            "source_url": self._raw_web_url(ref, branch, filename),
+            "file_path": filename,
+            "fetched_at": utc_now_iso(),
+            "cached": False,
+        }
+
+    async def fetch_releases(
+        self,
+        ref: RepositoryRef,
+        *,
+        access_token: str = "",
+        limit: int = MAX_RELEASES_LIMIT,
+    ) -> list[dict[str, Any]]:
+        clamped = clamp_releases_limit(limit)
+        resp = await self.safe_request(
+            "GET",
+            f"{self.api_base}/repos/{quote(ref.owner, safe='')}/{quote(ref.repo_name, safe='')}"
+            "/releases",
+            headers=self._headers(access_token),
+            params={"draft": "false", "limit": str(clamped)},
+        )
+        if resp.status_code == 404:
+            return []
+        self._check_response_errors(resp)
+        if resp.status_code != 200:
+            return []
+        payload = resp.json()
+        if not isinstance(payload, list):
+            return []
+        items: list[dict[str, Any]] = []
+        for entry in payload[:clamped]:
+            if not isinstance(entry, Mapping):
+                continue
+            tag_name = str(entry.get("tag_name") or "").strip()
+            fallback_url = (
+                f"https://gitea.com/{quote(ref.owner, safe='')}/{quote(ref.repo_name, safe='')}"
+                f"/releases/tag/{quote(tag_name, safe='')}"
+                if tag_name
+                else ""
+            )
+            normalized = normalize_release_entry(
+                tag_name=tag_name,
+                name=entry.get("name"),
+                body=entry.get("body"),
+                prerelease=entry.get("prerelease"),
+                draft=entry.get("draft"),
+                published_at=entry.get("published_at") or entry.get("created_at"),
+                html_url=entry.get("html_url"),
+                fallback_url=fallback_url,
+                commit_sha=entry.get("target_commitish"),
+                provider=self.provider,
+            )
+            if normalized is not None:
+                items.append(normalized)
+        return items
 
     async def resolve_archive_source(
         self,

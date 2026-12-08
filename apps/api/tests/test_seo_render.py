@@ -1127,3 +1127,36 @@ def test_contact_email_meta_and_boot_overlay_template_invariants(
     assert '<meta name="astrhub-contact-email" content="support@example.org" />' in real_home.text
     body_start = real_home.text.index("<body>")
     assert "页面暂时无法加载" not in real_home.text[body_start:]
+
+
+def test_plugin_detail_tab_query_keeps_canonical_and_renders_compatibility_facts(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    store = InMemoryMarketStore()
+    alice = store.upsert_github_user({"id": "202", "login": "AliceGH", "name": "Alice"})
+    plugin = store.register_plugin(
+        alice,
+        {
+            "name": "astrbot_plugin_compat",
+            "display_name": "兼容插件",
+            "desc": "带兼容信息插件",
+            "author": "Alice",
+            "repo": "https://github.com/AliceGH/astrbot_plugin_compat",
+            "version": "2.0.0",
+            "astrbot_version": ">=4.28.0",
+            "support_platforms": ["aiocqhttp", "telegram"],
+        },
+    )
+    store.update_plugin_status(plugin["id"], "listed", None)
+
+    client, _ = _setup_client(tmp_path, monkeypatch, store=store)
+    resp = client.get("/plugin/AliceGH/astrbot_plugin_compat?tab=changelog")
+    assert resp.status_code == 200
+    assert _count_h1(resp.text) == 1
+    assert "<h1>兼容插件</h1>" in resp.text
+    assert (
+        '<link rel="canonical" href="https://market.example.org/plugin/AliceGH/astrbot_plugin_compat" />'
+        in resp.text
+    )
+    assert "<span>适用 AstrBot：&gt;=4.28.0</span>" in resp.text
+    assert "<span>支持平台：aiocqhttp、telegram</span>" in resp.text

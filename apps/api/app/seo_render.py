@@ -581,6 +581,14 @@ def build_plugin_detail_page(ctx: SiteSeoContext, plugin: Mapping[str, Any]) -> 
     facts: list[str] = []
     if version:
         facts.append(f"<span>版本：{escape_html(version)}</span>")
+    astrbot_version = str(plugin.get("astrbot_version") or "").strip()
+    if astrbot_version:
+        facts.append(f"<span>适用 AstrBot：{escape_html(astrbot_version)}</span>")
+    raw_platforms = plugin.get("support_platforms")
+    if isinstance(raw_platforms, list):
+        platforms = [str(item).strip() for item in raw_platforms if str(item).strip()]
+        if platforms:
+            facts.append(f"<span>支持平台：{escape_html('、'.join(platforms))}</span>")
     if owner:
         facts.append(
             f'<span>发布者：<a href="{escape_html(author_public_path(owner))}">'

@@ -94,6 +94,11 @@ from .email_challenges import (
     reserve_site_email_daily_limit,
 )
 from .env_file import write_env_file
+from .git_sources.base import (
+    MAX_RELEASES_LIMIT,
+    match_changelog_filename,
+    normalize_release_entry,
+)
 from .git_sources.credentials import require_oauth_credential_key
 from .git_sources.models import (
     ATOMGIT_DEFAULT_API_BASE,
@@ -264,6 +269,9 @@ GITHUB_RATE_LIMIT_MESSAGE = (
     "GitHub API rate limit reached. Provide a read-only GitHub token and try again."
 )
 README_CACHE_TTL_SECONDS = 3600
+CHANGELOG_EMPTY_CACHE_TTL_SECONDS = 900
+RELEASES_CACHE_TTL_SECONDS = 1800
+RELEASES_EMPTY_CACHE_TTL_SECONDS = 900
 README_MAX_CONTENT_BYTES = 1_000_000
 README_CANDIDATES = ("README.md", "Readme.md", "readme.md", "README.MD", "README")
 CHANGELOG_CANDIDATES = (
@@ -2075,6 +2083,62 @@ def register_routes(app: FastAPI) -> None:
         plugin = await get_plugin_or_404(request, plugin_id)
         return await plugin_readme_response(request, plugin, path, refresh=True)
 
+    @app.get(
+        "/v1/plugins/{plugin_id}/changelog",
+        tags=["plugins"],
+        summary="获取插件更新日志",
+        description="获取插件仓库的 CHANGELOG 文档，若不存在则回退至上游 Releases 说明。无需登录。",
+        responses={
+            200: {"description": "更新日志内容"},
+            404: {"description": "插件不存在"},
+        },
+    )
+    async def plugin_changelog(request: Request, plugin_id: str) -> dict[str, Any]:
+        plugin = await get_plugin_or_404(request, plugin_id)
+        return await plugin_changelog_response(request, plugin, refresh=False)
+
+    @app.post(
+        "/v1/plugins/{plugin_id}/changelog/refresh",
+        tags=["plugins"],
+        summary="刷新插件更新日志缓存",
+        description="绕过服务端缓存重新获取插件更新日志。无需登录。",
+        responses={
+            200: {"description": "更新日志内容"},
+            404: {"description": "插件不存在"},
+        },
+    )
+    async def refresh_plugin_changelog(request: Request, plugin_id: str) -> dict[str, Any]:
+        plugin = await get_plugin_or_404(request, plugin_id)
+        return await plugin_changelog_response(request, plugin, refresh=True)
+
+    @app.get(
+        "/v1/plugins/{plugin_id}/versions",
+        tags=["plugins"],
+        summary="获取插件版本与兼容信息",
+        description="返回插件当前版本、兼容信息、已发布 CDN 版本与上游 Releases 列表。无需登录。",
+        responses={
+            200: {"description": "插件版本列表"},
+            404: {"description": "插件不存在"},
+        },
+    )
+    async def plugin_versions(request: Request, plugin_id: str) -> dict[str, Any]:
+        plugin = await get_plugin_or_404(request, plugin_id)
+        return await plugin_versions_response(request, plugin, refresh=False)
+
+    @app.post(
+        "/v1/plugins/{plugin_id}/versions/refresh",
+        tags=["plugins"],
+        summary="刷新插件版本缓存",
+        description="绕过服务端缓存重新获取插件版本与上游 Releases 列表。无需登录。",
+        responses={
+            200: {"description": "插件版本列表"},
+            404: {"description": "插件不存在"},
+        },
+    )
+    async def refresh_plugin_versions(request: Request, plugin_id: str) -> dict[str, Any]:
+        plugin = await get_plugin_or_404(request, plugin_id)
+        return await plugin_versions_response(request, plugin, refresh=True)
+
     @app.patch(
         "/v1/plugins/{plugin_id}",
         tags=["submissions"],
@@ -3785,13 +3849,391 @@ async def save_plugin_readme_cache(
 
 
 async def delete_plugin_readme_cache(request: Request, cache_key: str) -> None:
-    redis_client = getattr(get_store(request), "redis", None)
+    await delete_store_redis_cache(get_store(request), cache_key)
+
+
+def plugin_changelog_cache_key(plugin_id: str, repo: str) -> str:
+    digest = hashlib.sha256(f"{plugin_id}\0{repo}".encode("utf-8")).hexdigest()
+    return f"market:plugin-changelog:v1:{digest}"
+
+
+def plugin_releases_cache_key(plugin_id: str, repo: str) -> str:
+    digest = hashlib.sha256(f"{plugin_id}\0{repo}".encode("utf-8")).hexdigest()
+    return f"market:plugin-releases:v1:{digest}"
+
+
+async def load_store_json_cache(store: Any, cache_key: str) -> dict[str, Any] | None:
+    redis_client = getattr(store, "redis", None)
+    if not redis_client:
+        return None
+    try:
+        raw = await redis_client.get(cache_key)
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8")
+        payload = json.loads(raw) if raw else None
+    except (UnicodeError, json.JSONDecodeError, TypeError, OSError, RuntimeError, RedisError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    return payload
+
+
+async def save_store_json_cache(
+    store: Any,
+    cache_key: str,
+    payload: dict[str, Any],
+    *,
+    ttl_seconds: int,
+) -> None:
+    redis_client = getattr(store, "redis", None)
+    if not redis_client:
+        return
+    try:
+        await redis_client.set(
+            cache_key,
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+            ex=ttl_seconds,
+        )
+    except (OSError, RuntimeError, TypeError, RedisError):
+        return
+
+
+async def delete_store_redis_cache(store: Any, cache_key: str) -> None:
+    redis_client = getattr(store, "redis", None)
     if not redis_client:
         return
     try:
         await redis_client.delete(cache_key)
     except (OSError, RuntimeError, TypeError, RedisError):
         return
+
+
+async def invalidate_plugin_document_caches(store: Any, plugin: Mapping[str, Any]) -> None:
+    plugin_id = str(plugin.get("id") or "")
+    repo = str(plugin.get("repo") or "")
+    if not plugin_id or not repo:
+        return
+    await delete_store_redis_cache(store, plugin_changelog_cache_key(plugin_id, repo))
+    await delete_store_redis_cache(store, plugin_releases_cache_key(plugin_id, repo))
+
+
+def extract_changelog_filename_hint(changelog_url: Any) -> str:
+    raw = str(changelog_url or "").strip()
+    if not raw:
+        return ""
+    try:
+        path = unquote(urlparse(raw).path)
+    except ValueError:
+        return ""
+    filename = path.rsplit("/", 1)[-1].strip()
+    if not filename or filename in {".", ".."} or "/" in filename or "\\" in filename:
+        return ""
+    if filename in CHANGELOG_CANDIDATES or filename.lower() in {"changelog.md", "changelog"}:
+        return filename
+    return ""
+
+
+async def get_cached_plugin_releases(
+    request: Request,
+    plugin: Mapping[str, Any],
+    *,
+    refresh: bool,
+) -> tuple[list[dict[str, Any]], bool, str, str]:
+    store = get_store(request)
+    plugin_id = str(plugin.get("id") or "")
+    repo = str(plugin.get("repo") or "")
+    cache_key = plugin_releases_cache_key(plugin_id, repo)
+    if refresh:
+        await delete_store_redis_cache(store, cache_key)
+    else:
+        cached_payload = await load_store_json_cache(store, cache_key)
+        if cached_payload is not None and isinstance(cached_payload.get("items"), list):
+            return (
+                list(cached_payload["items"]),
+                True,
+                str(cached_payload.get("fetched_at") or ""),
+                "",
+            )
+    fetched_at = isoformat_utc(datetime.now(UTC))
+    try:
+        items = await fetch_plugin_releases(request.app, plugin, limit=MAX_RELEASES_LIMIT)
+    except (GithubMetadataError, GitSourceError, httpx.HTTPError, ValueError) as exc:
+        LOGGER.info(
+            "Plugin releases fetch failed",
+            extra={"plugin_id": plugin_id, "error": str(exc)},
+        )
+        return [], False, fetched_at, "暂时无法从仓库获取 Release 记录，请稍后重试"
+    ttl = RELEASES_CACHE_TTL_SECONDS if items else RELEASES_EMPTY_CACHE_TTL_SECONDS
+    await save_store_json_cache(
+        store,
+        cache_key,
+        {"items": items, "fetched_at": fetched_at},
+        ttl_seconds=ttl,
+    )
+    return items, False, fetched_at, ""
+
+
+async def plugin_changelog_response(
+    request: Request,
+    plugin: dict[str, Any],
+    *,
+    refresh: bool,
+) -> dict[str, Any]:
+    store = get_store(request)
+    plugin_id = str(plugin.get("id") or "")
+    repo = str(plugin.get("repo") or "").strip()
+    cache_key = plugin_changelog_cache_key(plugin_id, repo)
+    releases_cache_key = plugin_releases_cache_key(plugin_id, repo)
+    if refresh:
+        await delete_store_redis_cache(store, cache_key)
+        await delete_store_redis_cache(store, releases_cache_key)
+    else:
+        cached_payload = await load_store_json_cache(store, cache_key)
+        if cached_payload is not None and cached_payload.get("source") in {
+            "file",
+            "releases",
+            "none",
+        }:
+            return {**cached_payload, "cached": True, "upstream_error": ""}
+
+    fetched_at = isoformat_utc(datetime.now(UTC))
+    file_error = ""
+    document: dict[str, Any] | None = None
+    try:
+        document = await fetch_plugin_changelog_file(request.app, plugin)
+    except (GithubMetadataError, GitSourceError, httpx.HTTPError, UnicodeError, ValueError) as exc:
+        LOGGER.info(
+            "Plugin CHANGELOG fetch failed",
+            extra={"plugin_id": plugin_id, "error": str(exc)},
+        )
+        file_error = "暂时无法从仓库获取更新日志，请稍后重试"
+
+    if document and str(document.get("content") or ""):
+        payload = {
+            "source": "file",
+            "content": str(document["content"]),
+            "source_url": str(document.get("source_url") or ""),
+            "file_path": str(document.get("file_path") or ""),
+            "repo_url": repo,
+            "fetched_at": str(document.get("fetched_at") or fetched_at),
+            "cached": False,
+            "releases": [],
+            "upstream_error": "",
+        }
+        await save_store_json_cache(store, cache_key, payload, ttl_seconds=README_CACHE_TTL_SECONDS)
+        return payload
+
+    (
+        releases,
+        releases_cached,
+        releases_fetched_at,
+        releases_error,
+    ) = await get_cached_plugin_releases(request, plugin, refresh=False)
+    if releases:
+        try:
+            ref = parse_repository_ref(repo)
+        except GitSourceError:
+            ref = None
+        if ref is not None and ref.provider == "gitlab":
+            releases_page_url = f"{ref.repo_url}/-/releases"
+        elif ref is not None:
+            releases_page_url = f"{ref.repo_url}/releases"
+        else:
+            releases_page_url = f"{repo.rstrip('/')}/releases" if repo else ""
+        payload = {
+            "source": "releases",
+            "content": "",
+            "source_url": releases_page_url,
+            "file_path": "",
+            "repo_url": repo,
+            "fetched_at": releases_fetched_at or fetched_at,
+            "cached": releases_cached,
+            "releases": releases,
+            "upstream_error": "",
+        }
+        await save_store_json_cache(
+            store, cache_key, payload, ttl_seconds=RELEASES_CACHE_TTL_SECONDS
+        )
+        return payload
+
+    upstream_error = file_error or releases_error
+    empty_payload = {
+        "source": "none",
+        "content": "",
+        "source_url": "",
+        "file_path": "",
+        "repo_url": repo,
+        "fetched_at": releases_fetched_at or fetched_at,
+        "cached": False,
+        "releases": [],
+        "upstream_error": upstream_error,
+    }
+    if not upstream_error:
+        await save_store_json_cache(
+            store,
+            cache_key,
+            empty_payload,
+            ttl_seconds=CHANGELOG_EMPTY_CACHE_TTL_SECONDS,
+        )
+    return empty_payload
+
+
+async def plugin_versions_response(
+    request: Request,
+    plugin: dict[str, Any],
+    *,
+    refresh: bool,
+) -> dict[str, Any]:
+    enriched = (await enrich_plugins_with_artifacts(request, [plugin]))[0]
+    current_version = str(enriched.get("version") or "").strip()
+    repo_version = str(enriched.get("repo_version") or current_version).strip()
+    published_version = str(enriched.get("published_version") or "").strip()
+    is_cdn = cdn_enabled(enriched)
+    cdn_synced = bool(
+        is_cdn
+        and published_version
+        and versions_match(repo_version or current_version, published_version)
+    )
+    support_platforms = [
+        str(item).strip()
+        for item in (
+            enriched.get("support_platforms")
+            if isinstance(enriched.get("support_platforms"), list)
+            else []
+        )
+        if str(item).strip()
+    ]
+    current = {
+        "version": current_version,
+        "repo_version": repo_version,
+        "published_version": published_version,
+        "cdn_enabled": is_cdn,
+        "cdn_synced": cdn_synced,
+        "download_url": str(enriched.get("download_url") or "").strip(),
+        "version_updated_at": str(
+            enriched.get("version_updated_at") or enriched.get("updated_at") or ""
+        ).strip(),
+        "astrbot_version": str(enriched.get("astrbot_version") or "").strip(),
+        "support_platforms": support_platforms,
+    }
+
+    cdn_artifacts: list[dict[str, Any]] = []
+    runtime = request.app.state.artifact_runtime
+    settings = await runtime_settings_for_app(request.app)
+    if runtime.config.enabled and runtime.repository is not None and is_cdn:
+        raw_artifacts = await runtime.repository.list_published_artifacts(
+            str(enriched["id"]), limit=50
+        )
+        for artifact in raw_artifacts:
+            if artifact.get("publication_status") != "published":
+                continue
+            dl_url = normalize_publication_download_url(
+                {**artifact, "plugin_id": enriched["id"]},
+                settings.web_url,
+            )
+            cdn_artifacts.append(
+                {
+                    "artifact_id": str(artifact.get("id") or ""),
+                    "version": str(artifact.get("version") or "").strip(),
+                    "normalized_version": str(artifact.get("normalized_version") or "").strip(),
+                    "published_at": str(
+                        artifact.get("published_at") or artifact.get("created_at") or ""
+                    ).strip(),
+                    "size_bytes": max(0, parse_int(artifact.get("size_bytes"), 0)),
+                    "archive_sha256": str(artifact.get("archive_sha256") or "").strip(),
+                    "source_ref": str(artifact.get("source_ref") or "").strip(),
+                    "source_commit_sha": str(artifact.get("source_commit_sha") or "").strip(),
+                    "download_url": dl_url,
+                }
+            )
+
+    releases, releases_cached, fetched_at, releases_error = await get_cached_plugin_releases(
+        request, enriched, refresh=refresh
+    )
+
+    items: list[dict[str, Any]] = []
+    used_release_indexes: set[int] = set()
+    for cdn_item in cdn_artifacts:
+        matched_idx: int | None = None
+        for idx, release in enumerate(releases):
+            if idx in used_release_indexes:
+                continue
+            if versions_match(cdn_item["version"], str(release.get("tag_name") or "")):
+                matched_idx = idx
+                used_release_indexes.add(idx)
+                break
+        matched_release = releases[matched_idx] if matched_idx is not None else None
+        sources = ["cdn", "release"] if matched_release else ["cdn"]
+        items.append(
+            {
+                "version": cdn_item["version"]
+                or (str(matched_release.get("tag_name") or "") if matched_release else ""),
+                "title": (
+                    str(matched_release.get("name") or "")
+                    if matched_release
+                    else cdn_item["version"]
+                ),
+                "published_at": cdn_item["published_at"]
+                or (str(matched_release.get("published_at") or "") if matched_release else ""),
+                "prerelease": bool(matched_release.get("prerelease")) if matched_release else False,
+                "is_current": False,
+                "sources": sources,
+                "cdn": cdn_item,
+                "release_notes": str(matched_release.get("body") or "") if matched_release else "",
+                "release_url": str(matched_release.get("html_url") or "")
+                if matched_release
+                else "",
+                "commit_sha": cdn_item["source_commit_sha"]
+                or (str(matched_release.get("commit_sha") or "") if matched_release else ""),
+            }
+        )
+
+    for idx, release in enumerate(releases):
+        if idx in used_release_indexes:
+            continue
+        items.append(
+            {
+                "version": str(release.get("tag_name") or ""),
+                "title": str(release.get("name") or release.get("tag_name") or ""),
+                "published_at": str(release.get("published_at") or ""),
+                "prerelease": bool(release.get("prerelease")),
+                "is_current": False,
+                "sources": ["release"],
+                "cdn": None,
+                "release_notes": str(release.get("body") or ""),
+                "release_url": str(release.get("html_url") or ""),
+                "commit_sha": str(release.get("commit_sha") or ""),
+            }
+        )
+
+    items.sort(
+        key=lambda item: (str(item.get("published_at") or ""), str(item.get("version") or "")),
+        reverse=True,
+    )
+
+    current_artifact_id = str(enriched.get("current_artifact_id") or "").strip()
+    current_marked = False
+    if current_artifact_id:
+        for item in items:
+            cdn_entry = item.get("cdn")
+            if isinstance(cdn_entry, dict) and cdn_entry.get("artifact_id") == current_artifact_id:
+                item["is_current"] = True
+                current_marked = True
+                break
+    if not current_marked and current_version:
+        for item in items:
+            if versions_match(str(item.get("version") or ""), current_version):
+                item["is_current"] = True
+                break
+
+    return {
+        "current": current,
+        "items": items,
+        "total": len(items),
+        "cached": releases_cached,
+        "fetched_at": fetched_at,
+        "releases_error": releases_error,
+    }
 
 
 def notification_preference_enabled(user: dict[str, Any] | None, key: str) -> bool:
@@ -4543,6 +4985,7 @@ async def refresh_plugin_github_metadata_for_plugin(
         )
         if updated:
             invalidate_seo_caches(app)
+            await invalidate_plugin_document_caches(app.state.store, updated)
             await CdnSubscriptions(app.state.store).queue_version(updated)
         return updated
     except PluginIdentityConflict as exc:
@@ -4837,6 +5280,171 @@ def build_plugin_readme_document(content: str, source_url: str) -> dict[str, Any
         "fetched_at": isoformat_utc(datetime.now(UTC)),
         "cached": False,
     }
+
+
+async def fetch_plugin_changelog_file(
+    app: FastAPI,
+    plugin: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    raw_repo = str(plugin.get("repo") or "").strip()
+    try:
+        ref = parse_repository_ref(raw_repo)
+    except GitSourceError:
+        return None
+    settings = await runtime_settings_for_app(app)
+    hint = extract_changelog_filename_hint(plugin.get("changelog_url"))
+    if ref.provider in THIRD_PARTY_PROVIDERS:
+        adapter = _git_adapter_for(app, settings, ref.provider)
+        try:
+            return await adapter.fetch_changelog_document(ref, preferred_path=hint)
+        except GitSourceError as exc:
+            raise GithubMetadataError(exc.message, exc.status_code) from exc
+
+    match = GITHUB_REPO_PATTERN.fullmatch(ref.repo_url)
+    if not match:
+        return None
+    owner = match.group("owner")
+    repo_name = match.group("repo")
+    runtime_config = await load_system_options(app.state.store)
+    token_statuses = parse_github_api_token_statuses(
+        runtime_config.get("GITHUB_API_TOKEN_STATUS", "")
+    )
+    token = next_system_github_api_token(app, settings, token_statuses)
+    headers = github_api_headers(settings=settings, token=token, token_statuses=token_statuses)
+    status_store = app.state.store if token else None
+    async with httpx.AsyncClient(timeout=10, follow_redirects=True) as client:
+        filename = hint
+        if not filename:
+            entries = await fetch_github_repo_directory(
+                client,
+                owner,
+                repo_name,
+                "",
+                headers,
+                store=status_store,
+            )
+            if entries is None:
+                return None
+            file_names = [
+                str(entry.get("name") or "")
+                for entry in entries
+                if entry.get("type") == "file" and entry.get("name")
+            ]
+            filename = match_changelog_filename(file_names) or ""
+        if not filename:
+            return None
+
+        response = await github_get(
+            client,
+            f"https://api.github.com/repos/{owner}/{repo_name}/contents/{quote(filename, safe='/')}",
+            headers,
+            store=status_store,
+        )
+        raise_for_github_rate_limit(response)
+        document = github_content_document(response)
+        if document:
+            return {**document, "file_path": filename}
+
+        branches = await github_readme_branches(
+            client,
+            owner,
+            repo_name,
+            headers,
+            store=status_store,
+        )
+        for branch in branches:
+            raw_url = (
+                "https://raw.githubusercontent.com/"
+                f"{owner}/{repo_name}/{quote(branch, safe='')}/{quote(filename, safe='/')}"
+            )
+            raw_response = await client.get(
+                raw_url,
+                headers={"accept": "text/plain", "user-agent": "astrbot-community-plugins"},
+            )
+            if raw_response.status_code != 200:
+                continue
+            content = github_response_text(raw_response)
+            if content:
+                return {
+                    **build_plugin_readme_document(content, raw_url),
+                    "file_path": filename,
+                }
+    return None
+
+
+async def fetch_plugin_releases(
+    app: FastAPI,
+    plugin: Mapping[str, Any],
+    *,
+    limit: int = MAX_RELEASES_LIMIT,
+) -> list[dict[str, Any]]:
+    raw_repo = str(plugin.get("repo") or "").strip()
+    try:
+        ref = parse_repository_ref(raw_repo)
+    except GitSourceError:
+        return []
+    settings = await runtime_settings_for_app(app)
+    clamped = max(1, min(int(limit), MAX_RELEASES_LIMIT))
+    if ref.provider in THIRD_PARTY_PROVIDERS:
+        adapter = _git_adapter_for(app, settings, ref.provider)
+        try:
+            return await adapter.fetch_releases(ref, limit=clamped)
+        except GitSourceError as exc:
+            raise GithubMetadataError(exc.message, exc.status_code) from exc
+
+    match = GITHUB_REPO_PATTERN.fullmatch(ref.repo_url)
+    if not match:
+        return []
+    owner = match.group("owner")
+    repo_name = match.group("repo")
+    runtime_config = await load_system_options(app.state.store)
+    token_statuses = parse_github_api_token_statuses(
+        runtime_config.get("GITHUB_API_TOKEN_STATUS", "")
+    )
+    token = next_system_github_api_token(app, settings, token_statuses)
+    headers = github_api_headers(settings=settings, token=token, token_statuses=token_statuses)
+    status_store = app.state.store if token else None
+    async with httpx.AsyncClient(timeout=10, follow_redirects=True) as client:
+        response = await github_get(
+            client,
+            f"https://api.github.com/repos/{owner}/{repo_name}/releases?per_page={clamped}",
+            headers,
+            store=status_store,
+        )
+        raise_for_github_rate_limit(response)
+        if response.status_code == 404:
+            return []
+        if response.status_code != 200:
+            raise GithubMetadataError("GitHub releases fetch failed", 502)
+        payload = response.json()
+        if not isinstance(payload, list):
+            return []
+        items: list[dict[str, Any]] = []
+        for entry in payload[:clamped]:
+            if not isinstance(entry, dict):
+                continue
+            tag_name = str(entry.get("tag_name") or "").strip()
+            fallback_url = (
+                f"https://github.com/{quote(owner, safe='')}/{quote(repo_name, safe='')}"
+                f"/releases/tag/{quote(tag_name, safe='')}"
+                if tag_name
+                else ""
+            )
+            normalized = normalize_release_entry(
+                tag_name=tag_name,
+                name=entry.get("name"),
+                body=entry.get("body"),
+                prerelease=entry.get("prerelease"),
+                draft=entry.get("draft"),
+                published_at=entry.get("published_at") or entry.get("created_at"),
+                html_url=entry.get("html_url"),
+                fallback_url=fallback_url,
+                commit_sha=entry.get("target_commitish"),
+                provider="github",
+            )
+            if normalized is not None:
+                items.append(normalized)
+        return items
 
 
 async def fetch_plugin_submission_metadata_preview(
