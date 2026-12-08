@@ -314,9 +314,7 @@ function formatDuration(milliseconds: number): string {
             <div>
               <span>平均等待</span
               ><strong
-                >{{
-                  Math.round(operations.metrics.manual_wait.average_wait_seconds / 60)
-                }}
+                >{{ Math.round(operations.metrics.manual_wait.average_wait_seconds / 60) }}
                 min</strong
               >
             </div>
@@ -373,8 +371,7 @@ function formatDuration(milliseconds: number): string {
         </div>
         <div v-if="validationIssues.length" class="validation-list">
           <div v-for="issue in validationIssues" :key="`${issue.path}:${issue.code}`">
-            <code>{{ issue.path }}</code
-            ><strong>{{ issue.code }}</strong
+            <code>{{ issue.path }}</code><strong>{{ issue.code }}</strong
             ><span>{{ issue.message }}</span>
           </div>
         </div>
