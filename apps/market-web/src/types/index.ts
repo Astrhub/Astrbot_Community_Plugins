@@ -156,6 +156,10 @@ export interface Plugin {
   cdn_enabled?: boolean;
   cdn_generation?: number;
   cdn_whitelist?: boolean;
+  readme_url?: string;
+  changelog_url?: string;
+  repo_version?: string;
+  published_version?: string;
   astrbot_version?: string;
   support_platforms?: string[];
   updated_at?: string;
@@ -211,6 +215,77 @@ export interface PluginReadmeDocument {
   fetched_at: string;
   cached: boolean;
   context: PluginReadmeContext;
+}
+
+export type PluginDetailTab = "readme" | "changelog" | "versions" | "comments";
+
+export interface PluginReleaseEntry {
+  tag_name: string;
+  name: string;
+  body: string;
+  prerelease: boolean;
+  published_at: string;
+  html_url: string;
+  commit_sha: string;
+  provider: string;
+}
+
+export interface PluginChangelogDocument {
+  source: "file" | "releases" | "none";
+  content: string;
+  source_url: string;
+  file_path: string;
+  repo_url: string;
+  fetched_at: string;
+  cached: boolean;
+  releases: PluginReleaseEntry[];
+  upstream_error?: string;
+}
+
+export interface PluginVersionCdnArtifact {
+  artifact_id: string;
+  version: string;
+  normalized_version: string;
+  published_at: string;
+  size_bytes: number;
+  archive_sha256: string;
+  source_ref: string;
+  source_commit_sha: string;
+  download_url: string;
+}
+
+export interface PluginVersionItem {
+  version: string;
+  title: string;
+  published_at: string;
+  prerelease: boolean;
+  is_current: boolean;
+  sources: Array<"cdn" | "release">;
+  cdn: PluginVersionCdnArtifact | null;
+  release_notes: string;
+  release_url: string;
+  commit_sha: string;
+}
+
+export interface PluginVersionCurrentSummary {
+  version: string;
+  repo_version: string;
+  published_version: string;
+  cdn_enabled: boolean;
+  cdn_synced: boolean;
+  download_url: string;
+  version_updated_at: string;
+  astrbot_version: string;
+  support_platforms: string[];
+}
+
+export interface PluginVersionsResponse {
+  current: PluginVersionCurrentSummary;
+  items: PluginVersionItem[];
+  total: number;
+  cached: boolean;
+  fetched_at: string;
+  releases_error?: string;
 }
 
 /** 通知项。 */

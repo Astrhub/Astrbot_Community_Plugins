@@ -54,7 +54,7 @@
           <span v-if="!likesEnabled" class="muted-text">点赞已关闭</span>
         </div>
 
-        <h2 v-if="embedded" class="embedded-section-title">README</h2>
+        <h2 v-if="embedded && showHeading" class="embedded-section-title">README</h2>
 
         <div v-if="loading" class="readme-loading">
           <n-spin size="medium">
@@ -121,6 +121,7 @@
         </template>
 
         <plugin-comment
+          v-if="showComments"
           :comments="comments"
           :comments-enabled="commentsEnabled"
           :likes-enabled="likesEnabled"
@@ -248,8 +249,10 @@ const props = withDefaults(
     show?: boolean;
     plugin?: Plugin | PluginDetail | null;
     embedded?: boolean;
+    showComments?: boolean;
+    showHeading?: boolean;
   }>(),
-  { show: false, plugin: null, embedded: false },
+  { show: false, plugin: null, embedded: false, showComments: true, showHeading: true },
 );
 
 const emit = defineEmits<{

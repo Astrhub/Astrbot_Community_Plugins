@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import re
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -43,6 +43,8 @@ PLUGIN_I18N_LOCALE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 PLUGIN_I18N_MAX_FILES = 16
 PLUGIN_I18N_MAX_BYTES = 1_000_000
 MAX_TEXT_FILE_BYTES = 1_000_000
+RELEASE_NOTES_MAX_CHARS = 65_536
+MAX_RELEASES_LIMIT = 30
 COMMIT_SHA_PATTERN = re.compile(r"^[a-f0-9]{40}$")
 PLUGIN_METADATA_KEYS: tuple[str, ...] = (
     "name",
@@ -134,6 +136,80 @@ def decode_base64_content(encoded: str) -> bytes:
         return base64.b64decode(cleaned)
     except ValueError:
         return b""
+
+
+def clamp_releases_limit(limit: int) -> int:
+    try:
+        parsed = int(limit)
+    except (TypeError, ValueError):
+        return MAX_RELEASES_LIMIT
+    return max(1, min(parsed, MAX_RELEASES_LIMIT))
+
+
+def match_changelog_filename(root_names: Iterable[str]) -> str | None:
+    """Pick the first matching changelog filename from a repository root listing."""
+    names = [str(name or "").strip() for name in root_names if str(name or "").strip()]
+    if not names:
+        return None
+    name_set = set(names)
+    exact = next((candidate for candidate in CHANGELOG_CANDIDATES if candidate in name_set), None)
+    if exact:
+        return exact
+    lower_map = {name.lower(): name for name in names}
+    return lower_map.get("changelog.md") or lower_map.get("changelog")
+
+
+def _safe_https_release_url(raw_url: Any, fallback_url: str = "") -> str:
+    for candidate in (raw_url, fallback_url):
+        text = str(candidate or "").strip()
+        if not text or any(ch.isspace() for ch in text):
+            continue
+        try:
+            parsed = urlsplit(text)
+            _ = parsed.port
+        except ValueError:
+            continue
+        if parsed.scheme.lower() == "https" and parsed.netloc and parsed.hostname:
+            return text
+    return ""
+
+
+def normalize_release_entry(
+    *,
+    tag_name: Any,
+    name: Any = "",
+    body: Any = "",
+    prerelease: Any = False,
+    draft: Any = False,
+    published_at: Any = "",
+    html_url: Any = "",
+    fallback_url: str = "",
+    commit_sha: Any = "",
+    provider: str = "",
+) -> dict[str, Any] | None:
+    """Normalize an upstream Git release payload into a safe public summary."""
+    if bool(draft):
+        return None
+    clean_tag = str(tag_name or "").strip()
+    if not clean_tag:
+        return None
+    clean_name = str(name or "").strip() or clean_tag
+    clean_body = str(body or "").strip()
+    if len(clean_body) > RELEASE_NOTES_MAX_CHARS:
+        clean_body = clean_body[:RELEASE_NOTES_MAX_CHARS].rstrip() + "\n..."
+    clean_sha = str(commit_sha or "").strip().lower()
+    if not COMMIT_SHA_PATTERN.fullmatch(clean_sha):
+        clean_sha = ""
+    return {
+        "tag_name": clean_tag,
+        "name": clean_name,
+        "body": clean_body,
+        "prerelease": bool(prerelease),
+        "published_at": str(published_at or "").strip(),
+        "html_url": _safe_https_release_url(html_url, fallback_url),
+        "commit_sha": clean_sha,
+        "provider": str(provider or "").strip(),
+    }
 
 
 class BaseGitProviderAdapter(ABC):
@@ -458,6 +534,26 @@ class BaseGitProviderAdapter(ABC):
         access_token: str = "",
     ) -> dict[str, Any] | None:
         """Return the requested document or default README with its source URL, if found."""
+
+    @abstractmethod
+    async def fetch_changelog_document(
+        self,
+        ref: RepositoryRef,
+        *,
+        preferred_path: str = "",
+        access_token: str = "",
+    ) -> dict[str, Any] | None:
+        """Return the repository CHANGELOG document with its source URL, if found."""
+
+    @abstractmethod
+    async def fetch_releases(
+        self,
+        ref: RepositoryRef,
+        *,
+        access_token: str = "",
+        limit: int = MAX_RELEASES_LIMIT,
+    ) -> list[dict[str, Any]]:
+        """Return normalized non-draft repository releases ordered newest first."""
 
     @abstractmethod
     async def resolve_archive_source(

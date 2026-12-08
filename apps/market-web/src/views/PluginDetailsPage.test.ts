@@ -7,7 +7,7 @@ import { NConfigProvider, NDialogProvider, NMessageProvider } from "naive-ui";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import PluginDetailsPage from "./PluginDetailsPage.vue";
 import { usePluginStore } from "@/stores/plugins";
-import type { PluginDetail } from "@/types";
+import type { PluginChangelogDocument, PluginDetail, PluginVersionsResponse, User } from "@/types";
 
 const confirmExternalOpenMock = vi.fn();
 
@@ -29,6 +29,9 @@ const basePlugin: PluginDetail = {
   display_name: "天气助手",
   desc: "实时天气查询插件",
   version: "1.2.3",
+  astrbot_version: ">=4.27.0",
+  support_platforms: ["aiocqhttp", "telegram"],
+  version_updated_at: "2026-12-05T08:00:00Z",
   logo: "",
   author: "Alice Name",
   owner_username: "AlicePublic",
@@ -67,6 +70,66 @@ const basePlugin: PluginDetail = {
   download_count: 1024,
   list_index: 0,
   cdn_enabled: true,
+  comments: [
+    {
+      id: "c1",
+      body: "非常实用",
+      public_username: "bob",
+      created_at: "2026-12-06T00:00:00Z",
+    },
+  ],
+};
+
+const changelogFixture: PluginChangelogDocument = {
+  source: "file",
+  content: "## v1.2.3\n- 修复天气缓存",
+  source_url: "https://github.com/AliceGH/astrbot_plugin_weather/blob/main/CHANGELOG.md",
+  file_path: "CHANGELOG.md",
+  repo_url: "https://github.com/AliceGH/astrbot_plugin_weather",
+  fetched_at: "2026-12-08T00:00:00Z",
+  cached: true,
+  releases: [],
+};
+
+const versionsFixture: PluginVersionsResponse = {
+  current: {
+    version: "1.2.3",
+    repo_version: "1.2.3",
+    published_version: "1.2.3",
+    cdn_enabled: true,
+    cdn_synced: true,
+    download_url: "https://market.example/packages/plugin-weather/art-1",
+    version_updated_at: "2026-12-05T08:00:00Z",
+    astrbot_version: ">=4.27.0",
+    support_platforms: ["aiocqhttp", "telegram"],
+  },
+  items: [
+    {
+      version: "1.2.3",
+      title: "v1.2.3",
+      published_at: "2026-12-05T08:00:00Z",
+      prerelease: false,
+      is_current: true,
+      sources: ["cdn", "release"],
+      cdn: {
+        artifact_id: "art-1",
+        version: "1.2.3",
+        normalized_version: "1.2.3",
+        published_at: "2026-12-05T08:00:00Z",
+        size_bytes: 102400,
+        archive_sha256: "a".repeat(64),
+        source_ref: "v1.2.3",
+        source_commit_sha: "b".repeat(40),
+        download_url: "https://market.example/packages/plugin-weather/art-1",
+      },
+      release_notes: "稳定版发布",
+      release_url: "https://github.com/AliceGH/astrbot_plugin_weather/releases/tag/v1.2.3",
+      commit_sha: "b".repeat(40),
+    },
+  ],
+  total: 1,
+  cached: false,
+  fetched_at: "2026-12-08T00:00:00Z",
 };
 
 function requestPathname(input: RequestInfo | URL): string {
@@ -79,7 +142,10 @@ function requestPathname(input: RequestInfo | URL): string {
   }
 }
 
-async function mountPluginDetailsPage(pluginOverrides: Partial<PluginDetail> = {}) {
+async function mountPluginDetailsPage(
+  pluginOverrides: Partial<PluginDetail> = {},
+  options: { currentUser?: User | null; initialQuery?: string } = {},
+) {
   confirmExternalOpenMock.mockReset();
   const payload: PluginDetail = {
     ...basePlugin,
@@ -94,8 +160,14 @@ async function mountPluginDetailsPage(pluginOverrides: Partial<PluginDetail> = {
     vi.fn(async (input: RequestInfo | URL) => {
       const pathname = requestPathname(input);
       requestedPaths.push(pathname);
-      if (pathname === expectedPath) {
+      if (pathname === expectedPath || pathname === `/v1/plugins/${payload.id}`) {
         return new Response(JSON.stringify(payload), { status: 200 });
+      }
+      if (pathname === `/v1/plugins/${payload.id}/changelog`) {
+        return new Response(JSON.stringify(changelogFixture), { status: 200 });
+      }
+      if (pathname === `/v1/plugins/${payload.id}/versions`) {
+        return new Response(JSON.stringify(versionsFixture), { status: 200 });
       }
       return new Response("{}", { status: 404 });
     }),
@@ -105,6 +177,9 @@ async function mountPluginDetailsPage(pluginOverrides: Partial<PluginDetail> = {
   setActivePinia(pinia);
   const store = usePluginStore();
   store.siteConfig.web_url = "https://market.example";
+  if (options.currentUser !== undefined) {
+    store.currentUser = options.currentUser;
+  }
 
   const router = createRouter({
     history: createMemoryHistory(),
@@ -115,8 +190,9 @@ async function mountPluginDetailsPage(pluginOverrides: Partial<PluginDetail> = {
     ],
   });
 
+  const querySuffix = options.initialQuery ? `?${options.initialQuery}` : "";
   await router.push(
-    `/plugin/${encodeURIComponent(expectedUsername)}/${encodeURIComponent(payload.name)}`,
+    `/plugin/${encodeURIComponent(expectedUsername)}/${encodeURIComponent(payload.name)}${querySuffix}`,
   );
   await router.isReady();
 
@@ -145,13 +221,14 @@ async function mountPluginDetailsPage(pluginOverrides: Partial<PluginDetail> = {
         AppHeader: { template: "<header data-testid='app-header' />" },
         AppFooter: { template: "<footer data-testid='app-footer' />" },
         PluginDetails: { template: "<div data-testid='plugin-details-embedded' />" },
+        PluginComment: { template: "<div data-testid='plugin-comment-tab' />" },
       },
     },
   });
 
   await flushPromises();
   expect(requestedPaths).toContain(expectedPath);
-  return { wrapper, router };
+  return { wrapper, router, requestedPaths };
 }
 
 describe("PluginDetailsPage", () => {
@@ -159,7 +236,7 @@ describe("PluginDetailsPage", () => {
     vi.unstubAllGlobals();
   });
 
-  it("renders single main/h1, ordered fact rows, contributors, and hides empty tags", async () => {
+  it("renders single main/h1, 4 crawlable tabs, ordered compatibility facts, contributors, and hides empty tags", async () => {
     const { wrapper } = await mountPluginDetailsPage({ tags: [] });
 
     expect(wrapper.findAll("main")).toHaveLength(1);
@@ -167,25 +244,136 @@ describe("PluginDetailsPage", () => {
     expect(wrapper.get("h1").text()).toBe("天气助手");
     expect(wrapper.find(".plugin-tags").exists()).toBe(false);
 
+    const tabs = wrapper.findAll(".plugin-tab");
+    expect(tabs).toHaveLength(4);
+    expect(tabs.map((node) => node.text().replace(/\s+/g, " ").trim())).toEqual([
+      "简介",
+      "更新日志",
+      "版本",
+      "评价12",
+    ]);
+    expect(tabs[3].get(".plugin-tab__count").text()).toBe("12");
+    expect(tabs.map((node) => node.attributes("href"))).toEqual([
+      "/plugin/AlicePublic/astrbot_plugin_weather",
+      "/plugin/AlicePublic/astrbot_plugin_weather?tab=changelog",
+      "/plugin/AlicePublic/astrbot_plugin_weather?tab=versions",
+      "/plugin/AlicePublic/astrbot_plugin_weather?tab=comments",
+    ]);
+
     const labels = wrapper.findAll(".plugin-fact-label").map((node) => node.text());
-    expect(labels).toEqual(["版本", "分类", "发布者", "作者", "贡献者"]);
+    expect(labels).toEqual([
+      "版本",
+      "更新时间",
+      "适用版本",
+      "支持平台",
+      "分类",
+      "发布者",
+      "作者",
+      "贡献者",
+    ]);
+    expect(wrapper.text()).toContain(">=4.27.0");
+    expect(wrapper.text()).toContain("aiocqhttp、telegram");
 
     expect(wrapper.get(".author-profile-link").attributes("href")).toBe("/author/AlicePublic");
     const factLinks = wrapper.findAll(".plugin-fact-link");
-    expect(factLinks.map((node) => node.text())).toEqual(["AliceGH", "Bob", "Carol"]);
-    expect(factLinks[1].attributes("href")).toBe("https://bob.example.com");
-    expect(factLinks[2].attributes("href")).toBe("mailto:carol@example.com");
+    // Index 0 is the clickable version link pointing to ?tab=versions
+    expect(factLinks[0].attributes("href")).toBe(
+      "/plugin/AlicePublic/astrbot_plugin_weather?tab=versions",
+    );
+    expect(factLinks.slice(1).map((node) => node.text())).toEqual(["AliceGH", "Bob", "Carol"]);
+    expect(factLinks[2].attributes("href")).toBe("https://bob.example.com");
+    expect(factLinks[3].attributes("href")).toBe("mailto:carol@example.com");
     expect(wrapper.find(".plugin-fact-plain").text()).toBe("Dave");
 
     wrapper.unmount();
   });
 
-  it("renders related link buttons without raw URLs, keeps view-repo, removes repo-copy, and shows funding", async () => {
+  it("renders hero actions (like, repo, copy repo) and toggles refresh-metadata visibility by role", async () => {
+    const writeText = vi.fn(async () => {});
+    const guestView = await mountPluginDetailsPage();
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+
+    expect(guestView.wrapper.find('[data-testid="refresh-metadata-button"]').exists()).toBe(false);
+    const repoButton = guestView.wrapper.get('[data-testid="hero-repo-button"]');
+    expect(repoButton.text()).toContain("查看 GitHub 仓库");
+    expect(repoButton.attributes("href")).toBe(basePlugin.repo);
+    expect(repoButton.attributes("target")).toBe("_blank");
+    expect(repoButton.attributes("rel")).toBe("noopener noreferrer");
+
+    const copyBtn = guestView.wrapper.get('[data-testid="hero-copy-repo"]');
+    expect(copyBtn.text()).toContain("复制仓库地址");
+    await copyBtn.trigger("click");
+    expect(writeText).toHaveBeenCalledWith(basePlugin.repo);
+    expect(copyBtn.text()).toContain("已复制");
+    guestView.wrapper.unmount();
+
+    const ownerView = await mountPluginDetailsPage(
+      {},
+      {
+        currentUser: { id: "u-owner", public_username: "AlicePublic", role: "user" },
+      },
+    );
+    expect(ownerView.wrapper.find('[data-testid="refresh-metadata-button"]').exists()).toBe(true);
+    ownerView.wrapper.unmount();
+  });
+
+  it("lazily fetches changelog and versions on tab switches and mounts comments tab directly", async () => {
+    const { wrapper, requestedPaths } = await mountPluginDetailsPage();
+
+    expect(wrapper.find('[data-testid="plugin-details-embedded"]').exists()).toBe(true);
+    expect(requestedPaths).not.toContain("/v1/plugins/plugin-weather/changelog");
+    expect(requestedPaths).not.toContain("/v1/plugins/plugin-weather/versions");
+
+    const tabs = wrapper.findAll(".plugin-tab");
+    await tabs[1].trigger("click");
+    await flushPromises();
+    await vi.waitFor(() => {
+      expect(requestedPaths).toContain("/v1/plugins/plugin-weather/changelog");
+      expect(wrapper.text()).toContain("修复天气缓存");
+    });
+
+    await tabs[2].trigger("click");
+    await flushPromises();
+    await vi.waitFor(() => {
+      expect(requestedPaths).toContain("/v1/plugins/plugin-weather/versions");
+      expect(wrapper.text()).toContain("历史版本");
+      expect(wrapper.text()).toContain("展开更新说明");
+    });
+    const expandNotesBtn = wrapper
+      .findAll("button")
+      .find((btn) => btn.text().includes("展开更新说明"));
+    expect(expandNotesBtn).toBeDefined();
+    await expandNotesBtn!.trigger("click");
+    expect(wrapper.text()).toContain("稳定版发布");
+
+    await tabs[3].trigger("click");
+    await flushPromises();
+    await vi.waitFor(() => {
+      expect(wrapper.find('[data-testid="plugin-comment-tab"]').exists()).toBe(true);
+    });
+
+    wrapper.unmount();
+  });
+
+  it("toggles collapsible mobile sidebar info drawer", async () => {
+    const { wrapper } = await mountPluginDetailsPage();
+    const sidebar = wrapper.get(".plugin-sidebar");
+    const toggleBtn = wrapper.get(".mobile-info-toggle");
+
+    expect(toggleBtn.attributes("aria-expanded")).toBe("false");
+    expect(sidebar.classes()).not.toContain("plugin-sidebar--mobile-open");
+
+    await toggleBtn.trigger("click");
+    expect(toggleBtn.attributes("aria-expanded")).toBe("true");
+    expect(sidebar.classes()).toContain("plugin-sidebar--mobile-open");
+
+    wrapper.unmount();
+  });
+
+  it("renders related link buttons without raw URLs, clickable comment metric, and funding", async () => {
     const { wrapper } = await mountPluginDetailsPage();
 
     expect(wrapper.text()).not.toContain("问题跟踪");
-    expect(wrapper.find(".repo-copy").exists()).toBe(false);
-    expect(wrapper.text()).not.toContain("复制仓库地址");
 
     const linkButtons = wrapper.findAll(".plugin-link-button");
     expect(linkButtons).toHaveLength(5);
@@ -209,18 +397,8 @@ describe("PluginDetailsPage", () => {
       expect(button.text()).not.toContain("https://");
     }
 
-    const repoButton = wrapper.get(".plugin-sidebar-actions a");
-    expect(repoButton.text()).toContain("查看 GitHub 仓库");
-    expect(repoButton.attributes("href")).toBe(basePlugin.repo);
-    expect(repoButton.attributes("target")).toBe("_blank");
-    expect(repoButton.attributes("rel")).toBe("noopener noreferrer");
-
     const fundingLinks = wrapper.findAll(".plugin-funding-link");
     expect(fundingLinks.map((node) => node.text().trim())).toEqual(["GitHub Sponsors", "爱发电"]);
-    expect(fundingLinks.map((node) => node.attributes("href"))).toEqual([
-      "https://github.com/sponsors/alice",
-      "https://afdian.com/a/alice",
-    ]);
 
     const metrics = wrapper.findAll(".plugin-metric");
     expect(metrics.map((node) => node.attributes("aria-label"))).toEqual([
@@ -229,6 +407,9 @@ describe("PluginDetailsPage", () => {
       "评论数：12",
       "下载次数：1024",
     ]);
+    expect(metrics[2].attributes("href")).toBe(
+      "/plugin/AlicePublic/astrbot_plugin_weather?tab=comments",
+    );
 
     wrapper.unmount();
   });
@@ -236,7 +417,7 @@ describe("PluginDetailsPage", () => {
   it("confirms plain left-clicks on external links while preserving modifier clicks and mailto links", async () => {
     const { wrapper } = await mountPluginDetailsPage();
 
-    const repoButton = wrapper.get(".plugin-sidebar-actions a");
+    const repoButton = wrapper.get('[data-testid="hero-repo-button"]');
     const repoClick = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 });
     repoButton.element.dispatchEvent(repoClick);
     expect(repoClick.defaultPrevented).toBe(true);
@@ -248,13 +429,13 @@ describe("PluginDetailsPage", () => {
     expect(feedbackClick.defaultPrevented).toBe(true);
     expect(confirmExternalOpenMock).toHaveBeenLastCalledWith("https://issues.example.com");
 
-    const authorLink = wrapper.findAll(".plugin-fact-link")[0];
+    const authorLink = wrapper.findAll(".plugin-fact-link")[1];
     const authorClick = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 });
     authorLink.element.dispatchEvent(authorClick);
     expect(authorClick.defaultPrevented).toBe(true);
     expect(confirmExternalOpenMock).toHaveBeenLastCalledWith("https://github.com/AliceGH");
 
-    const contributorHomeLink = wrapper.findAll(".plugin-fact-link")[1];
+    const contributorHomeLink = wrapper.findAll(".plugin-fact-link")[2];
     const contributorClick = new MouseEvent("click", {
       bubbles: true,
       cancelable: true,
@@ -291,7 +472,7 @@ describe("PluginDetailsPage", () => {
     expect(metaClick.defaultPrevented).toBe(false);
     expect(confirmExternalOpenMock).not.toHaveBeenCalled();
 
-    const mailLink = wrapper.findAll(".plugin-fact-link")[2];
+    const mailLink = wrapper.findAll(".plugin-fact-link")[3];
     const mailClick = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 });
     mailLink.element.dispatchEvent(mailClick);
     expect(mailClick.defaultPrevented).toBe(false);

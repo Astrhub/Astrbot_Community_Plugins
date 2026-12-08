@@ -15,10 +15,12 @@ import type {
   PaginatedResult,
   Plugin,
   PluginCategory,
+  PluginChangelogDocument,
   PluginDetail,
   PluginReadmeDocument,
   PluginSortBy,
   PluginSubmissionMetadataPreview,
+  PluginVersionsResponse,
   RawPlugin,
   SetupConfig,
   SetupStatus,
@@ -1124,6 +1126,42 @@ export const usePluginStore = defineStore("plugins", () => {
     return data as Omit<PluginReadmeDocument, "context">;
   }
 
+  async function loadPluginChangelog(
+    pluginId: number | string,
+    options: { refresh?: boolean } = {},
+  ): Promise<PluginChangelogDocument> {
+    const suffix = options.refresh ? "/refresh" : "";
+    const response = await fetch(
+      `${apiBaseUrl}/v1/plugins/${encodeURIComponent(String(pluginId))}/changelog${suffix}`,
+      {
+        method: options.refresh ? "POST" : "GET",
+        credentials: "include",
+        cache: "no-store",
+      },
+    );
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(apiErrorMessage(data, "加载更新日志失败"));
+    return data as PluginChangelogDocument;
+  }
+
+  async function loadPluginVersions(
+    pluginId: number | string,
+    options: { refresh?: boolean } = {},
+  ): Promise<PluginVersionsResponse> {
+    const suffix = options.refresh ? "/refresh" : "";
+    const response = await fetch(
+      `${apiBaseUrl}/v1/plugins/${encodeURIComponent(String(pluginId))}/versions${suffix}`,
+      {
+        method: options.refresh ? "POST" : "GET",
+        credentials: "include",
+        cache: "no-store",
+      },
+    );
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(apiErrorMessage(data, "加载版本历史失败"));
+    return data as PluginVersionsResponse;
+  }
+
   async function likePlugin(pluginId: number | string): Promise<Record<string, unknown>> {
     const response = await fetch(`${apiBaseUrl}/v1/plugins/${pluginId}/like`, {
       method: "POST",
@@ -2005,6 +2043,8 @@ export const usePluginStore = defineStore("plugins", () => {
     loadPluginDetail,
     loadPluginByAuthor,
     loadPluginReadme,
+    loadPluginChangelog,
+    loadPluginVersions,
     likePlugin,
     unlikePlugin,
     addPluginComment,

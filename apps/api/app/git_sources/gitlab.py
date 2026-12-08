@@ -9,10 +9,14 @@ from urllib.parse import quote
 from .base import (
     CHANGELOG_CANDIDATES,
     COMMIT_SHA_PATTERN,
+    MAX_RELEASES_LIMIT,
     PLUGIN_I18N_LOCALE_PATTERN,
     PLUGIN_I18N_MAX_FILES,
     README_CANDIDATES,
     BaseGitProviderAdapter,
+    clamp_releases_limit,
+    match_changelog_filename,
+    normalize_release_entry,
     parse_i18n_metadata_json,
     parse_metadata_yaml_bytes,
     utc_now_iso,
@@ -408,6 +412,95 @@ class GitLabAdapter(BaseGitProviderAdapter):
                     "cached": False,
                 }
         return None
+
+    async def fetch_changelog_document(
+        self,
+        ref: RepositoryRef,
+        *,
+        preferred_path: str = "",
+        access_token: str = "",
+    ) -> dict[str, Any] | None:
+        encoded = quote(ref.full_path, safe="")
+        resp = await self.safe_request(
+            "GET", f"{self.api_base}/projects/{encoded}", headers=self._headers(access_token)
+        )
+        if resp.status_code == 404:
+            return None
+        self._check_response_errors(resp)
+        if resp.status_code != 200 or not isinstance(resp.json(), dict):
+            return None
+        branch = str(resp.json().get("default_branch") or "main").strip() or "main"
+        filename = preferred_path.strip()
+        if not filename:
+            root_entries = await self._fetch_tree(encoded, ref=branch, access_token=access_token)
+            blob_names = [
+                str(item.get("name") or "")
+                for item in root_entries
+                if item.get("type") == "blob" and item.get("name")
+            ]
+            filename = match_changelog_filename(blob_names) or ""
+        if not filename:
+            return None
+        raw = await self._fetch_raw_file(encoded, filename, branch, access_token)
+        if not raw:
+            return None
+        return {
+            "content": raw.decode("utf-8", errors="replace"),
+            "source_url": self._raw_web_url(ref, branch, filename),
+            "file_path": filename,
+            "fetched_at": utc_now_iso(),
+            "cached": False,
+        }
+
+    async def fetch_releases(
+        self,
+        ref: RepositoryRef,
+        *,
+        access_token: str = "",
+        limit: int = MAX_RELEASES_LIMIT,
+    ) -> list[dict[str, Any]]:
+        encoded = quote(ref.full_path, safe="")
+        clamped = clamp_releases_limit(limit)
+        resp = await self.safe_request(
+            "GET",
+            f"{self.api_base}/projects/{encoded}/releases",
+            headers=self._headers(access_token),
+            params={"per_page": str(clamped)},
+        )
+        if resp.status_code == 404:
+            return []
+        self._check_response_errors(resp)
+        if resp.status_code != 200:
+            return []
+        payload = resp.json()
+        if not isinstance(payload, list):
+            return []
+        items: list[dict[str, Any]] = []
+        for entry in payload[:clamped]:
+            if not isinstance(entry, Mapping):
+                continue
+            tag_name = str(entry.get("tag_name") or "").strip()
+            links = entry.get("_links") if isinstance(entry.get("_links"), Mapping) else {}
+            commit = entry.get("commit") if isinstance(entry.get("commit"), Mapping) else {}
+            fallback_url = (
+                f"https://gitlab.com/{ref.full_path}/-/releases/{quote(tag_name, safe='')}"
+                if tag_name
+                else ""
+            )
+            normalized = normalize_release_entry(
+                tag_name=tag_name,
+                name=entry.get("name"),
+                body=entry.get("description"),
+                prerelease=bool(entry.get("upcoming_release")),
+                published_at=entry.get("released_at") or entry.get("created_at"),
+                html_url=links.get("self"),
+                fallback_url=fallback_url,
+                commit_sha=commit.get("id"),
+                provider=self.provider,
+            )
+            if normalized is not None:
+                items.append(normalized)
+        return items
 
     async def resolve_archive_source(
         self,
