@@ -58,7 +58,7 @@ function submit(action: "comment" | "manual_approve" | "retry_review"): void {
           item.action === "manual_approve"
             ? "人工批准"
             : item.action === "retry_review"
-              ? "重新审查"
+              ? "管理员重跑原包"
               : "版本评论"
         }}</NTag>
         <small>{{ item.reviewer_nickname }} · {{ item.created_at }}</small>
@@ -96,7 +96,7 @@ function submit(action: "comment" | "manual_approve" | "retry_review"): void {
             v-if="reviewable"
             :disabled="busy || !reason.trim() || !confirmed"
             @click="submit('retry_review')"
-            >重新运行自动审查</NButton
+            >重跑当前提交包的自动审查</NButton
           >
         </NSpace>
       </template>

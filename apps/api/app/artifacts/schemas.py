@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Annotated, Any, Generic, Literal, TypeVar
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -236,6 +237,19 @@ class ArtifactDetailResponse(PublicResponseModel):
     runs: list[PublicReviewRun]
     findings: list[PublicReviewFinding]
     decisions: list[PublicReviewDecision]
+
+
+class AuthorRereviewPayload(PublicResponseModel):
+    idempotency_key: UUID
+
+
+class AuthorRereviewResult(PublicResponseModel):
+    outcome: Literal["new_candidate", "rescanned", "merged"]
+    artifact_id: str
+    previous_artifact_id: str
+    previous_normalized_version: str
+    normalized_version: str
+    source_commit_sha: str
 
 
 class ArtifactEnvelope(PublicResponseModel):

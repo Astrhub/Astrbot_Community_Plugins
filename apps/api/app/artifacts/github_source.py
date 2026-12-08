@@ -164,13 +164,27 @@ class GithubSourceClient:
         await self.archive_client.aclose()
 
     async def resolve(
-        self, repo_url: str, requested_ref: str = "", *, default_branch_only: bool = False
+        self,
+        repo_url: str,
+        requested_ref: str = "",
+        *,
+        default_branch_only: bool = False,
+        expected_identity: tuple[str, str] | None = None,
     ) -> ResolvedGithubSource:
         if default_branch_only and requested_ref:
             raise ValueError("a fresh default branch cannot use a requested ref")
         canonical = normalize_github_repo(repo_url)
         owner, repo_name = canonical.removeprefix("https://github.com/").split("/", 1)
         repository = await self._get_json(f"/repos/{owner}/{repo_name}")
+        if expected_identity is not None and (
+            repository.get("private") is not False
+            or repository.get("archived") is not False
+            or repository.get("disabled", False) is not False
+            or str(repository.get("full_name") or "").casefold() != f"{owner}/{repo_name}".casefold()
+            or (str(repository.get("id") or ""), str((repository.get("owner") or {}).get("id") or ""))
+            != expected_identity
+        ):
+            raise GithubSourceError("github_repository_changed", "仓库身份、归属或公开状态已变化")
         if bool(repository.get("private")):
             raise GithubSourceError("private_repo_not_supported", "P1 仅支持公开 GitHub 仓库")
         repo_id = str(repository.get("id") or "")

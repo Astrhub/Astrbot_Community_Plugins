@@ -164,6 +164,7 @@ def test_artifact_foundation_migration_declares_required_schema() -> None:
         "20261127_017_user_sessions",
         "20261128_018_official_plugin_categories",
         "20261209_019_cdn_review_requests",
+        "20261209_020_author_rereview",
     ]
     sql = migrations[0].sql
     for table in (
@@ -314,6 +315,7 @@ async def run_artifact_migrations(database_url: str) -> None:
             "20261127_017_user_sessions",
             "20261128_018_official_plugin_categories",
             "20261209_019_cdn_review_requests",
+            "20261209_020_author_rereview",
         ]
         assert second == []
         table_names = await connection.fetch(

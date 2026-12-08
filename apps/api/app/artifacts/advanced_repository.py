@@ -1158,7 +1158,7 @@ class PgAdvancedReviewRepositoryMixin:
             """
             WITH candidate AS (
                 SELECT id FROM plugin_artifacts
-                 WHERE id=$2 AND review_status <> 'approved' FOR SHARE
+                 WHERE id=$2 AND review_status NOT IN ('approved', 'withdrawn') FOR SHARE
             )
             INSERT INTO runtime_dispatches (
                 id, artifact_id, run_id, status, request, request_sha256,

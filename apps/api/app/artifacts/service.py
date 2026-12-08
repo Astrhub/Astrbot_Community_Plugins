@@ -725,7 +725,8 @@ class ArtifactService:
                 return public_artifact(artifact)
         except PrecheckError as exc:
             await self.storage.delete_quarantine(quarantine_key)
-            raise ArtifactServiceError(exc.code, str(exc), status_code=400) from exc
+            status = 409 if exc.code == "review_source_conflict" else 400
+            raise ArtifactServiceError(exc.code, str(exc), status_code=status) from exc
         except CdnPublicationError as exc:
             await self.storage.delete_quarantine(quarantine_key)
             raise ArtifactServiceError(exc.code, "CDN 已关闭或授权已变化", status_code=409) from exc

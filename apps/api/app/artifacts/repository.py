@@ -86,7 +86,7 @@ class ArtifactRepository(Protocol):
     async def get_artifact_by_sha(
         self, plugin_id: str, archive_sha256: str
     ) -> dict[str, Any] | None:
-        """Return an artifact by plugin ID and archive SHA-256."""
+        """Return the original immutable package, not a later review of the same bytes."""
 
     async def list_user_artifacts(
         self, user_id: str, limit: int, offset: int
@@ -641,17 +641,20 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
             async with connection.transaction():
                 if review_claim:
                     await self._lock_review_claim(connection, review_claim, payload)
+                if submission_generation is not None and payload.get("supersedes_artifact_id"):
+                    status = await connection.fetchval(
+                        "SELECT review_status FROM plugin_artifacts WHERE id=$1 AND plugin_id=$2 FOR UPDATE",
+                        payload["supersedes_artifact_id"],
+                        payload["plugin_id"],
+                    )
+                    if status != ReviewStatus.CHANGES_REQUESTED.value:
+                        raise ArtifactStateError(
+                            ArtifactErrorCode.SUPERSEDED_ARTIFACT_INVALID, str(status), "resubmit"
+                        )
                 row = await self._insert_artifact(connection, artifact_id, payload)
                 if row is None:
-                    existing = await connection.fetchrow(
-                        "SELECT * FROM plugin_artifacts WHERE plugin_id=$1 AND archive_sha256=$2",
-                        payload["plugin_id"],
-                        payload["archive_sha256"],
-                    )
-                    if not existing:
-                        raise ValueError("artifact_state_changed")
-                    check_review_reuse(existing, payload)
-                    row = existing
+                    row = await self._submission_duplicate(connection, payload, submission_generation)
+                    check_review_reuse(row, payload)
                 elif submission_generation is not None:
                     artifact = await self._load_artifact(connection, artifact_id, lock=True)
                     assert artifact is not None
@@ -711,6 +714,54 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
             raise PrecheckError("review_source_conflict", "此版本已送审其他 ZIP，不能自动替换")
 
     @staticmethod
+    async def _submission_duplicate(
+        db: asyncpg.Connection, payload: Mapping[str, Any], generation: int | None
+    ) -> dict[str, Any]:
+        snapshot = payload.get("submitted_by_snapshot") or {}
+        proof = snapshot.get("repository_authorization") or {}
+        identity = {
+            "source_type": payload["source_type"],
+            "source_repo": payload["source_repo"],
+            "source_ref": payload.get("source_ref", ""),
+            "source_commit_sha": payload.get("source_commit_sha", ""),
+            "size_bytes": payload["size_bytes"],
+            "submitted_by": payload.get("submitted_by"),
+        }
+        row = await db.fetchrow(
+            """SELECT a.* FROM plugin_artifacts a WHERE plugin_id=$1 AND archive_sha256=$2 AND (
+                   (archive_root_id IS NULL AND NOT quiet_review_email AND NOT EXISTS (
+                       SELECT 1 FROM plugin_artifacts b WHERE b.archive_root_id=a.id))
+                   OR (to_jsonb(a) @> $3::jsonb
+                       AND COALESCE(a.submitted_by_snapshot->'github_release','{}'::jsonb)=$4::jsonb
+                       AND NOT EXISTS (SELECT 1 FROM unnest($6::text[]) k WHERE
+                           a.submitted_by_snapshot->'repository_authorization'->>k
+                           IS DISTINCT FROM $5::jsonb->>k)
+                       AND (a.submitted_by_snapshot #>> '{review_snapshot,cdn_generation}')::int
+                           IS NOT DISTINCT FROM $7))
+               ORDER BY a.created_at DESC, a.id DESC LIMIT 1""",
+            payload["plugin_id"],
+            payload["archive_sha256"],
+            identity,
+            snapshot.get("github_release") or {},
+            proof,
+            [
+                "id",
+                "owner_id",
+                "user_id",
+                "plugin_owner_user_id",
+                "binding_generation",
+                "github_user_id",
+                "provider_user_id",
+            ],
+            generation,
+        )
+        if row is None:
+            raise PrecheckError(
+                "review_source_conflict", "相同 ZIP 没有与本次提交及授权一致的审查批次"
+            )
+        return _record(row)
+
+    @staticmethod
     async def _insert_initial_job(
         connection: asyncpg.Connection, job: Mapping[str, Any], policy_version_id: str | None
     ) -> None:
@@ -740,13 +791,13 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                 quarantine_key, path_suffix, submitted_by, submitted_by_snapshot,
                 base_artifact_id, supersedes_artifact_id, policy_version_id,
                 review_coverage, suggested_category, category_confidence,
-                category_reason
+                category_reason, archive_root_id
             )
             VALUES (
                 $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
-                $14, $15::jsonb, $16, $17, $18, $19::jsonb, $20, $21, $22
+                $14, $15::jsonb, $16, $17, $18, $19::jsonb, $20, $21, $22, $23
             )
-            ON CONFLICT (plugin_id, archive_sha256) DO NOTHING
+            ON CONFLICT (plugin_id, archive_sha256) WHERE archive_root_id IS NULL DO NOTHING
             RETURNING *
             """,
             artifact_id,
@@ -771,6 +822,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
             payload.get("suggested_category", ""),
             payload.get("category_confidence"),
             payload.get("category_reason", ""),
+            payload.get("archive_root_id"),
         )
 
     async def get_artifact(self, artifact_id: str) -> dict[str, Any] | None:
@@ -904,6 +956,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
          LEFT JOIN plugin_artifacts current ON current.id = p.current_artifact_id
              WHERE a.plugin_id = $1
                AND a.archive_sha256 = $2
+               AND a.archive_root_id IS NULL
             """,
             plugin_id,
             archive_sha256,
@@ -1252,11 +1305,13 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                     ):
                         raise ValueError(ArtifactErrorCode.IDEMPOTENCY_KEY_CONFLICT.value)
                 artifact = await connection.fetchrow(
-                    "SELECT policy_version_id FROM plugin_artifacts WHERE id = $1 FOR SHARE",
+                    "SELECT policy_version_id, review_status FROM plugin_artifacts WHERE id=$1 FOR SHARE",
                     payload["artifact_id"],
                 )
                 if not artifact:
                     raise ValueError(ArtifactErrorCode.RUNTIME_RESULT_INVALID.value)
+                if artifact["review_status"] == "withdrawn":
+                    raise ValueError("artifact_not_reviewable")
                 policy_version_id = _resolved_policy_snapshot(
                     artifact["policy_version_id"],
                     payload.get("policy_version_id"),
@@ -1344,7 +1399,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                    ruleset_version = COALESCE(NULLIF($13, ''), ruleset_version),
                    completed_at = now()
              WHERE id = $1
-               AND error_code <> 'manual_review_completed'
+               AND error_code NOT IN ('manual_review_completed', 'author_rereview')
          RETURNING *
             """,
             run_id,
@@ -1589,6 +1644,11 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                         and artifact["review_status"] == "approved"
                     ):
                         raise ValueError("review_already_approved")
+                    if (
+                        artifact["review_status"] == "withdrawn"
+                        and payload["type"] in REVIEW_JOB_TYPES
+                    ):
+                        raise ValueError("artifact_not_reviewable")
                     policy_version_id = _resolved_policy_snapshot(
                         artifact["policy_version_id"],
                         policy_version_id,

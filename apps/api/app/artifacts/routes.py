@@ -14,6 +14,7 @@ from ..auth import can_edit_plugin, is_admin, is_core_admin
 from ..github_authorization import require_repository_access
 from ..oauth_identities import has_bound_oauth_identity, is_developer_tier, resolve_account_tier
 from .archive import PLUGIN_NAME_PATTERN, PrecheckError, normalize_supported_git_repo
+from .author_rereview import request_author_rereview
 from .comments import ReviewCommentError
 from .content import ArtifactContentError
 from .findings import StableRiskError
@@ -28,6 +29,8 @@ from .policy_service import (
 )
 from .schemas import (
     ActiveReviewPolicyResponse,
+    AuthorRereviewPayload,
+    AuthorRereviewResult,
     ArtifactDecisionPayload,
     ArtifactDiffContentResponse,
     ArtifactDiffListResponse,
@@ -98,6 +101,29 @@ def build_artifact_router() -> APIRouter:
                 for item in await service.repository.list_review_decisions(artifact_id)
             ],
         }
+
+    @router.post(
+        "/v1/artifacts/{artifact_id}/author-rereview",
+        tags=["artifacts"],
+        summary="所有者从登记仓库默认分支重新拉取源码审查",
+        response_model=AuthorRereviewResult,
+        status_code=202,
+        responses={429: {"description": "同一所有者在滚动 3600 秒内已发起 5 次重审"}},
+    )
+    async def author_rereview(
+        request: Request, artifact_id: str, payload: AuthorRereviewPayload
+    ) -> dict[str, Any]:
+        service = _require_service(request)
+        actor = await _require_user(request)
+        _ensure_submission_allowed(actor)
+        if request.query_params:
+            raise _http_error(422, "unexpected_query", "此端点不接受查询参数")
+        try:
+            return await request_author_rereview(
+                request, service, actor, artifact_id, payload.idempotency_key
+            )
+        except Exception as exc:
+            _raise_artifact_error(exc)
 
     @router.get("/v1/admin/artifacts/{artifact_id}/retry-review-preview", tags=["reviews"])
     async def retry_review_preview(request: Request, artifact_id: str) -> dict[str, Any]:

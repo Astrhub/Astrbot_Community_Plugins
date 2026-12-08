@@ -11,6 +11,7 @@ from urllib.parse import urlencode
 from ..auth import is_admin, is_core_admin
 from ..config import Settings
 from ..site_links import site_action
+from .author_rereview_mail import QUIET_REVIEW_EVENTS, review_email_delivery
 from .mail import send_artifact_status_email
 from .mail_settings import notification_settings
 from .repository import ArtifactRepository
@@ -29,6 +30,12 @@ class NotificationCopy:
 
 
 STATUS_COPY: dict[str, NotificationCopy] = {
+    "artifact_author_rereview": NotificationCopy(
+        "[自动审查] 所有者已重新拉取源码",
+        "工作台已记录默认分支提交和本次审查目标，可以在版本历史中查看。",
+        "重新审查",
+        "所有者已重新拉取源码",
+    ),
     "artifact_submitted": NotificationCopy(
         "[自动审查] 插件版本已提交",
         "插件包已进入隔离队列，基础校验完成后可在站内查看结果。",
@@ -231,6 +238,8 @@ class ArtifactNotificationDispatcher:
         if payload.get("suppress_email") is True:
             settings = settings.with_updates(email_provider="disabled")
             subject["metadata"]["email_delivery"] = "suppressed_by_admin_request"
+        elif subject["metadata"].get("email_delivery") == "suppressed_by_author_rereview":
+            settings = settings.with_updates(email_provider="disabled")
         reason = _site_reason(payload)
         email_body = "\n".join(
             (
@@ -378,12 +387,16 @@ class ArtifactNotificationDispatcher:
         ).strip()
         if not EMAIL_PATTERN.fullmatch(receiver):
             return
-        await send_artifact_status_email(
-            settings,
-            receiver=receiver,
-            subject=f"{settings.site_name} - {title}",
-            content=email_body,
-        )
+        async with review_email_delivery(
+            self.store, metadata.get("artifact_id", ""), event_type
+        ) as deliver:
+            if deliver:
+                await send_artifact_status_email(
+                    settings,
+                    receiver=receiver,
+                    subject=f"{settings.site_name} - {title}",
+                    content=email_body,
+                )
 
     async def _notification_subject(
         self,
@@ -413,11 +426,14 @@ class ArtifactNotificationDispatcher:
             "未知插件",
         )
         version = _mail_field((artifact or {}).get("version") or payload.get("version"), "未知")
+        metadata = {"artifact_id": artifact_id}
+        if event_type in QUIET_REVIEW_EVENTS and (artifact or {}).get("quiet_review_email"):
+            metadata["email_delivery"] = "suppressed_by_author_rereview"
         return {
             "name": name,
             "version": version,
             "link": self._workbench_link(artifact_id, settings),
-            "metadata": {"artifact_id": artifact_id},
+            "metadata": metadata,
             "notification_type": "plugin_artifact",
         }
 

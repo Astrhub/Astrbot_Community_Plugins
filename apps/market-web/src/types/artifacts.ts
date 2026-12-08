@@ -1,4 +1,4 @@
-export type ArtifactSourceType = "upload" | "github";
+export type ArtifactSourceType = "upload" | "github" | "git";
 
 export type ArtifactReviewStatus =
   | "quarantined"
@@ -42,6 +42,15 @@ export interface ArtifactQueuePage<T> {
   limit: number;
   offset: number;
   has_more: boolean;
+}
+
+export interface AuthorRereviewResult {
+  outcome: "new_candidate" | "rescanned" | "merged";
+  artifact_id: string;
+  previous_artifact_id: string;
+  previous_normalized_version: string;
+  normalized_version: string;
+  source_commit_sha: string;
 }
 
 export interface PluginArtifact {

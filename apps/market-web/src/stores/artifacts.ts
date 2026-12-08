@@ -8,6 +8,7 @@ import type {
   ArtifactQueuePage,
   ArtifactQueueStatus,
   ArtifactRiskLevel,
+  AuthorRereviewResult,
   PluginArtifact,
 } from "@/types/artifacts";
 import { usePluginStore } from "./plugins";
@@ -222,6 +223,27 @@ export const useArtifactStore = defineStore("artifacts", () => {
     }
   }
 
+  async function authorRereview(artifactId: string): Promise<AuthorRereviewResult> {
+    const key = `author-rereview:${artifactId}`;
+    if (!actionKeys.has(key)) actionKeys.set(key, crypto.randomUUID());
+    try {
+      const result = await request<AuthorRereviewResult>(
+        `/v1/artifacts/${encodeURIComponent(artifactId)}/author-rereview`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ idempotency_key: actionKeys.get(key) }),
+        },
+      );
+      actionKeys.delete(key);
+      return result;
+    } catch (error) {
+      // Reuse the request key if the connection failed before the response arrived.
+      if (!(error instanceof TypeError)) actionKeys.delete(key);
+      throw error;
+    }
+  }
+
   async function reviewAction(
     artifact: PluginArtifact,
     action: "comment" | "manual_approve" | "retry_review",
@@ -388,6 +410,7 @@ export const useArtifactStore = defineStore("artifacts", () => {
     loadingContext,
     loadContext,
     reviewAction,
+    authorRereview,
     loadingList,
     loadingDetail,
     submitting,
