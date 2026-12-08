@@ -134,7 +134,9 @@ create_app(settings, store)
 
 版本化迁移另建账号扩展、持久化会话、通用对象存储与插件包审查体系表，包括 `market_oauth_identities`、`market_oauth_credentials`（由 `OAUTH_CREDENTIAL_KEY` 加密保存各平台 OAuth 访问与刷新令牌）、`market_user_sessions`（仅存会话令牌 SHA-256 哈希、信任设备标记、设备标签与固定绝对过期时间）、`market_git_repository_bindings`（记录第三方仓库归属绑定、代次与撤销/转移审计）、`market_storage_secrets`、`market_storage_profiles`、`market_storage_bindings`、`market_storage_objects`、`market_storage_url_aliases`、`market_storage_migrations`、`market_storage_migration_items`、`market_storage_blob_objects` / `market_storage_blob_chunks`（分块对象表）、`plugin_artifacts`（`source_type` 支持 `upload` / `github` / `git`）、`artifact_files`、`review_runs`、`review_findings`、`review_decisions`、`review_comments`、`review_policies`、`plugin_cdn_subscriptions`、`artifact_jobs`、`outbox_events` 与 `market_schema_migrations`。`market_plugins.repo_version` 随仓库元数据更新，`current_artifact_id` 仅由发布或下架事务更新。历史迁移脚本的 checksum 一旦被篡改，服务将拒绝启动。
 
-关键不变式包括：`(plugin_id, archive_sha256)` 幂等、已发布 `(plugin_id, normalized_version)` 唯一、隔离与发布对象 key 唯一、人工决策与任务 `idempotency_key` 唯一。发布事务提交前会再次锁定插件与 artifact 记录，并校验仓库版本与 CDN 开关。
+`plugin_cdn_review_requests` 按插件、CDN 授权代次和版本记录送审目标。`author_rereview_requests` 按账号统计重审次数，同一插件同时只允许一个作者重审请求取包。
+
+同一插件的相同 ZIP 只存一份；新的审查批次可以引用原包，但不继承旧结论。已发布的 `(plugin_id, normalized_version)`、发布对象 key 和决策或任务的 `idempotency_key` 保持唯一。发布事务锁定插件和工件，复核包与授权；只有候选版本仍与仓库最新版本匹配时才更新 `current_artifact_id`。
 
 ### Redis
 

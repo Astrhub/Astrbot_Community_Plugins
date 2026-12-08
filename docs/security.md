@@ -124,8 +124,9 @@ API Key 面向自动化工具与客户端接入，通过 `Authorization: Bearer 
 - `artifact-worker` 在独立进程或容器中执行预检、YAML `safe_load`、Python AST 静态规则、依赖漏洞匹配及可选的 ClamAV/YARA/LLM 检查，整个过程不执行插件代码。
 - 预检会拒绝路径穿越、绝对路径、符号链接、加密条目、Zip Bomb、超限文件数或体积、重复路径、缺失或重复 metadata、非法版本或插件名、Git LFS、submodule 以及原生可执行制品。
 - 仓库来源仅允许严格白名单内的公开 HTTPS 地址：`github.com`、`gitlab.com`（支持多层子组，深度上限 20）、`gitee.com`、`atomgit.com`（兼容 `gitcode.com` 并归一化为 `atomgit.com`）与 `gitea.com`，拒绝非 HTTPS、内嵌凭据、自定义端口、查询串、片段、路径穿越及任意未知主机。GitHub 优先抓取正式 Release ZIP 资产，其余分支/标签与第三方平台均先解析固定 40 位 commit SHA 后再通过官方归档 HTTPS 端点流式拉取（记录为 `source_type='git'`），重定向仅允许白名单主机且跨主机自动剥离 `Authorization` 请求头。
+- 作者主动重审时，服务端重新校验仓库权限并获取默认分支的最新 commit。每个作者在滚动一小时内最多发起 5 次，各插件共用额度。新源码校验成功前，原审查继续有效；已批准或已发布的包不能被作者替换。
 - 运行时烟雾测试通过独立 `runtime-runner` 和一次性隔离容器执行，不复用 API 或 `artifact-worker` 进程。
-- **管理员 CDN 白名单直发**：仅限管理员本人名下且仓库身份匹配的插件。发布 worker 对同一份隔离文件核对实际 SHA-256 和大小，使用 `ArchivePrechecker.inspect` 执行原有 ZIP 限额、路径、内容、元数据和 Release 标签检查，并比对包版本与仓库版本。只有通过验证的文件才能写入发布存储。
+- **管理员 CDN 白名单直发**：仅限管理员本人名下且仓库身份匹配的插件。发布 worker 对同一份隔离文件核对实际 SHA-256 和大小，使用 `ArchivePrechecker.inspect` 执行原有 ZIP 限额、路径、内容、元数据和 Release 标签检查，并比对包内版本与固定的送审版本。只有通过验证的文件才能写入发布存储。
 - 白名单决定与包版本、文件树摘要一起写入事务：`review_decisions.action=auto_approve`、`source=system`、`metadata.cdn_whitelist=true`，不引用预检 run。发布时复核仓库授权，发布事务再次核对仓库 ID、提交者与当前所有者的管理员身份、有效白名单及 CDN 代次。关闭再开启白名单不会恢复旧决定，未发布的包没有 Feed 下载链接。
 - LLM 分析结果仅作为辅助建议展示，不能直接背书或绕过人工决策。
 
