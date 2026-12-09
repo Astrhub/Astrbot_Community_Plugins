@@ -1230,7 +1230,6 @@ def test_comment_prefers_uploaded_avatar_and_falls_back_to_oauth() -> None:
 
 
 def test_pg_store_list_comments_and_like_prefer_uploaded_avatar() -> None:
-    import asyncio
     from contextlib import asynccontextmanager
     from app.store import PgRedisMarketStore
 
