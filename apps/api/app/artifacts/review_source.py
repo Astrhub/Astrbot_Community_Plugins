@@ -202,6 +202,16 @@ def pinned_review_version(artifact: Mapping[str, Any]) -> str:
     return version
 
 
+def _is_tag_archive_source(artifact: Mapping[str, Any], target: ReviewSource) -> bool:
+    return (
+        artifact.get("source_type") == "github"
+        and target.kind == "release_tag_archive"
+        and not target.asset_id
+        and not target.asset_name
+        and not target.asset_sha256
+    )
+
+
 def matches_review_source(artifact: Mapping[str, Any], target: ReviewSource) -> bool:
     snapshot = artifact_review_snapshot(artifact)
     if (
@@ -212,16 +222,27 @@ def matches_review_source(artifact: Mapping[str, Any], target: ReviewSource) -> 
         return False
     if target.asset_sha256 and target.asset_sha256 != artifact.get("archive_sha256"):
         return False
+    proof = (artifact.get("submitted_by_snapshot") or {}).get("repository_authorization") or {}
+    artifact_repo_id = str(proof.get("id") or artifact.get("repo_external_id") or "")
+    if artifact_repo_id and target.repo_external_id and artifact_repo_id != target.repo_external_id:
+        return False
     source = snapshot.get("source_target")
     if source:
-        return all(
-            source.get(key) == getattr(target, key) for key in ("kind", "asset_id", "asset_name")
-        ) and (
-            not source.get("repo_external_id")
-            or not target.repo_external_id
-            or source["repo_external_id"] == target.repo_external_id
+        kind_matches = source.get("kind") == target.kind or (
+            source.get("kind") == "git_ref" and _is_tag_archive_source(artifact, target)
+        )
+        return (
+            kind_matches
+            and all(source.get(key) == getattr(target, key) for key in ("asset_id", "asset_name"))
+            and (
+                not source.get("repo_external_id")
+                or not target.repo_external_id
+                or source["repo_external_id"] == target.repo_external_id
+            )
         )
     release = (artifact.get("submitted_by_snapshot") or {}).get("github_release") or {}
+    if not release and _is_tag_archive_source(artifact, target):
+        return True
     if (
         target.asset_id
         and release.get("asset_id") != target.asset_id

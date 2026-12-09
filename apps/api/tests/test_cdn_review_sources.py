@@ -11,10 +11,11 @@ from fastapi.testclient import TestClient
 
 from app import main
 from app.artifacts.archive import PrecheckError
-from app.artifacts.github_source import GithubSourceClient
+from app.artifacts.github_source import GithubSourceClient, ResolvedGithubSource
 from app.artifacts.review_source import (
     ReviewSource,
     artifact_review_snapshot,
+    matches_review_source,
     pinned_review_version,
 )
 from app.artifacts.service import ArtifactService, ArtifactServiceError
@@ -322,6 +323,253 @@ def test_legacy_snapshot_uses_only_the_artifacts_own_evidence():
         pinned_review_version({**legacy, "version": ""})
     with pytest.raises(PrecheckError, match="不一致"):
         pinned_review_version({**legacy, "normalized_version": "9.0.0"})
+
+
+def test_matches_review_source_allows_same_commit_tag_archive_release_and_rejects_mismatches():
+    commit = "c" * 40
+    repo_id = "1458506983"
+    tag_release = ReviewSource(
+        REPO,
+        "release_tag_archive",
+        "v1.1.8",
+        commit,
+        repo_external_id=repo_id,
+    )
+    legacy_tag = {
+        "source_type": "github",
+        "source_repo": REPO,
+        "source_ref": "v1.1.8",
+        "source_commit_sha": commit,
+        "archive_sha256": "a" * 64,
+        "submitted_by_snapshot": {"repository_authorization": {"id": repo_id}},
+    }
+    git_ref_tag = {
+        **legacy_tag,
+        "submitted_by_snapshot": {
+            "repository_authorization": {"id": repo_id},
+            "review_snapshot": {
+                "source_target": {
+                    "repo": REPO,
+                    "kind": "git_ref",
+                    "ref": "v1.1.8",
+                    "commit_sha": commit,
+                    "asset_id": 0,
+                    "asset_name": "",
+                    "asset_sha256": "",
+                    "repo_external_id": repo_id,
+                }
+            },
+        },
+    }
+
+    assert matches_review_source(legacy_tag, tag_release) is True
+    assert matches_review_source(git_ref_tag, tag_release) is True
+
+    assert (
+        matches_review_source({**legacy_tag, "source_commit_sha": "d" * 40}, tag_release) is False
+    )
+    assert matches_review_source({**legacy_tag, "source_ref": "main"}, tag_release) is False
+    assert matches_review_source({**legacy_tag, "source_type": "upload"}, tag_release) is False
+    assert matches_review_source({**legacy_tag, "source_type": "git"}, tag_release) is False
+    assert (
+        matches_review_source(
+            {
+                **legacy_tag,
+                "submitted_by_snapshot": {"repository_authorization": {"id": "9999999999"}},
+            },
+            tag_release,
+        )
+        is False
+    )
+    assert (
+        matches_review_source(
+            {
+                **legacy_tag,
+                "submitted_by_snapshot": {
+                    "repository_authorization": {"id": repo_id},
+                    "github_release": {
+                        "tag_name": "v1.1.8",
+                        "asset_id": 41,
+                        "asset_name": "demo.zip",
+                    },
+                },
+            },
+            tag_release,
+        )
+        is False
+    )
+    assert (
+        matches_review_source(
+            {
+                **legacy_tag,
+                "submitted_by_snapshot": {
+                    "review_snapshot": {
+                        "source_target": {
+                            **git_ref_tag["submitted_by_snapshot"]["review_snapshot"][
+                                "source_target"
+                            ],
+                            "kind": "default_branch",
+                        }
+                    }
+                },
+            },
+            tag_release,
+        )
+        is False
+    )
+    assert (
+        matches_review_source(
+            {
+                **legacy_tag,
+                "submitted_by_snapshot": {
+                    "review_snapshot": {
+                        "source_target": {
+                            **git_ref_tag["submitted_by_snapshot"]["review_snapshot"][
+                                "source_target"
+                            ],
+                            "repo_external_id": "9999999999",
+                        }
+                    }
+                },
+            },
+            tag_release,
+        )
+        is False
+    )
+    assert (
+        matches_review_source(
+            legacy_tag,
+            ReviewSource(
+                REPO,
+                "release_asset",
+                "v1.1.8",
+                commit,
+                asset_id=41,
+                asset_name="demo.zip",
+                repo_external_id=repo_id,
+            ),
+        )
+        is False
+    )
+
+
+@pytest.mark.parametrize("legacy_snapshot", [True, False])
+def test_cdn_release_tag_archive_reuses_tag_artifact_and_allows_manual_approve(
+    tmp_path, monkeypatch, legacy_snapshot
+):
+    settings = load_settings(
+        {
+            "ENABLE_DEV_AUTH": "true",
+            "ARTIFACTS_ENABLED": "true",
+            "ARTIFACT_LOCAL_ROOT": str(tmp_path / "artifacts"),
+            "ARTIFACT_CDN_BASE_URL": "https://cdn.example.test",
+            "DATABASE_URL": "postgresql://unused/market",
+            "REDIS_URL": "redis://unused/0",
+            "GITHUB_METADATA_SYNC_ENABLED": "false",
+            "GITHUB_API_TOKEN": "fixture-site-token",
+            "EMAIL_PROVIDER": "disabled",
+        }
+    )
+    store = InMemoryMarketStore()
+    app = main.create_app(settings, store)
+    install_github_access_double(app)
+    commit = "c" * 40
+    archive = _versioned_plugin_zip(version="1.1.8")
+
+    async def github(_transport, request):
+        if request.url.path == "/repos/alice/astrbot_plugin_demo":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "repo-fixture",
+                    "owner": {"id": store.get_user_by_github_login("alice")["id"]},
+                    "full_name": "alice/astrbot_plugin_demo",
+                    "default_branch": "main",
+                    "private": False,
+                    "archived": False,
+                },
+            )
+        raise AssertionError(f"Unexpected GitHub URL: {request.url}")
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", github)
+    with TestClient(app) as client:
+        response = submit(client, cdn_enabled=True)
+        assert response.status_code == 201, response.text
+        plugin = response.json()
+
+        async def run():
+            subs = CdnSubscriptions(store)
+            sub = await subs.get(plugin["id"])
+            owner = store.get_user_by_id(plugin["owner_user_id"])
+            actor = {**owner, "_repository_authorization": sub["authorization"]}
+            service = app.state.artifact_runtime.service
+            repo = app.state.artifact_runtime.repository
+            service.github.stream_archive = lambda _: byte_stream(archive)
+
+            saved = await service.submit_github(
+                plugin=plugin,
+                user=actor,
+                source_ref="v1.1.8",
+                resolved_source=ResolvedGithubSource(
+                    REPO,
+                    "alice",
+                    "astrbot_plugin_demo",
+                    "v1.1.8",
+                    commit,
+                    ref_kind="git_ref",
+                    repo_external_id=str(sub["authorization"]["id"]),
+                ),
+                observed_version="1.1.8",
+            )
+            existing = repo.artifacts[saved["id"]]
+            existing["version"] = "1.1.8"
+            existing["normalized_version"] = "1.1.8"
+            existing["tree_sha256"] = "b" * 64
+            existing["review_status"] = "pending_review"
+            if legacy_snapshot:
+                existing["submitted_by_snapshot"] = {
+                    "repository_authorization": existing["submitted_by_snapshot"][
+                        "repository_authorization"
+                    ],
+                    "github_login": existing["submitted_by_snapshot"].get("github_login", ""),
+                    "nickname": existing["submitted_by_snapshot"].get("nickname", ""),
+                }
+
+            updated_plugin = store.update_plugin_metadata(plugin["id"], {"repo_version": "1.1.8"})
+            target = ReviewSource(
+                REPO,
+                "release_tag_archive",
+                "v1.1.8",
+                commit,
+                repo_external_id=str(sub["authorization"]["id"]),
+            )
+            await subs.queue_version(updated_plugin, target)
+
+            processed = await process_cdn_reviews(
+                app,
+                repository_loader=lambda repo_url: main.fetch_publication_repository(app, repo_url),
+                limit=1,
+            )
+            assert processed == 1
+            assert len(repo.artifacts) == 1
+            req = subs.requests[(plugin["id"], sub["generation"], "1.1.8")]
+            assert req["state"] == "submitted", req["last_error_code"]
+            assert req["artifact_id"] == existing["id"]
+            assert req["last_error_code"] == ""
+
+            approved = await repo.review_action(
+                existing["id"],
+                action="manual_approve",
+                actor={"id": "admin-1", "role": "admin"},
+                reason="Verified tag archive",
+                archive_sha256=existing["archive_sha256"],
+                confirmed=True,
+                idempotency_key=f"approve:{existing['id']}",
+            )
+            assert approved is not None
+            assert approved["review_status"] == "approved"
+
+        asyncio.run(run())
 
 
 def test_postgres_pinned_zip_admission_fences_versions_leases_and_consent(tmp_path):
