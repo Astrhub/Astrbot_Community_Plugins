@@ -1,7 +1,17 @@
 import DOMPurify from "dompurify";
 import hljs from "highlight.js";
 import { config, type ToolbarNames } from "md-editor-v3";
-import { isDescriptiveImageAlt } from "@/utils/announcement";
+import { isDescriptiveImageAlt, normalizeImageAlt } from "@/utils/announcement";
+import { prefixApiRelativeUrl } from "@/utils/github";
+
+export const COMMENT_IMAGE_MAX_BYTES = 5 * 1024 * 1024;
+export const COMMENT_IMAGE_ACCEPT = "image/png,image/jpeg,image/webp";
+
+const DEFAULT_API_BASE_URL = String(import.meta.env.VITE_API_BASE_URL || "")
+  .trim()
+  .replace(/\/+$/, "");
+
+const PUBLIC_STORAGE_IMAGE_PATH = /^\/v1\/storage\/public\/[A-Za-z0-9._-]+(?:\?v=[a-f0-9]+)?$/;
 
 export const COMMENT_TOOLBARS: ToolbarNames[] = [
   "bold",
@@ -15,9 +25,9 @@ export const COMMENT_TOOLBARS: ToolbarNames[] = [
   "-",
   "codeRow",
   "code",
-  "link",
-  "image",
-  "table",
+  0,
+  1,
+  2,
   "=",
   "preview",
   "previewOnly",
@@ -32,8 +42,8 @@ export const REPLY_TOOLBARS: ToolbarNames[] = [
   "unorderedList",
   "codeRow",
   "code",
-  "link",
-  "image",
+  0,
+  1,
   "=",
   "preview",
 ];
@@ -92,9 +102,10 @@ export function configureCommentMarkdown(): void {
   markdownConfigured = true;
 }
 
-function isAllowedCommentImageUrl(rawSrc: string): boolean {
+export function isAllowedCommentImageUrl(rawSrc: string): boolean {
   const src = rawSrc.trim();
   if (!src) return false;
+  if (PUBLIC_STORAGE_IMAGE_PATH.test(src)) return true;
   try {
     const parsed = new URL(src);
     return parsed.protocol === "https:" && !parsed.username && !parsed.password;
@@ -152,6 +163,11 @@ function sanitizeCommentImages(root: HTMLElement): void {
       }
       continue;
     }
+    const trimmedSrc = src.trim();
+    const resolvedSrc = trimmedSrc.startsWith("/v1/storage/public/")
+      ? prefixApiRelativeUrl(trimmedSrc, DEFAULT_API_BASE_URL)
+      : trimmedSrc;
+    image.setAttribute("src", resolvedSrc);
     image.setAttribute("referrerpolicy", "no-referrer");
     image.setAttribute("loading", "lazy");
     image.setAttribute("decoding", "async");
@@ -235,4 +251,68 @@ export function sanitizeCommentHtml(html: string): string {
   sanitizeCommentImages(parsed.body);
   sanitizeCommentLinks(parsed.body);
   return parsed.body.innerHTML;
+}
+
+export function validateCommentLinkUrl(rawHref: string): string | null {
+  return normalizeCommentHref(rawHref)?.safeHref ?? null;
+}
+
+function escapeMarkdownDestination(rawUrl: string): string {
+  return rawUrl.trim().replaceAll("(", "%28").replaceAll(")", "%29");
+}
+
+export function buildMarkdownLink(label: string, safeUrl: string): string {
+  const safeLabel = label
+    .trim()
+    .replace(/\r?\n+/g, " ")
+    .replaceAll("[", "\\[")
+    .replaceAll("]", "\\]");
+  return `[${safeLabel}](${escapeMarkdownDestination(safeUrl)})`;
+}
+
+export function buildMarkdownImage(alt: string, safeUrl: string): string {
+  return `![${normalizeImageAlt(alt)}](${escapeMarkdownDestination(safeUrl)})`;
+}
+
+export type MarkdownTableAlign = "left" | "center" | "right";
+
+export interface MarkdownTableData {
+  headers: string[];
+  alignments: MarkdownTableAlign[];
+  rows: string[][];
+}
+
+const ALIGN_DIVIDER_MAP: Record<MarkdownTableAlign, string> = {
+  left: "---",
+  center: ":---:",
+  right: "---:",
+};
+
+export function escapeMarkdownTableCell(raw: string): string {
+  return String(raw || "")
+    .replace(/\r?\n+/g, " ")
+    .replaceAll("|", "\\|")
+    .trim();
+}
+
+export function buildMarkdownTable(data: MarkdownTableData): string {
+  const colCount = Math.max(1, data.headers.length);
+  const headerCells = Array.from({ length: colCount }, (_, colIndex) => {
+    const text = escapeMarkdownTableCell(data.headers[colIndex] ?? "");
+    return text || `列 ${colIndex + 1}`;
+  });
+  const dividerCells = Array.from({ length: colCount }, (_, colIndex) => {
+    const align = data.alignments[colIndex] ?? "left";
+    return ALIGN_DIVIDER_MAP[align] ?? "---";
+  });
+  const sourceRows = data.rows.length > 0 ? data.rows : [Array(colCount).fill("")];
+  const bodyLines = sourceRows.map((row) => {
+    const cells = Array.from({ length: colCount }, (_, colIndex) =>
+      escapeMarkdownTableCell(row[colIndex] ?? ""),
+    );
+    return `| ${cells.join(" | ")} |`;
+  });
+  return [`| ${headerCells.join(" | ")} |`, `| ${dividerCells.join(" | ")} |`, ...bodyLines].join(
+    "\n",
+  );
 }

@@ -2,7 +2,11 @@ export type StorageBackend = "local" | "s3" | "webdav" | "imgbed";
 
 export type StorageProfileStatus = "active" | "draining" | "retired" | "removed";
 
-export type StoragePurpose = "artifact-quarantine" | "artifact-published" | "avatar";
+export type StoragePurpose =
+  | "artifact-quarantine"
+  | "artifact-published"
+  | "avatar"
+  | "comment-image";
 
 export type LocalStorageMode = "filesystem" | "sqlite" | "postgresql";
 

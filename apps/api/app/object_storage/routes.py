@@ -335,7 +335,7 @@ def build_object_storage_router(
         "/v1/admin/storage/bindings",
         tags=["core-admin"],
         summary="获取存储用途绑定",
-        description="返回隔离区、插件下载与头像三个用途的当前绑定 Profile。",
+        description="返回隔离区、插件下载、头像与评论图片用途的当前绑定 Profile。",
     )
     async def list_storage_bindings(request: Request, response: Response) -> dict[str, Any]:
         await require_core_admin(request)
@@ -364,6 +364,28 @@ def build_object_storage_router(
                 payload.profile_id,
                 actor_id=str(actor.get("id") or ""),
                 run_immediately=payload.run_immediately,
+            )
+        except ObjectStorageError as exc:
+            raise _http_error_for_storage(exc) from exc
+
+    @router.delete(
+        "/v1/admin/storage/bindings/{purpose}",
+        tags=["core-admin"],
+        summary="恢复可选存储用途默认配置",
+        description="解除评论图片等可选用途的独立绑定，恢复默认复用头像存储；历史已存储对象仍保持公开可访问。",
+    )
+    async def delete_storage_binding(
+        request: Request,
+        response: Response,
+        purpose: str,
+    ) -> dict[str, Any]:
+        actor = await require_core_admin(request)
+        response.headers["Cache-Control"] = PRIVATE_NO_STORE
+        manager = _storage_manager(request)
+        try:
+            return await manager.unbind_purpose(
+                purpose,
+                actor_id=str(actor.get("id") or ""),
             )
         except ObjectStorageError as exc:
             raise _http_error_for_storage(exc) from exc
@@ -485,7 +507,7 @@ def build_object_storage_router(
         "/v1/storage/public/{object_id}",
         tags=["plugins"],
         summary="同源公开对象读取",
-        description="读取已发布的公开插件包或头像对象，支持 Range 请求，禁止访问隔离区。",
+        description="读取已发布的公开插件包、头像或评论图片对象，支持 Range 请求，禁止访问隔离区。",
     )
     async def serve_same_origin_public_object(request: Request, object_id: str) -> Response:
         manager = _storage_manager(request)

@@ -102,6 +102,13 @@ function sampleBindings(): StorageBindingItem[] {
       updated_by: "",
       updated_at: "",
     },
+    {
+      purpose: "comment-image",
+      profile_id: "",
+      generation: 0,
+      updated_by: "",
+      updated_at: "",
+    },
   ];
 }
 
@@ -178,6 +185,18 @@ describe("InfrastructureStoragePanel", () => {
         return jsonResponse({
           binding: { ...sampleBindings()[1], profile_id: "r2-main", generation: 2 },
           migration: sampleMigrations()[0],
+        });
+      }
+      if (url.endsWith("/v1/admin/storage/bindings/comment-image") && method === "PUT") {
+        return jsonResponse({
+          binding: { ...sampleBindings()[3], profile_id: "r2-main", generation: 1 },
+          migration: null,
+        });
+      }
+      if (url.endsWith("/v1/admin/storage/bindings/comment-image") && method === "DELETE") {
+        return jsonResponse({
+          binding: { ...sampleBindings()[3], profile_id: "", generation: 0 },
+          fallback_purpose: "avatar",
         });
       }
       if (
@@ -493,6 +512,120 @@ describe("InfrastructureStoragePanel", () => {
         image_variants_enabled: true,
       }),
     );
+    wrapper.unmount();
+  });
+
+  it("shows avatar fallback by default for comment-image, allows dedicated binding, and supports reverting", async () => {
+    const dedicatedProfileId = "r2-main";
+    let commentBindingProfileId = "";
+    let avatarBindingProfileId = "local-fs-a";
+
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method || "GET").toUpperCase();
+      if (url.endsWith("/v1/admin/storage/profiles") && method === "GET") {
+        return jsonResponse({ items: sampleProfiles() });
+      }
+      if (url.endsWith("/v1/admin/storage/bindings") && method === "GET") {
+        return jsonResponse({
+          items: [
+            sampleBindings()[0],
+            sampleBindings()[1],
+            { ...sampleBindings()[2], profile_id: avatarBindingProfileId, generation: 1 },
+            {
+              ...sampleBindings()[3],
+              profile_id: commentBindingProfileId,
+              generation: commentBindingProfileId ? 1 : 0,
+            },
+          ],
+        });
+      }
+      if (url.endsWith("/v1/admin/storage/migrations") && method === "GET") {
+        return jsonResponse({ items: [] });
+      }
+      if (url.endsWith("/v1/admin/storage/bindings/comment-image") && method === "PUT") {
+        const rawBody = typeof init?.body === "string" ? init.body : "{}";
+        const body = JSON.parse(rawBody) as { profile_id?: string };
+        commentBindingProfileId = body.profile_id || "";
+        return jsonResponse({
+          binding: {
+            purpose: "comment-image",
+            profile_id: commentBindingProfileId,
+            generation: 1,
+            updated_by: "admin-1",
+            updated_at: "2026-12-09T00:00:00Z",
+          },
+          migration: null,
+        });
+      }
+      if (url.endsWith("/v1/admin/storage/bindings/comment-image") && method === "DELETE") {
+        commentBindingProfileId = "";
+        return jsonResponse({
+          binding: {
+            purpose: "comment-image",
+            profile_id: "",
+            generation: 0,
+            updated_by: "admin-1",
+            updated_at: "",
+          },
+          fallback_purpose: "avatar",
+        });
+      }
+      return jsonResponse({ error: `Unhandled ${method} ${url}` }, 404);
+    });
+
+    const wrapper = mountPanel();
+    await flushPromises();
+
+    expect(wrapper.text()).toContain("评论图片");
+    expect(wrapper.text()).toContain("当前生效：默认复用头像存储（local-fs-a）");
+
+    const vm = wrapper.vm as unknown as {
+      bindingDrafts: Record<string, string>;
+      openBindConfirm: (purpose: "comment-image") => void;
+    };
+    vm.bindingDrafts["comment-image"] = dedicatedProfileId;
+    vm.openBindConfirm("comment-image");
+    await flushPromises();
+
+    let dialog = wrapper.get('[role="dialog"]');
+    expect(dialog.text()).toContain("默认复用头像存储（local-fs-a）");
+    expect(dialog.text()).toContain("r2-main");
+    await dialog
+      .findAll("button")
+      .find((btn) => btn.text().includes("确认切换"))!
+      .trigger("click");
+    await flushPromises();
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      "http://api.test/v1/admin/storage/bindings/comment-image",
+      expect.objectContaining({
+        method: "PUT",
+        body: JSON.stringify({ profile_id: dedicatedProfileId }),
+      }),
+    );
+    expect(wrapper.text()).toContain("当前绑定：r2-main");
+
+    // Revert back to default avatar reuse via DELETE.
+    vm.bindingDrafts["comment-image"] = "__reuse_avatar__";
+    vm.openBindConfirm("comment-image");
+    await flushPromises();
+
+    dialog = wrapper.get('[role="dialog"]');
+    expect(dialog.text()).toContain("恢复为");
+    expect(dialog.text()).toContain("默认复用头像存储（local-fs-a）");
+    await dialog
+      .findAll("button")
+      .find((btn) => btn.text().includes("确认切换"))!
+      .trigger("click");
+    await flushPromises();
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      "http://api.test/v1/admin/storage/bindings/comment-image",
+      expect.objectContaining({ method: "DELETE" }),
+    );
+    expect(wrapper.text()).toContain("当前生效：默认复用头像存储（local-fs-a）");
     wrapper.unmount();
   });
 });

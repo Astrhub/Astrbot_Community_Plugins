@@ -16,6 +16,7 @@ from .credentials import InMemoryStorageSecretStore, StorageSecretStore
 from .driver import ObjectStorageDriver
 from .local_fs import LocalFilesystemDriver
 from .models import (
+    PUBLIC_OBJECT_PURPOSES,
     PURPOSE_ALLOWED_BACKENDS,
     ObjectListingEntry,
     ObjectRange,
@@ -132,6 +133,9 @@ class ObjectStorageService:
     def set_binding(self, binding: StorageBinding) -> StorageBinding:
         self._bindings[binding.purpose] = binding
         return binding
+
+    def remove_binding(self, purpose: StoragePurpose) -> StorageBinding | None:
+        return self._bindings.pop(purpose, None)
 
     def register_profile(
         self,
@@ -797,10 +801,7 @@ class ObjectStorageService:
         self._activate_record(record_id, stored)
         if self.repository is not None and record_id in self._objects:
             record = self._objects[record_id]
-            if not record.public_url and record.purpose in {
-                StoragePurpose.ARTIFACT_PUBLISHED,
-                StoragePurpose.AVATAR,
-            }:
+            if not record.public_url and record.purpose in PUBLIC_OBJECT_PURPOSES:
                 record = StorageObjectRecord(
                     id=record.id,
                     purpose=record.purpose,

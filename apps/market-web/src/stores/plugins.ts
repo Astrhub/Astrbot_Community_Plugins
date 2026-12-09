@@ -8,6 +8,7 @@ import type {
   ApiKey,
   AppNotification,
   Comment,
+  CommentImageUpload,
   HelpSection,
   MarketConfig,
   OAuthProviderKey,
@@ -1495,6 +1496,19 @@ export const usePluginStore = defineStore("plugins", () => {
     return data as AnnouncementImageUpload;
   }
 
+  async function uploadCommentImage(file: File): Promise<CommentImageUpload> {
+    const formData = new FormData();
+    formData.append("file", file);
+    const response = await fetch(`${apiBaseUrl}/v1/comments/images`, {
+      method: "POST",
+      credentials: "include",
+      body: formData,
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(apiErrorMessage(data, "上传图片失败"));
+    return data as CommentImageUpload;
+  }
+
   async function loadCurrentUser(options: { force?: boolean } = {}): Promise<void> {
     const { force = false } = options;
     if (loadCurrentUserPromise) return loadCurrentUserPromise;
@@ -2067,6 +2081,7 @@ export const usePluginStore = defineStore("plugins", () => {
     updateAnnouncement,
     deleteAnnouncement,
     uploadAnnouncementImage,
+    uploadCommentImage,
     submitPlugin,
     fetchPluginSubmissionMetadata,
     loadGithubRepositories,

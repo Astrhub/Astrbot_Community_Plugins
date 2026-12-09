@@ -339,6 +339,15 @@ export interface AnnouncementImageUpload {
   sha256: string;
 }
 
+export interface CommentImageUpload {
+  url: string;
+  content_type: string;
+  size_bytes: number;
+  sha256: string;
+  width: number;
+  height: number;
+}
+
 /** 当前登录用户。 */
 export interface User {
   id: number | string;

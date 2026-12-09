@@ -52,11 +52,7 @@
               <n-button
                 type="primary"
                 secondary
-                :disabled="
-                  !bindingDrafts[binding.purpose] ||
-                  bindingDrafts[binding.purpose] === binding.profile_id ||
-                  busyAction === `bind:${binding.purpose}`
-                "
+                :disabled="isBindingActionDisabled(binding)"
                 :loading="busyAction === `bind:${binding.purpose}`"
                 @click="openBindConfirm(binding.purpose)"
               >
@@ -64,7 +60,10 @@
               </n-button>
             </div>
             <div class="binding-foot">
-              <span>当前绑定：{{ binding.profile_id || "未绑定" }}</span>
+              <span v-if="binding.purpose === 'comment-image' && !binding.profile_id">
+                当前生效：默认复用头像存储（{{ avatarBindingProfileId || "未绑定" }}）
+              </span>
+              <span v-else>当前绑定：{{ binding.profile_id || "未绑定" }}</span>
               <span v-if="binding.generation > 0">代数 #{{ binding.generation }}</span>
             </div>
           </div>
@@ -442,7 +441,7 @@
           <n-form-item label="专用上传目录（uploadFolder）">
             <n-input
               v-model:value="profileForm.imgbedUploadFolder"
-              placeholder="astrhub/avatars 或 astrhub/plugins"
+              placeholder="astrhub/avatars、astrhub/comments 或 astrhub/plugins"
             />
           </n-form-item>
           <n-form-item label="文件有效期（expire，可选）">
@@ -456,7 +455,7 @@
               v-model:value="profileForm.imgbedScopes"
               multiple
               :options="imgbedScopeOptions"
-              placeholder="头像仅需 upload；插件公开包需 upload + list + delete"
+              placeholder="头像与评论图片仅需 upload；插件公开包需 upload + list + delete"
             />
           </n-form-item>
           <n-form-item label="Bearer Token">
@@ -507,15 +506,32 @@
       class="storage-modal storage-modal--compact"
     >
       <div v-if="pendingBindPurpose" class="confirm-body">
-        <p>
-          即将把 <strong>{{ purposeLabel(pendingBindPurpose) }}</strong> 的存储配置从
-          <code>{{ currentBindingProfileId(pendingBindPurpose) || "未绑定" }}</code>
-          切换为
-          <code>{{ bindingDrafts[pendingBindPurpose] }}</code>。
-        </p>
-        <p>
-          切换后，新的写入会立即路由到目标配置；源配置上已有的活动对象将自动进入后台迁移队列，并保留历史公开链接的兼容访问。
-        </p>
+        <template v-if="isPendingUnbind">
+          <p>
+            即将把 <strong>{{ purposeLabel(pendingBindPurpose) }}</strong> 的独立存储配置
+            <code>{{ currentBindingProfileId(pendingBindPurpose) }}</code>
+            恢复为
+            <code>默认复用头像存储（{{ avatarBindingProfileId || "当前未绑定头像存储" }}）</code>。
+          </p>
+          <p>
+            恢复后，新的评论图片上传会继续写入头像用途所绑定的配置；此前已经写入独立配置的历史图片仍保留同源公开访问。
+          </p>
+        </template>
+        <template v-else>
+          <p>
+            即将把 <strong>{{ purposeLabel(pendingBindPurpose) }}</strong> 的存储配置从
+            <code>{{
+              pendingBindPurpose === "comment-image" && !currentBindingProfileId(pendingBindPurpose)
+                ? `默认复用头像存储（${avatarBindingProfileId || "未绑定"}）`
+                : currentBindingProfileId(pendingBindPurpose) || "未绑定"
+            }}</code>
+            切换为
+            <code>{{ bindingDrafts[pendingBindPurpose] }}</code>。
+          </p>
+          <p>
+            切换后，新的写入会立即路由到目标配置；源配置上已有的活动对象将自动进入后台迁移队列，并保留历史公开链接的兼容访问。
+          </p>
+        </template>
       </div>
       <template #footer>
         <div class="modal-footer-actions">
@@ -616,6 +632,8 @@ const resolvedApiBase = computed(() =>
   props.apiBaseUrl !== undefined ? props.apiBaseUrl : pluginStore.apiBaseUrl,
 );
 
+const DEFAULT_AVATAR_FALLBACK_OPTION = "__reuse_avatar__";
+
 const PURPOSE_META: Record<
   StoragePurpose,
   { label: string; description: string; allowedBackends: StorageBackend[] }
@@ -632,7 +650,13 @@ const PURPOSE_META: Record<
   },
   avatar: {
     label: "用户头像",
-    description: "保存市场用户头像文件，后续支持接入图床后端。",
+    description: "保存市场用户头像文件，支持接入图床、S3、WebDAV 或本地存储。",
+    allowedBackends: ["local", "s3", "webdav", "imgbed"],
+  },
+  "comment-image": {
+    label: "评论图片",
+    description:
+      "保存评论区上传的图片。未单独绑定时默认复用“用户头像”存储配置；也可单独指定图床、S3、WebDAV 或本地存储。",
     allowedBackends: ["local", "s3", "webdav", "imgbed"],
   },
 };
@@ -678,6 +702,7 @@ const bindingDrafts = reactive<Record<StoragePurpose, string>>({
   "artifact-quarantine": "",
   "artifact-published": "",
   avatar: "",
+  "comment-image": DEFAULT_AVATAR_FALLBACK_OPTION,
 });
 const feedback = reactive<{ type: "success" | "error" | "info" | "warning"; message: string }>({
   type: "info",
@@ -725,6 +750,25 @@ const profileForm = reactive({
 
 const bindConfirmOpen = ref(false);
 const pendingBindPurpose = ref<StoragePurpose | null>(null);
+
+const avatarBindingProfileId = computed(() => currentBindingProfileId("avatar"));
+
+const avatarReuseOptionLabel = computed(() => {
+  const avatarId = avatarBindingProfileId.value;
+  if (!avatarId) {
+    return "默认复用头像存储（当前未绑定头像存储）";
+  }
+  const profile = profiles.value.find((item) => item.id === avatarId);
+  return profile
+    ? `默认复用头像存储（${profile.name} / ${avatarId}）`
+    : `默认复用头像存储（${avatarId}）`;
+});
+
+const isPendingUnbind = computed(
+  () =>
+    pendingBindPurpose.value === "comment-image" &&
+    bindingDrafts["comment-image"] === DEFAULT_AVATAR_FALLBACK_OPTION,
+);
 
 const decommissionConfirmOpen = ref(false);
 const decommissionAction = ref<"retire" | "delete">("retire");
@@ -822,7 +866,10 @@ async function loadAll() {
     bindings.value = bindingRes.items || [];
     migrations.value = migrationRes.items || [];
     for (const binding of bindings.value) {
-      bindingDrafts[binding.purpose] = binding.profile_id || "";
+      bindingDrafts[binding.purpose] =
+        binding.purpose === "comment-image"
+          ? binding.profile_id || DEFAULT_AVATAR_FALLBACK_OPTION
+          : binding.profile_id || "";
     }
   } catch (err) {
     setFeedback("error", err instanceof Error ? err.message : "加载存储配置失败");
@@ -841,12 +888,28 @@ function purposeDescription(purpose: StoragePurpose): string {
 
 function profileOptionsForPurpose(purpose: StoragePurpose) {
   const allowed = PURPOSE_META[purpose]?.allowedBackends || [];
-  return profiles.value
+  const options = profiles.value
     .filter((item) => item.status === "active" && allowed.includes(item.backend))
     .map((item) => ({
       label: `${item.name} (${item.id})`,
       value: item.id,
     }));
+  if (purpose === "comment-image") {
+    return [
+      { label: avatarReuseOptionLabel.value, value: DEFAULT_AVATAR_FALLBACK_OPTION },
+      ...options,
+    ];
+  }
+  return options;
+}
+
+function isBindingActionDisabled(binding: StorageBindingItem): boolean {
+  if (busyAction.value === `bind:${binding.purpose}`) return true;
+  const draft = bindingDrafts[binding.purpose];
+  if (binding.purpose === "comment-image") {
+    return draft === (binding.profile_id || DEFAULT_AVATAR_FALLBACK_OPTION);
+  }
+  return !draft || draft === binding.profile_id;
 }
 
 function currentBindingProfileId(purpose: StoragePurpose): string {
@@ -1163,22 +1226,31 @@ async function confirmBindPurpose() {
   const targetProfileId = bindingDrafts[purpose];
   busyAction.value = `bind:${purpose}`;
   try {
-    const result = await apiRequest<{
-      binding: StorageBindingItem;
-      migration: StorageMigrationItem | null;
-    }>(`/v1/admin/storage/bindings/${encodeURIComponent(purpose)}`, {
-      method: "PUT",
-      body: JSON.stringify({ profile_id: targetProfileId }),
-    });
-    bindConfirmOpen.value = false;
-    pendingBindPurpose.value = null;
-    if (result.migration) {
-      setFeedback(
-        "success",
-        `已切换 ${purposeLabel(purpose)} 到 ${targetProfileId}，并创建迁移任务 ${result.migration.id}。`,
-      );
+    if (purpose === "comment-image" && targetProfileId === DEFAULT_AVATAR_FALLBACK_OPTION) {
+      await apiRequest(`/v1/admin/storage/bindings/${encodeURIComponent(purpose)}`, {
+        method: "DELETE",
+      });
+      bindConfirmOpen.value = false;
+      pendingBindPurpose.value = null;
+      setFeedback("success", "已将评论图片恢复为默认复用头像存储。");
     } else {
-      setFeedback("success", `已将 ${purposeLabel(purpose)} 绑定到 ${targetProfileId}。`);
+      const result = await apiRequest<{
+        binding: StorageBindingItem;
+        migration: StorageMigrationItem | null;
+      }>(`/v1/admin/storage/bindings/${encodeURIComponent(purpose)}`, {
+        method: "PUT",
+        body: JSON.stringify({ profile_id: targetProfileId }),
+      });
+      bindConfirmOpen.value = false;
+      pendingBindPurpose.value = null;
+      if (result.migration) {
+        setFeedback(
+          "success",
+          `已切换 ${purposeLabel(purpose)} 到 ${targetProfileId}，并创建迁移任务 ${result.migration.id}。`,
+        );
+      } else {
+        setFeedback("success", `已将 ${purposeLabel(purpose)} 绑定到 ${targetProfileId}。`);
+      }
     }
     await loadAll();
   } catch (err) {
@@ -1329,7 +1401,7 @@ onMounted(() => {
 
 .binding-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr));
   gap: 12px;
 }
 

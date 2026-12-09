@@ -27,6 +27,8 @@ from .imgbed_driver import (
 )
 from .local_fs import LocalFilesystemDriver, validate_local_filesystem_root
 from .models import (
+    OPTIONAL_FALLBACK_PURPOSES,
+    PUBLIC_OBJECT_PURPOSES,
     PURPOSE_ALLOWED_BACKENDS,
     ObjectStorageError,
     StorageBackend,
@@ -63,7 +65,7 @@ from .webdav_driver import (
 
 LOGGER = logging.getLogger("astrbot_market.object_storage")
 HEALTHCHECK_PREFIX = "__healthcheck__/"
-PUBLIC_PURPOSES = frozenset({StoragePurpose.ARTIFACT_PUBLISHED, StoragePurpose.AVATAR})
+PUBLIC_PURPOSES = PUBLIC_OBJECT_PURPOSES
 REPO_ROOT = Path(__file__).resolve().parents[4]
 PENDING_OBJECT_TTL_SECONDS = 300
 _STALE_MIGRATION_SENTINEL = "__migration_stale__"
@@ -757,7 +759,10 @@ class StorageManager:
                             "imgbed_plugin_gate_failed",
                             zip_probe.message,
                         )
-            elif purpose == StoragePurpose.AVATAR and target.health_status != "healthy":
+            elif (
+                purpose in {StoragePurpose.AVATAR, StoragePurpose.COMMENT_IMAGE}
+                and target.health_status != "healthy"
+            ):
                 probe = await self.test_profile(target.id)
                 if not probe.get("ok"):
                     raise ObjectStorageError(
@@ -778,14 +783,28 @@ class StorageManager:
         draining_profile: StorageProfile | None = None
         planned_migration: StorageMigration | None = None
         planned_items: list[StorageMigrationItem] = []
+        migration_source_profile_id = ""
         if previous is not None and previous.profile_id != target.id:
+            migration_source_profile_id = previous.profile_id
+        elif previous is None and purpose in OPTIONAL_FALLBACK_PURPOSES:
+            orphaned = [
+                obj
+                for obj in await self.repository.list_objects(
+                    purpose=purpose,
+                    status=StorageObjectStatus.ACTIVE,
+                )
+                if obj.profile_id != target.id
+            ]
+            if orphaned:
+                migration_source_profile_id = orphaned[0].profile_id
+        if migration_source_profile_id:
             (
                 draining_profile,
                 planned_migration,
                 planned_items,
             ) = await self._prepare_migration_plan(
                 purpose=purpose,
-                source_profile_id=previous.profile_id,
+                source_profile_id=migration_source_profile_id,
                 target_profile_id=target.id,
                 binding_generation=pending_binding.generation,
                 actor_id=actor_id,
@@ -821,6 +840,45 @@ class StorageManager:
                 "updated_at": binding.updated_at,
             },
             "migration": migration.to_dict() if migration is not None else None,
+        }
+
+    async def unbind_purpose(
+        self,
+        purpose_raw: str,
+        *,
+        actor_id: str = "",
+    ) -> dict[str, Any]:
+        if not self._initialized:
+            await self.initialize()
+        try:
+            purpose = StoragePurpose(str(purpose_raw or "").strip())
+        except ValueError as exc:
+            raise ObjectStorageError(
+                "invalid_storage_purpose", f"Invalid purpose: {purpose_raw}"
+            ) from exc
+        if purpose not in OPTIONAL_FALLBACK_PURPOSES:
+            raise ObjectStorageError(
+                "storage_purpose_cannot_unbind",
+                f"Storage purpose {purpose.value} cannot be unbound",
+            )
+        await self.repository.delete_binding(purpose)
+        self.service.remove_binding(purpose)
+        for migration in await self.repository.list_migrations(limit=500):
+            if migration.purpose == purpose and migration.status in ACTIVE_MIGRATION_STATUSES:
+                cancelled = await self._cancel_stale_migration(
+                    migration,
+                    "用途已恢复默认回退，原迁移任务已自动取消",
+                )
+                await self._maybe_restore_draining_profile(cancelled)
+        return {
+            "binding": {
+                "purpose": purpose.value,
+                "profile_id": "",
+                "generation": 0,
+                "updated_by": actor_id,
+                "updated_at": "",
+            },
+            "fallback_purpose": OPTIONAL_FALLBACK_PURPOSES[purpose].value,
         }
 
     async def list_migrations(self, *, limit: int = 50) -> list[dict[str, Any]]:

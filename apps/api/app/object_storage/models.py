@@ -50,6 +50,7 @@ class StoragePurpose(StrEnum):
     ARTIFACT_QUARANTINE = "artifact-quarantine"
     ARTIFACT_PUBLISHED = "artifact-published"
     AVATAR = "avatar"
+    COMMENT_IMAGE = "comment-image"
 
 
 class StorageObjectStatus(StrEnum):
@@ -86,6 +87,21 @@ PURPOSE_ALLOWED_BACKENDS: dict[StoragePurpose, frozenset[StorageBackend]] = {
     StoragePurpose.AVATAR: frozenset(
         {StorageBackend.LOCAL, StorageBackend.S3, StorageBackend.WEBDAV, StorageBackend.IMGBED}
     ),
+    StoragePurpose.COMMENT_IMAGE: frozenset(
+        {StorageBackend.LOCAL, StorageBackend.S3, StorageBackend.WEBDAV, StorageBackend.IMGBED}
+    ),
+}
+
+PUBLIC_OBJECT_PURPOSES: frozenset[StoragePurpose] = frozenset(
+    {
+        StoragePurpose.ARTIFACT_PUBLISHED,
+        StoragePurpose.AVATAR,
+        StoragePurpose.COMMENT_IMAGE,
+    }
+)
+
+OPTIONAL_FALLBACK_PURPOSES: dict[StoragePurpose, StoragePurpose] = {
+    StoragePurpose.COMMENT_IMAGE: StoragePurpose.AVATAR,
 }
 
 
