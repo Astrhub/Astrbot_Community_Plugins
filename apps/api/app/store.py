@@ -2582,7 +2582,9 @@ class InMemoryMarketStore:
             or user.get("public_username")
             or user.get("internal_username")
             or "",
-            "avatar_url": user.get("avatar_url") or "",
+            "avatar_url": str(
+                user.get("uploaded_avatar_url") or user.get("avatar_url") or ""
+            ).strip(),
             "role": normalize_role(user.get("role")).value,
         }
 
@@ -6801,7 +6803,7 @@ return 0
                    u.public_username,
                    u.github_login,
                    u.github_name,
-                   u.avatar_url,
+                   COALESCE(NULLIF(u.uploaded_avatar_url, ''), u.avatar_url, '') AS avatar_url,
                    u.internal_username,
                    u.role
             FROM market_comments c

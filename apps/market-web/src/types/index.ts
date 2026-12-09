@@ -182,6 +182,12 @@ export interface Comment {
   public_username?: string;
   github_login?: string;
   github_name?: string;
+  avatar_url?: string;
+  role?: UserRole;
+  floor?: number | null;
+  is_admin?: boolean;
+  is_plugin_author?: boolean;
+  can_delete?: boolean;
   body: string;
   likes?: number;
   liked?: boolean;

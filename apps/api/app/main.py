@@ -2421,10 +2421,16 @@ def register_routes(app: FastAPI) -> None:
         comment = await call_store(request, "like_comment", comment_id, user["id"])
         if not comment:
             raise error(404, "Comment not found")
+        plugin = await call_store(request, "get_plugin", comment.get("plugin_id"))
         if int(comment.get("likes") or 0) > original_likes:
-            plugin = await call_store(request, "get_plugin", comment.get("plugin_id"))
             await notify_comment_like(request, plugin, original_comment, user)
-        return with_comment_permissions(comment, user, liked=True)
+        return await _enrich_comment_response(
+            request,
+            comment,
+            user,
+            liked=True,
+            plugin=plugin,
+        )
 
     @app.post(
         "/v1/comments/{comment_id}/unlike",
@@ -2445,7 +2451,7 @@ def register_routes(app: FastAPI) -> None:
         comment = await call_store(request, "unlike_comment", comment_id, user["id"])
         if not comment:
             raise error(404, "Comment not found")
-        return with_comment_permissions(comment, user, liked=False)
+        return await _enrich_comment_response(request, comment, user, liked=False)
 
     @app.delete(
         "/v1/comments/{comment_id}",
@@ -4635,6 +4641,32 @@ async def delete_comment_by_user(
     if not deleted:
         raise error(404, "Comment not found")
     return deleted
+
+
+async def _enrich_comment_response(
+    request: Request,
+    comment: dict[str, Any],
+    user: dict[str, Any] | None,
+    *,
+    liked: bool,
+    plugin: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    plugin_id = comment.get("plugin_id")
+    if plugin is None and plugin_id:
+        plugin = await call_store(request, "get_plugin", plugin_id)
+    if plugin_id:
+        comments = await call_store(request, "list_comments", plugin_id)
+        for index, item in enumerate(comments):
+            if item.get("id") == comment.get("id"):
+                merged = {**item, "likes": comment.get("likes", item.get("likes", 0))}
+                return with_comment_permissions(
+                    merged,
+                    user,
+                    liked=liked,
+                    plugin=plugin,
+                    floor=index + 1,
+                )
+    return with_comment_permissions(comment, user, liked=liked, plugin=plugin)
 
 
 def with_comment_permissions(
