@@ -29,7 +29,7 @@
     </template>
 
     <div class="plugin-details__content">
-      <n-space vertical size="large">
+      <n-space vertical size="large" class="plugin-details__stack">
         <div v-if="!embedded" class="plugin-actions">
           <n-button
             v-if="likesEnabled"
@@ -577,7 +577,12 @@ async function deleteComment(comment) {
   });
 }
 
+const likingCommentIds = new Set<string>();
+
 async function toggleCommentLike(payload) {
+  const commentId = String(payload?.comment?.id || "");
+  if (!commentId || likingCommentIds.has(commentId)) return;
+  likingCommentIds.add(commentId);
   try {
     const updated = await (payload.liked
       ? likePluginComment(payload.comment.id)
@@ -585,6 +590,8 @@ async function toggleCommentLike(payload) {
     updateCommentInDetail(updated);
   } catch (err) {
     message.error(err.message || "操作失败");
+  } finally {
+    likingCommentIds.delete(commentId);
   }
 }
 
@@ -1405,9 +1412,17 @@ function updateCommentInDetail(updated) {
   if (!detail.value?.comments || !updated?.id) return;
   detail.value = {
     ...detail.value,
-    comments: detail.value.comments.map((comment) =>
-      comment.id === updated.id ? { ...comment, ...updated } : comment,
-    ),
+    comments: detail.value.comments.map((comment) => {
+      if (comment.id !== updated.id) return comment;
+      return {
+        ...comment,
+        ...updated,
+        avatar_url: updated.avatar_url ?? comment.avatar_url,
+        floor: updated.floor ?? comment.floor,
+        is_admin: updated.is_admin ?? comment.is_admin,
+        is_plugin_author: updated.is_plugin_author ?? comment.is_plugin_author,
+      };
+    }),
   };
 }
 </script>
@@ -1422,6 +1437,10 @@ function updateCommentInDetail(updated) {
   display: block;
 }
 
+.plugin-details__stack > :deep(div) {
+  min-width: 0;
+  max-width: 100%;
+}
 .field-label {
   display: inline-flex;
   align-items: center;
@@ -1474,7 +1493,7 @@ function updateCommentInDetail(updated) {
   gap: 12px;
 }
 
-.plugin-details__content {
+.plugin-details:not(.plugin-details--embedded) .plugin-details__content {
   padding: var(--modal-padding) 0;
   padding-right: 16px;
   margin-right: 4px;
@@ -1815,7 +1834,7 @@ function updateCommentInDetail(updated) {
 
 /* 响应式设计 */
 @media (max-width: 768px) {
-  .plugin-details__content {
+  .plugin-details:not(.plugin-details--embedded) .plugin-details__content {
     max-height: calc(70vh - 140px);
   }
 }

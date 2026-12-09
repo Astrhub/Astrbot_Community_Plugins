@@ -86,6 +86,14 @@ export function isOverseasAvatarUrl(value?: string | null): boolean {
   }
 }
 
+function prefixApiRelativeUrl(raw: string, apiBaseUrl: string): string {
+  const base = String(apiBaseUrl || "")
+    .trim()
+    .replace(/\/+$/, "");
+  if (!base || !raw.startsWith("/") || raw.startsWith("//")) return raw;
+  return `${base}${raw}`;
+}
+
 export function resolveAuthorAvatarUrl(
   avatarUrl: string | null | undefined,
   username: string | null | undefined,
@@ -97,7 +105,7 @@ export function resolveAuthorAvatarUrl(
   if (cleanUser && isOverseasAvatarUrl(raw)) {
     return `${apiBaseUrl}/v1/authors/${encodeURIComponent(cleanUser)}/avatar`;
   }
-  return githubRawUrl(raw);
+  return prefixApiRelativeUrl(githubRawUrl(raw), apiBaseUrl);
 }
 
 export function resolveMyAvatarUrl(avatarUrl: string | null | undefined, apiBaseUrl = ""): string {
@@ -106,7 +114,7 @@ export function resolveMyAvatarUrl(avatarUrl: string | null | undefined, apiBase
   if (isOverseasAvatarUrl(raw)) {
     return `${apiBaseUrl}/v1/me/avatar`;
   }
-  return githubRawUrl(raw);
+  return prefixApiRelativeUrl(githubRawUrl(raw), apiBaseUrl);
 }
 
 const AVATAR_VARIANT_SIZES = new Set([64, 128, 256]);

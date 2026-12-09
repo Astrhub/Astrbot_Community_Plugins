@@ -541,7 +541,12 @@ function deleteComment(comment: Comment): void {
   });
 }
 
+const likingCommentIds = new Set<string>();
+
 async function toggleCommentLike(payload: { comment: Comment; liked: boolean }): Promise<void> {
+  const commentId = String(payload.comment.id || "");
+  if (!commentId || likingCommentIds.has(commentId)) return;
+  likingCommentIds.add(commentId);
   try {
     const updated = await (payload.liked
       ? store.likePluginComment(payload.comment.id)
@@ -549,12 +554,22 @@ async function toggleCommentLike(payload: { comment: Comment; liked: boolean }):
     if (!plugin.value?.comments) return;
     plugin.value = {
       ...plugin.value,
-      comments: plugin.value.comments.map((item) =>
-        item.id === updated.id ? ({ ...item, ...updated } as Comment) : item,
-      ),
+      comments: plugin.value.comments.map((item) => {
+        if (item.id !== updated.id) return item;
+        return {
+          ...item,
+          ...updated,
+          avatar_url: updated.avatar_url ?? item.avatar_url,
+          floor: updated.floor ?? item.floor,
+          is_admin: updated.is_admin ?? item.is_admin,
+          is_plugin_author: updated.is_plugin_author ?? item.is_plugin_author,
+        } as Comment;
+      }),
     };
   } catch (err) {
     message.error(err instanceof Error ? err.message : "操作失败");
+  } finally {
+    likingCommentIds.delete(commentId);
   }
 }
 </script>
@@ -1194,7 +1209,7 @@ async function toggleCommentLike(payload: { comment: Comment; liked: boolean }):
   min-width: 0;
 }
 
-.plugin-comments-tab {
+.plugin-comments-tab.plugin-comments {
   margin-top: 0;
   padding-top: 0;
   border-top: 0;

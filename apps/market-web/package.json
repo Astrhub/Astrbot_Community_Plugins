@@ -21,6 +21,7 @@
     "highlight.js": "11.11.1",
     "marked": "17.0.0",
     "marked-alert": "^2.1.2",
+    "md-editor-v3": "^7.1.2",
     "naive-ui": "2.43.1",
     "pinia": "3.0.4",
     "vfonts": "0.1.0",

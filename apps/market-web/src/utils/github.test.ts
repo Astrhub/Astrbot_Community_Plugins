@@ -156,6 +156,12 @@ describe("multi-platform Git URL helpers", () => {
     expect(resolveMyAvatarUrl("https://gitea.com/avatars/1", "https://m.test")).toBe(
       "https://m.test/v1/me/avatar",
     );
+    expect(
+      resolveAuthorAvatarUrl("/v1/storage/public/stobj_1?v=abc", "alice", "https://m.test"),
+    ).toBe("https://m.test/v1/storage/public/stobj_1?v=abc");
+    expect(resolveMyAvatarUrl("/v1/storage/public/stobj_1?v=abc", "https://m.test/")).toBe(
+      "https://m.test/v1/storage/public/stobj_1?v=abc",
+    );
   });
 
   it("rejects arbitrary hosts, non-https URLs, credentials, query params, and traversal", () => {

@@ -2424,7 +2424,7 @@ def register_routes(app: FastAPI) -> None:
         if int(comment.get("likes") or 0) > original_likes:
             plugin = await call_store(request, "get_plugin", comment.get("plugin_id"))
             await notify_comment_like(request, plugin, original_comment, user)
-        return with_comment_permissions(comment, user, liked=True)
+        return with_comment_permissions(comment, user, liked=bool(comment.get("liked", True)))
 
     @app.post(
         "/v1/comments/{comment_id}/unlike",
@@ -2445,7 +2445,7 @@ def register_routes(app: FastAPI) -> None:
         comment = await call_store(request, "unlike_comment", comment_id, user["id"])
         if not comment:
             raise error(404, "Comment not found")
-        return with_comment_permissions(comment, user, liked=False)
+        return with_comment_permissions(comment, user, liked=bool(comment.get("liked", False)))
 
     @app.delete(
         "/v1/comments/{comment_id}",
@@ -4644,15 +4644,18 @@ def with_comment_permissions(
     plugin: dict[str, Any] | None = None,
     floor: int | None = None,
 ) -> dict[str, Any]:
-    return {
+    payload = {
         **comment,
         "liked": liked,
-        "floor": floor,
         "is_admin": normalize_role(comment.get("role")) in {Role.CORE_ADMIN, Role.ADMIN},
-        "is_plugin_author": is_plugin_author_comment(comment, plugin),
         "can_delete": bool(user)
         and (comment.get("user_id") == user.get("id") or can_moderate_community(user)),
     }
+    if floor is not None:
+        payload["floor"] = floor
+    if plugin is not None:
+        payload["is_plugin_author"] = is_plugin_author_comment(comment, plugin)
+    return payload
 
 
 def is_plugin_author_comment(

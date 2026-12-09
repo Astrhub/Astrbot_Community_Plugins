@@ -1,0 +1,265 @@
+.comment-md-scope .md-editor {
+  --md-color: var(--text-primary);
+  --md-hover-color: var(--primary-color);
+  --md-bk-color: var(--bg-card);
+  --md-bk-color-outstand: var(--bg-hover);
+  --md-bk-hover-color: var(--bg-hover);
+  --md-border-color: var(--border-base);
+  --md-border-hover-color: var(--border-hover);
+  --md-border-active-color: var(--primary-color);
+  font-family: var(--font-family);
+}
+
+.comment-md-scope .md-editor[data-theme="dark"] {
+  --md-color: var(--text-primary);
+  --md-hover-color: var(--primary-color);
+  --md-bk-color: var(--bg-card);
+  --md-bk-color-outstand: var(--bg-hover);
+  --md-bk-hover-color: var(--bg-hover);
+  --md-border-color: var(--border-base);
+  --md-border-hover-color: var(--border-hover);
+  --md-border-active-color: var(--primary-color);
+}
+
+.comment-md-scope .md-editor .md-editor-preview {
+  --md-theme-color: var(--text-secondary);
+  --md-theme-link-color: var(--primary-color);
+  --md-theme-link-hover-color: var(--primary-hover);
+  --md-theme-border-color: var(--border-base);
+  --md-theme-bg-color: transparent;
+  --md-theme-bg-color-inset: var(--bg-hover);
+  --md-theme-code-inline-bg-color: var(--bg-hover);
+  --md-theme-code-block-bg-color: var(--bg-hover);
+  --md-theme-code-before-bg-color: var(--bg-hover);
+  font-size: 14px;
+  line-height: 1.7;
+  word-break: normal;
+  overflow-wrap: anywhere;
+}
+
+.comment-md-scope .md-editor .md-editor-preview h4,
+.comment-md-scope .md-editor .md-editor-preview h5,
+.comment-md-scope .md-editor .md-editor-preview h6 {
+  margin: 0.75em 0 0.4em;
+  color: var(--text-primary);
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+.comment-md-scope .md-editor .md-editor-preview h4 {
+  font-size: 1.08em;
+}
+
+.comment-md-scope .md-editor .md-editor-preview h5 {
+  font-size: 1em;
+}
+
+.comment-md-scope .md-editor .md-editor-preview h6 {
+  font-size: 0.94em;
+}
+
+.comment-md-scope .md-editor .md-editor-preview p {
+  margin: 0.45em 0;
+  color: var(--text-secondary);
+}
+
+.comment-md-scope .md-editor .md-editor-preview > :first-child {
+  margin-top: 0;
+}
+
+.comment-md-scope .md-editor .md-editor-preview > :last-child {
+  margin-bottom: 0;
+}
+
+.comment-md-scope .md-editor .md-editor-preview a {
+  color: var(--primary-color);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.comment-md-scope .md-editor .md-editor-preview a:hover {
+  color: var(--primary-hover);
+}
+
+.comment-md-scope .md-editor .md-editor-preview blockquote {
+  margin: 0.6em 0;
+  padding: 4px 12px;
+  border-left: 3px solid var(--border-hover);
+  background: color-mix(in srgb, var(--bg-hover) 72%, transparent);
+  border-radius: 0 6px 6px 0;
+  color: var(--text-tertiary);
+}
+
+.comment-md-scope .md-editor .md-editor-preview ul,
+.comment-md-scope .md-editor .md-editor-preview ol {
+  margin: 0.45em 0;
+  padding-left: 1.5em;
+}
+
+.comment-md-scope .md-editor .md-editor-preview img {
+  display: block;
+  max-width: 100%;
+  max-height: 320px;
+  width: auto;
+  height: auto;
+  margin: 8px 0;
+  object-fit: contain;
+  border: 1px solid var(--border-base);
+  border-radius: 8px;
+  background: var(--bg-hover);
+}
+
+.comment-md-scope .md-editor .md-editor-preview figure {
+  margin: 8px 0;
+}
+
+.comment-md-scope .md-editor .md-editor-preview figcaption {
+  margin-top: 4px;
+  color: var(--text-tertiary);
+  font-size: 12px;
+}
+
+.comment-md-scope .md-editor .md-editor-preview table {
+  display: block;
+  width: max-content;
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 0.6em 0;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.comment-md-scope .md-editor .md-editor-preview th,
+.comment-md-scope .md-editor .md-editor-preview td {
+  padding: 6px 10px;
+  border: 1px solid var(--border-base);
+}
+
+.comment-md-scope .md-editor .md-editor-preview th {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.comment-md-scope .md-editor .md-editor-preview :not(pre) > code {
+  padding: 0.14em 0.4em;
+  border: 1px solid var(--border-base);
+  border-radius: 4px;
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  font-family: var(--font-family-mono);
+  font-size: 0.88em;
+}
+
+.comment-md-scope .md-editor .md-editor-preview .md-editor-code {
+  margin: 0.6em 0;
+  border: 1px solid var(--border-base);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.comment-md-scope .md-editor .md-editor-preview pre code {
+  font-family: var(--font-family-mono);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+/* Local GitHub light & dark syntax colors so highlight.js works offline without CDN links */
+.comment-md-scope .md-editor[data-theme="light"] .hljs {
+  color: #24292e;
+}
+.comment-md-scope .md-editor[data-theme="light"] .hljs-doctag,
+.comment-md-scope .md-editor[data-theme="light"] .hljs-keyword,
+.comment-md-scope .md-editor[data-theme="light"] .hljs-meta .hljs-keyword,
+.comment-md-scope .md-editor[data-theme="light"] .hljs-template-tag,
+.comment-md-scope .md-editor[data-theme="light"] .hljs-template-variable,
+.comment-md-scope .md-editor[data-theme="light"] .hljs-type,
+.comment-md-scope .md-editor[data-theme="light"] .hljs-variable.language_ {
+  color: #d73a49;
+}
+.comment-md-scope .md-editor[data-theme="light"] .hljs-title,
+.comment-md-scope .md-editor[data-theme="light"] .hljs-title.class_,
+.comment-md-scope .md-editor[data-theme="light"] .hljs-title.function_ {
+  color: #6f42c1;
+}
+.comment-md-scope .md-editor[data-theme="light"] .hljs-attr,
+.comment-md-scope .md-editor[data-theme="light"] .hljs-attribute,
+.comment-md-scope .md-editor[data-theme="light"] .hljs-literal,
+.comment-md-scope .md-editor[data-theme="light"] .hljs-meta,
+.comment-md-scope .md-editor[data-theme="light"] .hljs-number,
+.comment-md-scope .md-editor[data-theme="light"] .hljs-operator,
+.comment-md-scope .md-editor[data-theme="light"] .hljs-variable,
+.comment-md-scope .md-editor[data-theme="light"] .hljs-selector-attr,
+.comment-md-scope .md-editor[data-theme="light"] .hljs-selector-class,
+.comment-md-scope .md-editor[data-theme="light"] .hljs-selector-id {
+  color: #005cc5;
+}
+.comment-md-scope .md-editor[data-theme="light"] .hljs-regexp,
+.comment-md-scope .md-editor[data-theme="light"] .hljs-string,
+.comment-md-scope .md-editor[data-theme="light"] .hljs-meta .hljs-string {
+  color: #032f62;
+}
+.comment-md-scope .md-editor[data-theme="light"] .hljs-built_in,
+.comment-md-scope .md-editor[data-theme="light"] .hljs-symbol {
+  color: #e36209;
+}
+.comment-md-scope .md-editor[data-theme="light"] .hljs-comment,
+.comment-md-scope .md-editor[data-theme="light"] .hljs-code,
+.comment-md-scope .md-editor[data-theme="light"] .hljs-formula {
+  color: #6a737d;
+}
+.comment-md-scope .md-editor[data-theme="light"] .hljs-name,
+.comment-md-scope .md-editor[data-theme="light"] .hljs-quote,
+.comment-md-scope .md-editor[data-theme="light"] .hljs-selector-tag,
+.comment-md-scope .md-editor[data-theme="light"] .hljs-selector-pseudo {
+  color: #22863a;
+}
+
+.comment-md-scope .md-editor[data-theme="dark"] .hljs {
+  color: #c9d1d9;
+}
+.comment-md-scope .md-editor[data-theme="dark"] .hljs-doctag,
+.comment-md-scope .md-editor[data-theme="dark"] .hljs-keyword,
+.comment-md-scope .md-editor[data-theme="dark"] .hljs-meta .hljs-keyword,
+.comment-md-scope .md-editor[data-theme="dark"] .hljs-template-tag,
+.comment-md-scope .md-editor[data-theme="dark"] .hljs-template-variable,
+.comment-md-scope .md-editor[data-theme="dark"] .hljs-type,
+.comment-md-scope .md-editor[data-theme="dark"] .hljs-variable.language_ {
+  color: #ff7b72;
+}
+.comment-md-scope .md-editor[data-theme="dark"] .hljs-title,
+.comment-md-scope .md-editor[data-theme="dark"] .hljs-title.class_,
+.comment-md-scope .md-editor[data-theme="dark"] .hljs-title.function_ {
+  color: #d2a8ff;
+}
+.comment-md-scope .md-editor[data-theme="dark"] .hljs-attr,
+.comment-md-scope .md-editor[data-theme="dark"] .hljs-attribute,
+.comment-md-scope .md-editor[data-theme="dark"] .hljs-literal,
+.comment-md-scope .md-editor[data-theme="dark"] .hljs-meta,
+.comment-md-scope .md-editor[data-theme="dark"] .hljs-number,
+.comment-md-scope .md-editor[data-theme="dark"] .hljs-operator,
+.comment-md-scope .md-editor[data-theme="dark"] .hljs-variable,
+.comment-md-scope .md-editor[data-theme="dark"] .hljs-selector-attr,
+.comment-md-scope .md-editor[data-theme="dark"] .hljs-selector-class,
+.comment-md-scope .md-editor[data-theme="dark"] .hljs-selector-id {
+  color: #79c0ff;
+}
+.comment-md-scope .md-editor[data-theme="dark"] .hljs-regexp,
+.comment-md-scope .md-editor[data-theme="dark"] .hljs-string,
+.comment-md-scope .md-editor[data-theme="dark"] .hljs-meta .hljs-string {
+  color: #a5d6ff;
+}
+.comment-md-scope .md-editor[data-theme="dark"] .hljs-built_in,
+.comment-md-scope .md-editor[data-theme="dark"] .hljs-symbol {
+  color: #ffa657;
+}
+.comment-md-scope .md-editor[data-theme="dark"] .hljs-comment,
+.comment-md-scope .md-editor[data-theme="dark"] .hljs-code,
+.comment-md-scope .md-editor[data-theme="dark"] .hljs-formula {
+  color: #8b949e;
+}
+.comment-md-scope .md-editor[data-theme="dark"] .hljs-name,
+.comment-md-scope .md-editor[data-theme="dark"] .hljs-quote,
+.comment-md-scope .md-editor[data-theme="dark"] .hljs-selector-tag,
+.comment-md-scope .md-editor[data-theme="dark"] .hljs-selector-pseudo {
+  color: #7ee787;
+}

@@ -1612,7 +1612,8 @@ class InMemoryMarketStore:
         if not self._has_like("commentLikes", comment_id, user_id):
             self.state["commentLikes"].append({"comment_id": comment_id, "user_id": user_id})
             comment["likes"] = int(comment.get("likes") or 0) + 1
-        return deepcopy({**comment, "liked": True})
+        user = self.get_user_by_id(comment["user_id"]) or {}
+        return {**self._comment_with_user(comment, user), "liked": True}
 
     def unlike_comment(self, comment_id: str, user_id: str) -> dict[str, Any] | None:
         comment = self.get_comment(comment_id)
@@ -1626,7 +1627,8 @@ class InMemoryMarketStore:
         ]
         if len(self.state["commentLikes"]) != before:
             comment["likes"] = max(0, int(comment.get("likes") or 0) - 1)
-        return deepcopy({**comment, "liked": False})
+        user = self.get_user_by_id(comment["user_id"]) or {}
+        return {**self._comment_with_user(comment, user), "liked": False}
 
     def delete_comment(self, comment_id: str, by_user_id: str) -> dict[str, Any] | None:
         comment = self._find("comments", "id", comment_id)
@@ -2582,7 +2584,9 @@ class InMemoryMarketStore:
             or user.get("public_username")
             or user.get("internal_username")
             or "",
-            "avatar_url": user.get("avatar_url") or "",
+            "avatar_url": str(
+                user.get("uploaded_avatar_url") or user.get("avatar_url") or ""
+            ).strip(),
             "role": normalize_role(user.get("role")).value,
         }
 
@@ -5455,6 +5459,28 @@ class PgRedisMarketStore(InMemoryMarketStore):
                 )
                 return {**self._plugin_from_record(row), "liked": False} if row else None
 
+    async def _fetch_comment_with_user(
+        self,
+        connection: asyncpg.Connection,
+        comment_id: str,
+    ) -> dict[str, Any] | None:
+        row = await connection.fetchrow(
+            """
+            SELECT c.*,
+                   u.public_username,
+                   u.github_login,
+                   u.github_name,
+                   COALESCE(NULLIF(u.uploaded_avatar_url, ''), u.avatar_url, '') AS avatar_url,
+                   u.internal_username,
+                   u.role
+              FROM market_comments c
+         LEFT JOIN market_users u ON u.id = c.user_id
+             WHERE c.id = $1
+            """,
+            comment_id,
+        )
+        return self._comment_from_record(row) if row else None
+
     async def like_comment(self, comment_id: str, user_id: str) -> dict[str, Any] | None:
         async with self._pool().acquire() as connection:
             async with connection.transaction():
@@ -5479,10 +5505,8 @@ class PgRedisMarketStore(InMemoryMarketStore):
                         "UPDATE market_comments SET likes = likes + 1 WHERE id = $1",
                         comment_id,
                     )
-                row = await connection.fetchrow(
-                    "SELECT * FROM market_comments WHERE id = $1", comment_id
-                )
-                return {**self._comment_from_record(row), "liked": True} if row else None
+                item = await self._fetch_comment_with_user(connection, comment_id)
+                return {**item, "liked": True} if item else None
 
     async def unlike_comment(self, comment_id: str, user_id: str) -> dict[str, Any] | None:
         async with self._pool().acquire() as connection:
@@ -5507,10 +5531,8 @@ class PgRedisMarketStore(InMemoryMarketStore):
                         "UPDATE market_comments SET likes = GREATEST(likes - 1, 0) WHERE id = $1",
                         comment_id,
                     )
-                row = await connection.fetchrow(
-                    "SELECT * FROM market_comments WHERE id = $1", comment_id
-                )
-                return {**self._comment_from_record(row), "liked": False} if row else None
+                item = await self._fetch_comment_with_user(connection, comment_id)
+                return {**item, "liked": False} if item else None
 
     async def delete_comment(self, comment_id: str, by_user_id: str) -> dict[str, Any] | None:
         async with self._pool().acquire() as connection:
@@ -6801,7 +6823,7 @@ return 0
                    u.public_username,
                    u.github_login,
                    u.github_name,
-                   u.avatar_url,
+                   COALESCE(NULLIF(u.uploaded_avatar_url, ''), u.avatar_url, '') AS avatar_url,
                    u.internal_username,
                    u.role
             FROM market_comments c

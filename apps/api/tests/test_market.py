@@ -1175,9 +1175,169 @@ def test_comment_likes_are_unique_per_user() -> None:
     assert first.status_code == 200
     assert second.status_code == 200
     assert first.json()["likes"] == 1
+    assert first.json()["liked"] is True
+    assert first.json()["is_admin"] is False
+    assert first.json()["can_delete"] is True
+    assert "floor" not in first.json()
+    assert "is_plugin_author" not in first.json()
+    assert "avatar_url" in first.json()
     assert second.json()["likes"] == 1
     assert detail.json()["comments"][0]["liked"] is True
+    assert detail.json()["comments"][0]["floor"] == 1
+    assert detail.json()["comments"][0]["is_plugin_author"] is True
     assert unliked.json()["likes"] == 0
+    assert unliked.json()["liked"] is False
+    assert "floor" not in unliked.json()
+
+
+def test_comment_prefers_uploaded_avatar_and_falls_back_to_oauth() -> None:
+    client = make_client()
+    store = client.app.state.store
+    owner_login = client.get("/v1/auth/debug-login?login=alice")
+    owner = owner_login.json()["user"]
+    store.set_user_uploaded_avatar(
+        owner["id"],
+        url="/v1/storage/public/stobj_alice?v=123456abcdef",
+        profile_id="prof_1",
+        object_id="stobj_alice",
+        sha256="123456abcdef",
+        expected_object_id="",
+    )
+    plugin = store.submit_plugin(store.get_user_by_id(owner["id"]), plugin_payload())
+    store.update_plugin_status(plugin["id"], "listed", owner["id"])
+
+    client.get("/v1/auth/debug-login?login=bob")
+    bob = next((u for u in store.state["users"] if u.get("public_username") == "bob"), None)
+    assert bob is not None
+    bob["avatar_url"] = "https://avatars.githubusercontent.com/u/999?v=4"
+
+    client.get("/v1/auth/debug-login?login=alice")
+    first = client.post(f"/v1/plugins/{plugin['id']}/comments", json={"body": "Uploaded avatar"})
+    client.get("/v1/auth/debug-login?login=bob")
+    second = client.post(f"/v1/plugins/{plugin['id']}/comments", json={"body": "OAuth avatar"})
+    assert second.status_code == 201
+
+    detail = client.get(f"/v1/plugins/{plugin['id']}").json()
+    liked = client.post(f"/v1/comments/{first.json()['id']}/like")
+
+    assert detail["comments"][0]["avatar_url"] == "/v1/storage/public/stobj_alice?v=123456abcdef"
+    assert detail["comments"][0]["floor"] == 1
+    assert detail["comments"][0]["is_plugin_author"] is True
+    assert detail["comments"][1]["avatar_url"] == "https://avatars.githubusercontent.com/u/999?v=4"
+    assert liked.status_code == 200
+    assert liked.json()["avatar_url"] == "/v1/storage/public/stobj_alice?v=123456abcdef"
+    assert liked.json()["liked"] is True
+
+
+def test_pg_store_list_comments_and_like_prefer_uploaded_avatar() -> None:
+    from contextlib import asynccontextmanager
+    from app.store import PgRedisMarketStore
+
+    class FakeConnection:
+        def __init__(self) -> None:
+            self.queries: list[str] = []
+            self.rows = [
+                {
+                    "id": "c_uploaded",
+                    "plugin_id": "p1",
+                    "user_id": "u1",
+                    "parent_id": None,
+                    "body": "Uploaded",
+                    "likes": 1,
+                    "deleted": False,
+                    "public_username": "alice",
+                    "github_login": "alice",
+                    "github_name": "Alice",
+                    "avatar_url": "/v1/storage/public/stobj_alice?v=abc",
+                    "internal_username": "",
+                    "role": "admin",
+                },
+                {
+                    "id": "c_oauth",
+                    "plugin_id": "p1",
+                    "user_id": "u2",
+                    "parent_id": None,
+                    "body": "OAuth",
+                    "likes": 0,
+                    "deleted": False,
+                    "public_username": "bob",
+                    "github_login": "bob",
+                    "github_name": "Bob",
+                    "avatar_url": "https://avatars.githubusercontent.com/u/2?v=4",
+                    "internal_username": "",
+                    "role": "user",
+                },
+            ]
+
+        @asynccontextmanager
+        async def transaction(self):
+            yield self
+
+        async def fetchrow(self, query: str, *args):
+            self.queries.append(query)
+            if "WHERE c.id = $1" in query:
+                return next((r for r in self.rows if r["id"] == args[0]), None)
+            if "WHERE id = $1 AND deleted = false FOR UPDATE" in query:
+                return next((r for r in self.rows if r["id"] == args[0]), None)
+            return None
+
+        async def fetchval(self, query: str, *args):
+            self.queries.append(query)
+            return 1
+
+        async def execute(self, query: str, *args):
+            self.queries.append(query)
+            if "likes = likes + 1" in query:
+                self.rows[0]["likes"] += 1
+            elif "likes = GREATEST(likes - 1, 0)" in query:
+                self.rows[0]["likes"] = max(0, self.rows[0]["likes"] - 1)
+            return "UPDATE 1"
+
+    class FakePool:
+        def __init__(self, connection: FakeConnection) -> None:
+            self.connection = connection
+            self.fetch_queries: list[str] = []
+
+        @asynccontextmanager
+        async def acquire(self):
+            yield self.connection
+
+        async def fetch(self, query: str, *args):
+            self.fetch_queries.append(query)
+            return self.connection.rows
+
+    async def run() -> None:
+        conn = FakeConnection()
+        pool = FakePool(conn)
+        store = PgRedisMarketStore("postgresql://unused", "redis://unused", 60)
+        store.pool = pool
+
+        listed = await store.list_comments("p1")
+        assert len(listed) == 2
+        assert listed[0]["avatar_url"] == "/v1/storage/public/stobj_alice?v=abc"
+        assert listed[1]["avatar_url"] == "https://avatars.githubusercontent.com/u/2?v=4"
+        assert (
+            "COALESCE(NULLIF(u.uploaded_avatar_url, ''), u.avatar_url, '') AS avatar_url"
+            in (pool.fetch_queries[0])
+        )
+
+        liked = await store.like_comment("c_uploaded", "u2")
+        assert liked is not None
+        assert liked["liked"] is True
+        assert liked["likes"] == 2
+        assert liked["avatar_url"] == "/v1/storage/public/stobj_alice?v=abc"
+        assert any(
+            "WHERE c.id = $1" in q
+            and "COALESCE(NULLIF(u.uploaded_avatar_url, ''), u.avatar_url, '') AS avatar_url" in q
+            for q in conn.queries
+        )
+
+        unliked = await store.unlike_comment("c_uploaded", "u2")
+        assert unliked is not None
+        assert unliked["liked"] is False
+        assert unliked["likes"] == 1
+
+    asyncio.run(run())
 
 
 def test_reply_and_like_actions_notify_recipients_once() -> None:
