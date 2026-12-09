@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import secrets
+import tempfile
 from collections.abc import AsyncIterable, Mapping
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 from ..auth import is_admin
@@ -20,6 +23,7 @@ from .archive import (
     normalize_github_repo,
     normalize_supported_git_repo,
     normalize_version,
+    read_package_version,
     resolved_github_repo_url,
     validate_release_version,
 )
@@ -35,7 +39,9 @@ from .models import (
     ReviewStatus,
     new_domain_id,
 )
+from .publication import matches_latest_version
 from .repository import ArtifactRepository
+from .review_source import ReviewSource
 from .storage import ArtifactStorage, build_quarantine_key
 from .whitelist import matches_whitelist_repository
 
@@ -113,6 +119,8 @@ class ArtifactService:
         source_ref: str,
         supersedes_artifact_id: str = "",
         resolved_source: ResolvedGithubSource | None = None,
+        observed_version: str | None = None,
+        review_claim: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         await self._require_cdn_enabled(plugin)
         supersedes_id = await self._validated_supersedes(
@@ -138,8 +146,12 @@ class ArtifactService:
         github_release = (
             {
                 "tag_name": source.release_tag,
+                "asset_id": source.release_asset_id,
+                "asset_sha256": source.asset_sha256,
                 "asset_name": source.release_asset_name,
-                "source_kind": "release_asset" if source.download_url else "release_tag_archive",
+                "source_kind": "release_asset"
+                if source.release_asset_name
+                else "release_tag_archive",
             }
             if source.release_tag
             else None
@@ -156,6 +168,9 @@ class ArtifactService:
             source_commit_sha=source.commit_sha,
             supersedes_artifact_id=supersedes_id,
             github_release=github_release,
+            source_target=ReviewSource.from_github(source),
+            observed_version=observed_version,
+            review_claim=review_claim,
         )
 
     async def submit_git(
@@ -166,6 +181,8 @@ class ArtifactService:
         source: Any,
         archive_chunks: Any,
         supersedes_artifact_id: str = "",
+        observed_version: str | None = None,
+        review_claim: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         from ..git_sources.models import normalize_git_repo_key
 
@@ -196,6 +213,47 @@ class ArtifactService:
             source_ref=str(source.requested_ref or ""),
             source_commit_sha=str(source.commit_sha or ""),
             supersedes_artifact_id=supersedes_id,
+            source_target=ReviewSource.from_git(source),
+            observed_version=observed_version,
+            review_claim=review_claim,
+        )
+
+    async def submit_review_source(
+        self,
+        *,
+        plugin: Mapping[str, Any],
+        user: Mapping[str, Any],
+        target: ReviewSource,
+        observed_version: str = "",
+        git_adapter: Any = None,
+        review_claim: Mapping[str, Any] | None = None,
+        supersedes_artifact_id: str = "",
+    ) -> dict[str, Any]:
+        """Submit the fixed source after verifying its ZIP; an empty expectation uses the package version."""
+        from ..git_sources.models import parse_repository_ref
+
+        ref = parse_repository_ref(target.repo)
+        if ref.provider == "github":
+            return await self.submit_github(
+                plugin=plugin,
+                user=user,
+                source_ref=target.ref,
+                resolved_source=target.github_source(),
+                observed_version=observed_version,
+                review_claim=review_claim,
+                supersedes_artifact_id=supersedes_artifact_id,
+            )
+        source = git_adapter.archive_at_commit(
+            ref, target.ref, target.commit_sha, repo_external_id=target.repo_external_id
+        )
+        return await self.submit_git(
+            plugin=plugin,
+            user=user,
+            source=source,
+            archive_chunks=git_adapter.stream_archive(source),
+            observed_version=observed_version,
+            review_claim=review_claim,
+            supersedes_artifact_id=supersedes_artifact_id,
         )
 
     async def artifact_detail(self, artifact: Mapping[str, Any]) -> dict[str, Any]:
@@ -351,37 +409,20 @@ class ArtifactService:
         artifact = await self.repository.get_artifact(artifact_id)
         if not artifact:
             raise ArtifactServiceError("artifact_not_found", "Artifact 不存在", status_code=404)
-        repo_version = str(artifact.get("repo_version") or "").strip()
-        if not repo_version:
-            raise ArtifactServiceError(
-                "repo_version_missing",
-                "仓库版本尚未同步，不能发布 CDN 包",
-                status_code=409,
-            )
-        try:
-            normalized_repo_version = normalize_version(repo_version)
-        except PrecheckError as exc:
-            raise ArtifactServiceError(exc.code, str(exc), status_code=409) from exc
-        if normalized_repo_version != str(artifact.get("normalized_version") or ""):
-            raise ArtifactServiceError(
-                "repo_version_changed",
-                "Artifact 版本与当前仓库版本不一致，请重新提交或等待仓库同步",
-                status_code=409,
-            )
         try:
             approved = await self.repository.approve_artifact(
                 artifact_id,
                 reviewer=reviewer,
                 reason=reason,
-                expected_repo_version=repo_version,
-                expected_normalized_version=normalized_repo_version,
+                expected_version=artifact["version"],
+                expected_archive_sha256=artifact["archive_sha256"],
                 idempotency_key=idempotency_key or f"approve:{artifact_id}:{secrets.token_hex(8)}",
             )
         except ArtifactStateError:
             raise
         except ValueError as exc:
             raise ArtifactServiceError(
-                str(exc), "Artifact 状态或仓库版本已变化", status_code=409
+                getattr(exc, "code", str(exc)), "提交包、审查状态或 CDN 授权已变化", status_code=409
             ) from exc
         if not approved:
             raise ArtifactServiceError("artifact_not_found", "Artifact 不存在", status_code=404)
@@ -457,41 +498,20 @@ class ArtifactService:
         reviewer: Mapping[str, Any],
         suppress_email: bool = False,
     ) -> dict[str, Any]:
-        artifact = await self.repository.get_artifact(artifact_id)
-        if not artifact:
+        try:
+            result = await self.repository.retry_publication(
+                artifact_id, reviewer=reviewer, suppress_email=suppress_email
+            )
+        except ValueError as exc:
+            raise ArtifactServiceError(
+                getattr(exc, "code", str(exc)),
+                "没有可重试的发布任务，或原发布授权已变化",
+                status_code=409,
+            ) from exc
+        if result is None:
             raise ArtifactServiceError("artifact_not_found", "Artifact 不存在", status_code=404)
-        if artifact.get("review_status") != ReviewStatus.APPROVED.value:
-            raise ArtifactServiceError(
-                "artifact_not_approved", "仅能重试已批准版本", status_code=409
-            )
-        if artifact.get("publication_status") != PublicationStatus.PUBLISH_FAILED.value:
-            raise ArtifactServiceError(
-                "publish_not_failed", "当前版本不处于发布失败状态", status_code=409
-            )
-        decision_key = f"retry-publish:{artifact_id}:{secrets.token_hex(8)}"
-        await self.repository.record_decision(
-            artifact_id,
-            action="retry_publish",
-            from_status=PublicationStatus.PUBLISH_FAILED.value,
-            to_status=PublicationStatus.PUBLISHING.value,
-            reason="管理员重试 CDN 发布",
-            reviewer=reviewer,
-            idempotency_key=decision_key,
-            metadata={"suppress_email": suppress_email},
-        )
-        job = await self.repository.enqueue_job(
-            {
-                "artifact_id": artifact_id,
-                "type": "publish",
-                "payload": {
-                    "expected_repo_version": artifact.get("repo_version") or "",
-                    "suppress_email": suppress_email,
-                },
-                "max_attempts": 5,
-                "idempotency_key": f"publish-retry:{artifact_id}:{secrets.token_hex(8)}",
-            }
-        )
-        return {"artifact": public_artifact(artifact), "job_id": job["id"]}
+        artifact, job_id = result
+        return {"artifact": public_artifact(artifact), "job_id": job_id}
 
     async def request_revoke(
         self,
@@ -500,6 +520,7 @@ class ArtifactService:
         reason: str,
         idempotency_key: str,
         reviewer: Mapping[str, Any],
+        historical: bool = False,
     ) -> dict[str, Any]:
         if not reason.strip():
             raise ArtifactServiceError("reason_required", "撤回 CDN 版本时必须填写原因")
@@ -513,6 +534,7 @@ class ArtifactService:
                 reason=reason,
                 reviewer=reviewer,
                 idempotency_key=decision_key,
+                historical=historical,
             )
         except ArtifactStateError:
             raise
@@ -561,38 +583,58 @@ class ArtifactService:
         source_commit_sha: str,
         supersedes_artifact_id: str | None,
         github_release: Mapping[str, Any] | None = None,
+        source_target: ReviewSource | None = None,
+        observed_version: str | None = None,
+        review_claim: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         try:
             await self._require_cdn_enabled(plugin)
-        except Exception:
-            await self.storage.delete_quarantine(quarantine_key)
-            raise
-        existing = await self.repository.get_artifact_by_sha(str(plugin["id"]), archive_sha256)
-        if existing:
-            await self.storage.delete_quarantine(quarantine_key)
-            release_tag = (
-                str(github_release.get("tag_name") or "").strip() if github_release else ""
-            )
-            existing_normalized = str(existing.get("normalized_version") or "").strip()
-            if release_tag and existing_normalized:
-                try:
-                    validate_release_version(
-                        release_tag,
-                        package_version=str(existing.get("version") or existing_normalized),
-                        normalized_package_version=existing_normalized,
-                    )
-                except PrecheckError as exc:
-                    raise ArtifactServiceError(exc.code, str(exc), status_code=400) from exc
-            if supersedes_artifact_id and str(existing.get("supersedes_artifact_id") or "") != str(
-                supersedes_artifact_id
-            ):
-                raise ArtifactServiceError(
-                    ArtifactErrorCode.RESUBMISSION_CONTENT_UNCHANGED.value,
-                    "重新提交的插件包内容未变化，请修改后创建新版本",
-                    status_code=409,
+            package_version = None
+            if observed_version is not None:
+                package_version = await self.quarantine_package_version(
+                    quarantine_key, archive_sha256, str(plugin["repo"])
                 )
-            return public_artifact(existing)
-        try:
+                if observed_version and normalize_version(package_version) != normalize_version(
+                    observed_version
+                ):
+                    raise PrecheckError(
+                        "review_version_mismatch", "插件包 metadata 版本与送审目标不一致"
+                    )
+                if github_release:
+                    validate_release_version(
+                        str(github_release["tag_name"]),
+                        package_version=package_version,
+                        normalized_package_version=normalize_version(package_version),
+                    )
+            if (
+                source_target
+                and source_target.asset_sha256
+                and source_target.asset_sha256 != archive_sha256
+            ):
+                raise PrecheckError("sha256_mismatch", "GitHub Release 附件摘要与下载内容不一致")
+            snapshot = {
+                "observed_version": (observed_version or package_version)
+                if observed_version is not None
+                else (plugin.get("repo_version") or plugin.get("version") or None),
+                "package_version": package_version,
+                "normalized_package_version": normalize_version(package_version)
+                if package_version
+                else None,
+                "source_repo": normalize_supported_git_repo(str(plugin["repo"])),
+                "source_ref": source_ref,
+                "source_commit_sha": source_commit_sha,
+                "source_target": source_target.as_dict() if source_target else None,
+                "archive_sha256": archive_sha256,
+                "cdn_generation": cdn_generation(plugin),
+            }
+            if review_claim and (
+                snapshot["source_target"] != review_claim["source_target"]
+                or snapshot["normalized_package_version"] != review_claim["requested_version"]
+                or snapshot["cdn_generation"] != review_claim["generation"]
+                or source_target is None
+                or source_target.repo_external_id != str(review_claim["authorization"]["id"])
+            ):
+                raise PrecheckError("review_source_conflict", "下载包与领取的送审目标不一致")
             proof = await self._submission_proof(plugin, user)
             artifact = await self.repository.create_artifact(
                 {
@@ -607,6 +649,7 @@ class ArtifactService:
                     "quarantine_key": quarantine_key,
                     "submitted_by": user.get("id"),
                     "submitted_by_snapshot": {
+                        "review_snapshot": snapshot,
                         "repository_authorization": {
                             **proof,
                             "plugin_owner_user_id": str(plugin.get("owner_user_id") or ""),
@@ -624,10 +667,31 @@ class ArtifactService:
                     "supersedes_artifact_id": supersedes_artifact_id,
                 },
                 submission_generation=cdn_generation(plugin),
+                review_claim=review_claim,
             )
             if str(artifact["id"]) != artifact_id:
+                existing_normalized = str(artifact.get("normalized_version") or "")
+                if github_release and existing_normalized:
+                    validate_release_version(
+                        str(github_release["tag_name"]),
+                        package_version=str(artifact.get("version") or existing_normalized),
+                        normalized_package_version=existing_normalized,
+                    )
+                if (
+                    supersedes_artifact_id
+                    and artifact.get("supersedes_artifact_id") != supersedes_artifact_id
+                ):
+                    raise ArtifactServiceError(
+                        ArtifactErrorCode.RESUBMISSION_CONTENT_UNCHANGED.value,
+                        "重新提交的插件包内容未变化，请修改后创建新版本",
+                        status_code=409,
+                    )
                 await self.storage.delete_quarantine(quarantine_key)
                 return public_artifact(artifact)
+        except PrecheckError as exc:
+            await self.storage.delete_quarantine(quarantine_key)
+            status = 409 if exc.code == "review_source_conflict" else 400
+            raise ArtifactServiceError(exc.code, str(exc), status_code=status) from exc
         except CdnPublicationError as exc:
             await self.storage.delete_quarantine(quarantine_key)
             raise ArtifactServiceError(exc.code, "CDN 已关闭或授权已变化", status_code=409) from exc
@@ -640,6 +704,15 @@ class ArtifactService:
             suffix="submitted",
         )
         return public_artifact(artifact)
+
+    async def quarantine_package_version(self, key: str, archive_sha256: str, repo: str) -> str:
+        """Read the package version from the same quarantine bytes that will be reviewed."""
+        with tempfile.TemporaryDirectory(prefix="artifact-submission-") as directory:
+            path = Path(directory) / "source.zip"
+            stored = await self.storage.download_quarantine(key, path)
+            if stored.sha256 != archive_sha256:
+                raise PrecheckError("sha256_mismatch", "隔离包摘要与下载内容不一致")
+            return await asyncio.to_thread(read_package_version, path, expected_repo=repo)
 
     async def _submission_proof(
         self, plugin: Mapping[str, Any], user: Mapping[str, Any]
@@ -670,6 +743,8 @@ class ArtifactService:
             not current
             or not cdn_enabled(current)
             or cdn_generation(current) != cdn_generation(plugin)
+            or current.get("owner_user_id") != plugin.get("owner_user_id")
+            or current.get("repo") != plugin.get("repo")
         ):
             raise ArtifactServiceError(
                 "cdn_disabled", "请先在个人界面开启社区源 CDN", status_code=409
@@ -747,6 +822,8 @@ _PUBLIC_ARTIFACT_FIELDS = {
     "normalized_version",
     "repo_version",
     "published_version",
+    "current_artifact_id",
+    "can_retry_publish",
     "source_type",
     "source_repo",
     "source_ref",
@@ -887,6 +964,8 @@ _ADVISORY_RUN_TYPES = {"category", "llm_package", "llm_file", "llm_summary"}
 def public_artifact(artifact: Mapping[str, Any]) -> dict[str, Any]:
     result = _pick_fields(artifact, _PUBLIC_ARTIFACT_FIELDS)
     result["published_version"] = result.get("published_version") or ""
+    if result.get("normalized_version") and result.get("repo_version"):
+        result["matches_repo_version"] = matches_latest_version(artifact)
     if isinstance(result.get("submitted_by_snapshot"), dict):
         result["submitted_by_snapshot"] = {
             key: value

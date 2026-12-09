@@ -4,6 +4,7 @@ import { storeToRefs } from "pinia";
 import { useRoute, useRouter } from "vue-router";
 import { NTabPane, NTabs, useMessage } from "naive-ui";
 import ArtifactSubmissionPanel from "@/components/workbench/ArtifactSubmissionPanel.vue";
+import AuthorRereviewPanel from "@/components/workbench/AuthorRereviewPanel.vue";
 import PluginReviewHeader from "@/components/workbench/PluginReviewHeader.vue";
 import PluginReviewSidebar from "@/components/workbench/PluginReviewSidebar.vue";
 import PluginReviewWorkspace from "@/components/workbench/PluginReviewWorkspace.vue";
@@ -29,6 +30,7 @@ import type {
   ArtifactFinding,
   ArtifactQueueStatus,
   ArtifactRiskLevel,
+  AuthorRereviewResult,
   ReviewAnchor,
   ReviewCommentCreateInput,
   ReviewCommentSide,
@@ -588,6 +590,16 @@ async function refreshAfterDecision(artifactId: string): Promise<void> {
   ]);
 }
 
+async function afterAuthorRereview(result: AuthorRereviewResult): Promise<void> {
+  if (disposed || selectedId.value !== result.previous_artifact_id) return;
+  if (selectedId.value === result.artifact_id) {
+    await refreshAfterDecision(result.artifact_id);
+    return;
+  }
+  await reviewRoute.setArtifact(result.artifact_id);
+  await refreshList();
+}
+
 async function manualReviewAction(payload: {
   action: "comment" | "manual_approve" | "retry_review";
   reason: string;
@@ -645,13 +657,16 @@ async function retryPublish(): Promise<void> {
   }
 }
 
-async function revoke(reason: string): Promise<void> {
-  const artifact = detail.value?.artifact;
-  if (!artifact) return;
+async function revoke(
+  artifactId: string,
+  target: "current" | "historical",
+  reason: string,
+): Promise<void> {
+  if (artifactId !== selectedId.value || commandBusy.value) return;
   try {
-    await artifactStore.revokeRelease(artifact.plugin_id, reason);
-    message.success("当前 CDN 版本正在撤回");
-    await refreshAfterDecision(artifact.id);
+    await artifactStore.revokeRelease(artifactId, target, reason);
+    message.success(target === "current" ? "当前 CDN 版本正在撤回" : "历史 CDN 包正在撤回");
+    await refreshAfterDecision(artifactId);
   } catch (error) {
     message.error(errorMessage(error, "撤回失败"));
   }
@@ -923,6 +938,12 @@ onBeforeUnmount(() => {
     </NTabs>
 
     <template v-if="selection.view !== 'policy'" #thread>
+      <AuthorRereviewPanel
+        :artifact="selectedArtifact?.id === selectedId ? selectedArtifact : null"
+        :user-id="currentUser?.id"
+        :busy="commandBusy"
+        @completed="afterAuthorRereview"
+      />
       <ReviewManualPanel
         :artifact="selectedArtifact?.id === selectedId ? selectedArtifact : null"
         :decisions="reviewContext?.decisions || []"
@@ -953,6 +974,7 @@ onBeforeUnmount(() => {
 
     <template v-if="selection.view !== 'policy'" #decision>
       <ReviewDecisionPanel
+        :key="selectedId"
         :artifact="selectedArtifact?.id === selectedId ? selectedArtifact : null"
         :findings="detail?.findings || []"
         :is-admin="isAdmin"

@@ -14,6 +14,7 @@ from ..auth import can_edit_plugin, is_admin, is_core_admin
 from ..github_authorization import require_repository_access
 from ..oauth_identities import has_bound_oauth_identity, is_developer_tier, resolve_account_tier
 from .archive import PLUGIN_NAME_PATTERN, PrecheckError, normalize_supported_git_repo
+from .author_rereview import request_author_rereview
 from .comments import ReviewCommentError
 from .content import ArtifactContentError
 from .findings import StableRiskError
@@ -28,7 +29,10 @@ from .policy_service import (
 )
 from .schemas import (
     ActiveReviewPolicyResponse,
+    AuthorRereviewPayload,
+    AuthorRereviewResult,
     ArtifactDecisionPayload,
+    ArtifactRevokePayload,
     ArtifactDiffContentResponse,
     ArtifactDiffListResponse,
     ArtifactDetailResponse,
@@ -99,6 +103,29 @@ def build_artifact_router() -> APIRouter:
             ],
         }
 
+    @router.post(
+        "/v1/artifacts/{artifact_id}/author-rereview",
+        tags=["artifacts"],
+        summary="所有者从登记仓库默认分支重新拉取源码审查",
+        response_model=AuthorRereviewResult,
+        status_code=202,
+        responses={429: {"description": "同一所有者在滚动 3600 秒内已发起 5 次重审"}},
+    )
+    async def author_rereview(
+        request: Request, artifact_id: str, payload: AuthorRereviewPayload
+    ) -> dict[str, Any]:
+        service = _require_service(request)
+        actor = await _require_user(request)
+        _ensure_submission_allowed(actor)
+        if request.query_params:
+            raise _http_error(422, "unexpected_query", "此端点不接受查询参数")
+        try:
+            return await request_author_rereview(
+                request, service, actor, artifact_id, payload.idempotency_key
+            )
+        except Exception as exc:
+            _raise_artifact_error(exc)
+
     @router.get("/v1/admin/artifacts/{artifact_id}/retry-review-preview", tags=["reviews"])
     async def retry_review_preview(request: Request, artifact_id: str) -> dict[str, Any]:
         service = _require_service(request)
@@ -141,11 +168,18 @@ def build_artifact_router() -> APIRouter:
                 "artifact_manifest_missing": "插件包尚未完成结构与完整性校验，暂不能发布",
                 "review_confirmation_required": "请确认人工决定",
                 "self_approval_forbidden": "不能批准自己名下的插件",
-                "repo_version_changed": "提交版本与仓库版本不一致，请重新提交",
+                "review_version_mismatch": "送审目标与插件包内的版本不一致",
+                "review_snapshot_incomplete": "缺少可核实的提交包或来源快照",
+                "review_target_changed": "这个版本已选定其他工件或源码，不能放行当前包",
+                "review_target_unconfirmed": "这个版本的固定源码尚未绑定到具体工件",
+                "approved_version_conflict": "这个版本号已有其他工件获批",
+                "published_version_conflict": "这个版本号已经发布过，不能替换原包",
+                "cdn_disabled_or_changed": "CDN 已关闭或授权已变化",
                 "artifact_identity_changed": "提交包已变化，请刷新后确认",
                 "idempotency_key_conflict": "重复请求内容不一致，请刷新后重试",
             }
-            raise _http_error(409, str(exc), messages.get(str(exc), "审查操作未通过校验")) from exc
+            code = getattr(exc, "code", str(exc))
+            raise _http_error(409, code, messages.get(code, "审查操作未通过校验")) from exc
 
     @router.post(
         "/v1/plugins/registrations",
@@ -1016,6 +1050,29 @@ def build_artifact_router() -> APIRouter:
         reviewer = await _require_admin(request)
         try:
             return await service.retry_publish(artifact_id, reviewer=reviewer)
+        except Exception as exc:
+            _raise_artifact_error(exc)
+
+    @router.post(
+        "/v1/admin/artifacts/{artifact_id}/revoke",
+        tags=["reviews"],
+        summary="按工件 ID 撤回当前或历史 CDN 包",
+        response_model=ArtifactEnvelope,
+    )
+    async def revoke_artifact(
+        request: Request, artifact_id: str, payload: ArtifactRevokePayload
+    ) -> dict[str, Any]:
+        service = _require_service(request)
+        reviewer = await _require_admin(request)
+        try:
+            return await service.request_revoke(
+                artifact_id=artifact_id,
+                reviewer=reviewer,
+                reason=payload.reason,
+                historical=payload.target == "historical",
+                idempotency_key=payload.idempotency_key
+                or request.headers.get("idempotency-key", "").strip(),
+            )
         except Exception as exc:
             _raise_artifact_error(exc)
 

@@ -23,6 +23,7 @@ from redis import asyncio as redis_asyncio
 from redis.exceptions import RedisError
 
 from .auth import Role, normalize_role
+from .cdn import CdnObservation, CdnSubscriptions
 from .git_sources.models import GitSourceError, parse_repository_ref
 from .schema_migrations import apply_schema_migrations
 from .plugin_identity import PluginIdentityConflict
@@ -1138,7 +1139,16 @@ class InMemoryMarketStore:
         due = [
             plugin
             for plugin in self.state["plugins"]
-            if plugin["status"] == "listed" and str(plugin.get("github_next_sync_at") or "") <= now
+            if (
+                plugin["status"] == "listed"
+                or (
+                    plugin["status"] == "pending"
+                    and plugin.get("cdn_enabled") is True
+                    and getattr(self, "_cdn_subscriptions", {}).get(plugin["id"], {}).get("state")
+                    == "queued"
+                )
+            )
+            and str(plugin.get("github_next_sync_at") or "") <= now
         ]
         due.sort(key=lambda plugin: str(plugin.get("github_next_sync_at") or ""))
         return deepcopy(due[:limit])
@@ -1499,10 +1509,14 @@ class InMemoryMarketStore:
         self,
         plugin_id: str,
         patch: dict[str, Any],
+        *,
+        cdn_observation: CdnObservation | None = None,
     ) -> dict[str, Any] | None:
         plugin = self.get_plugin(plugin_id)
         if not plugin:
             return None
+        if cdn_observation and not cdn_observation.matches(plugin):
+            return deepcopy(plugin)
         changes = {key: value for key, value in patch.items() if value is not None}
         if is_stale_observation(plugin, changes, "github_sync_fetched_at"):
             return deepcopy(plugin)
@@ -1529,6 +1543,10 @@ class InMemoryMarketStore:
         self._check_plugin_identity({**plugin, **changes})
         plugin.update(changes)
         plugin["updated_at"] = utc_now()
+        if cdn_observation and cdn_observation.version == plugin.get("repo_version"):
+            CdnSubscriptions(self).queue_in_memory(
+                plugin, cdn_observation.generation, cdn_observation.source_target
+            )
         return deepcopy(plugin)
 
     def _complete_pending_submissions(self, plugin_id: str, status: str) -> None:
@@ -3027,9 +3045,11 @@ class LocalFileMarketStore(InMemoryMarketStore):
         self,
         plugin_id: str,
         patch: dict[str, Any],
+        *,
+        cdn_observation: CdnObservation | None = None,
     ) -> dict[str, Any] | None:
         with self._persist():
-            return super().update_plugin_metadata(plugin_id, patch)
+            return super().update_plugin_metadata(plugin_id, patch, cdn_observation=cdn_observation)
 
     def add_comment(
         self,
@@ -4810,7 +4830,11 @@ class PgRedisMarketStore(InMemoryMarketStore):
             """
             SELECT *
               FROM market_plugins
-             WHERE status = 'listed'
+             WHERE (status = 'listed' OR (status='pending' AND metadata->>'cdn_enabled'='true'
+                    AND EXISTS (
+                      SELECT 1 FROM plugin_cdn_subscriptions s WHERE s.plugin_id=market_plugins.id
+                      AND s.generation=COALESCE((metadata->>'cdn_generation')::int,0)
+                      AND s.state='queued')))
                AND COALESCE(
                        (metadata->>'github_next_sync_at')::timestamptz,
                        'epoch'::timestamptz
@@ -5223,6 +5247,8 @@ class PgRedisMarketStore(InMemoryMarketStore):
         self,
         plugin_id: str,
         patch: dict[str, Any],
+        *,
+        cdn_observation: CdnObservation | None = None,
     ) -> dict[str, Any] | None:
         clean_patch = {key: value for key, value in patch.items() if value is not None}
         async with self._pool().acquire() as connection:
@@ -5234,6 +5260,8 @@ class PgRedisMarketStore(InMemoryMarketStore):
                 if not row:
                     return None
                 current = self._plugin_from_record(row)
+                if cdn_observation and not cdn_observation.matches(current):
+                    return current
                 if is_stale_observation(current, clean_patch, "github_sync_fetched_at"):
                     return current
                 updated = {**current, **clean_patch, "updated_at": utc_now()}
@@ -5330,7 +5358,15 @@ class PgRedisMarketStore(InMemoryMarketStore):
                     updated.get("category_reason", ""),
                     metadata,
                 )
-                return self._plugin_from_record(row) if row else None
+                plugin = self._plugin_from_record(row)
+                if cdn_observation and cdn_observation.version == plugin.get("repo_version"):
+                    await CdnSubscriptions.queue_on_connection(
+                        connection,
+                        plugin,
+                        cdn_observation.generation,
+                        cdn_observation.source_target,
+                    )
+                return plugin
 
     async def add_comment(
         self,

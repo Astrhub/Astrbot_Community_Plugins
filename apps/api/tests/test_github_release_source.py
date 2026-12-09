@@ -87,6 +87,7 @@ def test_github_source_prefers_release_zip_asset_then_tag_then_default_branch() 
                                 ),
                             },
                             {
+                                "id": 81,
                                 "name": "astrbot_plugin_demo-v1.2.0.zip",
                                 "state": "uploaded",
                                 "browser_download_url": asset_url,
@@ -133,9 +134,7 @@ def test_github_source_prefers_release_zip_asset_then_tag_then_default_branch() 
     assert with_asset.release_tag == "v1.2.0"
     assert with_asset.requested_ref == "v1.2.0"
     assert with_asset.release_asset_name == "astrbot_plugin_demo-v1.2.0.zip"
-    assert with_asset.archive_url.endswith(
-        "/releases/download/v1.2.0/astrbot_plugin_demo-v1.2.0.zip"
-    )
+    assert with_asset.archive_url.endswith("/releases/assets/81")
 
     assert tag_only.release_tag == "v1.2.0"
     assert tag_only.download_url == ""
@@ -229,6 +228,7 @@ def test_resolve_cdn_source_prefers_latest_release_and_falls_back_on_404(monkeyp
                     "prerelease": False,
                     "assets": [
                         {
+                            "id": 401,
                             "name": "astrbot_plugin_demo-v2.0.0.zip",
                             "state": "uploaded",
                             "browser_download_url": (
@@ -261,7 +261,7 @@ def test_resolve_cdn_source_prefers_latest_release_and_falls_back_on_404(monkeyp
     canonical = "https://github.com/alice/astrbot_plugin_demo"
     assert release_source.repo_url == branch_source.repo_url == canonical
     assert release_source.release_tag == "v2.0.0"
-    assert release_source.archive_url.endswith("astrbot_plugin_demo-v2.0.0.zip")
+    assert release_source.archive_url.endswith("/releases/assets/401")
     assert branch_source.release_tag == ""
     assert branch_source.requested_ref == "main"
 

@@ -579,6 +579,8 @@ def test_third_party_submit_preview_readme_feed_and_redirect_guard(
 
 def test_third_party_cdn_submission_binding_revoke_and_transfer(tmp_path: Path) -> None:
     commit_sha = "a" * 40
+    branch_sha = commit_sha
+    metadata_version = "v1.0.0"
     archive_bytes = _make_plugin_zip(
         name="astrbot_plugin_gt_cdn",
         version="v1.0.0",
@@ -607,13 +609,18 @@ def test_third_party_cdn_submission_binding_revoke_and_transfer(tmp_path: Path) 
         if path.endswith("/raw/metadata.yaml"):
             return httpx.Response(
                 200,
-                content=b"name: astrbot_plugin_gt_cdn\ndesc: Gitea CDN plugin\nauthor: alice\nversion: v1.0.0\n",
+                content=(
+                    "name: astrbot_plugin_gt_cdn\ndesc: Gitea CDN plugin\nauthor: alice\n"
+                    f"version: {metadata_version}\n"
+                ).encode(),
             )
         if path.endswith("/contents"):
             return httpx.Response(200, json=[])
         if path.endswith("/git/commits/main"):
-            return httpx.Response(200, json={"sha": commit_sha})
-        if path.endswith(f"/archive/{commit_sha}.zip"):
+            assert "authorization" not in request.headers
+            return httpx.Response(200, json={"sha": branch_sha})
+        if path.endswith((f"/archive/{commit_sha}.zip", f"/archive/{branch_sha}.zip")):
+            assert "authorization" not in request.headers
             return httpx.Response(200, content=archive_bytes)
         return httpx.Response(404)
 
@@ -678,12 +685,16 @@ def test_third_party_cdn_submission_binding_revoke_and_transfer(tmp_path: Path) 
         plugin = sub.json()
         assert plugin["cdn_enabled"] is True
 
+        queued = asyncio.run(CdnSubscriptions(store).get(plugin["id"]))
+        target = queued["source_target"]
+        assert target["ref"] == "main" and target["commit_sha"] == commit_sha
+        assert target["repo_external_id"] == "303" and "gt-token" not in str(target)
+        branch_sha = "b" * 40
         # Process CDN review -> creates source_type='git' artifact pinned to commit_sha
         processed = asyncio.run(
             process_cdn_reviews(
                 app,
                 repository_loader=lambda _r: None,  # not used for third-party providers
-                source_loader=lambda _r: None,
             )
         )
         assert processed == 1
@@ -695,6 +706,17 @@ def test_third_party_cdn_submission_binding_revoke_and_transfer(tmp_path: Path) 
         artifact = asyncio.run(app.state.artifact_runtime.repository.get_artifact(artifact_id))
         assert artifact["source_type"] == "git"
         assert artifact["source_commit_sha"] == commit_sha
+        snapshot = artifact["submitted_by_snapshot"]["review_snapshot"]
+        assert snapshot["source_target"] == target and snapshot["package_version"] == "v1.0.0"
+        metadata_version = "v2.0.0"
+        asyncio.run(main_module.refresh_plugin_github_metadata_for_plugin(app, plugin, alice))
+        asyncio.run(process_cdn_reviews(app, repository_loader=lambda _: None))
+        latest = asyncio.run(CdnSubscriptions(store).get(plugin["id"]))
+        assert latest["source_target"]["commit_sha"] == branch_sha
+        assert (
+            latest["last_error_code"] == "review_version_mismatch" and latest["artifact_id"] is None
+        )
+        assert len(app.state.artifact_runtime.repository.artifacts) == 1
 
         # Approve artifact and verify publication access succeeds while binding is active
         app.state.artifact_runtime.repository.artifacts[artifact_id]["review_status"] = "approved"
@@ -1060,7 +1082,6 @@ def test_cdn_admin_whitelist_bypass_and_fail_closed_checks(tmp_path: Path, monke
             process_cdn_reviews(
                 app,
                 repository_loader=lambda _r: None,
-                source_loader=lambda _r: None,
             )
         )
         assert processed == 1
@@ -1590,7 +1611,6 @@ def test_mixed_case_repo_publication_and_repo_change_clears_stale_id(tmp_path: P
             process_cdn_reviews(
                 app,
                 repository_loader=lambda _r: None,
-                source_loader=lambda _r: None,
             )
         )
         assert processed == 1

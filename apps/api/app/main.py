@@ -16,6 +16,7 @@ from email.message import EmailMessage
 from email.utils import formataddr
 from pathlib import Path
 from typing import Any
+from dataclasses import replace
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
 import aiosmtplib
@@ -45,13 +46,17 @@ from .artifacts.archive import PrecheckError, parse_plugin_metadata_bytes, resol
 from .artifacts.policy import PluginCategory, resolve_plugin_category
 from .artifacts.routes import build_artifact_router
 from .downloads import normalize_publication_download_url
-from .cdn import CdnSubscriptions, cdn_enabled, cdn_whitelist, process_cdn_reviews
-from .artifacts.github_source import (
-    COMMIT_PATTERN,
-    ResolvedGithubSource,
-    is_formal_release,
-    select_release_zip_asset,
+from .cdn import (
+    CdnObservation,
+    CdnSubscriptions,
+    cdn_enabled,
+    cdn_generation,
+    cdn_whitelist,
+    process_cdn_reviews,
+    version_key,
 )
+from .artifacts.github_source import COMMIT_PATTERN, GithubSourceError, ResolvedGithubSource
+from .artifacts.review_source import ReviewSource, github_version_target
 from .auth import (
     Role,
     authenticate_api_key,
@@ -1922,8 +1927,10 @@ def register_routes(app: FastAPI) -> None:
                 user,
                 store=request.app.state.store,
                 app=request.app,
+                capture_source=data["cdn_enabled"],
             )
         )
+        source_target = data.pop("_review_source", None)
         artifact_runtime = request.app.state.artifact_runtime
         if data["cdn_enabled"]:
             if not artifact_runtime.available or artifact_runtime.service is None:
@@ -1949,6 +1956,8 @@ def register_routes(app: FastAPI) -> None:
                 enabled=True,
                 actor=user,
                 authorization=proof,
+                source_target=source_target,
+                observed_version=str(data.get("version") or ""),
                 whitelist=cdn_whitelist_flag,
             )
             queued = await CdnSubscriptions(request.app.state.store).get(plugin["id"])
@@ -2011,13 +2020,17 @@ def register_routes(app: FastAPI) -> None:
                     503, {"code": "cdn_unavailable", "error": "CDN 审查服务暂不可用"}
                 )
             proof = await require_repository_access(request, user, plugin["repo"])
-        return await subscriptions.configure(
+        configured = await subscriptions.configure(
             plugin_id,
             enabled=payload.enabled,
             actor=user,
             authorization=proof,
             whitelist=payload.whitelist,
         )
+        if proof:
+            await refresh_plugin_github_metadata_for_plugin(request.app, configured, user)
+            return await get_plugin_or_404(request, plugin_id)
+        return configured
 
     @app.get(
         "/v1/plugins/by-author/{username}/{name}",
@@ -4810,7 +4823,6 @@ async def github_metadata_sync_worker(app: FastAPI) -> None:
             await process_cdn_reviews(
                 app,
                 repository_loader=lambda repo: fetch_publication_repository(app, repo),
-                source_loader=lambda repo: resolve_cdn_source(app, repo),
             )
         except Exception:
             logger.exception("github sync worker crashed, will retry next cycle")
@@ -4955,6 +4967,7 @@ async def refresh_plugin_github_metadata_for_plugin(
     raise_errors: bool = False,
 ) -> dict[str, Any] | None:
     fetched_at = isoformat_utc(datetime.now(UTC))
+    capture_source = plugin.get("cdn_enabled") is True
     settings = await runtime_settings_for_app(app)
     try:
         metadata = await fetch_plugin_github_metadata(
@@ -4964,6 +4977,7 @@ async def refresh_plugin_github_metadata_for_plugin(
             token=token,
             store=app.state.store,
             app=app,
+            capture_source=capture_source,
         )
     except GithubMetadataError as exc:
         await update_plugin_github_sync_failure(
@@ -4975,6 +4989,12 @@ async def refresh_plugin_github_metadata_for_plugin(
     if not metadata:
         return plugin
     repo_version = str(metadata.pop("version", "") or "").strip()
+    source_target = metadata.pop("_review_source", None)
+    observation = (
+        CdnObservation(plugin["repo"], cdn_generation(plugin), repo_version, source_target)
+        if repo_version and capture_source
+        else None
+    )
     metadata.pop("download_url", None)
     if repo_version:
         metadata["repo_version"] = repo_version
@@ -4984,12 +5004,13 @@ async def refresh_plugin_github_metadata_for_plugin(
     metadata["github_sync_fetched_at"] = fetched_at
     try:
         updated = await resolve_optional_awaitable(
-            app.state.store.update_plugin_metadata(plugin["id"], metadata)
+            app.state.store.update_plugin_metadata(
+                plugin["id"], metadata, cdn_observation=observation
+            )
         )
         if updated:
             invalidate_seo_caches(app)
             await invalidate_plugin_document_caches(app.state.store, updated)
-            await CdnSubscriptions(app.state.store).queue_version(updated)
         return updated
     except PluginIdentityConflict as exc:
         await update_plugin_github_sync_failure(
@@ -5008,10 +5029,11 @@ async def safe_fetch_plugin_github_metadata(
     token: str = "",
     store: Any | None = None,
     app: FastAPI | None = None,
+    capture_source: bool = False,
 ) -> dict[str, Any]:
     try:
         return await fetch_plugin_github_metadata(
-            repo, settings, user, token=token, store=store, app=app
+            repo, settings, user, token=token, store=store, app=app, capture_source=capture_source
         )
     except GithubMetadataError:
         return {}
@@ -5050,48 +5072,124 @@ async def fetch_publication_repository(app: FastAPI, repo: str) -> dict[str, Any
     return await _fetch_cdn_github_json(app, repo)
 
 
-async def resolve_cdn_source(app: FastAPI, repository: Mapping[str, Any]) -> ResolvedGithubSource:
+async def resolve_cdn_source(
+    app: FastAPI,
+    repository: Mapping[str, Any],
+    observed_version: str = "",
+    target: ReviewSource | None = None,
+    *,
+    default_branch_only: bool = False,
+) -> ResolvedGithubSource:
+    """Resolve an observed target, or explicitly fetch the current default branch for a new submission."""
     canonical = resolved_github_repo_url(f"https://github.com/{repository.get('full_name') or ''}")
-    if canonical is None:
+    if canonical is None or (target and resolved_github_repo_url(target.repo) != canonical):
         raise HTTPException(409, {"code": "github_repository_changed", "error": "仓库地址已变化"})
-    owner, repo_name = canonical.removeprefix("https://github.com/").split("/", 1)
-    release = await _fetch_cdn_github_json_optional(app, canonical, suffix="/releases/latest")
-    if release and is_formal_release(release):
-        tag_name = str(release["tag_name"]).strip()
+    if default_branch_only and target is not None:
+        raise ValueError("a fresh default branch cannot use a previous review target")
+    if target is not None:
+        return target.github_source()
+    branch = ReviewSource(
+        canonical,
+        "default_branch",
+        str(repository.get("default_branch") or ""),
+        repo_external_id=str(repository.get("id") or ""),
+    )
+    release = (
+        None
+        if default_branch_only
+        else await _fetch_cdn_github_json_optional(app, canonical, suffix="/releases/latest")
+    )
+    target = github_version_target(branch, release, observed_version)
+    if not target.ref:
+        raise HTTPException(
+            409, {"code": "github_default_branch_missing", "error": "仓库缺少默认分支"}
+        )
+    if not target.commit_sha:
         commit = await _fetch_cdn_github_json(
-            app, canonical, suffix="/commits/" + quote(tag_name, safe="")
+            app, canonical, suffix="/commits/" + quote(target.ref, safe="")
         )
         sha = str(commit.get("sha") or "")
         if not COMMIT_PATTERN.fullmatch(sha):
             raise HTTPException(
                 503, {"code": "github_commit_invalid", "error": "GitHub 未返回有效提交"}
             )
-        selected = select_release_zip_asset(release, owner=owner, repo_name=repo_name)
-        download_url, asset_name = selected or ("", "")
-        return ResolvedGithubSource(
-            canonical,
-            owner,
-            repo_name,
-            tag_name,
-            sha,
-            download_url=download_url,
-            release_tag=tag_name,
-            release_asset_name=asset_name,
+        target = replace(target, commit_sha=sha)
+    return target.github_source()
+
+
+async def _observation_json(
+    client: httpx.AsyncClient, repo: str, suffix: str, headers: dict[str, str], store: Any
+) -> Mapping[str, Any] | None:
+    url = f"https://api.github.com/repos/{repo.removeprefix('https://github.com/')}" + suffix
+    response = await github_get(client, url, headers, store=store)
+    if response.status_code == 404:
+        return None
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, dict):
+        raise ValueError("invalid GitHub observation")
+    return payload
+
+
+async def _observe_github_commit(
+    client: httpx.AsyncClient, target: ReviewSource, headers: dict[str, str], store: Any
+) -> ReviewSource:
+    try:
+        commit = await _observation_json(
+            client, target.repo, "/commits/" + quote(target.ref, safe=""), headers, store
         )
-    branch = str(repository.get("default_branch") or "")
-    if not branch:
-        raise HTTPException(
-            409, {"code": "github_default_branch_missing", "error": "仓库缺少默认分支"}
+        sha = str((commit or {}).get("sha") or "")
+        if COMMIT_PATTERN.fullmatch(sha):
+            return replace(target, commit_sha=sha)
+    except (httpx.HTTPError, ValueError) as exc:
+        LOGGER.info(
+            "Deferring GitHub commit observation for %s at %s: %s",
+            target.repo,
+            target.ref,
+            type(exc).__name__,
         )
-    commit = await _fetch_cdn_github_json(
-        app, canonical, suffix="/commits/" + quote(branch, safe="")
-    )
-    sha = str(commit.get("sha") or "")
-    if not COMMIT_PATTERN.fullmatch(sha):
-        raise HTTPException(
-            503, {"code": "github_commit_invalid", "error": "GitHub 未返回有效提交"}
+        return target
+    LOGGER.info("Missing GitHub commit SHA for %s at %s", target.repo, target.ref)
+    return target
+
+
+async def _observe_github_version(
+    client: httpx.AsyncClient,
+    branch: ReviewSource,
+    version: str,
+    headers: dict[str, str],
+    store: Any,
+) -> ReviewSource | None:
+    if not branch.commit_sha:
+        return None
+    try:
+        release = await _observation_json(client, branch.repo, "/releases/latest", headers, store)
+    except (httpx.HTTPError, ValueError):
+        # This observation already read metadata at the branch SHA; never retry against a later Release.
+        LOGGER.info(
+            "Using observed branch commit for %s version %s: Release lookup unavailable",
+            branch.repo,
+            version,
         )
-    return ResolvedGithubSource(canonical, owner, repo_name, branch, sha)
+        return branch
+    try:
+        target = github_version_target(branch, release, version)
+    except GithubSourceError as exc:
+        LOGGER.info("Deferring GitHub Release observation for %s: %s", branch.repo, exc.code)
+        return None
+    if target.kind == "default_branch":
+        return branch
+    target = await _observe_github_commit(client, target, headers, store)
+    if not target.commit_sha:
+        return None
+    if target.commit_sha != branch.commit_sha:
+        repo = parse_repository_ref(target.repo)
+        metadata = await fetch_github_plugin_metadata_files(
+            client, repo.owner, repo.repo_name, headers, store=store, ref=target.commit_sha
+        )
+        if version_key((metadata or {}).get("version")) != version_key(version):
+            return None
+    return target
 
 
 async def _fetch_cdn_github_json(app: FastAPI, repo: str, *, suffix: str = "") -> dict[str, Any]:
@@ -5546,17 +5644,34 @@ async def fetch_plugin_github_metadata(
     token: str = "",
     store: Any | None = None,
     app: FastAPI | None = None,
+    capture_source: bool = False,
 ) -> dict[str, Any]:
     if not settings.github_metadata_sync_enabled:
         return {}
     ref = validate_git_repo(repo)
     if ref.provider in THIRD_PARTY_PROVIDERS:
         adapter = _git_adapter_for(app, settings, ref.provider)
-        access_token = await _optional_provider_access_token(
-            store, settings, user, ref.provider, adapter
+        access_token = (
+            ""
+            if capture_source
+            else await _optional_provider_access_token(store, settings, user, ref.provider, adapter)
         )
         try:
-            raw_meta = await adapter.fetch_repository_metadata(ref, access_token=access_token)
+            target = None
+            if capture_source:
+                try:
+                    source = await adapter.resolve_archive_source(ref)
+                    target = ReviewSource.from_git(source)
+                except GitSourceError as exc:
+                    LOGGER.info(
+                        "Deferring %s commit resolution for %s: %s",
+                        ref.provider,
+                        ref.repo_url,
+                        exc.code,
+                    )
+            raw_meta = await adapter.fetch_repository_metadata(
+                ref, access_token=access_token, metadata_ref=target.commit_sha if target else ""
+            )
         except GitSourceError as exc:
             raise GithubMetadataError(exc.message, exc.status_code) from exc
         if not raw_meta:
@@ -5567,6 +5682,8 @@ async def fetch_plugin_github_metadata(
             "repo_provider": ref.provider,
             "normalized_repo": ref.normalized_repo,
         }
+        if target and target.repo_external_id == str(raw_meta.get("repo_external_id") or ""):
+            payload["_review_source"] = target
         if raw_meta.get("repo_external_id"):
             payload["repo_external_id"] = str(raw_meta["repo_external_id"])
         for field in PLUGIN_METADATA_SYNC_FIELDS:
@@ -5587,8 +5704,15 @@ async def fetch_plugin_github_metadata(
         runtime_config.get("GITHUB_API_TOKEN_STATUS", "")
     )
     headers = github_api_headers(user, settings, token, token_statuses)
-    uses_system_token = bool(headers.get("authorization")) and not (user or {}).get("github_token")
-    status_store = store if (uses_system_token and (token or store)) else None
+    uses_site_token = github_token_from_headers(headers) in parse_github_api_tokens(
+        settings.github_api_token
+    )
+    status_store = store if uses_site_token else None
+    source_headers = (
+        headers
+        if uses_site_token
+        else github_api_headers(settings=settings, token_statuses=token_statuses)
+    )
     try:
         async with httpx.AsyncClient(timeout=10, follow_redirects=True) as client:
             repository = await fetch_github_repository(
@@ -5601,15 +5725,29 @@ async def fetch_plugin_github_metadata(
             if not repository:
                 return {}
             default_branch = str(repository.get("default_branch") or "main").strip() or "main"
+            branch = ReviewSource(
+                ref.normalized_repo,
+                "default_branch",
+                default_branch,
+                repo_external_id=str(repository.get("id") or ""),
+            )
+            if capture_source:
+                branch = await _observe_github_commit(client, branch, source_headers, store)
             metadata_files = await fetch_github_plugin_metadata_files(
                 client,
                 owner,
                 repo_name,
                 headers,
                 store=status_store,
+                ref=(branch.commit_sha or default_branch) if capture_source else "",
             )
             metadata_ready = metadata_files is not None
             metadata = metadata_files or {}
+            review_source = None
+            if capture_source and metadata.get("version"):
+                review_source = await _observe_github_version(
+                    client, branch, str(metadata["version"]), source_headers, store
+                )
             root_entries = await fetch_github_repo_directory(
                 client,
                 owner,
@@ -5681,6 +5819,8 @@ async def fetch_plugin_github_metadata(
         value = normalize_plugin_metadata_field(field, metadata.get(field))
         if has_metadata_value(value):
             payload[field] = value
+    if review_source:
+        payload["_review_source"] = review_source
     payload.update(root_updates)
     if metadata_ready:
         payload.update(normalize_plugin_credits(metadata))
@@ -5873,12 +6013,15 @@ async def fetch_github_plugin_metadata_files(
     repo: str,
     headers: dict[str, str],
     store: Any | None = None,
+    *,
+    ref: str = "",
 ) -> dict[str, Any] | None:
     saw_transient = False
     for filename in ("metadata.yaml", "metadata.yml"):
         response = await github_get(
             client,
-            f"https://api.github.com/repos/{owner}/{repo}/contents/{filename}",
+            f"https://api.github.com/repos/{owner}/{repo}/contents/{filename}"
+            + ("?" + urlencode({"ref": ref}) if ref else ""),
             headers,
             store=store,
         )

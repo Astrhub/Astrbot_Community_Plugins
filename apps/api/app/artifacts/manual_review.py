@@ -7,8 +7,8 @@ from copy import deepcopy
 from datetime import UTC, datetime
 from typing import Any
 
-from ..cdn import publication_payload
 from .models import new_domain_id
+from .publication import approved_publish_payload
 
 REVIEWABLE = frozenset({"scanning", "pending_review", "processing_failed"})
 REVIEW_JOB_TYPES = frozenset(
@@ -65,15 +65,6 @@ def validate_action(
             actor.get("id") or ""
         ):
             raise ValueError("self_approval_forbidden")
-        if not artifact.get("tree_sha256") or not artifact.get("normalized_version"):
-            raise ValueError("artifact_manifest_missing")
-        from .archive import normalize_version
-
-        if (
-            normalize_version(str(artifact.get("repo_version") or ""))
-            != artifact["normalized_version"]
-        ):
-            raise ValueError("repo_version_changed")
 
 
 def decision_metadata(
@@ -119,7 +110,8 @@ class PgManualReviewMixin:
         async with self._pool().acquire() as connection:
             async with connection.transaction():
                 row = await connection.fetchrow(
-                    """SELECT a.*, p.owner_user_id, p.repo_version,
+                    """SELECT a.*, p.owner_user_id, p.repo_external_id,
+                         COALESCE(p.metadata->'cdn_enabled', 'true'::jsonb) = 'true'::jsonb AS cdn_enabled,
                          COALESCE((p.metadata->>'cdn_generation')::integer, 0) AS cdn_generation
                          FROM plugin_artifacts a JOIN market_plugins p ON p.id = a.plugin_id
                         WHERE a.id = $1 FOR UPDATE OF a, p""",
@@ -139,6 +131,9 @@ class PgManualReviewMixin:
                         raise ValueError("idempotency_key_conflict")
                     return dict(row)
                 validate_action(row, action, actor, reason, archive_sha256, confirmed)
+                payload = approved_publish_payload(row) if action == "manual_approve" else {}
+                if action == "manual_approve":
+                    await self._check_version_slot(connection, row)
                 jobs = await connection.fetch(
                     "SELECT * FROM artifact_jobs WHERE artifact_id = $1 FOR UPDATE",
                     artifact_id,
@@ -161,7 +156,7 @@ class PgManualReviewMixin:
                     target = "approved"
                 elif action == "retry_review":
                     target = "scanning" if row["tree_sha256"] else "processing_failed"
-                metadata = decision_metadata(row, list(runs), digest)
+                metadata = {**decision_metadata(row, list(runs), digest), **payload}
                 decision_id = new_domain_id("decision")
                 await connection.execute(
                     """INSERT INTO review_decisions (
@@ -252,9 +247,7 @@ class PgManualReviewMixin:
                     new_domain_id("job"),
                     artifact_id,
                     job_type,
-                    publication_payload(row, {"expected_repo_version": row["repo_version"]})
-                    if action == "manual_approve"
-                    else {},
+                    payload,
                     f"{job_type}:{decision_id}",
                     row["policy_version_id"],
                 )
@@ -302,6 +295,9 @@ class InMemoryManualReviewMixin:
                     return deepcopy(artifact)
             row = self._with_plugin(artifact)
             validate_action(row, action, actor, reason, archive_sha256, confirmed)
+            payload = approved_publish_payload(row) if action == "manual_approve" else {}
+            if action == "manual_approve":
+                self._check_version_slot(row)
             jobs = [j for j in self.jobs.values() if j.get("artifact_id") == artifact_id]
             dispatches = [d for d in self.dispatches.values() if d["artifact_id"] == artifact_id]
             if action == "retry_review" and (
@@ -343,7 +339,7 @@ class InMemoryManualReviewMixin:
                 "input_run_ids": [],
                 "input_fingerprints": [],
                 "coverage_sha256": "",
-                "metadata": decision_metadata(row, runs, digest),
+                "metadata": {**decision_metadata(row, runs, digest), **payload},
                 "idempotency_key": idempotency_key,
                 "created_at": now,
             }
@@ -413,9 +409,7 @@ class InMemoryManualReviewMixin:
                 "artifact_id": artifact_id,
                 "type": job_type,
                 "status": "queued",
-                "payload": publication_payload(row, {"expected_repo_version": row["repo_version"]})
-                if action == "manual_approve"
-                else {},
+                "payload": payload,
                 "attempts": 0,
                 "max_attempts": 5,
                 "available_at": now,

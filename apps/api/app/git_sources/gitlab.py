@@ -296,6 +296,7 @@ class GitLabAdapter(BaseGitProviderAdapter):
         ref: RepositoryRef,
         *,
         access_token: str = "",
+        metadata_ref: str = "",
     ) -> dict[str, Any]:
         encoded = quote(ref.full_path, safe="")
         resp = await self.safe_request(
@@ -311,11 +312,11 @@ class GitLabAdapter(BaseGitProviderAdapter):
         project = resp.json()
         default_branch = str(project.get("default_branch") or "main").strip() or "main"
         raw_meta = await self._fetch_raw_file(
-            encoded, "metadata.yaml", default_branch, access_token
+            encoded, "metadata.yaml", metadata_ref or default_branch, access_token
         )
         if raw_meta is None:
             raw_meta = await self._fetch_raw_file(
-                encoded, "metadata.yml", default_branch, access_token
+                encoded, "metadata.yml", metadata_ref or default_branch, access_token
             )
         parsed_meta = parse_metadata_yaml_bytes(raw_meta or b"")
         root_entries = await self._fetch_tree(
@@ -506,14 +507,13 @@ class GitLabAdapter(BaseGitProviderAdapter):
         self,
         ref: RepositoryRef,
         *,
-        access_token: str = "",
         requested_ref: str = "",
     ) -> ResolvedGitArchiveSource:
         encoded = quote(ref.full_path, safe="")
         resp = await self.safe_request(
             "GET",
             f"{self.api_base}/projects/{encoded}",
-            headers=self._headers(access_token),
+            headers=self._headers(),
         )
         self._check_response_errors(resp, not_found_message="GitLab 仓库不存在或无法访问")
         if resp.status_code != 200:
@@ -533,7 +533,7 @@ class GitLabAdapter(BaseGitProviderAdapter):
         commit_resp = await self.safe_request(
             "GET",
             f"{self.api_base}/projects/{encoded}/repository/commits/{quote(target_ref, safe='')}",
-            headers=self._headers(access_token),
+            headers=self._headers(),
         )
         self._check_response_errors(commit_resp, not_found_message="GitLab 提交不存在")
         if commit_resp.status_code != 200:
@@ -546,19 +546,12 @@ class GitLabAdapter(BaseGitProviderAdapter):
         canonical_ref = parse_repository_ref(
             f"https://gitlab.com/{str(project.get('path_with_namespace') or ref.full_path)}"
         )
-        headers = {"Authorization": f"Bearer {access_token}"} if access_token else {}
-        return ResolvedGitArchiveSource(
-            provider=self.provider,
-            repo_url=canonical_ref.repo_url,
-            normalized_repo=canonical_ref.normalized_repo,
-            full_path=canonical_ref.full_path,
-            repo_name=canonical_ref.repo_name,
-            requested_ref=target_ref,
-            commit_sha=commit_sha,
-            archive_url=(
-                f"{self.api_base}/projects/{quote(canonical_ref.full_path, safe='')}"
-                f"/repository/archive.zip?sha={commit_sha}"
-            ),
+        return self.archive_at_commit(
+            canonical_ref,
+            target_ref,
+            commit_sha,
             repo_external_id=str(project.get("id") or ""),
-            headers=headers,
         )
+
+    def _archive_url(self, ref: RepositoryRef, commit_sha: str) -> str:
+        return f"{self.api_base}/projects/{quote(ref.full_path, safe='')}/repository/archive.zip?sha={commit_sha}"

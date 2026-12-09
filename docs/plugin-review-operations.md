@@ -46,6 +46,8 @@ Docker Compose 为兼容共享命名卷，三个服务默认复用同一非 root
 
 市场插件源（`/plugins.json`）始终保留规范化仓库地址 `repo`，`version` 跟随仓库 `metadata.yaml` 更新；仅当仓库版本与当前已发布 artifact 的规范化版本一致时，Feed 才输出 HTTPS CDN `download_url`。当仓库出现尚未过审的新版本时，旧 CDN 对象保持不动但不会冒充新版本，此时省略 `download_url`，用户仍可通过原仓库直连安装（非 GitHub 仓库在关闭 CDN 时需 AstrBot `v4.27.0` 及以上版本）。
 
+审批以固定源码、包内版本和 ZIP 的 SHA-256 为准；旧记录使用原包及预检证据，不从当前 HEAD 补推。旧版本过审后可以单独发布并按工件 ID 下载，不改变上架状态或当前 CDN 指针。同一已发布版本不能换包，重试也不会把历史包重新设为当前版本。
+
 ## 启动顺序与就绪校验
 
 推荐按以下顺序启动完整审查链路：
@@ -78,9 +80,12 @@ Compose 默认将 Runner 指向 `/run/user/10001/docker.sock`、UID/GID `10001:1
 - **开关权限与影响**：插件所有者可在个人设置关闭自有插件的 CDN，核心管理员可管理任意插件的 CDN，普通管理员仅能管理自有插件。关闭 CDN 无需重新授权平台 OAuth，插件维持原有上架状态，历史包与审计记录保留；Feed 最多受 300 秒缓存影响，之后不再输出 CDN 链接，已有历史文件不会自动删除。重新开启 CDN 须再次验证对应平台仓库管理权限，并为当前未审版本创建送审请求。
 - **管理员白名单直发（`cdn_whitelist`）**：管理员可在提交时或通过 `PATCH /v1/plugins/{id}/cdn` 为自己的 CDN 插件开启白名单。提交者仍是插件所有者和管理员，且仓库授权匹配时，新包保持 `quarantined`，只排一个 `publish` 作业。发布 worker 验证隔离包并记录白名单决定，不创建独立预检 run，也不逐个另存包内文件。其他新包照常排 `precheck`。
 - 如果核准前关闭白名单或管理员被降权，新包回到普通审查；如果核准后授权失效，发布和重试都会被阻止。滚动升级时先替换所有旧发布 worker，再让新版 API 接收入库请求；旧 worker 不识别隔离状态的白名单发布作业。
-- **自动跟踪与发布复核**：后台元数据同步发现新版本后会自动送审；GitHub 优先抓取正式 Release ZIP 资产，第三方 OAuth 平台（GitLab.com / Gitee / AtomGit / Gitea）在通过持久凭据自动刷新并复核 `market_git_repository_bindings` 有效性与代次后，固定默认分支 40 位 commit SHA 拉取官方 HTTPS 归档（`source_type='git'`）。任务按版本去重；若管理员通过 `/v1/admin/git-bindings/{id}/revoke` 或 `transfer` 撤销或转移仓库绑定，旧代次待发布任务会被立即阻断。发布事务提交前会再次核对 CDN 开关、授权代次与绑定状态。
+- **自动跟踪**：后台把仓库版本和完整 commit 一起记录后送审。GitHub 优先使用版本匹配的正式 Release，有 ZIP 附件时固定附件 ID；否则使用固定提交的归档。GitLab.com、Gitee、AtomGit 和 Gitea 使用默认分支的固定提交。还没有确认源码时等待重新同步；已经入队的版本独立重试，不跟随新提交。
+- **发布复核**：每份包记录实际 ZIP 的 SHA-256。发布事务重新核对 CDN 开关、授权代次和仓库绑定；撤销或转移绑定会阻止旧授权发布。
 - GitHub 复核不区分所有者名和仓库名的大小写，但仓库 ID、所有者 ID 和仓库路径仍须与授权记录一致；实际更名或转移后需要重新授权。
 - **历史迁移兼容**：迁移 `20260927_007_optional_cdn` 为既有已发布 artifact 的插件保留开启状态，其余插件默认关闭；缺少完整授权快照的历史订阅保留既有包，后续新版本送审需重新开启并完成仓库权限授权。
+- 升级固定版本审查前，暂停送审和邮件投递，排空在途作业并停止旧 API、worker 和 runner。备份数据库，保留原存储中的包并记录恢复点，不把包目录打入发布备份。执行迁移 `019`、`020` 后统一启动新版。
+- 若新版已经接收请求，回退前先保存新增审查记录；恢复迁移前的数据库并核对原对象的 key 和 SHA-256 后，再启动旧程序。
 - **多存储后端切换与旧服务退役**：核心管理员可在 `/admin/settings` 的“基础设施”标签页管理多套对象存储 Profile（本地文件系统 / SQLite / PostgreSQL、S3/R2、WebDAV、CloudFlare ImgBed）并按 `artifact-quarantine`、`artifact-published`、`avatar` 三个用途独立绑定。切换绑定后，新写入立即切向目标 Profile，历史对象由市场后台迁移队列逐项复制、校验 SHA-256 与 Range，并为公开对象写入 `market_storage_url_aliases` 以保持 `/packages/...` 历史下载链接可用。迁移中遇到异常可暂停/继续或仅重试失败项；如需回滚，停止新批次后未迁移对象留在源 Profile，已迁移对象可按迁移条目记录逐项切回。旧服务下线前必须先确认无活动绑定、无未迁移对象、无未完成任务且已人工处理所有 `unknown_objects`，再通过 `retire` 撤销凭据与停止市场访问（不会自动删除远端历史文件），外部旧服务停机与清理作为独立部署步骤执行。
 
 ## 人工审查、重跑与 ClamAV 时区
@@ -91,7 +96,9 @@ Compose 默认将 Runner 指向 `/run/user/10001/docker.sock`、UID/GID `10001:1
 - **管理员版本队列**：`GET /v1/admin/artifact-groups` 按插件分组，默认只列待人工审查的版本，按最早匹配版本的提交时间、插件 ID 排序。工作台链接用 `after` 或 `before` 保存跨组边界，用 `group` 和 `version_page` 保存展开组和版本页；旧 `page` 链接会补上边界，空的插件页回到队列首页，不改变右侧审查对象。`GET /v1/admin/artifact-groups/{plugin_id}/versions` 分页列出匹配版本。两个接口都支持 `risk_level`；`status=all` 查看历史，`status=exceptions` 查看处理、发布或撤回失败的版本。
 - **人工审查操作**：管理员在扫描中、待审或处理失败状态下均可发表版本评论，并在核对包哈希后提交人工放行；包结构完整性、版本一致性、权限校验与禁止自批规则始终生效。人工评论、审批决定与发布任务在同一事务中持久化，失败或未执行的扫描结果不会被改写为通过。
 - **相关接口**：工作台通过 `GET /v1/artifacts/{id}/review-context` 获取基础版本与决定信息，通过 `POST /v1/admin/artifacts/{id}/review-action` 提交 `comment`、`manual_approve` 或 `retry_review` 操作（需携带理由、包 SHA-256 与幂等键，后两者还需 `confirmed=true`）。上述接口均返回 `private, no-store`。
-- **重跑审查**：发起重跑前可调用 `GET /v1/admin/artifacts/{id}/retry-review-preview` 预览影响范围。重跑会保留原固定策略与历史报告，将旧任务与报告标记为已被替代，并从静态检查阶段重新执行（若包尚未完成预检则从预检开始）。存在在途任务时系统会拒绝重跑，人工放行不受此限制；人工批准生效后会取消未完成的扫描调度，并阻止滞后的扫描结果覆盖决定。
+- **管理员重跑原包**：发起重跑前可调用 `GET /v1/admin/artifacts/{id}/retry-review-preview` 预览影响范围。重跑使用原包和原策略，保留历史报告，将旧任务与报告标记为已被替代，并从静态检查阶段重新执行（若尚未完成预检则从预检开始）。存在在途任务时不能重跑；人工批准会取消未完成的扫描调度，滞后的扫描结果不能覆盖决定。
+- **作者重审**：插件所有者可在工作台从登记仓库的默认分支重新取包，或向 `POST /v1/artifacts/{id}/author-rereview` 提交 UUID 格式的 `idempotency_key`。版本号变化时，旧审查作废，进入新版本审查；版本号没变但 commit 变化时，按新源码重新审查，不沿用旧审查结论。相同目标已有审查在途时合并请求，下载或校验失败时原记录不变。
+- 作者所有插件共用滚动 3600 秒内 5 次重审额度，超出返回 `429` 和 `Retry-After`。重审及被替代版本的未过审状态只记站内通知，批准、发布仍按原邮件偏好投递。
 - **ClamAV 时区对齐**：ClamAV 的 `VERSION` 响应不含时区偏移，Worker 必须通过 `ARTIFACT_CLAMAV_TIMEZONE` 显式指定 `clamd` 所在主机的 IANA 时区（默认 `UTC`，例如东八区主机应设为 `Asia/Shanghai`）。部署时应核对 `VERSION` 输出与病毒库头部的 UTC 时间，不要通过放宽过期阈值掩盖时差问题。
 
 ## 策略变更与回滚
@@ -114,6 +121,8 @@ Compose 默认将 Runner 指向 `/run/user/10001/docker.sock`、UID/GID `10001:1
 
 若运维需按管理员明确要求静默重试发布，可调用 `retry_publish(..., suppress_email=True)`。静默标记会写入审计记录与任务上下文并传递到结果通知：站内仍记录状态及 `email_delivery=suppressed_by_admin_request`，不触发外部邮件，也不改动用户的全局通知偏好。
 
+已批准的工件如果仍显示 `unpublished`，但发布任务已经失败，也可以在工作台重试。重试沿用原包和原 CDN 代次；如果已有任务排队或运行，不会再排第二个任务，也不会再发批准通知。
+
 站内通知通过 outbox 事件 `dedupe_key` 条件写入，Worker 重试不会产生重复记录。外部 SMTP/Cloudflare 通道按 at-least-once 语义投递，若进程在邮件发送成功但尚未确认 outbox 前退出，可能出现重复邮件；邮件失败不影响审查、发布或下架状态。
 
 ## 孤儿资源清理
@@ -122,6 +131,7 @@ Compose 默认将 Runner 指向 `/run/user/10001/docker.sock`、UID/GID `10001:1
 - 当发布存储条件创建成功、但数据库指针尚未提交时，系统会自动排入 `cleanup_orphan` 清理任务；执行前会再次核对当前已发布对象 key，避免误删仍在被引用的对象。
 - 隔离包在按保留策略清理前，须确保留足审查、申诉与事故取证窗口。当前未内置跨存储供应商的统一自动清理任务，运维应基于服务端生成的对象前缀与数据库引用关系保守执行清理。
 - 切勿手动删除 `current_artifact_id` 对应的已发布文件，应通过工作台发起下架（revoke），确保 Feed 隐藏、决策记录、清理任务与结果全程可审计。
+- 工作台通过 `POST /v1/admin/artifacts/{id}/revoke` 撤回所选工件，并传 `target=current` 或 `target=historical`。服务端复核目标身份，若当前指针已变化则拒绝。撤回历史包只关闭该 ID 的下载；插件级撤回和严重风险关联仍针对当前稳定包。
 
 ## 事故处置
 

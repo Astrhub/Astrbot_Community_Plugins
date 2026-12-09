@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -194,7 +194,6 @@ class ResolvedGitArchiveSource:
     commit_sha: str
     archive_url: str
     repo_external_id: str = ""
-    headers: dict[str, str] = field(default_factory=dict)
 
 
 def normalize_atomgit_api_base(raw_url: str | None) -> str:

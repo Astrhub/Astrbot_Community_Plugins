@@ -6,6 +6,8 @@ from pathlib import Path
 from typing import Any
 
 from ..cdn import _same_cdn_repo, cdn_generation, check_publication_cdn
+from .publication import check_package_generation, reviewed_package_version
+from .review_source import artifact_review_snapshot
 from ..git_sources.models import GitSourceError, parse_repository_ref
 from .archive import (
     ArchivePrechecker,
@@ -147,12 +149,17 @@ def initial_job(artifact: Mapping[str, Any], generation: int) -> dict[str, Any]:
     check_publication_cdn(artifact, generation)
     if not artifact.get("whitelist_identity"):
         return precheck_job(artifact["id"])
+    snapshot = artifact_review_snapshot(artifact)
+    target_version = snapshot.get("observed_version") or snapshot.get("package_version")
+    if "review_snapshot" not in (artifact.get("submitted_by_snapshot") or {}):
+        target_version = artifact["repo_version"]
     return {
         "artifact_id": artifact["id"],
         "type": "publish",
         "payload": {
             "inspect_whitelist_archive": True,
-            "expected_repo_version": artifact["repo_version"],
+            "expected_repo_version": target_version or "",
+            "archive_sha256": artifact["archive_sha256"],
             "cdn_generation": generation,
         },
         "max_attempts": 5,
@@ -178,6 +185,14 @@ def inspect_whitelist_archive(
     )
     if normalize_version(repo_version) != result.normalized_version:
         raise PrecheckError("repo_version_changed", "包内版本与仓库版本不一致")
+    reviewed_package_version(
+        {
+            **artifact,
+            "version": result.version,
+            "normalized_version": result.normalized_version,
+            "tree_sha256": result.tree_sha256,
+        }
+    )
     return result
 
 
@@ -205,11 +220,17 @@ def should_approve_whitelist(
         or normalize_supported_git_repo(current["plugin_repo"]) != current["source_repo"]
     ):
         raise ValueError("artifact_identity_changed")
-    if (
-        current["repo_version"] != expected_repo_version
-        or normalize_version(expected_repo_version) != inspection.normalized_version
-    ):
+    if normalize_version(expected_repo_version) != inspection.normalized_version:
         raise ValueError("repo_version_changed")
+    check_package_generation(current, expected_cdn_generation)
+    reviewed_package_version(
+        {
+            **current,
+            "version": inspection.version,
+            "normalized_version": inspection.normalized_version,
+            "tree_sha256": inspection.tree_sha256,
+        }
+    )
     return True
 
 

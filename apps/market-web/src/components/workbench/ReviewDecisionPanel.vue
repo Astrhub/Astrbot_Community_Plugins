@@ -34,7 +34,7 @@ const emit = defineEmits<{
   reject: [reason: string];
   requestChanges: [reason: string];
   retryPublish: [];
-  revoke: [reason: string];
+  revoke: [artifactId: string, target: "current" | "historical", reason: string];
   stableRisk: [
     payload: {
       findingId: string;
@@ -52,15 +52,19 @@ const selectedFindingId = shallowRef("");
 const confirmStableRisk = shallowRef(false);
 
 const pending = computed(() => props.artifact?.review_status === "pending_review");
-const canRetryPublish = computed(
-  () =>
-    props.artifact?.review_status === "approved" &&
-    props.artifact?.publication_status === "publish_failed",
-);
+const canRetryPublish = computed(() => props.artifact?.can_retry_publish === true);
 const canRevoke = computed(() =>
   ["published", "revoke_failed"].includes(props.artifact?.publication_status ?? ""),
 );
 const isRetryRevoke = computed(() => props.artifact?.publication_status === "revoke_failed");
+const revokeTarget = computed(() =>
+  props.artifact?.current_artifact_id === props.artifact?.id ? "current" : "historical",
+);
+const confirmedRevoke = shallowRef<{ id: string; target: "current" | "historical" } | null>(null);
+const revokeLabel = computed(() => {
+  const action = isRetryRevoke.value ? "重试下架" : "撤回";
+  return action + (revokeTarget.value === "current" ? "当前 CDN 版本" : "历史 CDN 包");
+});
 const criticalFindings = computed(() =>
   props.findings.filter(
     (finding) =>
@@ -82,14 +86,15 @@ const criticalOptions = computed(() =>
 const canStableRisk = computed(
   () =>
     criticalFindings.value.length > 0 &&
-    Boolean(props.artifact?.published_version) &&
+    Boolean(props.artifact?.current_artifact_id) &&
+    props.artifact?.current_artifact_id !== props.artifact?.id &&
     !["revoking", "revoked"].includes(props.artifact?.publication_status || ""),
 );
 const modalTitle = computed(() => {
   const titles: Record<DecisionAction, string> = {
     reject: "拒绝候选版本",
     requestChanges: "要求作者修改",
-    revoke: isRetryRevoke.value ? "重试下架当前 CDN 版本" : "下架当前 CDN 版本",
+    revoke: revokeLabel.value,
     stableRisk: "确认严重风险影响稳定版本",
   };
   return modalAction.value ? titles[modalAction.value] : "";
@@ -98,6 +103,13 @@ const reasonRequired = computed(() => Boolean(modalAction.value));
 const canConfirm = computed(() => {
   if (!modalAction.value || props.busy) return false;
   if (reasonRequired.value && !reason.value.trim()) return false;
+  if (modalAction.value === "revoke") {
+    return (
+      canRevoke.value &&
+      confirmedRevoke.value?.id === props.artifact?.id &&
+      confirmedRevoke.value?.target === revokeTarget.value
+    );
+  }
   if (modalAction.value === "stableRisk") {
     return Boolean(selectedFindingId.value && confirmStableRisk.value);
   }
@@ -106,6 +118,10 @@ const canConfirm = computed(() => {
 
 function openModal(action: DecisionAction): void {
   modalAction.value = action;
+  confirmedRevoke.value =
+    action === "revoke" && props.artifact
+      ? { id: props.artifact.id, target: revokeTarget.value }
+      : null;
   reason.value = "";
   selectedFindingId.value = action === "stableRisk" ? criticalFindings.value[0]?.id || "" : "";
   confirmStableRisk.value = false;
@@ -121,7 +137,9 @@ function confirmDecision(): void {
   const normalizedReason = reason.value.trim();
   if (modalAction.value === "reject") emit("reject", normalizedReason);
   if (modalAction.value === "requestChanges") emit("requestChanges", normalizedReason);
-  if (modalAction.value === "revoke") emit("revoke", normalizedReason);
+  if (modalAction.value === "revoke" && confirmedRevoke.value) {
+    emit("revoke", confirmedRevoke.value.id, confirmedRevoke.value.target, normalizedReason);
+  }
   if (modalAction.value === "stableRisk") {
     const finding = criticalFindings.value.find((item) => item.id === selectedFindingId.value);
     if (!finding) return;
@@ -184,13 +202,13 @@ function confirmDecision(): void {
         type="error"
         secondary
         :disabled="busy"
-        :aria-label="isRetryRevoke ? '重试下架当前 CDN 版本' : '手动下架当前 CDN 版本'"
+        :aria-label="revokeLabel"
         @click="openModal('revoke')"
       >
         <template #icon
           ><NIcon><TrashOutline /></NIcon
         ></template>
-        {{ isRetryRevoke ? "重试下架" : "手动下架当前 CDN 版本" }}
+        {{ revokeLabel }}
       </NButton>
       <NButton
         v-if="canRetryPublish"
@@ -246,6 +264,13 @@ function confirmDecision(): void {
         <NAlert v-if="modalAction === 'stableRisk'" type="error" :bordered="false">
           该命令会先把当前稳定插件移出插件源，再排队撤回 CDN 对象。自动审查或 LLM
           结论本身不能触发此操作。
+        </NAlert>
+        <NAlert v-if="modalAction === 'revoke'" type="warning" :bordered="false">
+          {{ artifact.version }} · {{ artifact.id }}：{{
+            confirmedRevoke?.target === "current"
+              ? "撤回此包会将插件从插件源下架。"
+              : "只撤回这个历史包，不改变当前 CDN 和上架状态。"
+          }}
         </NAlert>
         <NSelect
           v-if="modalAction === 'stableRisk'"

@@ -440,10 +440,11 @@ def test_stable_risk_route_hides_feed_handles_failure_and_notifies_admins(
             stable = await _seed_manifest(
                 repository, storage, stable, {"main.py": (b"SHARED = 1\n", True)}
             )
+            repository.artifacts[stable["id"]]["review_status"] = "approved"
             await repository.transition_publication_status(stable["id"], "publishing")
             stable = await repository.publish_artifact(
                 stable["id"],
-                expected_repo_version="v1.0.0",
+                expected_artifact=stable,
                 published_key="100/repo/v1.0.0/plugin.zip",
                 download_url="https://cdn.example.test/100/repo/v1.0.0/plugin.zip",
             )
@@ -594,10 +595,11 @@ async def _stable_fixture(
         stable,
         {"main.py": (stable_main, True)},
     )
+    repository.artifacts[stable["id"]]["review_status"] = "approved"
     await repository.transition_publication_status(stable["id"], "publishing")
     stable = await repository.publish_artifact(
         stable["id"],
-        expected_repo_version="v1.0.0",
+        expected_artifact=stable,
         published_key="100/repo/v1.0.0/plugin.zip",
         download_url="https://cdn.example.test/100/repo/v1.0.0/plugin.zip",
     )

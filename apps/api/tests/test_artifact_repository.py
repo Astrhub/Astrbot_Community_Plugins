@@ -185,24 +185,44 @@ def test_site_notifications_are_idempotent_by_outbox_event() -> None:
     assert len(store.list_notifications(user["id"])) == 1
 
 
+def test_legacy_package_cannot_publish_after_listing_transfer() -> None:
+    repo, user, plugin = make_repository()
+
+    async def scenario() -> None:
+        item = await repo.create_artifact(
+            {**artifact_payload(plugin, user), "tree_sha256": "b" * 64}
+        )
+        repo.artifacts[item["id"]].update(review_status="approved", publication_status="publishing")
+        repo.store.get_plugin(plugin["id"])["owner_user_id"] = "new-owner"
+        with pytest.raises(ValueError, match="repository_authorization_changed"):
+            await repo.publish_artifact(
+                item["id"], expected_artifact=item, published_key="never.zip", download_url=""
+            )
+        assert not repo.store.get_plugin(plugin["id"]).get("current_artifact_id")
+
+    asyncio.run(scenario())
+
+
 def test_only_one_artifact_can_publish_the_same_plugin_version() -> None:
     repo, user, plugin = make_repository()
 
     async def scenario() -> None:
         first = await repo.create_artifact(artifact_payload(plugin, user, "a"))
         second = await repo.create_artifact(artifact_payload(plugin, user, "b"))
+        repo.artifacts[first["id"]].update(review_status="approved", tree_sha256="b" * 64)
         await repo.transition_publication_status(first["id"], PublicationStatus.PUBLISHING.value)
         await repo.publish_artifact(
             first["id"],
-            expected_repo_version="v1.0.0",
+            expected_artifact=await repo.get_artifact(first["id"]),
             published_key="100/demo/v1/first.zip",
             download_url="https://cdn.example.com/first.zip",
         )
+        repo.artifacts[second["id"]].update(review_status="approved", tree_sha256="b" * 64)
         await repo.transition_publication_status(second["id"], PublicationStatus.PUBLISHING.value)
         with pytest.raises(ValueError, match="published_version_conflict"):
             await repo.publish_artifact(
                 second["id"],
-                expected_repo_version="v1.0.0",
+                expected_artifact=await repo.get_artifact(second["id"]),
                 published_key="100/demo/v1/second.zip",
                 download_url="https://cdn.example.com/second.zip",
             )
@@ -218,10 +238,11 @@ def test_revoke_request_atomically_hides_release_and_supports_retry() -> None:
 
     async def scenario() -> tuple[dict, dict, dict]:
         artifact = await repo.create_artifact(artifact_payload(plugin, user))
+        repo.artifacts[artifact["id"]].update(review_status="approved", tree_sha256="b" * 64)
         await repo.transition_publication_status(artifact["id"], PublicationStatus.PUBLISHING.value)
         await repo.publish_artifact(
             artifact["id"],
-            expected_repo_version="v1.0.0",
+            expected_artifact=await repo.get_artifact(artifact["id"]),
             published_key="100/demo/v1/demo.zip",
             download_url="https://cdn.example.com/demo.zip",
         )

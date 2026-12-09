@@ -145,8 +145,7 @@ class RoutingStage:
             return await context.repository.auto_approve_artifact(
                 artifact_id,
                 reason=evaluation.summary,
-                expected_repo_version=str(context.artifact.get("repo_version") or ""),
-                expected_normalized_version=str(context.artifact.get("normalized_version") or ""),
+                expected_archive_sha256=context.artifact["archive_sha256"],
                 expected_version=str(context.artifact.get("version") or ""),
                 idempotency_key=decision_key,
                 policy_version_id=policy_id,

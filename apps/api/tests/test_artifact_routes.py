@@ -191,15 +191,6 @@ def test_artifact_routes_enforce_ownership_and_publish_feed(tmp_path: Path) -> N
         reviewer = store.upsert_github_user({"id": "200", "login": "reviewer", "name": "Reviewer"})
         store.update_user_role(reviewer["id"], "admin")
         store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.1.0"})
-        drifted = client.post(
-            f"/v1/admin/artifacts/{artifact_id}/approve",
-            headers={"x-dev-github-login": "reviewer", "idempotency-key": "approve-drifted"},
-            json={"reason": "should not publish"},
-        )
-        assert drifted.status_code == 409
-        still_pending = client.get(f"/v1/artifacts/{artifact_id}", headers=owner_headers).json()
-        assert still_pending["artifact"]["review_status"] == "pending_review"
-        store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.0.0"})
         groups_url = "/v1/admin/artifact-groups"
         reviewer_headers = {"x-dev-github-login": "reviewer"}
         groups = client.get(groups_url, headers=reviewer_headers).json()["items"]
@@ -217,6 +208,7 @@ def test_artifact_routes_enforce_ownership_and_publish_feed(tmp_path: Path) -> N
             headers=reviewer_headers,
         )
         assert [item["id"] for item in history.json()["items"]] == [artifact_id]
+        store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.0.0"})
         asyncio.run(app.state.artifact_runtime.job_runner.run_once())
 
         feed = client.get("/plugins.json").json()
@@ -277,6 +269,103 @@ def test_artifact_routes_enforce_ownership_and_publish_feed(tmp_path: Path) -> N
         assert revoked["artifact"]["publication_status"] == "revoked"
         assert any(item["action"] == "revoke" for item in revoked["decisions"])
         assert plugin_key not in client.get("/plugins.json").json()
+
+
+def test_history_page_serves_selected_zip_and_revocation_never_retargets_current(
+    tmp_path, monkeypatch
+):
+    from app import main
+    from test_git_providers import _make_plugin_zip
+
+    async def no_upstream_releases(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(main, "fetch_plugin_releases", no_upstream_releases)
+    app = _artifact_app(tmp_path)
+    store = app.state.store
+    owner_headers = {"x-dev-github-login": "alice"}
+    reviewer_headers = {"x-dev-github-login": "reviewer"}
+    reviewer = store.upsert_github_user({"id": "200", "login": "reviewer"})
+    store.update_user_role(reviewer["id"], "admin")
+    repo = "https://github.com/alice/astrbot_plugin_demo"
+    with TestClient(app) as client:
+        registration = client.post(
+            "/v1/plugins/registrations",
+            headers=owner_headers,
+            json={
+                "name": "astrbot_plugin_demo",
+                "display_name": "Demo",
+                "desc": "Demo plugin",
+                "author": "Alice",
+                "repo": repo,
+                "tags": [],
+                "category": "other",
+            },
+        )
+        assert registration.status_code == 200
+        plugin_id = registration.json()["plugin"]["id"]
+        worker = app.state.artifact_runtime.job_runner
+        packages = {}
+        for version in ("v1.0.0", "v2.0.0"):
+            store.update_plugin_metadata(plugin_id, {"repo_version": version})
+            content = _make_plugin_zip(repo=repo, version=version)
+            response = client.post(
+                f"/v1/plugins/{plugin_id}/artifacts/upload",
+                headers=owner_headers,
+                files={"file": ("demo.zip", content, "application/zip")},
+            )
+            assert response.status_code == 202
+            artifact_id = response.json()["artifact"]["id"]
+            packages[version] = artifact_id, content
+            for _ in range(2):
+                assert asyncio.run(worker.run_once()) == 1
+        for artifact_id, _ in reversed(packages.values()):
+            approved = client.post(
+                f"/v1/admin/artifacts/{artifact_id}/approve",
+                headers=reviewer_headers,
+                json={"reason": "Checked original package"},
+            )
+            assert approved.status_code == 200
+            assert asyncio.run(worker.run_once()) == 1
+
+        old, current = (item[0] for item in packages.values())
+        versions = client.get(f"/v1/plugins/{plugin_id}/versions").json()
+        assert {item["cdn"]["artifact_id"]: item["is_current"] for item in versions["items"]} == {
+            old: False,
+            current: True,
+        }
+        for item in versions["items"]:
+            assert client.get(item["cdn"]["download_url"]).content == packages[item["version"]][1]
+        feed = client.get("/plugins.json").json()
+        assert any(
+            entry.get("download_url", "").endswith(f"/{plugin_id}/{current}")
+            for entry in feed.values()
+            if isinstance(entry, dict)
+        )
+        url = f"/v1/admin/artifacts/{old}/revoke"
+        payload = {"target": "historical", "reason": "Remove only this archived build"}
+        assert client.post(url, json=payload, headers=owner_headers).status_code == 403
+        assert (
+            client.post(
+                url, json={**payload, "target": "current"}, headers=reviewer_headers
+            ).status_code
+            == 409
+        )
+        assert (
+            client.post(
+                f"/v1/admin/artifacts/{current}/revoke", json=payload, headers=reviewer_headers
+            ).status_code
+            == 409
+        )
+        revoked = client.post(url, json=payload, headers=reviewer_headers)
+        assert (
+            revoked.status_code == 200 and revoked.headers["cache-control"] == "private, no-store"
+        )
+        assert client.get(f"/packages/{plugin_id}/{old}").status_code == 404
+        assert asyncio.run(worker.run_once()) == 1
+        assert client.get(f"/packages/{plugin_id}/{current}").content == packages["v2.0.0"][1]
+        assert store.get_plugin(plugin_id)["status"] == "listed"
+        assert store.get_plugin(plugin_id)["current_artifact_id"] == current
 
 
 def test_artifact_detail_uses_latest_successful_precheck_or_market_listing(tmp_path: Path) -> None:

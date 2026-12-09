@@ -133,7 +133,8 @@ def test_published_package_downloads_are_same_origin_and_counted(tmp_path, monke
                 "source_type": "github",
                 "quarantine_key": "quarantine/artifact.zip",
                 "source_repo": plugin["repo"],
-                "source_commit": "a" * 40,
+                "source_commit_sha": "a" * 40,
+                "tree_sha256": "b" * 64,
                 "version": "v1.0.0",
                 "normalized_version": "1.0.0",
                 "archive_sha256": hashlib.sha256(payload).hexdigest(),
@@ -141,10 +142,11 @@ def test_published_package_downloads_are_same_origin_and_counted(tmp_path, monke
                 "cdn_settings": {"cdn_enabled": True, "cdn_generation": 0},
             }
         )
+        runtime.repository.artifacts[artifact["id"]]["review_status"] = "approved"
         await runtime.repository.transition_publication_status(artifact["id"], "publishing")
         await runtime.repository.publish_artifact(
             artifact["id"],
-            expected_repo_version="v1.0.0",
+            expected_artifact=artifact,
             published_key=published_key,
             download_url="https://imgbed.example.test/file/legacy/plugin.zip",
         )

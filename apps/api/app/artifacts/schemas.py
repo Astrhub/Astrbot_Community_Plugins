@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Annotated, Any, Generic, Literal, TypeVar
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -67,6 +68,9 @@ class PublicArtifact(PublicResponseModel):
     normalized_version: str = ""
     repo_version: str = ""
     published_version: str = ""
+    current_artifact_id: str | None = None
+    matches_repo_version: bool | None = None
+    can_retry_publish: bool = False
     source_type: Literal["upload", "github", "git"]
     source_repo: str = ""
     source_ref: str = ""
@@ -236,6 +240,19 @@ class ArtifactDetailResponse(PublicResponseModel):
     runs: list[PublicReviewRun]
     findings: list[PublicReviewFinding]
     decisions: list[PublicReviewDecision]
+
+
+class AuthorRereviewPayload(PublicResponseModel):
+    idempotency_key: UUID
+
+
+class AuthorRereviewResult(PublicResponseModel):
+    outcome: Literal["new_candidate", "rescanned", "merged"]
+    artifact_id: str
+    previous_artifact_id: str
+    previous_normalized_version: str
+    normalized_version: str
+    source_commit_sha: str
 
 
 class ArtifactEnvelope(PublicResponseModel):
@@ -568,6 +585,10 @@ class ArtifactDecisionPayload(BaseModel):
     @classmethod
     def clean_text(cls, value: str) -> str:
         return value.strip()
+
+
+class ArtifactRevokePayload(ArtifactDecisionPayload):
+    target: Literal["current", "historical"]
 
 
 class StableRiskPayload(BaseModel):

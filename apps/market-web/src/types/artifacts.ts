@@ -1,4 +1,4 @@
-export type ArtifactSourceType = "upload" | "github";
+export type ArtifactSourceType = "upload" | "github" | "git";
 
 export type ArtifactReviewStatus =
   | "quarantined"
@@ -44,6 +44,15 @@ export interface ArtifactQueuePage<T> {
   has_more: boolean;
 }
 
+export interface AuthorRereviewResult {
+  outcome: "new_candidate" | "rescanned" | "merged";
+  artifact_id: string;
+  previous_artifact_id: string;
+  previous_normalized_version: string;
+  normalized_version: string;
+  source_commit_sha: string;
+}
+
 export interface PluginArtifact {
   id: string;
   plugin_id: string;
@@ -53,6 +62,9 @@ export interface PluginArtifact {
   normalized_version: string;
   repo_version?: string;
   published_version?: string;
+  current_artifact_id?: string | null;
+  matches_repo_version?: boolean | null;
+  can_retry_publish?: boolean;
   source_type: ArtifactSourceType;
   source_ref?: string;
   source_commit_sha?: string;
