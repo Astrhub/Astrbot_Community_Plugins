@@ -22,6 +22,8 @@ from .imgbed_driver import (
 from .local_fs import LocalFilesystemDriver
 from .manager import StorageManager, storage_migration_worker
 from .models import (
+    OPTIONAL_FALLBACK_PURPOSES,
+    PUBLIC_OBJECT_PURPOSES,
     PURPOSE_ALLOWED_BACKENDS,
     ObjectListingEntry,
     ObjectRange,
@@ -88,6 +90,8 @@ __all__ = [
     "ObjectStorageError",
     "ObjectStorageRepository",
     "ObjectStorageService",
+    "OPTIONAL_FALLBACK_PURPOSES",
+    "PUBLIC_OBJECT_PURPOSES",
     "PURPOSE_ALLOWED_BACKENDS",
     "PgObjectStorageRepository",
     "PostgresObjectStorageDriver",

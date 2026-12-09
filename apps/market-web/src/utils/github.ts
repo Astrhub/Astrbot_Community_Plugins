@@ -86,7 +86,7 @@ export function isOverseasAvatarUrl(value?: string | null): boolean {
   }
 }
 
-function prefixApiRelativeUrl(raw: string, apiBaseUrl: string): string {
+export function prefixApiRelativeUrl(raw: string, apiBaseUrl: string): string {
   const base = String(apiBaseUrl || "")
     .trim()
     .replace(/\/+$/, "");

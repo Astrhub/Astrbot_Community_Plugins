@@ -34,19 +34,63 @@ vi.mock("md-editor-v3", async () => {
         placeholder: { type: String, default: "" },
         disabled: { type: Boolean, default: false },
         theme: { type: String, default: "light" },
+        toolbars: { type: Array, default: () => [] },
       },
       emits: ["update:modelValue"],
-      setup(props, { emit }) {
+      setup(props, { emit, slots, expose }) {
+        expose({
+          insert(generate: (selectedText: string) => { targetValue: string }) {
+            const { targetValue } = generate("");
+            emit(
+              "update:modelValue",
+              props.modelValue ? `${props.modelValue}${targetValue}` : targetValue,
+            );
+          },
+          focus: vi.fn(),
+        });
+        return () => {
+          const customToolbars = slots.defToolbars?.() ?? [];
+          const visibleToolbars = (props.toolbars as unknown[])
+            .filter((item): item is number => typeof item === "number")
+            .map((index) => customToolbars[index])
+            .filter(Boolean);
+          return h("div", { class: "mock-md-editor-shell" }, [
+            visibleToolbars.length > 0
+              ? h("div", { class: "mock-md-toolbars" }, visibleToolbars)
+              : null,
+            h("textarea", {
+              "data-testid": props.id,
+              "data-theme": props.theme,
+              value: props.modelValue,
+              placeholder: props.placeholder,
+              disabled: props.disabled,
+              onInput: (event: Event) =>
+                emit("update:modelValue", (event.target as HTMLTextAreaElement).value),
+            }),
+          ]);
+        };
+      },
+    }),
+    NormalToolbar: defineComponent({
+      name: "NormalToolbar",
+      props: {
+        title: { type: String, default: "" },
+        disabled: { type: Boolean, default: false },
+      },
+      emits: ["onClick"],
+      setup(props, { emit, slots }) {
         return () =>
-          h("textarea", {
-            "data-testid": props.id,
-            "data-theme": props.theme,
-            value: props.modelValue,
-            placeholder: props.placeholder,
-            disabled: props.disabled,
-            onInput: (event: Event) =>
-              emit("update:modelValue", (event.target as HTMLTextAreaElement).value),
-          });
+          h(
+            "button",
+            {
+              type: "button",
+              title: props.title,
+              "aria-label": props.title,
+              disabled: props.disabled,
+              onClick: (event: MouseEvent) => emit("onClick", event),
+            },
+            slots.default?.(),
+          );
       },
     }),
     MdPreview: defineComponent({
@@ -286,5 +330,60 @@ describe("PluginComment", () => {
     await flushPromises();
     expect(disabledWrapper.find(".reply-composer").exists()).toBe(false);
     disabledWrapper.unmount();
+  });
+
+  it("opens the link, image, and table modals from custom toolbars and inserts formatted markdown", async () => {
+    const wrapper = mountComments({ comments: [] });
+    await flushPromises();
+    await vi.dynamicImportSettled();
+    await flushPromises();
+
+    await wrapper.get('button[title="插入链接"]').trigger("click");
+    const labelInput = await vi.waitFor(() => {
+      const el = document.body.querySelector<HTMLInputElement>(
+        '[data-testid="link-label-input"] input',
+      );
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    const urlInput = document.body.querySelector<HTMLInputElement>(
+      '[data-testid="link-url-input"] input',
+    );
+    expect(urlInput).not.toBeNull();
+    labelInput.value = "配置文档";
+    labelInput.dispatchEvent(new Event("input", { bubbles: true }));
+    urlInput!.value = "https://docs.example.com";
+    urlInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    await flushPromises();
+    document.body.querySelector<HTMLButtonElement>('[data-testid="link-confirm"]')?.click();
+    await flushPromises();
+
+    await wrapper.get('button[title="插入表格"]').trigger("click");
+    const headerInput = await vi.waitFor(() => {
+      const el = document.body.querySelector<HTMLInputElement>(
+        '[data-testid="table-header-input-0"] input',
+      );
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    const cellInput = document.body.querySelector<HTMLInputElement>(
+      '[data-testid="table-cell-input-0-0"] input',
+    );
+    expect(cellInput).not.toBeNull();
+
+    headerInput.value = "版本";
+    headerInput.dispatchEvent(new Event("input", { bubbles: true }));
+    cellInput!.value = "v1.0.0";
+    cellInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    await flushPromises();
+
+    document.body.querySelector<HTMLButtonElement>('[data-testid="table-confirm"]')?.click();
+    await flushPromises();
+
+    const composer = wrapper.get<HTMLTextAreaElement>('[data-testid="plugin-comment-composer"]');
+    expect(composer.element.value).toContain("[配置文档](https://docs.example.com/)");
+    expect(composer.element.value).toContain("| 版本 | 列 2 | 列 3 |");
+    expect(composer.element.value).toContain("| v1.0.0 |  |  |");
+    wrapper.unmount();
   });
 });

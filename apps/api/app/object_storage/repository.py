@@ -49,6 +49,9 @@ class ObjectStorageRepository(Protocol):
     async def get_binding(self, purpose: StoragePurpose) -> StorageBinding | None:
         """Return the binding for the storage purpose, or None if no binding is recorded."""
 
+    async def delete_binding(self, purpose: StoragePurpose) -> bool:
+        """Remove the binding for the storage purpose and report whether one existed."""
+
     async def list_bindings(self) -> list[StorageBinding]:
         """Return all recorded purpose-to-profile bindings."""
 
@@ -271,6 +274,12 @@ class LocalObjectStorageRepository:
     async def get_binding(self, purpose: StoragePurpose) -> StorageBinding | None:
         raw = self._ensure_bucket()["bindings"].get(purpose.value)
         return _raw_to_binding(raw) if raw else None
+
+    async def delete_binding(self, purpose: StoragePurpose) -> bool:
+        removed = self._ensure_bucket()["bindings"].pop(purpose.value, None) is not None
+        if removed:
+            self._persist()
+        return removed
 
     async def list_bindings(self) -> list[StorageBinding]:
         bindings = [_raw_to_binding(raw) for raw in self._ensure_bucket()["bindings"].values()]
@@ -677,6 +686,13 @@ class PgObjectStorageRepository:
             purpose.value,
         )
         return _raw_to_binding(dict(row)) if row is not None else None
+
+    async def delete_binding(self, purpose: StoragePurpose) -> bool:
+        result = await self._pool().execute(
+            "DELETE FROM market_storage_bindings WHERE purpose = $1",
+            purpose.value,
+        )
+        return not str(result).endswith(" 0")
 
     async def list_bindings(self) -> list[StorageBinding]:
         rows = await self._pool().fetch(

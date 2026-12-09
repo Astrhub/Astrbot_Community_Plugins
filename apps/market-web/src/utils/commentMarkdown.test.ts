@@ -1,6 +1,16 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vite-plus/test";
-import { sanitizeCommentHtml } from "./commentMarkdown";
+import {
+  COMMENT_TOOLBARS,
+  REPLY_TOOLBARS,
+  buildMarkdownImage,
+  buildMarkdownLink,
+  buildMarkdownTable,
+  escapeMarkdownTableCell,
+  isAllowedCommentImageUrl,
+  sanitizeCommentHtml,
+  validateCommentLinkUrl,
+} from "./commentMarkdown";
 
 describe("sanitizeCommentHtml", () => {
   it("strips scripts, event handlers, inline styles, and unsafe URLs", () => {
@@ -38,7 +48,7 @@ describe("sanitizeCommentHtml", () => {
     wrapper.innerHTML = sanitizeCommentHtml(html);
 
     const images = wrapper.querySelectorAll("img");
-    expect(images).toHaveLength(1);
+    expect(wrapper.querySelectorAll("img")).toHaveLength(1);
     expect(images[0].getAttribute("src")).toBe("https://cdn.example.com/pic.webp");
     expect(images[0].getAttribute("referrerpolicy")).toBe("no-referrer");
     expect(images[0].getAttribute("loading")).toBe("lazy");
@@ -102,5 +112,74 @@ describe("sanitizeCommentHtml", () => {
     const pathEl = iconSvg?.querySelector("path");
     expect(pathEl).not.toBeNull();
     expect(pathEl?.hasAttribute("href")).toBe(false);
+  });
+});
+
+describe("comment markdown table helpers", () => {
+  it("replaces built-in link, image, and table toolbars with custom slots in comment toolbars", () => {
+    expect(COMMENT_TOOLBARS).not.toContain("link");
+    expect(COMMENT_TOOLBARS).not.toContain("image");
+    expect(COMMENT_TOOLBARS).not.toContain("table");
+    expect(COMMENT_TOOLBARS).toEqual(expect.arrayContaining([0, 1, 2]));
+    expect(REPLY_TOOLBARS).not.toContain("link");
+    expect(REPLY_TOOLBARS).not.toContain("image");
+    expect(REPLY_TOOLBARS).not.toContain("table");
+    expect(REPLY_TOOLBARS).toEqual(expect.arrayContaining([0, 1]));
+  });
+
+  it("allows uploaded storage image URLs with descriptive alt and blocks traversal or scheme-relative URLs", () => {
+    expect(isAllowedCommentImageUrl("/v1/storage/public/stobj_123?v=abcdef")).toBe(true);
+    expect(isAllowedCommentImageUrl("/v1/storage/public/../secret")).toBe(false);
+    expect(isAllowedCommentImageUrl("//evil.example/a.png")).toBe(false);
+
+    const html = [
+      '<img src="/v1/storage/public/stobj_123" alt="配置效果图">',
+      '<img src="/v1/storage/public/stobj_456" alt="截图">',
+      '<img src="/v1/storage/public/../secret" alt="越权地址">',
+    ].join("");
+    const wrapper = document.createElement("div");
+    wrapper.innerHTML = sanitizeCommentHtml(html);
+
+    const images = wrapper.querySelectorAll("img");
+    expect(images).toHaveLength(1);
+    expect(images[0].getAttribute("src")).toBe("/v1/storage/public/stobj_123");
+    expect(images[0].getAttribute("alt")).toBe("配置效果图");
+  });
+
+  it("validates and serializes links and images cleanly", () => {
+    expect(validateCommentLinkUrl("https://docs.example.com/guide")).toBe(
+      "https://docs.example.com/guide",
+    );
+    expect(validateCommentLinkUrl("#usage")).toBe("#usage");
+    expect(validateCommentLinkUrl("mailto:hi@example.com")).toBe("mailto:hi@example.com");
+    expect(validateCommentLinkUrl("javascript:alert(1)")).toBeNull();
+
+    expect(buildMarkdownLink("说明 [v2]\n文档", "https://example.com/a(1)")).toBe(
+      "[说明 \\[v2\\] 文档](https://example.com/a%281%29)",
+    );
+    expect(buildMarkdownImage("配置 截图示例", "/v1/storage/public/stobj_1")).toBe(
+      "![配置 截图示例](/v1/storage/public/stobj_1)",
+    );
+  });
+
+  it("escapes pipes and newlines in table cells", () => {
+    expect(escapeMarkdownTableCell("  a | b\nc\r\nd  ")).toBe("a \\| b c d");
+  });
+
+  it("serializes headers, alignments, and ragged rows into a GFM table", () => {
+    const markdown = buildMarkdownTable({
+      headers: ["功能", "", "a|b\nc"],
+      alignments: ["left", "center", "right"],
+      rows: [["支持", "99%", "是"], ["仅一项"]],
+    });
+
+    expect(markdown).toBe(
+      [
+        "| 功能 | 列 2 | a\\|b c |",
+        "| --- | :---: | ---: |",
+        "| 支持 | 99% | 是 |",
+        "| 仅一项 |  |  |",
+      ].join("\n"),
+    );
   });
 });

@@ -129,6 +129,7 @@ from .github_authorization import (
 from .llms_txt import build_llms_txt
 from .media_proxy import build_media_proxy_router
 from .avatar_routes import build_avatar_router
+from .comment_image_routes import build_comment_image_router
 from .oauth_identities import (
     GITHUB_INSTANCE_URL,
     GITHUB_PROVIDER,
@@ -560,6 +561,14 @@ def create_app(
             call_store=call_store,
             require_user=require_user,
             enrich_private_user=enrich_private_user,
+        )
+    )
+    app.include_router(
+        build_comment_image_router(
+            runtime_settings_for_app=runtime_settings_for_app,
+            call_store=call_store,
+            require_user=require_user,
+            parse_iso_datetime=parse_iso_datetime,
         )
     )
     app.include_router(build_object_storage_router(require_core_admin=require_core_admin))

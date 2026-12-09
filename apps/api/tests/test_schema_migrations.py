@@ -165,6 +165,7 @@ def test_artifact_foundation_migration_declares_required_schema() -> None:
         "20261128_018_official_plugin_categories",
         "20261209_019_cdn_review_requests",
         "20261209_020_author_rereview",
+        "20261209_021_comment_image_storage_purpose",
     ]
     sql = migrations[0].sql
     for table in (
@@ -276,6 +277,19 @@ def test_object_storage_migration_declares_profiles_migrations_aliases_and_blobs
     assert "REFERENCES market_storage_blob_objects(id) ON DELETE CASCADE" in sql
 
 
+def test_comment_image_storage_purpose_migration_updates_all_purpose_checks() -> None:
+    sql = discover_schema_migrations()[20].sql
+
+    for table in (
+        "market_storage_bindings",
+        "market_storage_objects",
+        "market_storage_url_aliases",
+        "market_storage_migrations",
+    ):
+        assert f"ALTER TABLE {table}" in sql
+    assert "'comment-image'" in sql
+
+
 def test_artifact_migrations_against_postgres() -> None:
     database_url = os.getenv("ASTRBOT_TEST_DATABASE_URL", "")
     if not database_url:
@@ -316,6 +330,7 @@ async def run_artifact_migrations(database_url: str) -> None:
             "20261128_018_official_plugin_categories",
             "20261209_019_cdn_review_requests",
             "20261209_020_author_rereview",
+            "20261209_021_comment_image_storage_purpose",
         ]
         assert second == []
         table_names = await connection.fetch(
