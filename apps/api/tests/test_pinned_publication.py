@@ -32,9 +32,9 @@ async def register(db, repo, storage, worker, version, route, *, desc="Demo"):
     return artifact
 
 
-async def approve(repo, artifact, route):
+async def approve(repo, artifact, route) -> None:
     if route == "manual":
-        return await repo.review_action(
+        await repo.review_action(
             artifact["id"],
             actor=REVIEWER,
             action="manual_approve",
@@ -43,8 +43,8 @@ async def approve(repo, artifact, route):
             confirmed=True,
             idempotency_key=f"manual:{artifact['id']}",
         )
-    if route == "ordinary":
-        return await repo.approve_artifact(
+    elif route == "ordinary":
+        await repo.approve_artifact(
             artifact["id"],
             reviewer=REVIEWER,
             reason="Reviewed precheck and scan",
