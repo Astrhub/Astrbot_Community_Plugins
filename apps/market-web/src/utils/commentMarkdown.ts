@@ -1,6 +1,7 @@
 import DOMPurify from "dompurify";
 import hljs from "highlight.js";
 import { config, type ToolbarNames } from "md-editor-v3";
+import { isDescriptiveImageAlt } from "@/utils/announcement";
 
 export const COMMENT_TOOLBARS: ToolbarNames[] = [
   "bold",
@@ -58,7 +59,21 @@ const FORBIDDEN_COMMENT_TAGS = [
   "base",
   "math",
   "foreignobject",
+  "image",
+  "use",
+  "feimage",
 ];
+
+const ALLOWED_SVG_GEOMETRY_TAGS = new Set([
+  "path",
+  "rect",
+  "circle",
+  "ellipse",
+  "line",
+  "polyline",
+  "polygon",
+  "g",
+]);
 
 let markdownConfigured = false;
 
@@ -128,7 +143,8 @@ function downgradeHeadings(root: HTMLElement): void {
 function sanitizeCommentImages(root: HTMLElement): void {
   for (const image of Array.from(root.querySelectorAll("img"))) {
     const src = image.getAttribute("src") || "";
-    if (!isAllowedCommentImageUrl(src)) {
+    const alt = image.getAttribute("alt") || "";
+    if (!isAllowedCommentImageUrl(src) || !isDescriptiveImageAlt(alt)) {
       const figure = image.closest("figure");
       image.remove();
       if (figure && !figure.querySelector("img")) {
@@ -139,9 +155,6 @@ function sanitizeCommentImages(root: HTMLElement): void {
     image.setAttribute("referrerpolicy", "no-referrer");
     image.setAttribute("loading", "lazy");
     image.setAttribute("decoding", "async");
-    if (!(image.getAttribute("alt") || "").trim()) {
-      image.setAttribute("alt", "评论附图");
-    }
   }
 }
 
@@ -165,11 +178,33 @@ function sanitizeCommentLinks(root: HTMLElement): void {
   }
 }
 
+function stripHrefAttributes(element: Element): void {
+  for (const attr of Array.from(element.attributes)) {
+    const name = attr.name.toLowerCase();
+    if (name === "href" || name === "xlink:href" || name.endsWith(":href")) {
+      element.removeAttribute(attr.name);
+    }
+  }
+}
+
+function sanitizeAllowedSvg(svg: SVGElement): void {
+  stripHrefAttributes(svg);
+  for (const child of Array.from(svg.querySelectorAll("*"))) {
+    if (!ALLOWED_SVG_GEOMETRY_TAGS.has(child.tagName.toLowerCase())) {
+      child.remove();
+      continue;
+    }
+    stripHrefAttributes(child);
+  }
+}
+
 function stripUnexpectedControlElements(root: HTMLElement): void {
   for (const svg of Array.from(root.querySelectorAll("svg"))) {
-    if (!svg.closest(".md-editor-code-head")) {
+    if (!svg.closest(".md-editor-code-head") || !svg.classList.contains("md-editor-icon")) {
       svg.remove();
+      continue;
     }
+    sanitizeAllowedSvg(svg);
   }
   for (const input of Array.from(root.querySelectorAll("input"))) {
     const inputType = (input.getAttribute("type") || "").toLowerCase();

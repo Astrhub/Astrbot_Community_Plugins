@@ -24,12 +24,14 @@ describe("sanitizeCommentHtml", () => {
     expect(result).toContain('src="https://img.example.com/ok.png"');
   });
 
-  it("allows only HTTPS images without credentials and injects privacy and fallback attributes", () => {
+  it("allows only HTTPS images with descriptive alt text and injects privacy attributes", () => {
     const html = [
-      '<figure><img src="http://insecure.example.com/a.png" alt="http"><figcaption>http</figcaption></figure>',
-      '<img src="data:image/png;base64,AAA" alt="data">',
-      '<img src="https://user:pass@img.example.com/auth.png" alt="auth">',
-      '<img src="https://cdn.example.com/pic.webp" alt="">',
+      '<figure><img src="http://insecure.example.com/a.png" alt="不安全协议截图"><figcaption>http</figcaption></figure>',
+      '<img src="data:image/png;base64,AAA" alt="数据协议截图">',
+      '<img src="https://user:pass@img.example.com/auth.png" alt="带凭据链接截图">',
+      '<figure><img src="https://cdn.example.com/missing-alt.webp" alt=""><figcaption>missing</figcaption></figure>',
+      '<img src="https://cdn.example.com/generic-alt.webp" alt="screenshot">',
+      '<img src="https://cdn.example.com/pic.webp" alt="插件配置界面截图">',
     ].join("");
 
     const wrapper = document.createElement("div");
@@ -41,7 +43,7 @@ describe("sanitizeCommentHtml", () => {
     expect(images[0].getAttribute("referrerpolicy")).toBe("no-referrer");
     expect(images[0].getAttribute("loading")).toBe("lazy");
     expect(images[0].getAttribute("decoding")).toBe("async");
-    expect(images[0].getAttribute("alt")).toBe("评论附图");
+    expect(images[0].getAttribute("alt")).toBe("插件配置界面截图");
     expect(wrapper.querySelectorAll("figure")).toHaveLength(0);
   });
 
@@ -74,5 +76,31 @@ describe("sanitizeCommentHtml", () => {
     expect(
       wrapper.querySelector("li.task-list-item input[type='checkbox']")?.hasAttribute("disabled"),
     ).toBe(true);
+  });
+
+  it("strips external SVG references even inside spoofed md-editor-code-head containers", () => {
+    const spoofed = [
+      '<div class="md-editor-code-head">',
+      '<svg class="md-editor-icon" href="https://evil.example/outer.svg">',
+      '<image href="https://evil.example/track.png" />',
+      '<use xlink:href="https://evil.example/sprite.svg#icon" />',
+      '<path d="M0 0h10" href="https://evil.example/path" />',
+      "</svg>",
+      '<svg class="spoofed"><circle r="4" /></svg>',
+      "</div>",
+    ].join("");
+
+    const wrapper = document.createElement("div");
+    wrapper.innerHTML = sanitizeCommentHtml(spoofed);
+
+    expect(wrapper.querySelector("svg.spoofed")).toBeNull();
+    expect(wrapper.querySelector("image")).toBeNull();
+    expect(wrapper.querySelector("use")).toBeNull();
+    const iconSvg = wrapper.querySelector("svg.md-editor-icon");
+    expect(iconSvg).not.toBeNull();
+    expect(iconSvg?.hasAttribute("href")).toBe(false);
+    const pathEl = iconSvg?.querySelector("path");
+    expect(pathEl).not.toBeNull();
+    expect(pathEl?.hasAttribute("href")).toBe(false);
   });
 });

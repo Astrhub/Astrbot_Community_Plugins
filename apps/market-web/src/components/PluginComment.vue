@@ -242,14 +242,16 @@ function submitComment(parentId: Comment["id"] | null): void {
         <comment-markdown-editor
           v-model="draft"
           editor-id="plugin-comment-composer"
-          placeholder="写下你的使用体验、问题或建议（支持 Markdown 与 HTTPS 图片）"
+          placeholder="写下你的使用体验、问题或建议（支持 Markdown 与带描述的 HTTPS 图片）"
           :disabled="submitting"
           @submit="submitComment(null)"
         />
       </div>
 
       <div class="comment-composer__footer">
-        <span class="composer-shortcut-hint">Ctrl / ⌘ + Enter 发布 · 支持代码块与外链图片</span>
+        <span class="composer-shortcut-hint"
+          >Ctrl / ⌘ + Enter 发布 · 支持代码块与带描述的 HTTPS 图片</span
+        >
         <n-button
           type="primary"
           size="small"

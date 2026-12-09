@@ -119,10 +119,16 @@ function makeComments(): Comment[] {
   ];
 }
 
-function mountComments(props: Record<string, unknown> = {}, withUser = true) {
+function mountComments(props: Record<string, unknown> = {}, withUser = true, apiBaseUrl = "") {
   const pinia = createPinia();
   setActivePinia(pinia);
   const store = usePluginStore(pinia);
+  if (apiBaseUrl) {
+    Object.defineProperty(store, "apiBaseUrl", {
+      value: apiBaseUrl,
+      configurable: true,
+    });
+  }
   if (withUser) {
     store.currentUser = {
       id: "u1",
@@ -174,6 +180,16 @@ describe("PluginComment", () => {
     await replyAvatar.trigger("error");
     expect(wrapper.get(".reply-thread .comment-avatar__initial").text()).toBe("G");
     wrapper.unmount();
+
+    const crossOriginWrapper = mountComments({}, true, "https://api.example.com");
+    await flushPromises();
+    expect(crossOriginWrapper.get(".comment-card img.comment-avatar__img").attributes("src")).toBe(
+      "https://api.example.com/v1/storage/public/stobj_alice?v=123456",
+    );
+    expect(crossOriginWrapper.get(".reply-thread img.comment-avatar__img").attributes("src")).toBe(
+      "https://api.example.com/v1/authors/gl_bob/avatar",
+    );
+    crossOriginWrapper.unmount();
   });
 
   it("renders icon action pills for like, reply, and delete and emits payloads", async () => {
@@ -188,6 +204,13 @@ describe("PluginComment", () => {
     expect(likeButtons[0].attributes("aria-pressed")).toBe("true");
     expect(likeButtons[0].text()).toContain("已赞");
     expect(likeButtons[0].text()).toContain("3");
+    expect(likeButtons[0].find(".n-icon svg").exists()).toBe(true);
+
+    const replyButton = wrapper.findAll(".comment-card .action-pill")[1];
+    expect(replyButton.find(".n-icon svg").exists()).toBe(true);
+
+    const deleteButton = wrapper.get(".comment-card button.action-pill--danger");
+    expect(deleteButton.find(".n-icon svg").exists()).toBe(true);
 
     await likeButtons[0].trigger("click");
     expect(wrapper.emitted("like")?.[0]?.[0]).toMatchObject({
@@ -195,7 +218,7 @@ describe("PluginComment", () => {
       comment: { id: "c1" },
     });
 
-    await wrapper.get(".comment-card button.action-pill--danger").trigger("click");
+    await deleteButton.trigger("click");
     expect(wrapper.emitted("delete")?.[0]?.[0]).toMatchObject({ id: "c1" });
     wrapper.unmount();
   });
@@ -257,6 +280,11 @@ describe("PluginComment", () => {
     await flushPromises();
     expect(disabledWrapper.text()).toContain("当前站点已关闭评论。");
     expect(disabledWrapper.find("button.action-pill--like").exists()).toBe(false);
+    const disabledReplyButton = disabledWrapper.find(".comment-card button.action-pill");
+    expect(disabledReplyButton.attributes("disabled")).toBeDefined();
+    await disabledReplyButton.trigger("click");
+    await flushPromises();
+    expect(disabledWrapper.find(".reply-composer").exists()).toBe(false);
     disabledWrapper.unmount();
   });
 });

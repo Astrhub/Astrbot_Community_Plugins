@@ -541,7 +541,12 @@ function deleteComment(comment: Comment): void {
   });
 }
 
+const likingCommentIds = new Set<string>();
+
 async function toggleCommentLike(payload: { comment: Comment; liked: boolean }): Promise<void> {
+  const commentId = String(payload.comment.id || "");
+  if (!commentId || likingCommentIds.has(commentId)) return;
+  likingCommentIds.add(commentId);
   try {
     const updated = await (payload.liked
       ? store.likePluginComment(payload.comment.id)
@@ -563,6 +568,8 @@ async function toggleCommentLike(payload: { comment: Comment; liked: boolean }):
     };
   } catch (err) {
     message.error(err instanceof Error ? err.message : "操作失败");
+  } finally {
+    likingCommentIds.delete(commentId);
   }
 }
 </script>
