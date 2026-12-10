@@ -38,6 +38,7 @@ def plugin_zip(
     *,
     main_source: str = "print('safe')\n",
     wrapped: bool = False,
+    version: str = "v1.0.0",
     extra_files: dict[str, str] | None = None,
 ) -> bytes:
     prefix = "astrbot_plugin_demo-commit/" if wrapped else ""
@@ -46,7 +47,7 @@ def plugin_zip(
             "name: astrbot_plugin_demo",
             "display_name: Demo",
             "desc: Demo plugin",
-            "version: v1.0.0",
+            f"version: {version}",
             "author: Alice",
             "repo: https://github.com/alice/astrbot_plugin_demo",
             "",

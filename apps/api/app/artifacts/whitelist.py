@@ -150,9 +150,11 @@ def initial_job(artifact: Mapping[str, Any], generation: int) -> dict[str, Any]:
     if not artifact.get("whitelist_identity"):
         return precheck_job(artifact["id"])
     snapshot = artifact_review_snapshot(artifact)
-    target_version = snapshot.get("observed_version") or snapshot.get("package_version")
-    if "review_snapshot" not in (artifact.get("submitted_by_snapshot") or {}):
-        target_version = artifact["repo_version"]
+    target_version = (
+        snapshot.get("observed_version")
+        or snapshot.get("package_version")
+        or artifact["repo_version"]
+    )
     return {
         "artifact_id": artifact["id"],
         "type": "publish",

@@ -1155,7 +1155,7 @@ class InMemoryMarketStore:
                     plugin["status"] == "pending"
                     and plugin.get("cdn_enabled") is True
                     and getattr(self, "_cdn_subscriptions", {}).get(plugin["id"], {}).get("state")
-                    == "queued"
+                    in {"queued", "submitted"}
                 )
             )
             and str(plugin.get("github_next_sync_at") or "") <= now
@@ -4926,7 +4926,7 @@ class PgRedisMarketStore(InMemoryMarketStore):
                     AND EXISTS (
                       SELECT 1 FROM plugin_cdn_subscriptions s WHERE s.plugin_id=market_plugins.id
                       AND s.generation=COALESCE((metadata->>'cdn_generation')::int,0)
-                      AND s.state='queued')))
+                      AND s.state IN ('queued','submitted'))))
                AND COALESCE(
                        (metadata->>'github_next_sync_at')::timestamptz,
                        'epoch'::timestamptz

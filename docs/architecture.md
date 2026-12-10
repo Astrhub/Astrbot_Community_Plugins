@@ -291,7 +291,7 @@ create_app(settings, store)
 
 ### GitHub 元数据同步
 
-- 后台任务周期性抓取已上架插件的星标、README 与版本信息，将版本写入 `market_plugins.repo_version`（不信任仓库自填的 `download_url`）。
+- 后台任务周期性抓取已上架插件，以及 CDN 订阅状态为 `queued` 或 `submitted` 的待上架插件的星标、README 与版本信息，将版本写入 `market_plugins.repo_version`（不信任仓库自填的 `download_url`）。
 - `GITHUB_API_TOKEN` 支持逗号、分号或换行分隔多个 Token，通过轮转缓解 GitHub API 速率限制；触发限流时显式向上游报错。
 - 插件所有者可携带临时 Token 手动刷新自有插件（`/v1/plugins/{id}/refresh-github`），管理员可刷新任意插件。
 
