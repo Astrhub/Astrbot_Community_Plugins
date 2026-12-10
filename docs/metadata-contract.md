@@ -21,7 +21,7 @@
 - **`desc` 与别名兼容**：当 `desc` 键不存在时，自动兼容读取 `description`；如果 `desc` 键显式存在但为空，不使用别名覆盖。完整描述不作 120 字截断。
 - **`display_name`**：可选字段。未填写时在表单、数据库与导出结果中均保持为空，不因展示名与描述内容相同而做替换；卡片展示时若缺少展示名，自动回退显示插件名 `name`。
 - **`short_desc`**：可选字段，与完整描述 `desc` 独立保存。卡片摘要按 `short_desc → desc → 空` 顺序展示，不会把短描述写回完整描述字段。
-- **`category`**：可选字段，取值必须是 AstrBot 官方推荐的 10 个分类 ID 之一：`utility`、`ai_context`、`entertainment`、`game`、`media`、`productivity`、`integration`、`platform_adapter`、`provider_adapter`、`other`。历史数据中的 `ai_tools`、`integrations`、`utilities` 已由迁移 `20261128_018_official_plugin_categories.sql` 直接改写为新 ID，同时重建 `market_plugins` 的分类约束；运行时读取遇到旧值仍按别名映射并记录告警，新提交只写入新 ID，预检遇到非官方 ID 只写入告警。
+- **`category`**：可选字段，取值必须是 AstrBot 官方推荐的 10 个分类 ID 之一：`utility`、`ai_context`、`entertainment`、`game`、`media`、`productivity`、`integration`、`platform_adapter`、`provider_adapter`、`other`。历史数据中的 `ai_tools`、`integrations`、`utilities` 已由迁移 `20261128_018_official_plugin_categories.sql` 直接改写为新 ID，同时重建 `market_plugins` 的分类约束；运行时读取遇到旧值仍按别名映射并记录告警，新提交只写入新 ID，预检遇到非官方 ID 只写入告警。分类优先级以插件市场数据库为准：只要管理员（`category_source = 'reviewer'`）或插件作者在提交表单、作者插件页或编辑弹窗中显式设置了官方分类（`category_explicit = true`），后台 `metadata.yaml` 同步、重新提交留空分类或更换仓库时都不会覆盖市场中的分类；未在插件市场显式指定分类时，仍继续从 `metadata.yaml` 同步官方分类。
 - **`views` 与 `pages` 别名**：AstrBot 4.29.0 起使用 `views` 声明插件视图，`pages` 作为兼容别名仅在 `views` 键缺失时生效（与 `desc`/`description` 相同的键存在性规则）。
 - **YAML 解析**：完整支持多行文本、引号与注释，且只提取顶层键，避免将嵌套结构中的同名字段误判为插件顶层元数据。单个 `metadata.yaml` 上限 1 MiB，与 AstrBot 一致。
 - **预检必填项**：插件包预检要求 `name`、`desc`、`version`、`author` 均为非空字符串（`author` 不能包含 `/` 或 ASCII 控制字符），`repo` 必须属于受支持 OAuth Git 平台的公开 HTTPS 白名单地址并与市场登记仓库规范化地址一致，`display_name` 为可选项。

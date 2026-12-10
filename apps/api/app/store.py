@@ -1425,10 +1425,14 @@ class InMemoryMarketStore:
                 "repo": payload["repo"],
                 "tags": payload.get("tags", []),
                 "social_link": payload.get("social_link", ""),
-                "category": payload.get("category", (existing or {}).get("category", "other")),
+                "category": (
+                    payload["category"]
+                    if payload.get("category")
+                    else (existing or {}).get("category", payload.get("category", "other"))
+                ),
                 "category_source": (
-                    "user"
-                    if "category" in payload
+                    payload.get("category_source") or "user"
+                    if payload.get("category")
                     else (existing or {}).get("category_source", "user")
                 ),
                 "repo_version": payload.get("repo_version")
@@ -1491,8 +1495,8 @@ class InMemoryMarketStore:
                 "repo_external_id": repo_external_id,
                 "normalized_repo": normalized_repo,
                 "tags": payload.get("tags", []),
-                "category": payload.get("category", "other"),
-                "category_source": "user",
+                "category": payload.get("category") or "other",
+                "category_source": payload.get("category_source") or "user",
                 "owner_user_id": user["id"],
                 "owner_github_login": user.get("github_login", ""),
                 "owner_username": user.get("public_username")
@@ -5162,6 +5166,8 @@ class PgRedisMarketStore(InMemoryMarketStore):
         async with self._pool().acquire() as connection:
             async with connection.transaction():
                 plugin_id = await self._plugin_registration_id(connection, user, payload)
+                submitted_category = str(payload.get("category") or "").strip()
+                submitted_category_source = str(payload.get("category_source") or "user")
                 row = await connection.fetchrow(
                     """
                     INSERT INTO market_plugins (
@@ -5169,10 +5175,12 @@ class PgRedisMarketStore(InMemoryMarketStore):
                         repo_provider, repo_external_id, normalized_repo,
                         tags, social_link,
                         owner_user_id, owner_github_login, owner_username, status, stars, likes,
-                        comments_count, metadata, repo_version, version_updated_at
+                        comments_count, metadata, category, category_source, repo_version,
+                        version_updated_at
                     )
                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14,
-                            'pending', 0, 0, 0, $15::jsonb, $16, COALESCE($17::timestamptz, now()))
+                            'pending', 0, 0, 0, $15::jsonb, $16, $17, $18,
+                            COALESCE($19::timestamptz, now()))
                     ON CONFLICT (id) DO UPDATE
                        SET name = EXCLUDED.name,
                            display_name = EXCLUDED.display_name,
@@ -5184,9 +5192,14 @@ class PgRedisMarketStore(InMemoryMarketStore):
                            normalized_repo = COALESCE(NULLIF(EXCLUDED.normalized_repo, ''), market_plugins.normalized_repo),
                            tags = EXCLUDED.tags,
                            social_link = EXCLUDED.social_link,
+                           category = COALESCE(NULLIF($20, ''), market_plugins.category),
+                           category_source = CASE
+                               WHEN NULLIF($20, '') IS NOT NULL THEN $17
+                               ELSE market_plugins.category_source
+                           END,
                            repo_version = COALESCE(NULLIF(EXCLUDED.repo_version, ''), market_plugins.repo_version),
                            version_updated_at = CASE
-                               WHEN $17::timestamptz IS NOT NULL THEN $17::timestamptz
+                               WHEN $19::timestamptz IS NOT NULL THEN $19::timestamptz
                                WHEN NULLIF(EXCLUDED.repo_version, '') IS NOT NULL
                                     AND market_plugins.repo_version IS DISTINCT FROM EXCLUDED.repo_version
                                THEN now()
@@ -5218,8 +5231,11 @@ class PgRedisMarketStore(InMemoryMarketStore):
                     user.get("github_login", ""),
                     owner_username,
                     metadata,
+                    submitted_category or "other",
+                    submitted_category_source,
                     payload.get("repo_version") or payload.get("version") or "",
                     explicit_version_updated_at,
+                    submitted_category,
                 )
                 if not row:
                     raise PermissionError("plugin_owner_mismatch")
@@ -5266,8 +5282,8 @@ class PgRedisMarketStore(InMemoryMarketStore):
                         version_updated_at
                     )
                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14,
-                            'pending', 0, 0, 0, $15::jsonb, $16, 'user', $17,
-                            COALESCE($18::timestamptz, now()))
+                            'pending', 0, 0, 0, $15::jsonb, $16, $17, $18,
+                            COALESCE($19::timestamptz, now()))
                     ON CONFLICT (id) DO UPDATE SET id = market_plugins.id
                       WHERE market_plugins.owner_user_id = EXCLUDED.owner_user_id
                     RETURNING *
@@ -5287,7 +5303,8 @@ class PgRedisMarketStore(InMemoryMarketStore):
                     user.get("github_login", ""),
                     owner_username,
                     metadata,
-                    payload.get("category", "other"),
+                    payload.get("category") or "other",
+                    payload.get("category_source") or "user",
                     payload.get("version", ""),
                     explicit_version_updated_at,
                 )
@@ -5552,8 +5569,8 @@ class PgRedisMarketStore(InMemoryMarketStore):
                     int(updated.get("comments_count") or 0),
                     updated.get("moderated_by"),
                     updated.get("repo_version", ""),
-                    updated.get("category", "other"),
-                    updated.get("category_source", "user"),
+                    updated.get("category") or "other",
+                    updated.get("category_source") or "user",
                     updated.get("suggested_category", ""),
                     updated.get("category_confidence"),
                     updated.get("category_reason", ""),

@@ -3,7 +3,7 @@ import { defineComponent, nextTick } from "vue";
 import { flushPromises, mount } from "@vue/test-utils";
 import { createPinia, setActivePinia } from "pinia";
 import { createMemoryHistory, createRouter } from "vue-router";
-import { NConfigProvider, NDialogProvider, NMessageProvider } from "naive-ui";
+import { NConfigProvider, NDialogProvider, NMessageProvider, NSelect } from "naive-ui";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import AuthorPage from "./AuthorPage.vue";
 import { usePluginStore } from "@/stores/plugins";
@@ -710,6 +710,55 @@ describe("AuthorPage visitor vs owner views and external link aggregation", () =
 
     expect(wrapper.text()).toContain("Bob Plugin");
     expect(wrapper.text()).not.toContain("Alice Late Save");
+    wrapper.unmount();
+  });
+
+  it("allows owner to switch official category directly on own author page and hides it for visitors", async () => {
+    const { wrapper: visitorWrapper } = await mountAuthorPage({
+      currentUser: null,
+      authorPayload: {
+        username: "Alice",
+        display_name: "Alice Dev",
+        oauth_profiles: [],
+        items: [listedPlugin],
+      },
+    });
+    expect(visitorWrapper.find(".owner-card-category-row").exists()).toBe(false);
+    visitorWrapper.unmount();
+
+    const { wrapper, fetchMock } = await mountAuthorPage({
+      currentUser: {
+        id: "u1",
+        public_username: "Alice",
+        github_login: "alice",
+        role: "user",
+        is_developer: true,
+      },
+      myPlugins: [listedPlugin],
+      patchResponse: {
+        ok: true,
+        body: { ...listedPlugin, category: "media" },
+      },
+    });
+
+    expect(wrapper.find(".owner-card-category-row").exists()).toBe(true);
+    expect(wrapper.text()).toContain("官方分类");
+    const categorySelect = wrapper.findComponent(NSelect);
+    expect(categorySelect.exists()).toBe(true);
+    expect(categorySelect.props("value")).toBe("utility");
+
+    categorySelect.vm.$emit("update:value", "media");
+    await flushPromises();
+    await nextTick();
+
+    const patchCall = fetchMock.mock.calls.find(
+      ([input, init]) => requestUrl(input).includes("/v1/plugins/p1") && init?.method === "PATCH",
+    );
+    expect(patchCall).toBeTruthy();
+    const rawBody = patchCall?.[1]?.body;
+    expect(typeof rawBody).toBe("string");
+    expect(JSON.parse(rawBody as string)).toEqual({ category: "media" });
+    expect(categorySelect.props("value")).toBe("media");
     wrapper.unmount();
   });
 });

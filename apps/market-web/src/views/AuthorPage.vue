@@ -290,69 +290,90 @@
               </template>
 
               <template #owner-actions>
-                <div class="owner-card-meta">
-                  <span
-                    class="cdn-chip"
-                    :class="plugin.cdn_enabled === true ? 'cdn-chip--on' : 'cdn-chip--off'"
-                  >
-                    {{ plugin.cdn_enabled === true ? "CDN 已开启" : "CDN 未开启" }}
-                  </span>
-                  <span
-                    v-if="
-                      isAdminUser && plugin.cdn_enabled === true && plugin.cdn_whitelist === true
-                    "
-                    class="cdn-chip cdn-chip--whitelist"
-                  >
-                    白名单
-                  </span>
+                <div class="owner-card-category-row">
+                  <span class="owner-category-label">官方分类</span>
+                  <n-select
+                    class="owner-category-select"
+                    size="tiny"
+                    :value="plugin.category || 'other'"
+                    :options="categoryOptions"
+                    :disabled="isPluginBusy(plugin)"
+                    :loading="pluginBusyAction(plugin) === 'category'"
+                    :aria-label="`${plugin.display_name || plugin.name} 官方分类`"
+                    @update:value="(value: PluginCategory) => updatePluginCategory(plugin, value)"
+                  />
                 </div>
 
-                <div class="owner-card-actions">
-                  <n-button
-                    secondary
-                    size="tiny"
-                    :disabled="isPluginBusy(plugin)"
-                    @click="openEditModal(plugin)"
-                  >
-                    <template #icon>
-                      <n-icon><create-outline /></n-icon>
-                    </template>
-                    编辑
-                  </n-button>
+                <div class="owner-card-toolbar">
+                  <div class="owner-card-meta">
+                    <span
+                      class="cdn-chip"
+                      :class="plugin.cdn_enabled === true ? 'cdn-chip--on' : 'cdn-chip--off'"
+                    >
+                      {{ plugin.cdn_enabled === true ? "CDN 已开启" : "CDN 未开启" }}
+                    </span>
+                    <span
+                      v-if="
+                        isAdminUser && plugin.cdn_enabled === true && plugin.cdn_whitelist === true
+                      "
+                      class="cdn-chip cdn-chip--whitelist"
+                    >
+                      白名单
+                    </span>
+                  </div>
 
-                  <n-button
-                    v-if="plugin.status === 'listed'"
-                    secondary
-                    size="tiny"
-                    type="warning"
-                    :loading="pluginBusyAction(plugin) === 'unlist'"
-                    :disabled="isPluginBusy(plugin) && pluginBusyAction(plugin) !== 'unlist'"
-                    @click="unlistPlugin(plugin)"
-                  >
-                    <template #icon>
-                      <n-icon><archive-outline /></n-icon>
-                    </template>
-                    下架
-                  </n-button>
+                  <div class="owner-card-actions">
+                    <n-button
+                      secondary
+                      size="tiny"
+                      :disabled="isPluginBusy(plugin)"
+                      @click="openEditModal(plugin)"
+                    >
+                      <template #icon>
+                        <n-icon><create-outline /></n-icon>
+                      </template>
+                      编辑
+                    </n-button>
 
-                  <n-button v-else-if="plugin.status === 'pending'" secondary size="tiny" disabled>
-                    审查中
-                  </n-button>
+                    <n-button
+                      v-if="plugin.status === 'listed'"
+                      secondary
+                      size="tiny"
+                      type="warning"
+                      :loading="pluginBusyAction(plugin) === 'unlist'"
+                      :disabled="isPluginBusy(plugin) && pluginBusyAction(plugin) !== 'unlist'"
+                      @click="unlistPlugin(plugin)"
+                    >
+                      <template #icon>
+                        <n-icon><archive-outline /></n-icon>
+                      </template>
+                      下架
+                    </n-button>
 
-                  <n-button
-                    v-else
-                    secondary
-                    size="tiny"
-                    type="primary"
-                    :loading="pluginBusyAction(plugin) === 'request'"
-                    :disabled="isPluginBusy(plugin) && pluginBusyAction(plugin) !== 'request'"
-                    @click="requestListPlugin(plugin)"
-                  >
-                    <template #icon>
-                      <n-icon><cloud-upload-outline /></n-icon>
-                    </template>
-                    申请上架
-                  </n-button>
+                    <n-button
+                      v-else-if="plugin.status === 'pending'"
+                      secondary
+                      size="tiny"
+                      disabled
+                    >
+                      审查中
+                    </n-button>
+
+                    <n-button
+                      v-else
+                      secondary
+                      size="tiny"
+                      type="primary"
+                      :loading="pluginBusyAction(plugin) === 'request'"
+                      :disabled="isPluginBusy(plugin) && pluginBusyAction(plugin) !== 'request'"
+                      @click="requestListPlugin(plugin)"
+                    >
+                      <template #icon>
+                        <n-icon><cloud-upload-outline /></n-icon>
+                      </template>
+                      申请上架
+                    </n-button>
+                  </div>
                 </div>
               </template>
             </plugin-card>
@@ -403,7 +424,7 @@
 import { computed, defineAsyncComponent, h, onMounted, reactive, shallowRef, watch } from "vue";
 import { storeToRefs } from "pinia";
 import { useRoute } from "vue-router";
-import { NAlert, NButton, NDropdown, NIcon, useDialog, useMessage } from "naive-ui";
+import { NAlert, NButton, NDropdown, NIcon, NSelect, useDialog, useMessage } from "naive-ui";
 import {
   AddOutline,
   AlertCircleOutline,
@@ -432,8 +453,14 @@ import {
   resolveAuthorAvatarUrl,
   resolveMyAvatarUrl,
 } from "@/utils/github";
-import { usePluginStore } from "@/stores/plugins";
-import type { AuthorOAuthProfile, OAuthProviderKey, Plugin, PluginStatus } from "@/types";
+import { PLUGIN_CATEGORY_LABELS, PLUGIN_CATEGORY_OPTIONS, usePluginStore } from "@/stores/plugins";
+import type {
+  AuthorOAuthProfile,
+  OAuthProviderKey,
+  Plugin,
+  PluginCategory,
+  PluginStatus,
+} from "@/types";
 
 const PluginEditModal = defineAsyncComponent(() => import("@/components/PluginEditModal.vue"));
 
@@ -454,6 +481,11 @@ const STATUS_META: Record<PluginStatus, StatusMeta> = {
   pending: { label: "待审查", className: "owner-status-tag--pending" },
   unlisted: { label: "已下架", className: "owner-status-tag--unlisted" },
 };
+
+const categoryOptions = [
+  ...PLUGIN_CATEGORY_OPTIONS,
+  { label: PLUGIN_CATEGORY_LABELS.other, value: "other" as PluginCategory },
+];
 
 const route = useRoute();
 const message = useMessage();
@@ -909,6 +941,19 @@ async function savePluginMetadata({ plugin, changes }: SavePluginPayload): Promi
   }
 }
 
+async function updatePluginCategory(plugin: Plugin, nextCategory: PluginCategory): Promise<void> {
+  const currentCategory = plugin.category || "other";
+  if (isPluginBusy(plugin) || !nextCategory || nextCategory === currentCategory) return;
+  try {
+    await withPluginBusy(plugin, "category", () =>
+      pluginStore.updatePluginMetadata(plugin.id, { category: nextCategory }),
+    );
+    message.success("官方分类已更新，后续将以插件市场设置为准");
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : "更新官方分类失败");
+  }
+}
+
 async function togglePluginCdn({
   plugin,
   enabled,
@@ -1359,6 +1404,34 @@ watch(username, () => {
 
 .owner-status-tag--unlisted {
   color: var(--accent-amber);
+}
+
+.owner-card-category-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.owner-category-label {
+  flex: none;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.owner-category-select {
+  flex: 1 1 160px;
+  max-width: 190px;
+}
+
+.owner-card-toolbar {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .owner-card-meta,

@@ -272,8 +272,10 @@ function handleToggleCdn(enabled: boolean, whitelist?: boolean): void {
         <div class="field-grid">
           <div class="field">
             <div class="field-label">
-              <label>分类</label>
-              <field-hint content="选择最贴近插件用途的官方分类。" />
+              <label>官方分类</label>
+              <field-hint
+                content="选择最贴近插件用途的官方分类；在插件市场修改后将以插件市场设置为准，不会被仓库 metadata.yaml 覆盖。"
+              />
             </div>
             <n-select
               v-model:value="draft.category"
