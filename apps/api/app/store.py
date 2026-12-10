@@ -27,6 +27,14 @@ from .cdn import CdnObservation, CdnSubscriptions
 from .git_sources.models import GitSourceError, parse_repository_ref
 from .schema_migrations import apply_schema_migrations
 from .plugin_identity import PluginIdentityConflict
+from .plugin_reports import (
+    PluginReportAlreadyResolved,
+    PluginReportResolution,
+    PluginReportSubmission,
+    ReportStatus,
+    check_report_quota,
+    report_day_bounds,
+)
 from .sessions import (
     MAX_IP_ADDRESS_LENGTH,
     MAX_USER_AGENT_LENGTH,
@@ -169,10 +177,12 @@ class InMemoryMarketStore:
         session_ttl_seconds: int = 60 * 60 * 24 * 7,
     ) -> None:
         self.session_ttl_seconds = max(1, int(session_ttl_seconds))
+        self._lock = threading.RLock()
         state = deepcopy(seed or {})
         self.state: dict[str, Any] = {
             "users": state.get("users", []),
             "plugins": state.get("plugins", []),
+            "pluginReports": state.get("pluginReports", []),
             "submissions": state.get("submissions", []),
             "comments": state.get("comments", []),
             "pluginLikes": state.get("pluginLikes", []),
@@ -1216,6 +1226,75 @@ class InMemoryMarketStore:
 
     def get_plugin(self, plugin_id: str) -> dict[str, Any] | None:
         return self._find("plugins", "id", plugin_id)
+
+    def _set_plugin_reports(self, reports: list[dict[str, Any]]) -> None:
+        self.state["pluginReports"] = reports
+
+    def create_plugin_report(
+        self, plugin_id: str, reporter_id: str, payload: PluginReportSubmission
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            plugin = self.get_plugin(plugin_id)
+            if not plugin or plugin["status"] != "listed":
+                return None
+            reports = self.state["pluginReports"]
+            now = datetime.now(UTC)
+            start, end = report_day_bounds(now)
+            count = sum(
+                start <= datetime.fromisoformat(r["created_at"]) < end
+                for r in reports
+                if r["reporter_id"] == reporter_id
+            )
+            check_report_quota(count, now, end)
+            receipt = {"id": uuid.uuid4().hex, "status": "pending", "created_at": _format_utc(now)}
+            report = {
+                **receipt,
+                "plugin_id": plugin_id,
+                "plugin_name": plugin["name"],
+                "reporter_id": reporter_id,
+                "category": payload.category,
+                "reason": payload.reason,
+                "resolution_note": None,
+                "resolved_at": None,
+                "resolved_by": None,
+            }
+            self._set_plugin_reports([*reports, report])
+            return receipt
+
+    def list_plugin_reports(self, status: ReportStatus, limit: int, offset: int) -> dict[str, Any]:
+        with self._lock:
+            reports = sorted(
+                (r for r in self.state["pluginReports"] if r["status"] == status),
+                key=lambda r: (datetime.fromisoformat(r["created_at"]), r["id"]),
+                reverse=True,
+            )
+            return {
+                "items": deepcopy(reports[offset : offset + limit]),
+                "total": len(reports),
+                "limit": limit,
+                "offset": offset,
+            }
+
+    def resolve_plugin_report(
+        self, report_id: str, resolved_by: str, payload: PluginReportResolution
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            reports = self.state["pluginReports"]
+            for index, report in enumerate(reports):
+                if report["id"] != report_id:
+                    continue
+                if report["status"] != "pending":
+                    raise PluginReportAlreadyResolved
+                updated = {
+                    **report,
+                    "status": payload.status,
+                    "resolution_note": payload.resolution_note,
+                    "resolved_at": utc_now(),
+                    "resolved_by": resolved_by,
+                }
+                self._set_plugin_reports([*reports[:index], updated, *reports[index + 1 :]])
+                return updated.copy()
+            return None
 
     def get_plugin_by_author(self, username: str, name: str) -> dict[str, Any] | None:
         target = str(username or "").strip().lower()
@@ -2630,7 +2709,6 @@ class LocalFileMarketStore(InMemoryMarketStore):
     ) -> None:
         super().__init__(seed=seed, session_ttl_seconds=session_ttl_seconds)
         self.data_path = Path(data_path)
-        self._lock = threading.RLock()
         self._write_depth = 0
         self._session_persisted_at: dict[str, float] = {}
 
@@ -2659,6 +2737,15 @@ class LocalFileMarketStore(InMemoryMarketStore):
         with self._lock:
             self._save_locked()
 
+    def _set_plugin_reports(self, reports: list[dict[str, Any]]) -> None:
+        previous = self.state["pluginReports"]
+        super()._set_plugin_reports(reports)
+        try:
+            self._save_locked()
+        except Exception:
+            self.state["pluginReports"] = previous
+            raise
+
     def get_first_internal_core_admin(self) -> dict[str, Any] | None:
         with self._lock:
             for user in self.state["users"]:
@@ -2685,6 +2772,7 @@ class LocalFileMarketStore(InMemoryMarketStore):
         self.state = {
             "users": [self._normalize_user(user) for user in data.get("users", [])],
             "plugins": [self._normalize_plugin(plugin) for plugin in data.get("plugins", [])],
+            "pluginReports": list(data.get("pluginReports", [])),
             "submissions": list(data.get("submissions", [])),
             "comments": list(data.get("comments", [])),
             "pluginLikes": list(data.get("pluginLikes", [])),
@@ -4896,6 +4984,90 @@ class PgRedisMarketStore(InMemoryMarketStore):
             user_id,
         )
         return [self._plugin_from_record(row) for row in rows]
+
+    async def create_plugin_report(
+        self, plugin_id: str, reporter_id: str, payload: PluginReportSubmission
+    ) -> dict[str, Any] | None:
+        async with self._pool().acquire() as conn, conn.transaction(isolation="read_committed"):
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock("
+                "hashtextextended('market_plugin_reports:' || $1::text, 0))",
+                reporter_id,
+            )
+            name = await conn.fetchval(
+                "SELECT name FROM market_plugins WHERE id = $1 AND status = 'listed' FOR SHARE",
+                plugin_id,
+            )
+            if name is None:
+                return None
+            # Use database time after lock waits for both the quota window and the inserted row.
+            now = await conn.fetchval("SELECT clock_timestamp()")
+            start, end = report_day_bounds(now)
+            count = await conn.fetchval(
+                """SELECT count(*) FROM market_plugin_reports
+                   WHERE reporter_id = $1 AND created_at >= $2 AND created_at < $3""",
+                reporter_id,
+                start,
+                end,
+            )
+            check_report_quota(count, now, end)
+            row = await conn.fetchrow(
+                """INSERT INTO market_plugin_reports
+                       (id, plugin_id, plugin_name, category, reason, reporter_id, created_at)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7)
+                   RETURNING id, status, created_at""",
+                uuid.uuid4().hex,
+                plugin_id,
+                name,
+                payload.category,
+                payload.reason,
+                reporter_id,
+                now,
+            )
+            return serialize_value(dict(row))
+
+    async def list_plugin_reports(
+        self, status: ReportStatus, limit: int, offset: int
+    ) -> dict[str, Any]:
+        async with self._pool().acquire() as conn, conn.transaction(
+            isolation="repeatable_read", readonly=True
+        ):
+            total = await conn.fetchval(
+                "SELECT count(*) FROM market_plugin_reports WHERE status = $1", status
+            )
+            rows = await conn.fetch(
+                """SELECT * FROM market_plugin_reports WHERE status = $1
+                   ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3""",
+                status,
+                limit,
+                offset,
+            )
+            return {
+                "items": [serialize_value(dict(row)) for row in rows],
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+            }
+
+    async def resolve_plugin_report(
+        self, report_id: str, resolved_by: str, payload: PluginReportResolution
+    ) -> dict[str, Any] | None:
+        async with self._pool().acquire() as conn, conn.transaction():
+            row = await conn.fetchrow(
+                """UPDATE market_plugin_reports
+                   SET status = $2, resolution_note = $3,
+                       resolved_at = clock_timestamp(), resolved_by = $4
+                   WHERE id = $1 AND status = 'pending' RETURNING *""",
+                report_id,
+                payload.status,
+                payload.resolution_note,
+                resolved_by,
+            )
+            if row:
+                return serialize_value(dict(row))
+            if await conn.fetchval("SELECT 1 FROM market_plugin_reports WHERE id = $1", report_id):
+                raise PluginReportAlreadyResolved
+            return None
 
     async def get_plugin(self, plugin_id: str) -> dict[str, Any] | None:
         row = await self._pool().fetchrow("SELECT * FROM market_plugins WHERE id = $1", plugin_id)

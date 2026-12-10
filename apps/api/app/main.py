@@ -149,6 +149,7 @@ from .object_storage import (
 from .object_storage.models import ObjectStorageError, StoragePurpose
 from .media_proxy import detect_safe_image_mime
 from .plugin_identity import PluginIdentityConflict, plugin_canonical_path
+from .plugin_report_routes import build_plugin_report_router
 from .plugin_search import (
     MAX_QUERY_LENGTH,
     PluginSearchIndex,
@@ -569,6 +570,11 @@ def create_app(
             call_store=call_store,
             require_user=require_user,
             parse_iso_datetime=parse_iso_datetime,
+        )
+    )
+    app.include_router(
+        build_plugin_report_router(
+            call_store=call_store, require_user=require_user, require_admin=require_admin
         )
     )
     app.include_router(build_object_storage_router(require_core_admin=require_core_admin))

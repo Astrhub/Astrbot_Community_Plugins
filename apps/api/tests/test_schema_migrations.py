@@ -166,6 +166,7 @@ def test_artifact_foundation_migration_declares_required_schema() -> None:
         "20261209_019_cdn_review_requests",
         "20261209_020_author_rereview",
         "20261209_021_comment_image_storage_purpose",
+        "20261209_022_plugin_reports",
     ]
     sql = migrations[0].sql
     for table in (
@@ -331,6 +332,7 @@ async def run_artifact_migrations(database_url: str) -> None:
             "20261209_019_cdn_review_requests",
             "20261209_020_author_rereview",
             "20261209_021_comment_image_storage_purpose",
+            "20261209_022_plugin_reports",
         ]
         assert second == []
         table_names = await connection.fetch(
@@ -343,6 +345,7 @@ async def run_artifact_migrations(database_url: str) -> None:
         tables = {str(row["table_name"]) for row in table_names}
         assert {
             "market_plugins",
+            "market_plugin_reports",
             "plugin_artifacts",
             "artifact_files",
             "review_runs",
