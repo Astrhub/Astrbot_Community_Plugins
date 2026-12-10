@@ -4,13 +4,17 @@ import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.artifacts.github_source import ResolvedGithubSource
+from app.artifacts.review_source import pinned_review_version
+from app.artifacts.service import ArtifactServiceError
 from app.config import load_settings
+from app.git_sources.models import ResolvedGitArchiveSource
 from app.main import create_app
 from app.store import InMemoryMarketStore
-from test_artifact_pipeline import plugin_zip
+from test_artifact_pipeline import byte_stream, plugin_zip
 from tests.github_access_helpers import install_github_access_double
 
 
@@ -169,3 +173,146 @@ def test_upload_and_github_resubmission_create_new_artifacts_and_full_precheck(
         )
         assert invalid.status_code == 409
         assert invalid.json()["code"] == "superseded_artifact_invalid"
+
+
+def test_direct_submission_defers_version_to_precheck_and_reuses_same_zip(
+    tmp_path: Path,
+) -> None:
+    settings = load_settings(
+        {
+            "ENABLE_DEV_AUTH": "true",
+            "ARTIFACTS_ENABLED": "true",
+            "ARTIFACT_LOCAL_ROOT": str(tmp_path / "storage"),
+            "ARTIFACT_CDN_BASE_URL": "https://cdn.example.test",
+            "ARTIFACT_SUBMISSION_RPM": "0",
+            "DATABASE_URL": "postgresql://example.invalid/market",
+            "REDIS_URL": "redis://example.invalid/0",
+            "GITHUB_METADATA_SYNC_ENABLED": "false",
+        }
+    )
+    store = InMemoryMarketStore()
+    app = create_app(settings=settings, store=store)
+    install_github_access_double(app)
+    owner_headers = {"x-dev-github-login": "alice"}
+    old_repo_version = "0.1.0b1"
+    package_version = "0.1.0-beta.5"
+
+    with TestClient(app) as client:
+        plugin = client.post(
+            "/v1/plugins/registrations",
+            headers=owner_headers,
+            json={
+                "name": "astrbot_plugin_demo",
+                "display_name": "Demo",
+                "desc": "Direct submission fixture",
+                "author": "Alice",
+                "repo": "https://github.com/alice/astrbot_plugin_demo",
+                "tags": [],
+            },
+        ).json()["plugin"]
+        plugin = store.update_plugin_metadata(plugin["id"], {"repo_version": old_repo_version})
+        archive = plugin_zip(version=package_version)
+        resolved = ResolvedGithubSource(
+            repo_url=plugin["repo"],
+            owner="alice",
+            repo_name="astrbot_plugin_demo",
+            requested_ref="main",
+            commit_sha="a" * 40,
+        )
+        github = app.state.artifact_runtime.service.github
+
+        async def resolve(_: str, requested_ref: str = "") -> ResolvedGithubSource:
+            return resolved
+
+        async def stream_archive(_: ResolvedGithubSource) -> AsyncIterator[bytes]:
+            yield archive
+
+        github.resolve = resolve  # type: ignore[method-assign]
+        github.stream_archive = stream_archive  # type: ignore[method-assign]
+        response = client.post(
+            f"/v1/plugins/{plugin['id']}/artifacts/github",
+            headers=owner_headers,
+            json={"source_ref": "main"},
+        )
+        assert response.status_code == 202, response.text
+        artifact_id = response.json()["artifact"]["id"]
+        repository = app.state.artifact_runtime.repository
+        submitted = asyncio.run(repository.get_artifact(artifact_id))
+        snapshot = submitted["submitted_by_snapshot"]["review_snapshot"]
+        assert snapshot["observed_version"] is None
+        assert snapshot["package_version"] is None
+        assert snapshot["normalized_package_version"] is None
+
+        runner = app.state.artifact_runtime.job_runner
+        assert asyncio.run(runner.run_once()) == 1
+        prechecked = asyncio.run(repository.get_artifact(artifact_id))
+        assert prechecked["version"] == package_version
+        assert pinned_review_version(prechecked) == prechecked["normalized_version"]
+
+        job_ids = set(repository.jobs)
+        repeated = client.post(
+            f"/v1/plugins/{plugin['id']}/artifacts/github",
+            headers=owner_headers,
+            json={"source_ref": "main"},
+        )
+        assert repeated.status_code == 202, repeated.text
+        assert repeated.json()["artifact"]["id"] == artifact_id
+        assert len(repository.artifacts) == 1
+        assert set(repository.jobs) == job_ids
+
+        owner = store.get_user_by_id(plugin["owner_user_id"])
+        with pytest.raises(ArtifactServiceError) as mismatch:
+            asyncio.run(
+                app.state.artifact_runtime.service.submit_github(
+                    plugin=plugin,
+                    user=owner,
+                    source_ref="main",
+                    resolved_source=resolved,
+                    observed_version=old_repo_version,
+                )
+            )
+        assert mismatch.value.code == "review_version_mismatch"
+        assert len(repository.artifacts) == 1
+
+        uploaded = client.post(
+            f"/v1/plugins/{plugin['id']}/artifacts/upload",
+            headers=owner_headers,
+            files={
+                "file": (
+                    "plugin.zip",
+                    plugin_zip(version=package_version, main_source="VALUE = 2\n"),
+                    "application/zip",
+                )
+            },
+        )
+        assert uploaded.status_code == 202, uploaded.text
+        upload_id = uploaded.json()["artifact"]["id"]
+        upload_artifact = asyncio.run(repository.get_artifact(upload_id))
+        upload_snapshot = upload_artifact["submitted_by_snapshot"]["review_snapshot"]
+        assert upload_snapshot["observed_version"] is None
+        assert upload_snapshot["package_version"] is None
+
+        git_source = ResolvedGitArchiveSource(
+            provider="github",
+            repo_url=plugin["repo"],
+            normalized_repo=plugin["repo"],
+            full_path="alice/astrbot_plugin_demo",
+            repo_name="astrbot_plugin_demo",
+            requested_ref="main",
+            commit_sha="b" * 40,
+            archive_url="https://github.com/alice/astrbot_plugin_demo/archive/main.zip",
+            repo_external_id="repo-fixture",
+        )
+        git_submitted = asyncio.run(
+            app.state.artifact_runtime.service.submit_git(
+                plugin=plugin,
+                user=owner,
+                source=git_source,
+                archive_chunks=byte_stream(
+                    plugin_zip(version=package_version, main_source="VALUE = 3\n")
+                ),
+            )
+        )
+        git_artifact = asyncio.run(repository.get_artifact(git_submitted["id"]))
+        git_snapshot = git_artifact["submitted_by_snapshot"]["review_snapshot"]
+        assert git_snapshot["observed_version"] is None

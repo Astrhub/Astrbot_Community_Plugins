@@ -14,7 +14,7 @@ from app import main
 from app.artifacts.archive import PrecheckError
 from app.artifacts.github_source import GithubSourceError, ResolvedGithubSource
 from app.artifacts.jobs import JobExecutionError
-from app.artifacts.review_source import ReviewSource
+from app.artifacts.review_source import ReviewSource, pinned_review_version
 from app.artifacts.service import ArtifactServiceError
 from app.artifacts.storage import ArtifactStorageError, LocalArtifactStorage
 from app.cdn import CdnPublicationError, CdnSubscriptions, process_cdn_reviews
@@ -121,6 +121,79 @@ def test_cdn_submission_creates_durable_request_even_when_market_auto_approves(m
     assert "auth_reference" not in subscription["authorization"]
     assert "authorization" not in plugin
     assert not app.state.artifact_runtime.repository.artifacts
+
+
+def test_in_memory_due_github_sync_includes_submitted_cdn_request(market):
+    client, _, store, _ = market
+    plugin = submit(client, cdn_enabled=True).json()
+    store.update_plugin_metadata(plugin["id"], {"github_next_sync_at": "2000-01-01T00:00:00Z"})
+    subscriptions = CdnSubscriptions(store)
+    row = asyncio.run(subscriptions.get(plugin["id"]))
+    request = subscriptions.requests[subscriptions.key(row)]
+
+    subscriptions.rows[plugin["id"]]["state"] = "submitted"
+    request["state"] = "submitted"
+    assert [item["id"] for item in store.list_due_github_sync_plugins(10)] == [plugin["id"]]
+
+    subscriptions.rows[plugin["id"]]["state"] = "queued"
+    request["state"] = "queued"
+    assert [item["id"] for item in store.list_due_github_sync_plugins(10)] == [plugin["id"]]
+
+    subscriptions.rows[plugin["id"]]["state"] = "error"
+    request["state"] = "error"
+    assert store.list_due_github_sync_plugins(10) == []
+
+
+def test_postgres_due_github_sync_includes_submitted_cdn_request():
+    from app.schema_migrations import apply_schema_migrations
+    from app.store import PgRedisMarketStore
+    from test_advanced_artifact_postgres import (
+        SingleConnectionPool,
+        begin_isolated_schema,
+        database_url,
+        seed_market,
+    )
+
+    async def run():
+        connection, transaction = await begin_isolated_schema(database_url())
+        try:
+            await apply_schema_migrations(connection)
+            await seed_market(connection)
+            await connection.execute(
+                "UPDATE market_plugins SET metadata=metadata || $2::jsonb WHERE id=$1",
+                "plugin-1",
+                {
+                    "cdn_enabled": True,
+                    "cdn_generation": 1,
+                    "github_next_sync_at": "2000-01-01T00:00:00Z",
+                },
+            )
+            await connection.execute(
+                """INSERT INTO plugin_cdn_subscriptions
+                   (plugin_id,generation,requested_version,state)
+                   VALUES ('plugin-1',1,'1.0.0','submitted')"""
+            )
+            store = PgRedisMarketStore("postgresql://unused", "redis://unused", 60)
+            store.pool = SingleConnectionPool(connection)
+
+            due = await store.list_due_github_sync_plugins(10)
+            assert [item["id"] for item in due] == ["plugin-1"]
+
+            await connection.execute(
+                "UPDATE plugin_cdn_subscriptions SET state='queued' WHERE plugin_id='plugin-1'"
+            )
+            due = await store.list_due_github_sync_plugins(10)
+            assert [item["id"] for item in due] == ["plugin-1"]
+
+            await connection.execute(
+                "UPDATE plugin_cdn_subscriptions SET state='error' WHERE plugin_id='plugin-1'"
+            )
+            assert await store.list_due_github_sync_plugins(10) == []
+        finally:
+            await transaction.rollback()
+            await connection.close()
+
+    asyncio.run(run())
 
 
 def test_duplicate_submission_preserves_running_lease(market):
@@ -339,6 +412,87 @@ def test_automatic_review_cannot_replace_or_relabel_an_existing_version(market, 
         assert len(service.repository.artifacts) == len(service.repository.jobs) == 1
 
     asyncio.run(run())
+
+
+def test_direct_github_precheck_sync_reuses_artifact_and_jobs(market):
+    client, app, store, metadata = market
+    plugin = client.post(
+        "/v1/plugins/registrations",
+        headers={"x-dev-github-login": "alice"},
+        json={
+            "name": "astrbot_plugin_demo",
+            "repo": "https://github.com/alice/astrbot_plugin_demo",
+            "desc": "Direct GitHub sync fixture",
+            "author": "Alice",
+        },
+    ).json()["plugin"]
+    package_version = "v2.0.0"
+    plugin = store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.0.0"})
+    package = plugin_zip(version=package_version)
+    resolved = ResolvedGithubSource(
+        plugin["repo"],
+        "alice",
+        "astrbot_plugin_demo",
+        "main",
+        "a" * 40,
+        repo_external_id="repo-fixture",
+    )
+    service = app.state.artifact_runtime.service
+    service.github.resolve = AsyncMock(return_value=resolved)
+    service.github.stream_archive = lambda _: byte_stream(package)
+
+    response = client.post(
+        f"/v1/plugins/{plugin['id']}/artifacts/github",
+        headers={"x-dev-github-login": "alice"},
+        json={"source_ref": "main"},
+    )
+    assert response.status_code == 202
+    artifact_id = response.json()["artifact"]["id"]
+    repository = app.state.artifact_runtime.repository
+    submitted = asyncio.run(repository.get_artifact(artifact_id))
+    snapshot = submitted["submitted_by_snapshot"]["review_snapshot"]
+    assert snapshot["observed_version"] is None
+
+    runner = app.state.artifact_runtime.job_runner
+    assert asyncio.run(runner.run_once()) == 1
+    prechecked = asyncio.run(repository.get_artifact(artifact_id))
+    assert prechecked["version"] == package_version
+    assert pinned_review_version(prechecked) == prechecked["normalized_version"]
+    artifact_count = len(repository.artifacts)
+    job_count = len(repository.jobs)
+
+    metadata.return_value = {
+        "version": package_version,
+        "_review_source": ReviewSource(
+            plugin["repo"],
+            "default_branch",
+            "main",
+            "a" * 40,
+            repo_external_id="repo-fixture",
+        ),
+    }
+
+    async def run():
+        updated = await main.refresh_plugin_github_metadata_for_plugin(app, plugin)
+        assert updated["repo_version"] == package_version
+        count, _, download = await process(
+            app, store, stream_archive=lambda _: byte_stream(package)
+        )
+        assert count == 1
+        download.assert_called_once()
+        assert (await process(app, store))[0] == 0
+
+    asyncio.run(run())
+
+    subscription = asyncio.run(CdnSubscriptions(store).get(plugin["id"]))
+    assert subscription["state"] == "submitted"
+    assert subscription["artifact_id"] == artifact_id
+    assert subscription["requested_version"] == "2.0.0"
+    assert store.get_plugin(plugin["id"])["repo_version"] == package_version
+    assert len(repository.artifacts) == artifact_count
+    assert len(repository.jobs) == job_count
+    reviewed = asyncio.run(repository.get_artifact(artifact_id))
+    assert pinned_review_version(reviewed) == reviewed["normalized_version"]
 
 
 def test_automatic_review_downloads_once_pins_commit_and_requeues_only_new_versions(market):

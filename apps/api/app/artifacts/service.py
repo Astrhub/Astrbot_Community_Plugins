@@ -615,7 +615,7 @@ class ArtifactService:
             snapshot = {
                 "observed_version": (observed_version or package_version)
                 if observed_version is not None
-                else (plugin.get("repo_version") or plugin.get("version") or None),
+                else None,
                 "package_version": package_version,
                 "normalized_package_version": normalize_version(package_version)
                 if package_version
