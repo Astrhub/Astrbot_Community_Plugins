@@ -76,19 +76,34 @@ async function submit() {
     <NAlert v-if="receiptId" type="success" title="举报已提交" role="status">
       举报编号：{{ receiptId }}。管理员将核查这条举报。
     </NAlert>
-    <form v-else @submit.prevent="submit">
-      <p>举报对象：{{ pluginName }}。每个账号每天最多举报 5 次，按北京时间计算。</p>
+    <form v-else class="report-form" @submit.prevent="submit">
+      <p class="report-form__target">
+        举报对象：<strong>{{ pluginName }}</strong>。每个账号每天最多举报 5 次，按北京时间计算。
+      </p>
       <fieldset class="report-categories" :disabled="busy">
-        <legend>举报分类（必选一项）</legend>
-        <label v-for="(label, value) in reportCategories" :key="value">
-          <input v-model="category" type="radio" name="report-category" :value="value" />
-          {{ label }}
-        </label>
+        <legend class="report-categories__legend">举报分类（必选一项）</legend>
+        <div class="report-categories__grid">
+          <label
+            v-for="(label, value) in reportCategories"
+            :key="value"
+            class="report-category-option"
+            :class="{ 'is-selected': category === value }"
+          >
+            <input v-model="category" type="radio" name="report-category" :value="value" />
+            <span>{{ label }}</span>
+          </label>
+        </div>
       </fieldset>
-      <NFormItem label="举报理由" label-for="plugin-report-reason" :show-feedback="false">
+      <NFormItem
+        class="report-form__reason"
+        label="举报理由"
+        label-for="plugin-report-reason"
+        :show-feedback="false"
+      >
         <NInput
           v-model:value="reason"
           type="textarea"
+          :autosize="{ minRows: 4, maxRows: 8 }"
           :input-props="{
             id: 'plugin-report-reason',
             'aria-label': '举报理由',
@@ -101,10 +116,10 @@ async function submit() {
       <p id="report-text-count" class="report-hint">
         非空白字符 {{ text.nonBlank }} 个（至少 25 个），原文 {{ text.total }} / 4000 个字符。
       </p>
-      <NAlert v-if="reason && text.error" type="warning">{{ text.error }}</NAlert>
-      <NAlert v-if="error" type="error" role="alert">{{ error }}</NAlert>
-      <NSpace justify="end" class="report-actions">
-        <NButton :disabled="busy" @click="open = false">取消</NButton>
+      <NAlert v-if="reason && text.error" type="warning" :bordered="false">{{ text.error }}</NAlert>
+      <NAlert v-if="error" type="error" :bordered="false" role="alert">{{ error }}</NAlert>
+      <NSpace justify="end" class="report-actions" :size="10">
+        <NButton secondary :disabled="busy" @click="open = false">取消</NButton>
         <NButton
           attr-type="submit"
           type="primary"
@@ -116,27 +131,101 @@ async function submit() {
       </NSpace>
     </form>
     <template v-if="receiptId" #footer>
-      <NSpace justify="end"><NButton @click="open = false">完成</NButton></NSpace>
+      <NSpace justify="end"><NButton type="primary" @click="open = false">完成</NButton></NSpace>
     </template>
   </NModal>
 </template>
 
 <style scoped>
-.report-categories {
+.report-form {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(10em, 1fr));
-  gap: 8px;
-  margin: 16px 0;
-  padding: 10px 0;
+  gap: 14px;
+}
+
+.report-form__target {
+  margin: 0;
+  padding: 10px 12px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+  background: var(--bg-hover);
+  border: 1px solid var(--border-base);
+  border-radius: 8px;
+}
+
+.report-form__target strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.report-categories {
+  margin: 0;
+  padding: 0;
   border: 0;
 }
 
-.report-hint {
-  color: var(--text-secondary);
+.report-categories__legend {
+  margin-bottom: 8px;
+  padding: 0;
   font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.report-categories__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11em, 1fr));
+  gap: 8px;
+}
+
+.report-category-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 11px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  background: var(--bg-base);
+  border: 1px solid var(--border-base);
+  border-radius: 8px;
+  cursor: pointer;
+  transition:
+    color 0.16s ease,
+    border-color 0.16s ease,
+    background-color 0.16s ease;
+}
+
+.report-category-option:hover {
+  color: var(--text-primary);
+  border-color: var(--border-hover);
+}
+
+.report-category-option.is-selected {
+  color: var(--primary-color);
+  background: var(--primary-light);
+  border-color: color-mix(in srgb, var(--primary-color) 46%, transparent);
+  font-weight: 500;
+}
+
+.report-category-option input[type="radio"] {
+  margin: 0;
+  accent-color: var(--primary-color);
+}
+
+.report-form__reason :deep(.n-form-item-label) {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.report-hint {
+  margin: -4px 0 0;
+  color: var(--text-tertiary);
+  font-size: 12.5px;
+  line-height: 1.5;
 }
 
 .report-actions {
-  margin-top: 16px;
+  margin-top: 4px;
 }
 </style>

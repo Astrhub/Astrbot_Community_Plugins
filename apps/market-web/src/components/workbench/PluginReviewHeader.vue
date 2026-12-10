@@ -45,7 +45,13 @@ defineEmits<{
         round
         :bordered="false"
       >
-        {{ isAdmin ? `本页 ${itemCount} 个插件` : `${itemCount} 个版本` }}
+        {{
+          reportsMode
+            ? `共 ${itemCount} 条举报`
+            : isAdmin
+              ? `本页 ${itemCount} 个插件`
+              : `${itemCount} 个版本`
+        }}
       </NTag>
       <div v-if="artifact && !policyMode" class="workbench-header__context">
         <NTag size="small" type="info">候选 {{ artifact.version || "待解析" }}</NTag>
@@ -109,8 +115,29 @@ defineEmits<{
 }
 
 .workbench-header__view-link {
-  color: var(--primary-color);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 12px;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.2;
+  color: var(--text-primary);
+  background: var(--bg-base);
+  border: 1px solid var(--border-base);
+  border-radius: 7px;
+  text-decoration: none;
   white-space: nowrap;
+  transition:
+    color 0.16s ease,
+    border-color 0.16s ease,
+    background-color 0.16s ease;
+}
+
+.workbench-header__view-link:hover {
+  color: var(--primary-color);
+  border-color: var(--primary-color);
+  background: var(--primary-light);
 }
 
 .workbench-header__context {

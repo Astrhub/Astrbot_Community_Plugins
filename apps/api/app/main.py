@@ -1909,8 +1909,13 @@ def register_routes(app: FastAPI) -> None:
                 403,
                 {"code": "cdn_whitelist_admin_only", "error": "CDN 白名单直发仅限管理员使用"},
             )
-        data["category_explicit"] = "category" in payload.model_fields_set
         validate_plugin_submission(data, settings)
+        explicit_category_submitted = "category" in payload.model_fields_set and bool(
+            data.get("category")
+        )
+        data["category_explicit"] = explicit_category_submitted
+        if explicit_category_submitted:
+            data["category_source"] = "reviewer" if is_admin(user) else "user"
         local_admin_override = allow_local_admin_repo_override(
             settings,
             user,
@@ -1945,17 +1950,26 @@ def register_routes(app: FastAPI) -> None:
             if not local_admin_override and current_proof.get("id") != proof.get("id"):
                 raise error(409, "插件已关联其他仓库，请先在个人设置中更新仓库")
             user["_repository_authorization"] = proof
-        data.update(
-            await safe_fetch_plugin_github_metadata(
-                data["repo"],
-                settings,
-                user,
-                store=request.app.state.store,
-                app=request.app,
-                capture_source=data["cdn_enabled"],
-                resolve_version_timestamp=True,
-            )
+        fetched_metadata = await safe_fetch_plugin_github_metadata(
+            data["repo"],
+            settings,
+            user,
+            store=request.app.state.store,
+            app=request.app,
+            capture_source=data["cdn_enabled"],
+            resolve_version_timestamp=True,
         )
+        if explicit_category_submitted:
+            fetched_metadata.pop("category", None)
+        elif existing and has_market_category_override(existing):
+            fetched_metadata.pop("category", None)
+            data["category"] = existing["category"]
+            data["category_source"] = existing.get("category_source", "user")
+            data["category_explicit"] = existing.get("category_explicit", True)
+        elif "category" in fetched_metadata:
+            fetched_metadata["category_source"] = "user"
+            fetched_metadata["category_explicit"] = False
+        data.update(fetched_metadata)
         source_target = data.pop("_review_source", None)
         artifact_runtime = request.app.state.artifact_runtime
         if data["cdn_enabled"]:
@@ -2198,6 +2212,8 @@ def register_routes(app: FastAPI) -> None:
         if not can_edit_plugin(user, plugin):
             raise error(403, "Forbidden")
         patch = payload.model_dump(exclude_unset=True)
+        category_in_patch = "category" in patch
+        requested_category = patch.get("category")
         if "repo" in patch:
             await require_submission_oauth_gate(request, user, allow_override=is_admin(user))
         await require_repository_access(request, user, plugin["repo"], admin_override=True)
@@ -2221,29 +2237,36 @@ def register_routes(app: FastAPI) -> None:
             repo_changed = (
                 patch["normalized_repo"].lower() != str(plugin.get("normalized_repo") or "").lower()
             )
-            patch.update(
-                await safe_fetch_plugin_github_metadata(
-                    patch["repo"],
-                    await runtime_settings_for_app(request.app),
-                    user,
-                    store=request.app.state.store,
-                    app=request.app,
-                    previous_version="" if repo_changed else str(plugin.get("repo_version") or ""),
-                    calibrated_version=(
-                        ""
-                        if repo_changed
-                        else str(plugin.get("version_updated_at_calibrated_version") or "")
-                    ),
-                    resolve_version_timestamp=repo_changed,
-                )
+            fetched_metadata = await safe_fetch_plugin_github_metadata(
+                patch["repo"],
+                await runtime_settings_for_app(request.app),
+                user,
+                store=request.app.state.store,
+                app=request.app,
+                previous_version="" if repo_changed else str(plugin.get("repo_version") or ""),
+                calibrated_version=(
+                    ""
+                    if repo_changed
+                    else str(plugin.get("version_updated_at_calibrated_version") or "")
+                ),
+                resolve_version_timestamp=repo_changed,
             )
+            if category_in_patch or has_market_category_override(plugin):
+                fetched_metadata.pop("category", None)
+            elif "category" in fetched_metadata:
+                fetched_metadata["category_source"] = "user"
+                fetched_metadata["category_explicit"] = False
+            patch.update(fetched_metadata)
         if "tags" in patch:
             validate_plugin_tag_count(
                 patch.get("tags") or [],
                 await runtime_settings_for_app(request.app),
             )
-        if "category" in patch:
-            patch["category"] = validate_plugin_category(patch.get("category", ""))
+        if category_in_patch:
+            normalized_category = validate_plugin_category(requested_category or "")
+            if not normalized_category:
+                raise error(400, "Plugin category is invalid")
+            patch["category"] = normalized_category
             patch["category_source"] = "reviewer" if is_admin(user) else "user"
             patch["category_explicit"] = True
         updated = await call_store(
@@ -4738,6 +4761,23 @@ def validate_plugin_category(value: Any) -> str:
     return category
 
 
+def has_market_category_override(plugin: Mapping[str, Any] | None) -> bool:
+    if not plugin:
+        return False
+    category = normalize_plugin_category(plugin.get("category"))
+    if category not in ALLOWED_PLUGIN_CATEGORIES:
+        return False
+    source = str(plugin.get("category_source") or "").strip().lower()
+    if source == "reviewer":
+        return True
+    explicit = plugin.get("category_explicit")
+    if explicit is True:
+        return True
+    if explicit is False:
+        return False
+    return source == "user" and category != "other"
+
+
 def validate_plugin_tag_count(tags: list[str], settings: Settings | None = None) -> None:
     if settings and settings.max_plugin_tags and len(tags) > settings.max_plugin_tags:
         raise error(400, f"Plugin can have at most {settings.max_plugin_tags} tags")
@@ -5043,6 +5083,14 @@ async def refresh_plugin_github_metadata_for_plugin(
         metadata["version"] = repo_version
     metadata.update(github_sync_success_metadata(settings, user))
     metadata["github_sync_fetched_at"] = fetched_at
+    latest_plugin = (
+        await resolve_optional_awaitable(app.state.store.get_plugin(plugin["id"])) or plugin
+    )
+    if has_market_category_override(latest_plugin):
+        metadata.pop("category", None)
+    elif "category" in metadata:
+        metadata["category_source"] = "user"
+        metadata["category_explicit"] = False
     try:
         updated = await resolve_optional_awaitable(
             app.state.store.update_plugin_metadata(

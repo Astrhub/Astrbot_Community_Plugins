@@ -3719,3 +3719,177 @@ def test_public_plugin_endpoints_strip_internal_fields_and_preserve_owner_admin_
     assert admin_plugins_item["owner_user_id"] == owner_login["id"]
     assert admin_plugins_item["moderated_by"] == admin_login["id"]
     assert admin_plugins_item["github_sync_status"] == "error"
+
+
+def test_background_sync_respects_market_category_override(monkeypatch) -> None:
+    client = make_client()
+    app = client.app
+    store = app.state.store
+    store.create_internal_admin("admin", main_module.hash_password("password123"))
+
+    owner = client.get("/v1/auth/debug-login?login=alice").json()["user"]
+    owner_record = store.get_user_by_id(owner["id"])
+    assert owner_record is not None
+
+    reviewer_plugin = store.submit_plugin(
+        owner_record,
+        plugin_payload(name="astrbot_plugin_qq_v2"),
+    )
+    author_plugin = store.submit_plugin(
+        owner_record,
+        {
+            **plugin_payload(name="astrbot_plugin_author_override"),
+            "repo": "https://github.com/alice/astrbot_plugin_author_override",
+        },
+    )
+    unsorted_plugin = store.submit_plugin(
+        owner_record,
+        {
+            **plugin_payload(name="astrbot_plugin_follow_yaml"),
+            "repo": "https://github.com/alice/astrbot_plugin_follow_yaml",
+            "category": "other",
+            "category_explicit": False,
+        },
+    )
+
+    client.post(
+        "/v1/auth/internal/login",
+        json={"username": "admin", "password": "password123"},
+    )
+    admin_patch = client.patch(
+        f"/v1/plugins/{reviewer_plugin['id']}",
+        json={"category": "platform_adapter"},
+    )
+    assert admin_patch.status_code == 200
+    assert admin_patch.json()["category"] == "platform_adapter"
+    assert admin_patch.json()["category_source"] == "reviewer"
+
+    client.get("/v1/auth/debug-login?login=alice")
+    owner_patch = client.patch(
+        f"/v1/plugins/{author_plugin['id']}",
+        json={"category": "media"},
+    )
+    assert owner_patch.status_code == 200
+    assert owner_patch.json()["category"] == "media"
+    assert owner_patch.json()["category_source"] == "user"
+    assert owner_patch.json()["category_explicit"] is True
+
+    yaml_category = {"value": "integration"}
+
+    async def fake_fetch_metadata(*args, **kwargs):
+        return {
+            "desc": "Synced description",
+            "version": "v2.0.0",
+            "category": yaml_category["value"],
+            "stars": 12,
+        }
+
+    monkeypatch.setattr(main_module, "fetch_plugin_github_metadata", fake_fetch_metadata)
+
+    # Reviewer-curated category is not overwritten by metadata.yaml.
+    refreshed_reviewer = asyncio.run(
+        main_module.refresh_plugin_github_metadata_for_plugin(
+            app, store.get_plugin(reviewer_plugin["id"])
+        )
+    )
+    assert refreshed_reviewer is not None
+    assert refreshed_reviewer["category"] == "platform_adapter"
+    assert refreshed_reviewer["category_source"] == "reviewer"
+    assert refreshed_reviewer["desc"] == "Synced description"
+
+    # Author market edit is not overwritten by metadata.yaml.
+    yaml_category["value"] = "utility"
+    refreshed_author = asyncio.run(
+        main_module.refresh_plugin_github_metadata_for_plugin(
+            app, store.get_plugin(author_plugin["id"])
+        )
+    )
+    assert refreshed_author is not None
+    assert refreshed_author["category"] == "media"
+    assert refreshed_author["category_explicit"] is True
+
+    # Plugin without explicit market override keeps following metadata.yaml until edited in market.
+    yaml_category["value"] = "game"
+    synced_first = asyncio.run(
+        main_module.refresh_plugin_github_metadata_for_plugin(
+            app, store.get_plugin(unsorted_plugin["id"])
+        )
+    )
+    assert synced_first is not None
+    assert synced_first["category"] == "game"
+    assert synced_first["category_explicit"] is False
+
+    yaml_category["value"] = "entertainment"
+    synced_second = asyncio.run(
+        main_module.refresh_plugin_github_metadata_for_plugin(
+            app, store.get_plugin(unsorted_plugin["id"])
+        )
+    )
+    assert synced_second is not None
+    assert synced_second["category"] == "entertainment"
+    assert synced_second["category_explicit"] is False
+
+    promoted = client.patch(
+        f"/v1/plugins/{unsorted_plugin['id']}",
+        json={"category": "productivity"},
+    )
+    assert promoted.status_code == 200
+    assert promoted.json()["category"] == "productivity"
+    assert promoted.json()["category_explicit"] is True
+
+    yaml_category["value"] = "utility"
+    locked = asyncio.run(
+        main_module.refresh_plugin_github_metadata_for_plugin(
+            app, store.get_plugin(unsorted_plugin["id"])
+        )
+    )
+    assert locked is not None
+    assert locked["category"] == "productivity"
+    assert locked["category_explicit"] is True
+
+
+def test_submission_and_repo_patch_respect_market_category_precedence(monkeypatch) -> None:
+    client = make_client()
+    client.get("/v1/auth/debug-login?login=alice")
+
+    async def fake_safe_fetch(*args, **kwargs):
+        return {
+            "version": "v1.0.0",
+            "category": "utility",
+            "stars": 5,
+        }
+
+    monkeypatch.setattr(main_module, "safe_fetch_plugin_github_metadata", fake_safe_fetch)
+
+    explicit_payload = plugin_payload(name="astrbot_plugin_explicit_cat")
+    explicit_payload["repo"] = "https://github.com/alice/astrbot_plugin_explicit_cat"
+    explicit_payload["category"] = "media"
+    explicit_res = client.post("/v1/plugins/submissions", json=explicit_payload)
+    assert explicit_res.status_code == 201
+    assert explicit_res.json()["category"] == "media"
+    assert explicit_res.json()["category_explicit"] is True
+
+    blank_payload = plugin_payload(name="astrbot_plugin_blank_cat")
+    blank_payload["repo"] = "https://github.com/alice/astrbot_plugin_blank_cat"
+    blank_payload["category"] = ""
+    blank_res = client.post("/v1/plugins/submissions", json=blank_payload)
+    assert blank_res.status_code == 201
+    assert blank_res.json()["category"] == "utility"
+    assert blank_res.json()["category_explicit"] is False
+
+    # Updating repo without changing category keeps existing market override.
+    repo_patch = client.patch(
+        f"/v1/plugins/{explicit_res.json()['id']}",
+        json={"repo": "https://github.com/alice/astrbot_plugin_explicit_cat_v2"},
+    )
+    assert repo_patch.status_code == 200
+    assert repo_patch.json()["category"] == "media"
+    assert repo_patch.json()["category_explicit"] is True
+
+    # Empty category on PATCH is rejected instead of writing an invalid DB value.
+    invalid_empty_patch = client.patch(
+        f"/v1/plugins/{explicit_res.json()['id']}",
+        json={"category": ""},
+    )
+    assert invalid_empty_patch.status_code == 400
+    assert invalid_empty_patch.json()["error"] == "Plugin category is invalid"
