@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { defineComponent } from "vue";
-import { flushPromises, mount } from "@vue/test-utils";
+import { DOMWrapper, flushPromises, mount } from "@vue/test-utils";
 import { createPinia, setActivePinia } from "pinia";
 import { createMemoryHistory, createRouter } from "vue-router";
 import { NConfigProvider, NDialogProvider, NMessageProvider } from "naive-ui";
@@ -296,9 +296,82 @@ describe("PluginDetailsPage", () => {
     wrapper.unmount();
   });
 
+  it("keeps a report draft after network and quota errors, then shows only the server receipt", async () => {
+    const { wrapper, router } = await mountPluginDetailsPage(
+      { links: {}, cdn_enabled: false, comments: [] },
+      { currentUser: { id: "reader", role: "user" } },
+    );
+    onTestFinished(() => wrapper.unmount());
+    const path = router.currentRoute.value.fullPath;
+    const pending = Promise.withResolvers<Response>();
+    const submit = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError("offline"))
+      .mockResolvedValueOnce(
+        Response.json({ code: "plugin_report_rate_limited", error: "限额" }, { status: 429 }),
+      )
+      .mockReturnValueOnce(pending.promise);
+    vi.stubGlobal("fetch", submit);
+    const button = wrapper
+      .get(".plugin-hero__actions")
+      .findAll("button")
+      .find((item) => item.text() === "举报插件")!;
+    await button.trigger("click");
+    await flushPromises();
+    const input = new DOMWrapper(
+      document.querySelector<HTMLTextAreaElement>("#plugin-report-reason")!,
+    );
+    const form = new DOMWrapper(input.element.closest("form")!);
+    const submitButton = form.get<HTMLButtonElement>('button[type="submit"]');
+    const validReason = "𠀀".repeat(25) + "\u0085\uFEFF";
+    await input.setValue(validReason);
+    expect(submitButton.element.disabled).toBe(true);
+    await form.get('input[value="privacy"]').setValue(true);
+    await input.setValue("𠀀".repeat(24) + "\u0085\uFEFF");
+    expect(submitButton.element.disabled).toBe(true);
+    await input.setValue(validReason);
+    expect(submitButton.element.disabled).toBe(false);
+    await form.trigger("submit");
+    await flushPromises();
+    expect(form.text()).toContain("请检查网络");
+    await form.trigger("submit");
+    await flushPromises();
+    expect(form.text()).toContain("北京时间次日 00:00");
+    expect(input.element.value).toBe(validReason);
+    expect(form.get<HTMLInputElement>('input[value="privacy"]').element.checked).toBe(true);
+    await form.trigger("submit");
+    await form.trigger("submit");
+    expect(submit).toHaveBeenCalledTimes(3);
+    expect(submit).toHaveBeenLastCalledWith(
+      `/v1/plugins/${basePlugin.id}/reports`,
+      expect.objectContaining({
+        method: "POST",
+        credentials: "include",
+        body: JSON.stringify({ category: "privacy", reason: validReason }),
+      }),
+    );
+    pending.resolve(
+      Response.json(
+        { id: "real-receipt", status: "pending", created_at: "2026-12-05T00:00:00Z" },
+        { status: 201 },
+      ),
+    );
+    await flushPromises();
+    expect(document.body.textContent).toContain("举报编号：real-receipt");
+    expect(router.currentRoute.value.fullPath).toBe(path);
+  });
+
   it("renders hero actions (like, repo, copy repo) and toggles refresh-metadata visibility by role", async () => {
     const writeText = vi.fn(async () => {});
     const guestView = await mountPluginDetailsPage();
+    const report = guestView.wrapper
+      .get(".plugin-hero__actions")
+      .findAll("button")
+      .find((item) => item.text() === "举报插件")!;
+    await report.trigger("click");
+    await flushPromises();
+    expect(document.body.textContent).toContain("请先登录后再举报插件");
+    expect(guestView.requestedPaths.some((path) => path.endsWith("/reports"))).toBe(false);
     vi.stubGlobal("navigator", { clipboard: { writeText } });
 
     expect(guestView.wrapper.find('[data-testid="refresh-metadata-button"]').exists()).toBe(false);

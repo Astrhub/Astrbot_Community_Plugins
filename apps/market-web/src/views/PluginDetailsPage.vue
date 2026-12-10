@@ -53,6 +53,7 @@ import { useExternalOpenConfirm } from "../composables/useExternalOpenConfirm";
 import AppFooter from "../components/AppFooter.vue";
 import AppHeader from "../components/AppHeader.vue";
 import GitProviderIcon from "../components/GitProviderIcon.vue";
+import PluginReportForm from "../components/plugin/PluginReportForm.vue";
 import { pluginDetailPath } from "../utils/pluginRoute";
 import { resolvePluginCredits } from "../utils/pluginCredits";
 import { formatShortDate } from "../utils/markdown";
@@ -686,6 +687,11 @@ async function toggleCommentLike(payload: { comment: Comment; liked: boolean }):
               </template>
               刷新元数据
             </n-button>
+            <PluginReportForm
+              :key="`${plugin.id}:${currentUser?.id ?? ''}`"
+              :plugin-id="plugin.id"
+              :plugin-name="displayName"
+            />
           </div>
         </section>
 

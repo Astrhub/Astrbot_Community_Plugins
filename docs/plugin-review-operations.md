@@ -88,6 +88,15 @@ Compose 默认将 Runner 指向 `/run/user/10001/docker.sock`、UID/GID `10001:1
 - 若新版已经接收请求，回退前先保存新增审查记录；恢复迁移前的数据库并核对原对象的 key 和 SHA-256 后，再启动旧程序。
 - **多存储后端切换与旧服务退役**：核心管理员可在 `/admin/settings` 的“基础设施”标签页管理多套对象存储 Profile（本地文件系统 / SQLite / PostgreSQL、S3/R2、WebDAV、CloudFlare ImgBed）并按 `artifact-quarantine`、`artifact-published`、`avatar`、`comment-image` 用途独立绑定。其中 `comment-image` 为可选独立绑定，未绑定时默认复用 `avatar` 用途所绑定的配置，也可随时通过绑定或解除绑定切换。切换绑定后，新写入立即切向目标 Profile，历史对象由市场后台迁移队列逐项复制、校验 SHA-256 与 Range，并为公开对象写入 `market_storage_url_aliases` 以保持 `/packages/...` 历史下载链接可用。迁移中遇到异常可暂停/继续或仅重试失败项；如需回滚，停止新批次后未迁移对象留在源 Profile，已迁移对象可按迁移条目记录逐项切回。旧服务下线前必须先确认无活动绑定、无未迁移对象、无未完成任务且已人工处理所有 `unknown_objects`，再通过 `retire` 撤销凭据与停止市场访问（不会自动删除远端历史文件），外部旧服务停机与清理作为独立部署步骤执行。
 
+## 站内插件举报
+
+登录用户在已上架插件详情页选择“举报插件”，单选分类并填写理由。前后端都按 Unicode 码点计数：理由原文最多 4000 个字符，至少 25 个非空白字符；结案说明最多 2000 个字符，至少 1 个非空白字符。Unicode White_Space 和 U+FEFF 不计入非空白字符，两种文本都不接受 U+0000。
+
+- `POST /v1/plugins/{plugin_id}/reports`：使用登录 Cookie 提交 `{category, reason}`，成功返回 `201` 和举报编号、状态、创建时间。每个账号跨插件合计每天最多成功提交 5 条，无效请求不占额度。超限返回 `429`，响应头 `Retry-After` 是距北京时间次日零点的秒数。
+  `category` 必选一项：`malicious_behavior`（恶意行为或后门）、`privacy`（隐私或数据泄露）、`security_vulnerability`（安全漏洞）、`copyright`（侵权或抄袭）、`impersonation`（冒充或虚假宣传）、`spam`（违规内容或垃圾推广）、`other`（其他）。
+- `GET /v1/admin/plugin-reports`：仅 `admin`、`core_admin` 可查。管理员在 `/plugin-workbench?view=reports` 按待处理、举报成立或不予采纳筛选；接口接收 `status=pending|upheld|dismissed`、`limit`、`offset`。
+- `PATCH /v1/admin/plugin-reports/{id}`：同样仅限管理员，提交 `{status, resolution_note}`，其中 `status` 为 `upheld` 或 `dismissed`。重复结案返回 `409`，工作台刷新队列。结案只更新举报记录，不会下架插件或变更版本。
+
 ## 人工审查、重跑与 ClamAV 时区
 
 - 工作台头部的“返回”会回到站内上一页并保留查询条件；切换工作台标签不计入历史，直接打开或没有可返回的站内页面时回到市场首页。
