@@ -175,7 +175,7 @@ const selectedAnchor = computed<ReviewAnchor | null>(() => {
 });
 
 async function refreshList(): Promise<void> {
-  if (!currentUser.value || policyMode.value) return;
+  if (disposed || !currentUser.value || policyMode.value) return;
   try {
     if (isAdmin.value) {
       const { risk, page, after, before } = selection.value;
@@ -422,6 +422,7 @@ async function openFinding(finding: ArtifactFinding): Promise<void> {
   const artifactId = selectedId.value;
   if (!artifactId || !finding.file_path) return;
   const page = files.value || (await workspaceStore.loadFiles(artifactId).catch(() => null));
+  if (disposed || selectedId.value !== artifactId) return;
   const file = page?.items.find((item) => item.path === finding.file_path);
   if (!file) {
     message.warning("该 finding 的文件不在当前受限文件页中");
@@ -550,7 +551,7 @@ async function submitUpload(payload: {
       payload.supersedesArtifactId ? "修订版已创建并进入隔离队列" : "插件包已进入隔离队列",
     );
     await refreshList();
-    await reviewRoute.setArtifact(artifact.id);
+    if (!disposed) await reviewRoute.setArtifact(artifact.id);
   } catch (error) {
     message.error(errorMessage(error, "插件包上传失败"));
   }
@@ -573,7 +574,7 @@ async function submitGithub(payload: {
         : "GitHub commit 已固定并进入隔离队列",
     );
     await refreshList();
-    await reviewRoute.setArtifact(artifact.id);
+    if (!disposed) await reviewRoute.setArtifact(artifact.id);
   } catch (error) {
     message.error(errorMessage(error, "GitHub 版本提交失败"));
   }

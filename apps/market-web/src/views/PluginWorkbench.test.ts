@@ -7,7 +7,7 @@ import { createMemoryHistory, createRouter, RouterView } from "vue-router";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { usePluginStore } from "@/stores/plugins";
 import { useArtifactStore } from "@/stores/artifacts";
-import PluginWorkbench from "./PluginWorkbench.vue";
+import PluginWorkbench from "./PluginWorkbenchPage.vue";
 
 async function openWorkbench(pinia: Pinia, path: string) {
   const router = createRouter({
@@ -377,6 +377,185 @@ describe("workbench navigation", () => {
       expect(replace).not.toHaveBeenCalled();
       expect(router.currentRoute.value.fullPath).toBe("/");
       expect(requests.filter((url) => url.pathname === groupsPath)).toHaveLength(2);
+    } finally {
+      wrapper.unmount();
+      router.options.history.destroy();
+    }
+  });
+});
+
+describe("plugin report workbench", () => {
+  const path = "/plugin-workbench?view=reports";
+  const endpoint = "/v1/admin/plugin-reports";
+  const record = {
+    id: "report-a",
+    plugin_id: "p42",
+    plugin_name: "astrbot_plugin_demo",
+    category: "privacy",
+    reason: "<b>举报原文</b>",
+    created_at: "2026-12-05T08:00:00Z",
+    status: "pending",
+    reporter_id: "reader",
+    resolution_note: null,
+    resolved_at: null,
+    resolved_by: null,
+  };
+
+  it.each(["admin", "core_admin"] as const)(
+    "opens from an empty version queue as %s and restores a filtered page",
+    async (role) => {
+      const pinia = adminPinia();
+      usePluginStore(pinia).currentUser = { id: "reviewer", role };
+      const requests = serveQueue(
+        () => queuePage([]),
+        async (url) => {
+          expect(url.pathname).toBe(endpoint);
+          const offset = Number(url.searchParams.get("offset"));
+          const status = url.searchParams.get("status");
+          const items = Array.from({ length: Math.min(20, 25 - offset) }, (_, i) => ({
+            ...record,
+            id: `report-${offset + i}`,
+            status,
+            resolution_note: status === "dismissed" ? "证据不足" : null,
+          }));
+          return Response.json({ items, total: 25, limit: 20, offset });
+        },
+      );
+      const { wrapper, router } = await openWorkbench(pinia, "/plugin-workbench");
+      let href: string;
+      try {
+        const entry = wrapper.get(`a[href="${path}"]`);
+        expect(entry.text()).toBe("插件举报");
+        await entry.trigger("click");
+        await flushPromises();
+        await wrapper.get('nav[aria-label="举报状态"] a[href*="dismissed"]').trigger("click");
+        await flushPromises();
+        await wrapper.get('nav[aria-label="举报分页"] a').trigger("click");
+        await flushPromises();
+        href = router.currentRoute.value.fullPath;
+        expect(router.currentRoute.value.query).toEqual({
+          view: "reports",
+          status: "dismissed",
+          page: "2",
+        });
+        expect(requests.at(-1)?.searchParams.toString()).toBe(
+          "status=dismissed&limit=20&offset=20",
+        );
+        expect(requests.filter((url) => url.pathname === groupsPath)).toHaveLength(1);
+      } finally {
+        wrapper.unmount();
+        router.options.history.destroy();
+      }
+      requests.length = 0;
+      const copy = await openWorkbench(pinia, href);
+      try {
+        expect(copy.wrapper.get("h1").text()).toBe("插件举报");
+        expect(copy.wrapper.text()).toContain("结案说明：证据不足");
+        expect(copy.wrapper.find("textarea").exists()).toBe(false);
+        await copy.wrapper
+          .findAll("button")
+          .find((button) => button.text() === "刷新")!
+          .trigger("click");
+        await flushPromises();
+        expect(copy.router.currentRoute.value.fullPath).toBe(href);
+        expect(requests.map((url) => url.pathname + url.search)).toEqual(
+          Array(2).fill(`${endpoint}?status=dismissed&limit=20&offset=20`),
+        );
+      } finally {
+        copy.wrapper.unmount();
+        copy.router.options.history.destroy();
+      }
+    },
+  );
+
+  it("keeps the report view when an earlier version queue request finishes", async () => {
+    const versions = Promise.withResolvers<Response>();
+    const requests = serveQueue(
+      () => versions.promise,
+      async () => Response.json({ items: [], total: 0, limit: 20, offset: 0 }),
+    );
+    const { wrapper, router } = await openWorkbench(adminPinia(), "/plugin-workbench?page=2");
+    try {
+      await wrapper.get(`a[href="${path}"]`).trigger("click");
+      await flushPromises();
+      versions.resolve(queuePage([queueGroup(20)], 19));
+      await flushPromises();
+      expect(router.currentRoute.value.fullPath).toBe(path);
+      expect(wrapper.get("h1").text()).toBe("插件举报");
+      expect(requests.map((url) => url.pathname)).toEqual([groupsPath, endpoint]);
+    } finally {
+      wrapper.unmount();
+      router.options.history.destroy();
+    }
+  });
+
+  it.each([false, true])("denies non-admin access (author: %s)", async (author) => {
+    const pinia = createPinia();
+    const store = usePluginStore(pinia);
+    store.currentUser = { id: "member", role: "user", is_developer: author };
+    vi.spyOn(store, "loadCurrentUser").mockResolvedValue();
+    vi.spyOn(store, "loadMyPlugins").mockResolvedValue([]);
+    vi.spyOn(useArtifactStore(pinia), "loadMine").mockResolvedValue([]);
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    const { wrapper, router } = await openWorkbench(pinia, "/plugin-workbench");
+    try {
+      expect(wrapper.find(`a[href="${path}"]`).exists()).toBe(false);
+      await router.push(path);
+      await flushPromises();
+      expect(wrapper.text()).toContain("需要管理员权限");
+      expect(wrapper.find('nav[aria-label="举报状态"]').exists()).toBe(false);
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      wrapper.unmount();
+      router.options.history.destroy();
+    }
+  });
+
+  it.each([
+    ["举报成立", "upheld", 200],
+    ["不予采纳", "dismissed", 200],
+    ["举报成立", "upheld", 409],
+  ] as const)("saves %s (%s) and refreshes on HTTP %i", async (label, status, httpStatus) => {
+    let closed = false;
+    const fetch = vi.fn(async (url: string, init: RequestInit) => {
+      expect(init.credentials).toBe("include");
+      if (init.method === "PATCH") {
+        expect(url).toBe(`${endpoint}/report-a`);
+        if (typeof init.body !== "string") throw new Error("结案请求体必须是 JSON 字符串");
+        expect(JSON.parse(init.body)).toEqual({ status, resolution_note: "核查结论" });
+        closed = true;
+        return httpStatus === 409
+          ? Response.json(
+              { code: "plugin_report_already_resolved", error: "该举报已经处理" },
+              { status: 409 },
+            )
+          : Response.json({ ...record, status, resolution_note: "核查结论" });
+      }
+      expect(url).toBe(`${endpoint}?status=pending&limit=20&offset=0`);
+      return Response.json({
+        items: closed ? [] : [record],
+        total: closed ? 0 : 1,
+        limit: 20,
+        offset: 0,
+      });
+    });
+    vi.stubGlobal("fetch", fetch);
+    const { wrapper, router } = await openWorkbench(adminPinia(), path);
+    try {
+      expect(wrapper.text()).toContain("<b>举报原文</b>");
+      expect(wrapper.find(".report-card__text b").exists()).toBe(false);
+      expect(wrapper.text()).toContain("插件 ID：p42");
+      expect(wrapper.get(".report-card a").attributes("href")).toBe("/?q=p42");
+      const action = wrapper.findAll("button").find((button) => button.text() === label)!;
+      await wrapper.get("textarea").setValue("\u0085\ufeff");
+      expect(action.attributes("disabled")).toBeDefined();
+      await wrapper.get("textarea").setValue("核查结论");
+      await action.trigger("click");
+      await flushPromises();
+      expect(fetch).toHaveBeenCalledTimes(3);
+      expect(wrapper.text()).toContain("没有待处理的举报");
+      expect(router.currentRoute.value.fullPath).toBe(path);
     } finally {
       wrapper.unmount();
       router.options.history.destroy();

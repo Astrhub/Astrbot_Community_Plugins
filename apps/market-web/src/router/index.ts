@@ -12,7 +12,7 @@ const AdminLogin = () => import("../views/AdminLogin.vue");
 const RestDocs = () => import("../views/RestDocs.vue");
 const PluginDetailsPage = () => import("../views/PluginDetailsPage.vue");
 const AuthorPage = () => import("../views/AuthorPage.vue");
-const PluginWorkbench = () => import("../views/PluginWorkbench.vue");
+const PluginWorkbench = () => import("../views/PluginWorkbenchPage.vue");
 const NotFound = () => import("../views/NotFound.vue");
 
 const routes: RouteRecordRaw[] = [

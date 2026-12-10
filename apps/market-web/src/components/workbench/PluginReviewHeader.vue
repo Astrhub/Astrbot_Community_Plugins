@@ -1,16 +1,24 @@
 <script setup lang="ts">
+import { computed } from "vue";
 import { NButton, NIcon, NLayoutHeader, NTag } from "naive-ui";
 import { ArrowBack, RefreshOutline } from "@vicons/ionicons5";
 import ThemeModeButton from "@/components/ThemeModeButton.vue";
 import type { PluginArtifact } from "@/types/artifacts";
 
-defineProps<{
+const props = defineProps<{
   isAdmin: boolean;
   itemCount: number | null;
   refreshing?: boolean;
   artifact: PluginArtifact | null;
   policyMode?: boolean;
+  reportsMode?: boolean;
 }>();
+
+const title = computed(() => {
+  if (props.reportsMode) return "插件举报";
+  if (props.policyMode) return "审查策略与工具";
+  return props.isAdmin ? "版本审查队列" : "版本与发布";
+});
 
 defineEmits<{
   back: [];
@@ -28,9 +36,7 @@ defineEmits<{
       </NButton>
       <div>
         <p class="workbench-header__eyebrow">插件工作台</p>
-        <h1 class="workbench-header__title">
-          {{ policyMode ? "审查策略与工具" : isAdmin ? "版本审查队列" : "版本与发布" }}
-        </h1>
+        <h1 class="workbench-header__title">{{ title }}</h1>
       </div>
       <NTag
         v-if="!policyMode && itemCount !== null"
@@ -55,6 +61,14 @@ defineEmits<{
       </div>
     </div>
     <div class="workbench-header__actions">
+      <RouterLink
+        v-if="isAdmin"
+        replace
+        class="workbench-header__view-link"
+        :to="{ name: 'PluginWorkbench', query: reportsMode ? {} : { view: 'reports' } }"
+      >
+        {{ reportsMode ? "版本审查队列" : "插件举报" }}
+      </RouterLink>
       <NButton quaternary :loading="refreshing" @click="$emit('refresh')">
         <template #icon
           ><NIcon><RefreshOutline /></NIcon
@@ -92,6 +106,11 @@ defineEmits<{
 
 .workbench-header__actions {
   flex-shrink: 0;
+}
+
+.workbench-header__view-link {
+  color: var(--primary-color);
+  white-space: nowrap;
 }
 
 .workbench-header__context {
