@@ -6,6 +6,15 @@ from collections.abc import Mapping
 from typing import Any
 from urllib.parse import quote
 
+from ..metadata_version_history import (
+    MAX_VERSION_HISTORY_COMMITS,
+    METADATA_HISTORY_FILENAMES,
+    FileAtCommitResult,
+    FileAtCommitStatus,
+    VersionTimestampLookup,
+    parse_git_commit_entries,
+    resolve_version_change_timestamp,
+)
 from .base import (
     CHANGELOG_CANDIDATES,
     COMMIT_SHA_PATTERN,
@@ -311,13 +320,18 @@ class GitLabAdapter(BaseGitProviderAdapter):
             return {}
         project = resp.json()
         default_branch = str(project.get("default_branch") or "main").strip() or "main"
+        metadata_filename = ""
         raw_meta = await self._fetch_raw_file(
             encoded, "metadata.yaml", metadata_ref or default_branch, access_token
         )
-        if raw_meta is None:
+        if raw_meta is not None:
+            metadata_filename = "metadata.yaml"
+        else:
             raw_meta = await self._fetch_raw_file(
                 encoded, "metadata.yml", metadata_ref or default_branch, access_token
             )
+            if raw_meta is not None:
+                metadata_filename = "metadata.yml"
         parsed_meta = parse_metadata_yaml_bytes(raw_meta or b"")
         root_entries = await self._fetch_tree(
             encoded, ref=default_branch, access_token=access_token
@@ -333,6 +347,8 @@ class GitLabAdapter(BaseGitProviderAdapter):
             "updated_at": str(project.get("last_activity_at") or ""),
             "repo_provider": self.provider,
             "repo_external_id": str(project.get("id") or ""),
+            "_default_branch": default_branch,
+            "_metadata_filename": metadata_filename,
             **parsed_meta,
         }
         logo_name = root_lower.get("logo.png")
@@ -387,6 +403,67 @@ class GitLabAdapter(BaseGitProviderAdapter):
         if resp.status_code == 200 and isinstance(resp.json(), dict):
             branch = str(resp.json().get("default_branch") or "main").strip() or "main"
         return await self._fetch_raw_file(encoded, path, branch, access_token)
+
+    async def resolve_metadata_version_updated_at(
+        self,
+        ref: RepositoryRef,
+        *,
+        filename: str,
+        version: str,
+        target_ref: str = "",
+        access_token: str = "",
+    ) -> VersionTimestampLookup:
+        if filename not in METADATA_HISTORY_FILENAMES or not version.strip():
+            return VersionTimestampLookup(timestamp="", definitive=False)
+        encoded = quote(ref.full_path, safe="")
+        params: dict[str, Any] = {
+            "path": filename,
+            "per_page": MAX_VERSION_HISTORY_COMMITS,
+        }
+        if target_ref:
+            params["ref_name"] = target_ref
+        try:
+            resp = await self.safe_request(
+                "GET",
+                f"{self.api_base}/projects/{encoded}/repository/commits",
+                headers=self._headers(access_token),
+                params=params,
+            )
+        except GitSourceError:
+            return VersionTimestampLookup(timestamp="", definitive=False)
+        if resp.status_code != 200:
+            return VersionTimestampLookup(timestamp="", definitive=False)
+        try:
+            data = resp.json()
+        except ValueError:
+            return VersionTimestampLookup(timestamp="", definitive=False)
+        commits = parse_git_commit_entries(
+            data,
+            sha_key="id",
+            flat_date_keys=("committed_date", "authored_date", "created_at"),
+        )
+        encoded_file = quote(filename, safe="")
+
+        async def _fetch_at_commit(sha: str) -> FileAtCommitResult:
+            try:
+                file_resp = await self.safe_request(
+                    "GET",
+                    f"{self.api_base}/projects/{encoded}/repository/files/{encoded_file}/raw",
+                    headers=self._headers(access_token),
+                    params={"ref": sha},
+                )
+            except GitSourceError:
+                return FileAtCommitResult(FileAtCommitStatus.TRANSIENT_ERROR)
+            if file_resp.status_code == 404:
+                return FileAtCommitResult(FileAtCommitStatus.NOT_FOUND)
+            if file_resp.status_code != 200:
+                return FileAtCommitResult(FileAtCommitStatus.TRANSIENT_ERROR)
+            return FileAtCommitResult(
+                FileAtCommitStatus.FOUND,
+                bytes(file_resp.content or b"").decode("utf-8", errors="replace"),
+            )
+
+        return await resolve_version_change_timestamp(version, commits, _fetch_at_commit)
 
     async def fetch_readme_document(
         self,

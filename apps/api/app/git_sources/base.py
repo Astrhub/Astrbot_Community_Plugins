@@ -14,6 +14,7 @@ from urllib.parse import urlencode, urljoin, urlsplit
 import httpx
 import yaml
 
+from ..metadata_version_history import VersionTimestampLookup
 from .models import (
     ALLOWED_API_HOSTS_BY_PROVIDER,
     GitSourceError,
@@ -546,6 +547,18 @@ class BaseGitProviderAdapter(ABC):
         metadata_ref: str = "",
     ) -> dict[str, Any]:
         """Collect repository details and plugin metadata for the market listing."""
+
+    async def resolve_metadata_version_updated_at(
+        self,
+        ref: RepositoryRef,
+        *,
+        filename: str,
+        version: str,
+        target_ref: str = "",
+        access_token: str = "",
+    ) -> VersionTimestampLookup:
+        """Resolve the commit timestamp when metadata.yaml/yml last changed version."""
+        return VersionTimestampLookup(timestamp="", definitive=False)
 
     @abstractmethod
     async def fetch_readme_document(

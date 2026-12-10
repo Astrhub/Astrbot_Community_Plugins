@@ -6,6 +6,7 @@ import { createMemoryHistory, createRouter } from "vue-router";
 import { NConfigProvider, NDialogProvider, NMessageProvider } from "naive-ui";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 import PluginDetailsPage from "./PluginDetailsPage.vue";
+import { useSeo } from "@/composables/useSeo";
 import { usePluginStore } from "@/stores/plugins";
 import type { PluginChangelogDocument, PluginDetail, PluginVersionsResponse, User } from "@/types";
 
@@ -600,5 +601,22 @@ describe("PluginDetailsPage", () => {
     expect(singleView.wrapper.findAll(".plugin-link-button")).toHaveLength(1);
     expect(singleView.wrapper.find(".plugin-link-button").text().trim()).toBe("反馈");
     singleView.wrapper.unmount();
+  });
+
+  it("prefers version_updated_at over updated_at in SoftwareApplication JSON-LD dateModified", async () => {
+    const useSeoMock = vi.mocked(useSeo);
+    useSeoMock.mockClear();
+
+    const { wrapper } = await mountPluginDetailsPage({
+      version_updated_at: "2026-12-05T08:00:00Z",
+      updated_at: "2026-12-10T18:30:00Z",
+      created_at: "2026-01-01T00:00:00Z",
+    });
+
+    const seoCall = useSeoMock.mock.calls.at(-1)?.[0] as
+      | { jsonLd?: { value?: Record<string, unknown> | null } }
+      | undefined;
+    expect(seoCall?.jsonLd?.value?.dateModified).toBe("2026-12-05T08:00:00Z");
+    wrapper.unmount();
   });
 });

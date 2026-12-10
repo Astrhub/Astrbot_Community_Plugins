@@ -354,7 +354,12 @@ def render_html_document(index_path: Path, ctx: SiteSeoContext, page: PageSpec) 
 
 
 def _plugin_timestamp(plugin: Mapping[str, Any]) -> str:
-    return str(plugin.get("updated_at") or plugin.get("created_at") or "").strip()
+    return str(
+        plugin.get("version_updated_at")
+        or plugin.get("updated_at")
+        or plugin.get("created_at")
+        or ""
+    ).strip()
 
 
 def _plugin_summary_text(plugin: Mapping[str, Any]) -> str:
