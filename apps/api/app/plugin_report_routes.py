@@ -37,7 +37,10 @@ def build_plugin_report_router(
             429: {
                 "description": "已达到北京时间当天的五条举报限额",
                 "headers": {
-                    "Retry-After": {"description": "距次日零点的秒数", "schema": {"type": "integer"}}
+                    "Retry-After": {
+                        "description": "距次日零点的秒数",
+                        "schema": {"type": "integer"},
+                    }
                 },
             },
         },

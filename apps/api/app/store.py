@@ -5029,8 +5029,9 @@ class PgRedisMarketStore(InMemoryMarketStore):
     async def list_plugin_reports(
         self, status: ReportStatus, limit: int, offset: int
     ) -> dict[str, Any]:
-        async with self._pool().acquire() as conn, conn.transaction(
-            isolation="repeatable_read", readonly=True
+        async with (
+            self._pool().acquire() as conn,
+            conn.transaction(isolation="repeatable_read", readonly=True),
         ):
             total = await conn.fetchval(
                 "SELECT count(*) FROM market_plugin_reports WHERE status = $1", status

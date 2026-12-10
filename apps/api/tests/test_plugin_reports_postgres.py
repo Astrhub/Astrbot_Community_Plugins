@@ -79,7 +79,9 @@ async def concurrent_reports() -> None:
             assert winner["resolved_by"] == "reviewer-1"
             page = await client.get(QUEUE, params={"status": winner["status"]}, headers=admin)
             assert page.json() == {"items": [winner], "total": 1, "limit": 20, "offset": 0}
-            listed = await db.fetchval("SELECT count(*) FROM market_plugins WHERE status = 'listed'")
+            listed = await db.fetchval(
+                "SELECT count(*) FROM market_plugins WHERE status = 'listed'"
+            )
             assert listed == 2
             assert await db.fetchval("SELECT count(*) FROM market_notifications") == 0
             assert await db.fetchval("SELECT count(*) FROM artifact_jobs") == 0
@@ -99,20 +101,20 @@ def test_beijing_midnight_window_and_retry_after_over_http() -> None:
 async def midnight_window() -> None:
     async with market_schema() as (store, db):
         await db.execute("UPDATE market_plugins SET status = 'listed' WHERE id = 'plugin-1'")
-        midnight = await db.fetchval(
-            "SELECT date_trunc('day', clock_timestamp(), 'Asia/Shanghai')"
-        )
+        midnight = await db.fetchval("SELECT date_trunc('day', clock_timestamp(), 'Asia/Shanghai')")
         await db.execute(
             """INSERT INTO market_plugin_reports
                    (id, plugin_id, plugin_name, category, reason, reporter_id, created_at)
                SELECT n::text, 'plugin-1', 'astrbot_plugin_advanced', 'privacy', $1, 'owner-1', $2
                FROM generate_series(1,5) n""",
-            REASON, midnight,
+            REASON,
+            midnight,
         )
         app = create_app(store=store)
         session = await store.create_session("owner-1")
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test",
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
             cookies={app.state.settings.session_cookie_name: session["token"]},
         ) as client:
             before = await db.fetchval("SELECT clock_timestamp()")

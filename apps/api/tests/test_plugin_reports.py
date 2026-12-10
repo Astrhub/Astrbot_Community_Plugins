@@ -101,8 +101,13 @@ def test_report_validation_and_admin_queue() -> None:
         assert reporter.post(CREATE.format(plugin_id=target), json=PAYLOAD).status_code == 404
 
     categories = [
-        "malicious_behavior", "privacy", "security_vulnerability", "copyright",
-        "impersonation", "spam", "other",
+        "malicious_behavior",
+        "privacy",
+        "security_vulnerability",
+        "copyright",
+        "impersonation",
+        "spam",
+        "other",
     ]
     receipts = []
     for index, category in enumerate(categories):
@@ -134,15 +139,20 @@ def test_report_validation_and_admin_queue() -> None:
     }
     target = f"{QUEUE}/{receipt['id']}"
     for invalid in (
-        {"status": "upheld"}, {**DECISION, "resolution_note": whitespace},
-        {**DECISION, "status": "pending"}, {**DECISION, "resolution_note": "x" * 2001},
+        {"status": "upheld"},
+        {**DECISION, "resolution_note": whitespace},
+        {**DECISION, "status": "pending"},
+        {**DECISION, "resolution_note": "x" * 2001},
     ):
         assert admin.patch(target, json=invalid).status_code == 422
     assert admin.patch(f"{QUEUE}/missing", json=DECISION).status_code == 404
     resolved = admin.patch(target, json=DECISION).json()
     assert resolved["resolved_at"]
     assert resolved == {
-        **pending, **DECISION, "resolved_by": "admin", "resolved_at": resolved["resolved_at"],
+        **pending,
+        **DECISION,
+        "resolved_by": "admin",
+        "resolved_at": resolved["resolved_at"],
     }
     repeated = admin.patch(target, json={"status": "dismissed", "resolution_note": "再次处理"})
     assert repeated.status_code == 409
