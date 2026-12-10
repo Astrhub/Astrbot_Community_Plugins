@@ -128,6 +128,16 @@ from .github_authorization import (
 )
 from .llms_txt import build_llms_txt
 from .media_proxy import build_media_proxy_router
+from .metadata_version_history import (
+    MAX_VERSION_HISTORY_COMMITS,
+    METADATA_HISTORY_FILENAMES,
+    FileAtCommitResult,
+    FileAtCommitStatus,
+    VersionTimestampLookup,
+    parse_git_commit_entries,
+    resolve_version_change_timestamp,
+    should_resolve_version_timestamp,
+)
 from .avatar_routes import build_avatar_router
 from .comment_image_routes import build_comment_image_router
 from .oauth_identities import (
@@ -1943,6 +1953,7 @@ def register_routes(app: FastAPI) -> None:
                 store=request.app.state.store,
                 app=request.app,
                 capture_source=data["cdn_enabled"],
+                resolve_version_timestamp=True,
             )
         )
         source_target = data.pop("_review_source", None)
@@ -2207,6 +2218,9 @@ def register_routes(app: FastAPI) -> None:
             patch["normalized_repo"] = str(
                 proof.get("normalized_repo") or parse_repository_ref(proof["repo"]).normalized_repo
             )
+            repo_changed = (
+                patch["normalized_repo"].lower() != str(plugin.get("normalized_repo") or "").lower()
+            )
             patch.update(
                 await safe_fetch_plugin_github_metadata(
                     patch["repo"],
@@ -2214,6 +2228,13 @@ def register_routes(app: FastAPI) -> None:
                     user,
                     store=request.app.state.store,
                     app=request.app,
+                    previous_version="" if repo_changed else str(plugin.get("repo_version") or ""),
+                    calibrated_version=(
+                        ""
+                        if repo_changed
+                        else str(plugin.get("version_updated_at_calibrated_version") or "")
+                    ),
+                    resolve_version_timestamp=repo_changed,
                 )
             )
         if "tags" in patch:
@@ -4996,6 +5017,8 @@ async def refresh_plugin_github_metadata_for_plugin(
             store=app.state.store,
             app=app,
             capture_source=capture_source,
+            previous_version=str(plugin.get("repo_version") or ""),
+            calibrated_version=str(plugin.get("version_updated_at_calibrated_version") or ""),
         )
     except GithubMetadataError as exc:
         await update_plugin_github_sync_failure(
@@ -5048,10 +5071,22 @@ async def safe_fetch_plugin_github_metadata(
     store: Any | None = None,
     app: FastAPI | None = None,
     capture_source: bool = False,
+    previous_version: str = "",
+    calibrated_version: str = "",
+    resolve_version_timestamp: bool = False,
 ) -> dict[str, Any]:
     try:
         return await fetch_plugin_github_metadata(
-            repo, settings, user, token=token, store=store, app=app, capture_source=capture_source
+            repo,
+            settings,
+            user,
+            token=token,
+            store=store,
+            app=app,
+            capture_source=capture_source,
+            previous_version=previous_version,
+            calibrated_version=calibrated_version,
+            resolve_version_timestamp=resolve_version_timestamp,
         )
     except GithubMetadataError:
         return {}
@@ -5654,6 +5689,22 @@ async def fetch_plugin_submission_metadata_preview(
     return preview
 
 
+def _apply_version_timestamp_lookup(
+    payload: dict[str, Any],
+    *,
+    lookup: VersionTimestampLookup,
+    fetched_version: str,
+    previous_version: str,
+    force: bool,
+) -> None:
+    if lookup.timestamp and (
+        lookup.definitive or force or fetched_version != previous_version.strip()
+    ):
+        payload["version_updated_at"] = lookup.timestamp
+    if lookup.definitive and fetched_version:
+        payload["version_updated_at_calibrated_version"] = fetched_version
+
+
 async def fetch_plugin_github_metadata(
     repo: str,
     settings: Settings,
@@ -5663,6 +5714,9 @@ async def fetch_plugin_github_metadata(
     store: Any | None = None,
     app: FastAPI | None = None,
     capture_source: bool = False,
+    previous_version: str = "",
+    calibrated_version: str = "",
+    resolve_version_timestamp: bool = False,
 ) -> dict[str, Any]:
     if not settings.github_metadata_sync_enabled:
         return {}
@@ -5694,6 +5748,8 @@ async def fetch_plugin_github_metadata(
             raise GithubMetadataError(exc.message, exc.status_code) from exc
         if not raw_meta:
             return {}
+        metadata_filename = str(raw_meta.get("_metadata_filename") or "")
+        default_branch = str(raw_meta.get("_default_branch") or "")
         payload: dict[str, Any] = {
             "stars": int(raw_meta.get("stars") or 0),
             "updated_at": str(raw_meta.get("updated_at") or ""),
@@ -5713,6 +5769,27 @@ async def fetch_plugin_github_metadata(
                 payload[extra_key] = raw_meta[extra_key]
         if metadata_yaml_fields_present(raw_meta):
             payload.update(normalize_plugin_credits(raw_meta))
+        fetched_version = str(payload.get("version") or "").strip()
+        if metadata_filename and should_resolve_version_timestamp(
+            fetched_version,
+            previous_version=previous_version,
+            calibrated_version=calibrated_version,
+            force=resolve_version_timestamp,
+        ):
+            lookup = await adapter.resolve_metadata_version_updated_at(
+                ref,
+                filename=metadata_filename,
+                version=fetched_version,
+                target_ref=(target.commit_sha if target else "") or default_branch,
+                access_token=access_token,
+            )
+            _apply_version_timestamp_lookup(
+                payload,
+                lookup=lookup,
+                fetched_version=fetched_version,
+                previous_version=previous_version,
+                force=resolve_version_timestamp,
+            )
         return payload
 
     owner = ref.owner
@@ -5751,13 +5828,14 @@ async def fetch_plugin_github_metadata(
             )
             if capture_source:
                 branch = await _observe_github_commit(client, branch, source_headers, store)
-            metadata_files = await fetch_github_plugin_metadata_files(
+            metadata_ref = (branch.commit_sha or default_branch) if capture_source else ""
+            metadata_files, metadata_filename = await _fetch_github_plugin_metadata_file_with_name(
                 client,
                 owner,
                 repo_name,
                 headers,
                 store=status_store,
-                ref=(branch.commit_sha or default_branch) if capture_source else "",
+                ref=metadata_ref,
             )
             metadata_ready = metadata_files is not None
             metadata = metadata_files or {}
@@ -5827,6 +5905,30 @@ async def fetch_plugin_github_metadata(
                 )
                 if fallback_logo:
                     root_updates["logo"] = fallback_logo
+            fetched_version = str(
+                normalize_plugin_metadata_field("version", metadata.get("version")) or ""
+            ).strip()
+            version_lookup = VersionTimestampLookup()
+            if (
+                metadata_ready
+                and metadata_filename
+                and should_resolve_version_timestamp(
+                    fetched_version,
+                    previous_version=previous_version,
+                    calibrated_version=calibrated_version,
+                    force=resolve_version_timestamp,
+                )
+            ):
+                version_lookup = await resolve_github_metadata_version_updated_at(
+                    client,
+                    owner,
+                    repo_name,
+                    metadata_filename,
+                    fetched_version,
+                    headers,
+                    target_ref=metadata_ref or default_branch,
+                    store=status_store,
+                )
     except httpx.HTTPError as exc:
         raise GithubMetadataError("GitHub metadata fetch failed", 502) from exc
     payload: dict[str, Any] = {
@@ -5842,6 +5944,13 @@ async def fetch_plugin_github_metadata(
     payload.update(root_updates)
     if metadata_ready:
         payload.update(normalize_plugin_credits(metadata))
+    _apply_version_timestamp_lookup(
+        payload,
+        lookup=version_lookup,
+        fetched_version=str(payload.get("version") or "").strip(),
+        previous_version=previous_version,
+        force=resolve_version_timestamp,
+    )
     return payload
 
 
@@ -6025,7 +6134,7 @@ async def save_github_api_token_status(
     )
 
 
-async def fetch_github_plugin_metadata_files(
+async def _fetch_github_plugin_metadata_file_with_name(
     client: httpx.AsyncClient,
     owner: str,
     repo: str,
@@ -6033,9 +6142,9 @@ async def fetch_github_plugin_metadata_files(
     store: Any | None = None,
     *,
     ref: str = "",
-) -> dict[str, Any] | None:
+) -> tuple[dict[str, Any] | None, str]:
     saw_transient = False
-    for filename in ("metadata.yaml", "metadata.yml"):
+    for filename in METADATA_HISTORY_FILENAMES:
         response = await github_get(
             client,
             f"https://api.github.com/repos/{owner}/{repo}/contents/{filename}"
@@ -6053,12 +6162,85 @@ async def fetch_github_plugin_metadata_files(
                 text = base64.b64decode(content).decode("utf-8", errors="replace")
             except (ValueError, TypeError):
                 continue
-            return parse_plugin_metadata_yaml(text)
+            return parse_plugin_metadata_yaml(text), filename
         if response.status_code != 404:
             saw_transient = True
     if saw_transient:
-        return None
-    return {}
+        return None, ""
+    return {}, ""
+
+
+async def fetch_github_plugin_metadata_files(
+    client: httpx.AsyncClient,
+    owner: str,
+    repo: str,
+    headers: dict[str, str],
+    store: Any | None = None,
+    *,
+    ref: str = "",
+) -> dict[str, Any] | None:
+    parsed, _ = await _fetch_github_plugin_metadata_file_with_name(
+        client,
+        owner,
+        repo,
+        headers,
+        store=store,
+        ref=ref,
+    )
+    return parsed
+
+
+async def resolve_github_metadata_version_updated_at(
+    client: httpx.AsyncClient,
+    owner: str,
+    repo: str,
+    filename: str,
+    version: str,
+    headers: dict[str, str],
+    *,
+    target_ref: str = "",
+    store: Any | None = None,
+) -> VersionTimestampLookup:
+    if filename not in METADATA_HISTORY_FILENAMES or not version.strip():
+        return VersionTimestampLookup(timestamp="", definitive=False)
+    query: dict[str, Any] = {
+        "path": filename,
+        "per_page": MAX_VERSION_HISTORY_COMMITS,
+    }
+    if target_ref:
+        query["sha"] = target_ref
+    commits_url = f"https://api.github.com/repos/{owner}/{repo}/commits?{urlencode(query)}"
+    try:
+        response = await github_get(client, commits_url, headers, store=store)
+    except httpx.HTTPError:
+        return VersionTimestampLookup(timestamp="", definitive=False)
+    if response.status_code != 200:
+        return VersionTimestampLookup(timestamp="", definitive=False)
+    try:
+        data = response.json()
+    except ValueError:
+        return VersionTimestampLookup(timestamp="", definitive=False)
+    commits = parse_git_commit_entries(data)
+
+    async def _fetch_at_commit(sha: str) -> FileAtCommitResult:
+        raw_url = (
+            "https://raw.githubusercontent.com/"
+            f"{owner}/{repo}/{quote(sha, safe='')}/{quote(filename, safe='/')}"
+        )
+        try:
+            raw_response = await client.get(
+                raw_url,
+                headers={"accept": "text/plain", "user-agent": "astrbot-community-plugins"},
+            )
+        except httpx.HTTPError:
+            return FileAtCommitResult(FileAtCommitStatus.TRANSIENT_ERROR)
+        if raw_response.status_code == 404:
+            return FileAtCommitResult(FileAtCommitStatus.NOT_FOUND)
+        if raw_response.status_code != 200:
+            return FileAtCommitResult(FileAtCommitStatus.TRANSIENT_ERROR)
+        return FileAtCommitResult(FileAtCommitStatus.FOUND, raw_response.text)
+
+    return await resolve_version_change_timestamp(version, commits, _fetch_at_commit)
 
 
 async def fetch_github_repo_directory(
@@ -8117,6 +8299,12 @@ def astrbot_plugin_key(plugin: Mapping[str, Any]) -> tuple[str, str, str] | None
     return f"{author}/{name}", author, name
 
 
+def plugin_feed_updated_at(plugin: Mapping[str, Any]) -> str:
+    return normalize_iso_timestamp(
+        plugin.get("version_updated_at") or plugin.get("updated_at") or plugin.get("created_at")
+    )
+
+
 def build_astrbot_market_meta(
     settings: Settings | None,
     plugins: list[dict[str, Any]],
@@ -8147,7 +8335,7 @@ def build_astrbot_market_meta(
     timestamps = [
         parsed
         for plugin in plugins
-        if (parsed := parse_utc_datetime(plugin.get("updated_at"))) is not None
+        if (parsed := parse_utc_datetime(plugin_feed_updated_at(plugin))) is not None
     ]
     if timestamps:
         meta["updated_at"] = isoformat_utc(max(timestamps))
@@ -8316,7 +8504,7 @@ def format_astrbot_plugin(
     resolved_category = resolve_plugin_category(plugin.get("category"))
     if resolved_category is not None:
         record["category"] = resolved_category.value
-    updated_at = normalize_iso_timestamp(plugin.get("updated_at"))
+    updated_at = plugin_feed_updated_at(plugin)
     if updated_at:
         record["updated_at"] = updated_at
     social_link = str(plugin.get("social_link") or "").strip()

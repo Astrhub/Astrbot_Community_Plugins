@@ -78,6 +78,11 @@ def test_sync_pins_release_and_branch_before_download_and_survives_retries(tmp_p
         if path == repo_path + "/commits/main":
             assert request.headers.get("authorization") == "Bearer fixture-site-token"
             return httpx.Response(200, json={"sha": head})
+        if path == repo_path + "/commits" and request.url.params.get("path") == "metadata.yaml":
+            return httpx.Response(
+                200,
+                json=[{"sha": head, "commit": {"committer": {"date": "2026-11-01T00:00:00Z"}}}],
+            )
         if path == repo_path + "/contents/metadata.yaml":
             if head == "b" * 40:
                 assert request.headers.get("authorization") == "Bearer fixture-owner-token"
@@ -220,6 +225,8 @@ def test_failed_sha_requires_fresh_metadata_at_the_new_commit(
             )
         if path.endswith("/commits/main"):
             return httpx.Response(200, json={"sha": head}) if head else httpx.Response(503)
+        if path.endswith("/commits") and request.url.params.get("path") == "metadata.yaml":
+            return httpx.Response(200, json=[])
         if path.endswith("/metadata.yaml"):
             at = request.url.params.get("ref")
             reads.append(at)

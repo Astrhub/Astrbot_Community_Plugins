@@ -241,7 +241,11 @@ const jsonLd = computed(() => {
     author,
     softwareVersion: plugin.value.version || undefined,
     description: description.value,
-    dateModified: plugin.value.updated_at || plugin.value.created_at || undefined,
+    dateModified:
+      plugin.value.version_updated_at ||
+      plugin.value.updated_at ||
+      plugin.value.created_at ||
+      undefined,
     url: absoluteSiteUrl(canonicalPath.value),
     interactionStatistic: [
       {

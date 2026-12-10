@@ -14,6 +14,7 @@
 - 元数据文件中未提供的字段在表单中保持为空；用户已手动编辑过的表单项不会被延迟到达的预取响应覆盖。
 - 插件本体的多语言翻译资源位于 `.astrbot-plugin/i18n/<locale>.json`，而非 `metadata.yaml` 内的嵌套字段；提交表单预填仅解析元数据文件，不读取翻译资源补全字段，但后台多平台元数据同步会采集其中的 `metadata.{display_name, desc, short_desc}` 并输出至 `/plugins.json` 的 `i18n` 字段供 AstrBot 市场展示。
 - 后台元数据同步会把 `metadata.yaml` 顶层的 `contributors` 与 `links` 规范化后写入插件记录，并输出到 `/plugins.json` 与公开详情 API；提交表单不预填这两项。
+- 插件版本号更新时间 `version_updated_at` 仅在版本号变化或首次校准时更新：首次提交、切换仓库、版本变化以及尚未校准的存量插件同步时，后台会按 `metadata.yaml` / `metadata.yml` 的提交历史（最多回溯 15 条提交）定位当前 `version` 首次写入的提交时间并记录校准状态；日常轮询在版本号未变化时不再重复查询提交历史。`/plugins.json`（含 `$meta.updated_at`）、SSR / JSON-LD `dateModified` 与站点地图 `<lastmod>` 均优先使用 `version_updated_at`。
 
 ## 字段解析与校验规则
 

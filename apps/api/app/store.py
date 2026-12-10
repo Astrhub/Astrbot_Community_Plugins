@@ -25,6 +25,7 @@ from redis.exceptions import RedisError
 from .auth import Role, normalize_role
 from .cdn import CdnObservation, CdnSubscriptions
 from .git_sources.models import GitSourceError, parse_repository_ref
+from .metadata_version_history import normalize_commit_timestamp
 from .schema_migrations import apply_schema_migrations
 from .plugin_identity import PluginIdentityConflict
 from .plugin_reports import (
@@ -1395,6 +1396,14 @@ class InMemoryMarketStore:
 
     def submit_plugin(self, user: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         plugin_id, existing = self._plugin_registration_identity(user, payload)
+        incoming_version = str(payload.get("repo_version") or payload.get("version") or "")
+        explicit_version_updated_at = normalize_commit_timestamp(payload.get("version_updated_at"))
+        resolved_version_updated_at = explicit_version_updated_at or (
+            utc_now()
+            if incoming_version
+            and incoming_version != str((existing or {}).get("repo_version") or "")
+            else (existing or {}).get("version_updated_at") or utc_now()
+        )
         plugin = self._normalize_plugin(
             {
                 **(existing or {}),
@@ -1441,13 +1450,7 @@ class InMemoryMarketStore:
                 "likes": int((existing or {}).get("likes") or 0),
                 "comments_count": int((existing or {}).get("comments_count") or 0),
                 "created_at": (existing or {}).get("created_at") or utc_now(),
-                "version_updated_at": (
-                    utc_now()
-                    if str(payload.get("repo_version") or payload.get("version") or "")
-                    and str(payload.get("repo_version") or payload.get("version"))
-                    != str((existing or {}).get("repo_version") or "")
-                    else (existing or {}).get("version_updated_at") or utc_now()
-                ),
+                "version_updated_at": resolved_version_updated_at,
                 "updated_at": utc_now(),
             }
         )
@@ -1504,7 +1507,9 @@ class InMemoryMarketStore:
                 "current_artifact_id": None,
                 "created_at": utc_now(),
                 "updated_at": utc_now(),
-                "version_updated_at": utc_now(),
+                "version_updated_at": (
+                    normalize_commit_timestamp(payload.get("version_updated_at")) or utc_now()
+                ),
             }
         )
         self._upsert_plugin(plugin)
@@ -1599,7 +1604,9 @@ class InMemoryMarketStore:
         changes = {key: value for key, value in patch.items() if value is not None}
         if is_stale_observation(plugin, changes, "github_sync_fetched_at"):
             return deepcopy(plugin)
-        changes.pop("version_updated_at", None)
+        explicit_version_updated_at = normalize_commit_timestamp(
+            changes.pop("version_updated_at", None)
+        )
         if "repo" in changes:
             new_repo = str(changes["repo"])
             prev_norm = str(plugin.get("normalized_repo") or "")
@@ -1613,11 +1620,15 @@ class InMemoryMarketStore:
                     repo_provider = str(plugin.get("repo_provider") or "")
                 if "repo_external_id" not in changes:
                     repo_external_id = str(plugin.get("repo_external_id") or "")
+            elif "version_updated_at_calibrated_version" not in changes:
+                changes["version_updated_at_calibrated_version"] = ""
             changes["repo_provider"] = repo_provider
             changes["repo_external_id"] = repo_external_id
             changes["normalized_repo"] = normalized_repo
         new_repo_version = str(changes.get("repo_version") or "")
-        if new_repo_version and new_repo_version != str(plugin.get("repo_version") or ""):
+        if explicit_version_updated_at:
+            changes["version_updated_at"] = explicit_version_updated_at
+        elif new_repo_version and new_repo_version != str(plugin.get("repo_version") or ""):
             changes["version_updated_at"] = utc_now()
         self._check_plugin_identity({**plugin, **changes})
         plugin.update(changes)
@@ -5136,6 +5147,7 @@ class PgRedisMarketStore(InMemoryMarketStore):
     @plugin_identity_write
     async def submit_plugin(self, user: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         metadata = plugin_metadata_from_payload(payload)
+        explicit_version_updated_at = _parse_utc_timestamp(payload.get("version_updated_at"))
         repo_provider, repo_external_id, normalized_repo = _canonical_repo_fields(
             str(payload.get("repo") or ""),
             str(payload.get("repo_provider") or ""),
@@ -5157,10 +5169,10 @@ class PgRedisMarketStore(InMemoryMarketStore):
                         repo_provider, repo_external_id, normalized_repo,
                         tags, social_link,
                         owner_user_id, owner_github_login, owner_username, status, stars, likes,
-                        comments_count, metadata, repo_version
+                        comments_count, metadata, repo_version, version_updated_at
                     )
                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14,
-                            'pending', 0, 0, 0, $15::jsonb, $16)
+                            'pending', 0, 0, 0, $15::jsonb, $16, COALESCE($17::timestamptz, now()))
                     ON CONFLICT (id) DO UPDATE
                        SET name = EXCLUDED.name,
                            display_name = EXCLUDED.display_name,
@@ -5174,6 +5186,7 @@ class PgRedisMarketStore(InMemoryMarketStore):
                            social_link = EXCLUDED.social_link,
                            repo_version = COALESCE(NULLIF(EXCLUDED.repo_version, ''), market_plugins.repo_version),
                            version_updated_at = CASE
+                               WHEN $17::timestamptz IS NOT NULL THEN $17::timestamptz
                                WHEN NULLIF(EXCLUDED.repo_version, '') IS NOT NULL
                                     AND market_plugins.repo_version IS DISTINCT FROM EXCLUDED.repo_version
                                THEN now()
@@ -5206,6 +5219,7 @@ class PgRedisMarketStore(InMemoryMarketStore):
                     owner_username,
                     metadata,
                     payload.get("repo_version") or payload.get("version") or "",
+                    explicit_version_updated_at,
                 )
                 if not row:
                     raise PermissionError("plugin_owner_mismatch")
@@ -5226,6 +5240,7 @@ class PgRedisMarketStore(InMemoryMarketStore):
         self, user: dict[str, Any], payload: dict[str, Any]
     ) -> dict[str, Any]:
         metadata = plugin_metadata_from_payload(payload)
+        explicit_version_updated_at = _parse_utc_timestamp(payload.get("version_updated_at"))
         repo_provider, repo_external_id, normalized_repo = _canonical_repo_fields(
             str(payload.get("repo") or ""),
             str(payload.get("repo_provider") or ""),
@@ -5247,10 +5262,12 @@ class PgRedisMarketStore(InMemoryMarketStore):
                         repo_provider, repo_external_id, normalized_repo,
                         tags, social_link,
                         owner_user_id, owner_github_login, owner_username, status, stars, likes,
-                        comments_count, metadata, category, category_source, repo_version
+                        comments_count, metadata, category, category_source, repo_version,
+                        version_updated_at
                     )
                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14,
-                            'pending', 0, 0, 0, $15::jsonb, $16, 'user', $17)
+                            'pending', 0, 0, 0, $15::jsonb, $16, 'user', $17,
+                            COALESCE($18::timestamptz, now()))
                     ON CONFLICT (id) DO UPDATE SET id = market_plugins.id
                       WHERE market_plugins.owner_user_id = EXCLUDED.owner_user_id
                     RETURNING *
@@ -5272,6 +5289,7 @@ class PgRedisMarketStore(InMemoryMarketStore):
                     metadata,
                     payload.get("category", "other"),
                     payload.get("version", ""),
+                    explicit_version_updated_at,
                 )
                 if not row:
                     raise PermissionError("plugin_owner_mismatch")
@@ -5428,6 +5446,9 @@ class PgRedisMarketStore(InMemoryMarketStore):
         cdn_observation: CdnObservation | None = None,
     ) -> dict[str, Any] | None:
         clean_patch = {key: value for key, value in patch.items() if value is not None}
+        explicit_version_updated_at = _parse_utc_timestamp(
+            clean_patch.pop("version_updated_at", None)
+        )
         async with self._pool().acquire() as connection:
             async with connection.transaction():
                 row = await connection.fetchrow(
@@ -5454,6 +5475,8 @@ class PgRedisMarketStore(InMemoryMarketStore):
                             repo_provider = str(current.get("repo_provider") or "")
                         if "repo_external_id" not in clean_patch:
                             repo_external_id = str(current.get("repo_external_id") or "")
+                    elif "version_updated_at_calibrated_version" not in clean_patch:
+                        updated["version_updated_at_calibrated_version"] = ""
                 else:
                     repo_provider, repo_external_id, normalized_repo = _canonical_repo_fields(
                         str(updated.get("repo") or ""),
@@ -5493,6 +5516,7 @@ class PgRedisMarketStore(InMemoryMarketStore):
                            moderated_by = $19,
                            repo_version = $20,
                            version_updated_at = CASE
+                               WHEN $27::timestamptz IS NOT NULL THEN $27::timestamptz
                                WHEN NULLIF($20, '') IS NOT NULL
                                     AND market_plugins.repo_version IS DISTINCT FROM $20
                                THEN now()
@@ -5534,6 +5558,7 @@ class PgRedisMarketStore(InMemoryMarketStore):
                     updated.get("category_confidence"),
                     updated.get("category_reason", ""),
                     metadata,
+                    explicit_version_updated_at,
                 )
                 plugin = self._plugin_from_record(row)
                 if cdn_observation and cdn_observation.version == plugin.get("repo_version"):
