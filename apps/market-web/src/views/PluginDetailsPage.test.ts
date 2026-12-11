@@ -237,7 +237,7 @@ async function mountPluginDetailsPage(
 
   await flushPromises();
   expect(requestedPaths).toContain(expectedPath);
-  return { wrapper, router, requestedPaths };
+  return { wrapper, router, store, requestedPaths };
 }
 
 describe("PluginDetailsPage", () => {
@@ -360,6 +360,75 @@ describe("PluginDetailsPage", () => {
     await flushPromises();
     expect(document.body.textContent).toContain("举报编号：real-receipt");
     expect(router.currentRoute.value.fullPath).toBe(path);
+  });
+
+  it("uses metadata instead of the publisher and drops the old install target during navigation", async () => {
+    const { wrapper, router, store } = await mountPluginDetailsPage({ author: "饰乐 +& Co" });
+    onTestFinished(() => wrapper.unmount());
+    store.siteConfig.web_url = "https://private-market.example:8443/team";
+    const openInstall = async () => {
+      const trigger = wrapper.get('.plugin-hero__actions button[aria-haspopup="dialog"]');
+      expect(trigger.text()).toBe("安装到 AstrBot");
+      await trigger.trigger("click");
+      await flushPromises();
+      return new DOMWrapper(document.body).get('[role="dialog"][aria-label="安装到 AstrBot"]');
+    };
+    const first = await openInstall();
+    const desktop = new URL(first.get<HTMLAnchorElement>('a[href^="astrbot://"]').element.href);
+    expect([...desktop.searchParams]).toEqual([
+      ["market_plugin_id", `饰乐 +& Co/${basePlugin.name}`],
+      ["registry_url", "https://private-market.example:8443/team/plugins.json"],
+    ]);
+
+    const next = {
+      ...basePlugin,
+      id: "other-id",
+      author: "Other Author",
+      name: "MiX+Case",
+      owner_username: "OtherPublisher",
+    };
+    const pending = Promise.withResolvers<Response>();
+    vi.mocked(fetch).mockReturnValueOnce(pending.promise);
+    await router.push("/plugin/OtherPublisher/MiX%2BCase");
+    expect(document.querySelector('a[href^="astrbot://"]')).toBeNull();
+    expect(wrapper.find('.plugin-hero__actions button[aria-haspopup="dialog"]').exists()).toBe(
+      false,
+    );
+    pending.resolve(Response.json(next));
+    await flushPromises();
+    const second = await openInstall();
+    const launcher = new URL(
+      second.get<HTMLAnchorElement>('a[href^="astrbot-launcher://"]').element.href,
+    );
+    expect(launcher.searchParams.get("market_plugin_id")).toBe("Other Author/MiX+Case");
+    expect(second.text()).not.toContain(`饰乐 +& Co/${basePlugin.name}`);
+
+    store.siteConfig.web_url = "http://private-market.example/team";
+    await flushPromises();
+    expect(second.text()).toContain("请手动安装");
+    expect(second.find('a[href^="astrbot"]').exists()).toBe(false);
+    expect(second.find("#install-webui-address").exists()).toBe(false);
+    expect(wrapper.get('[data-testid="hero-copy-repo"]').text()).toBe("复制仓库地址");
+  });
+
+  it("keeps manual installation and official downloads when the original author is missing", async () => {
+    const { wrapper } = await mountPluginDetailsPage({ author: undefined });
+    onTestFinished(() => wrapper.unmount());
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    await wrapper.get('.plugin-hero__actions button[aria-haspopup="dialog"]').trigger("click");
+    await flushPromises();
+    const dialog = new DOMWrapper(document.body).get(
+      '[role="dialog"][aria-label="安装到 AstrBot"]',
+    );
+    expect(dialog.text()).toContain("请手动安装");
+    expect(dialog.findAll("a").map((a) => a.attributes("href"))).toEqual([
+      "https://github.com/AstrBotDevs/AstrBot-desktop/releases/latest",
+      "https://github.com/AstrBotDevs/astrbot-launcher/releases/latest",
+    ]);
+    const copy = dialog.findAll("button").find((btn) => btn.text() === "复制仓库地址")!;
+    await copy.trigger("click");
+    expect(writeText).toHaveBeenCalledWith(basePlugin.repo);
   });
 
   it("renders hero actions (like, repo, copy repo) and toggles refresh-metadata visibility by role", async () => {
