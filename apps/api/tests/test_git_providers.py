@@ -1094,6 +1094,7 @@ def test_cdn_admin_whitelist_bypass_and_fail_closed_checks(tmp_path: Path, monke
         package_url = f"/packages/{plugin['id']}/{artifact_id}"
         jobs = asyncio.run(repo.list_artifact_jobs(artifact_id))
         assert [job["type"] for job in jobs] == ["publish"]
+        assert not asyncio.run(repo.list_pending_outbox(10))
         assert jobs[0]["payload"]["inspect_whitelist_archive"] is True
         assert jobs[0]["idempotency_key"] == f"cdn-whitelist-publish:{artifact_id}"
         assert asyncio.run(repo.get_artifact(artifact_id))["review_status"] == "quarantined"
@@ -1131,6 +1132,24 @@ def test_cdn_admin_whitelist_bypass_and_fail_closed_checks(tmp_path: Path, monke
         assert decision["from_status"] == "quarantined" and decision["input_run_ids"] == []
         assert decision["metadata"]["cdn_whitelist"] is True
         assert decision["metadata"]["archive_sha256"] == artifact["archive_sha256"]
+
+        resubmitted = client.post(
+            "/v1/plugins/submissions",
+            json={
+                **{key: plugin[key] for key in ("name", "desc", "repo", "author")},
+                "cdn_enabled": True,
+                "repository_id": "909",
+            },
+        )
+        assert resubmitted.status_code == 201 and resubmitted.json()["cdn_whitelist"] is True
+        before_registration = asyncio.run(CdnSubscriptions(store).get(plugin["id"]))
+        registered = client.post(
+            "/v1/plugins/registrations",
+            json={key: plugin[key] for key in ("name", "desc", "repo", "author")},
+        )
+        assert registered.status_code == 200
+        persisted = asyncio.run(CdnSubscriptions(store).get(plugin["id"]))
+        assert persisted["authorization"] == before_registration["authorization"]
 
         store.update_plugin_metadata(plugin["id"], {"repo_external_id": ""})
         upload_url = f"/v1/plugins/{plugin['id']}/artifacts/upload"

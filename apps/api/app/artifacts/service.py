@@ -40,7 +40,7 @@ from .models import (
     new_domain_id,
 )
 from .publication import matches_latest_version
-from .repository import ArtifactRepository
+from .repository import ArtifactRepository, artifact_status_event
 from .review_source import ReviewSource
 from .storage import ArtifactStorage, build_quarantine_key
 from .whitelist import matches_whitelist_repository
@@ -698,11 +698,6 @@ class ArtifactService:
         except Exception:
             await self.storage.delete_quarantine(quarantine_key)
             raise
-        await self.enqueue_status_event(
-            artifact=artifact,
-            event_type="artifact_submitted",
-            suffix="submitted",
-        )
         return public_artifact(artifact)
 
     async def quarantine_package_version(self, key: str, archive_sha256: str, repo: str) -> str:
@@ -798,18 +793,7 @@ class ArtifactService:
         extra: Mapping[str, Any] | None = None,
     ) -> None:
         await self.repository.enqueue_outbox(
-            {
-                "event_type": event_type,
-                "aggregate_type": "artifact",
-                "aggregate_id": artifact["id"],
-                "recipient_user_id": artifact.get("submitted_by"),
-                "payload": {
-                    "artifact_id": artifact["id"],
-                    "plugin_id": artifact["plugin_id"],
-                    **dict(extra or {}),
-                },
-                "dedupe_key": f"artifact:{artifact['id']}:{suffix}",
-            }
+            artifact_status_event(artifact, event_type, suffix, extra)
         )
 
 

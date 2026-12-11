@@ -157,6 +157,50 @@ it("persistently shows GitHub one-click batch import before selecting a repo and
   wrapper.unmount();
 });
 
+it("starts batch whitelist off independently and shows each server result", async () => {
+  const { store, pinia } = setup();
+  store.currentUser = { id: "admin", github_login: "alice", role: "admin" } as never;
+  vi.mocked(store.fetchPluginSubmissionMetadata).mockImplementation(
+    async (_repo, id) =>
+      ({
+        name: `astrbot_plugin_${id}`,
+        desc: "导入简介",
+        author: "Alice",
+      }) as never,
+  );
+  vi.mocked(store.submitPlugin)
+    .mockResolvedValueOnce({ cdn_enabled: true, cdn_whitelist: false })
+    .mockResolvedValueOnce({ cdn_enabled: true, cdn_whitelist: true });
+  const wrapper = mount(SubmitPlugin, { global: { plugins: [pinia], stubs: { teleport: true } } });
+  await flushPromises();
+  await wrapper.get('.cdn-options [role="checkbox"]').trigger("click");
+  await wrapper.get(".cdn-whitelist-checkbox").trigger("click");
+  await wrapper
+    .findAll("button")
+    .find((b) => b.text().includes("一键导入已有插件"))!
+    .trigger("click");
+  await flushPromises();
+  const options = wrapper.get(".batch-import-options");
+  const whitelist = options.findAll('[role="checkbox"]')[1]!;
+  expect(whitelist.attributes("aria-checked")).toBe("false");
+  expect(whitelist.text()).toContain("已关闭");
+  await whitelist.trigger("click");
+  expect(whitelist.text()).toContain("已开启");
+  await wrapper
+    .findAll("button")
+    .find((b) => b.text().includes("一键导入并提交"))!
+    .trigger("click");
+  await flushPromises();
+  expect(store.submitPlugin).toHaveBeenCalledTimes(2);
+  for (const [payload] of vi.mocked(store.submitPlugin).mock.calls) {
+    expect(payload).toMatchObject({ cdn_enabled: true, cdn_whitelist: true });
+  }
+  const results = wrapper.findAll(".batch-repo-item");
+  expect(results[0]!.text()).toContain("已开启 CDN，新版本通过审查后提供资源链接");
+  expect(results[1]!.text()).toContain("已开启 CDN 白名单直发");
+  wrapper.unmount();
+});
+
 describe("SubmitPlugin repository selection", () => {
   afterEach(() => vi.restoreAllMocks());
   it.each([
@@ -167,7 +211,7 @@ describe("SubmitPlugin repository selection", () => {
       cdn: true,
       status: "pending",
       label: "提交 CDN 审查",
-      result: "已加入 CDN 审查队列，通过后提供资源链接",
+      result: "已开启 CDN，新版本通过审查后提供资源链接",
     },
     { auto: true, cdn: false, status: "pending", label: "提交并上架", result: "已提交上架审核" },
   ])(
@@ -549,10 +593,13 @@ describe("SubmitPlugin repository selection", () => {
     await flushPromises();
 
     expect(wrapper.text()).toContain("管理员白名单直发");
+    expect(wrapper.text()).toContain("管理员白名单直发：已关闭");
     const checkboxes = wrapper.findAll('[role="checkbox"]');
     expect(checkboxes.length).toBe(2);
     await checkboxes[1]!.trigger("click");
     await flushPromises();
+    expect(wrapper.text()).toContain("管理员白名单直发：已开启");
+    expect(wrapper.text()).not.toContain("每次版本更新都需要审查");
 
     const submitButton = wrapper
       .findAll("button")
@@ -566,6 +613,9 @@ describe("SubmitPlugin repository selection", () => {
         cdn_enabled: true,
         cdn_whitelist: true,
       }),
+    );
+    expect(messages.success).toHaveBeenCalledWith(
+      "已开启 CDN 白名单直发，符合条件的新包将在发布时验证",
     );
     wrapper.unmount();
   });

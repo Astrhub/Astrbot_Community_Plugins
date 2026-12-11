@@ -313,12 +313,13 @@
                       {{ plugin.cdn_enabled === true ? "CDN 已开启" : "CDN 未开启" }}
                     </span>
                     <span
-                      v-if="
-                        isAdminUser && plugin.cdn_enabled === true && plugin.cdn_whitelist === true
+                      v-if="isAdminUser && plugin.cdn_enabled === true"
+                      class="cdn-chip"
+                      :class="
+                        plugin.cdn_whitelist === true ? 'cdn-chip--whitelist' : 'cdn-chip--off'
                       "
-                      class="cdn-chip cdn-chip--whitelist"
                     >
-                      白名单
+                      白名单直发{{ plugin.cdn_whitelist === true ? "已开启" : "已关闭" }}
                     </span>
                   </div>
 
@@ -421,7 +422,16 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, h, onMounted, reactive, shallowRef, watch } from "vue";
+import {
+  computed,
+  defineAsyncComponent,
+  h,
+  nextTick,
+  onMounted,
+  reactive,
+  shallowRef,
+  watch,
+} from "vue";
 import { storeToRefs } from "pinia";
 import { useRoute } from "vue-router";
 import { NAlert, NButton, NDropdown, NIcon, NSelect, useDialog, useMessage } from "naive-ui";
@@ -965,20 +975,25 @@ async function togglePluginCdn({
 }): Promise<void> {
   if (isPluginBusy(plugin)) return;
   try {
-    const { updated } = await withPluginBusy(plugin, "cdn", () =>
+    const action = whitelist === undefined ? "cdn" : "whitelist";
+    const { updated, applied } = await withPluginBusy(plugin, action, () =>
       pluginStore.updatePluginCdn(plugin.id, enabled, whitelist),
     );
-    if (whitelist !== undefined && updated.cdn_enabled) {
+    if (!applied) return;
+    await nextTick();
+    if (whitelist !== undefined && updated.cdn_enabled === true) {
       message.success(
-        updated.cdn_whitelist
+        updated.cdn_whitelist === true
           ? "已开启管理员 CDN 白名单直发，新包将在发布时验证"
           : "已关闭管理员 CDN 白名单直发，后续发版将按正常流程审查",
       );
       return;
     }
     message.success(
-      updated.cdn_enabled
-        ? "已开启 CDN，未审查的新版本会自动送审"
+      updated.cdn_enabled === true
+        ? updated.cdn_whitelist === true
+          ? "已开启 CDN 和管理员白名单直发，新包将在发布时验证"
+          : "已开启 CDN，未审查的新版本会自动送审"
         : "已关闭 CDN，插件仍可通过原 Git 仓库安装",
     );
   } catch (error) {

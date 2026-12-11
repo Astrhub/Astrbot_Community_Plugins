@@ -515,6 +515,7 @@ class ArtifactRepository(Protocol):
         metadata: Mapping[str, Any] | None = None,
         risk_level: str | None = None,
         rejection_code: str | None = None,
+        notification: Mapping[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """Record the decision, apply its review transition, and lock the artifact's comments."""
 
@@ -691,11 +692,10 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                 elif submission_generation is not None:
                     artifact = await self._load_artifact(connection, artifact_id, lock=True)
                     assert artifact is not None
-                    await self._insert_initial_job(
-                        connection,
-                        initial_job(artifact, submission_generation),
-                        artifact["policy_version_id"],
-                    )
+                    job = initial_job(artifact, submission_generation)
+                    await self._insert_initial_job(connection, job, artifact["policy_version_id"])
+                    if job["type"] == JobType.PRECHECK.value:
+                        await self._insert_outbox(connection, _submitted_event(artifact))
                 if review_claim:
                     await connection.execute(
                         """UPDATE plugin_cdn_review_requests SET artifact_id=$4
@@ -1969,6 +1969,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
         metadata: Mapping[str, Any] | None = None,
         risk_level: str | None = None,
         rejection_code: str | None = None,
+        notification: Mapping[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         expected_target = review_target_for_decision(action)
         if expected_target is not None and expected_target.value != target_status:
@@ -2079,6 +2080,8 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                     """,
                     artifact_id,
                 )
+                if notification is not None:
+                    await self._insert_outbox(connection, notification)
         return _record(row)
 
     async def approve_artifact(
@@ -2405,6 +2408,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                     await self._insert_initial_job(
                         connection, precheck_job(artifact_id), current["policy_version_id"]
                     )
+                    await self._insert_outbox(connection, _submitted_event(current))
                     await connection.execute(
                         "UPDATE plugin_artifacts SET review_status='prechecking', updated_at=now() WHERE id=$1",
                         artifact_id,
@@ -2949,7 +2953,13 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
         return _record(row)
 
     async def enqueue_outbox(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        row = await self._pool().fetchrow(
+        return await self._insert_outbox(self._pool(), payload)
+
+    @staticmethod
+    async def _insert_outbox(
+        connection: asyncpg.Pool | asyncpg.Connection, payload: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        row = await connection.fetchrow(
             """
             INSERT INTO outbox_events (
                 id, event_type, aggregate_type, aggregate_id,
@@ -3211,6 +3221,8 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
             self.artifacts[artifact["id"]] = artifact
             if job is not None:
                 await self.enqueue_job(job)
+                if job["type"] == JobType.PRECHECK.value:
+                    await self.enqueue_outbox(_submitted_event(artifact))
             if request is not None:
                 request["artifact_id"] = artifact["id"]
             return deepcopy(artifact)
@@ -3966,6 +3978,7 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
         metadata: Mapping[str, Any] | None = None,
         risk_level: str | None = None,
         rejection_code: str | None = None,
+        notification: Mapping[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         expected_target = review_target_for_decision(action)
         if expected_target is not None and expected_target.value != target_status:
@@ -4042,6 +4055,8 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
                 if thread["artifact_id"] == artifact_id and not thread.get("locked_at"):
                     thread["locked_at"] = now
                     thread["updated_at"] = now
+            if notification is not None:
+                await self.enqueue_outbox(notification)
             return deepcopy(artifact)
 
     async def approve_artifact(
@@ -4301,6 +4316,7 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
                 current, artifact, inspection, expected_repo_version, expected_cdn_generation
             ):
                 await self.enqueue_job(precheck_job(artifact_id))
+                await self.enqueue_outbox(_submitted_event(row))
                 row.update(review_status=ReviewStatus.PRECHECKING.value, updated_at=_utc_now())
                 return False
             assert inspection is not None
@@ -5134,6 +5150,31 @@ def _check_publication_review(
         check_verified_repository(artifact["whitelist_approval"], verified_repository)
     if artifact.get("binding_valid") is False:
         raise ValueError("repository_authorization_changed")
+
+
+def artifact_status_event(
+    artifact: Mapping[str, Any],
+    event_type: str,
+    suffix: str,
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "event_type": event_type,
+        "aggregate_type": "artifact",
+        "aggregate_id": artifact["id"],
+        "recipient_user_id": artifact.get("submitted_by"),
+        "payload": {
+            "artifact_id": artifact["id"],
+            "plugin_id": artifact["plugin_id"],
+            **({"suppress_email": True} if artifact.get("suppress_email") is True else {}),
+            **dict(extra or {}),
+        },
+        "dedupe_key": f"artifact:{artifact['id']}:{suffix}",
+    }
+
+
+def _submitted_event(artifact: Mapping[str, Any]) -> dict[str, Any]:
+    return artifact_status_event(artifact, "artifact_submitted", "submitted")
 
 
 def _record(row: Mapping[str, Any]) -> dict[str, Any]:

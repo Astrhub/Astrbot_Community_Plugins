@@ -34,7 +34,7 @@ from .malware import (
 from .notifications import ArtifactNotificationDispatcher
 from .orchestration import ReviewOrchestrator, StageToolSnapshot, review_run_type_for_job
 from .policy import ReviewPolicyStage
-from .repository import ArtifactRepository
+from .repository import ArtifactRepository, artifact_status_event
 from .publication import check_publish_payload
 from .publication_authorization import PublicationAuthorizationClient, PublicationAuthorizationError
 from .runtime_dispatch import RuntimeDispatchController
@@ -511,20 +511,11 @@ class ArtifactJobRunner:
                 and not will_retry
                 and artifact["review_status"] == ReviewStatus.QUARANTINED.value
                 and job.get("idempotency_key") == f"cdn-whitelist-publish:{artifact_id}"
-                and error_code in {"review_policy_unavailable", "quarantine_object_missing"}
+                and error_code == "quarantine_object_missing"
             ):
-                payload = job["payload"]
-                try:
-                    await self.repository.prepare_whitelist_publication(
-                        artifact,
-                        None,
-                        expected_repo_version=payload["expected_repo_version"],
-                        expected_cdn_generation=payload["cdn_generation"],
-                    )
-                except CdnPublicationError:
-                    LOGGER.info(
-                        "CDN consent changed before whitelist fallback: artifact=%s", artifact_id
-                    )
+                await self._reject_whitelist_package(
+                    artifact, PrecheckError(error_code, "隔离包不存在，未能发布 CDN 版本")
+                )
             return
         if job_type == JobType.REVOKE.value and not will_retry:
             artifact = await self.repository.get_artifact(artifact_id)
@@ -756,14 +747,6 @@ class ArtifactJobRunner:
                     expected_cdn_generation=generation,
                 )
                 return
-            if self.advanced_review_enabled and not audit:
-                snapshot = await self.repository.snapshot_active_review_policy(artifact["id"])
-                policy_id = (snapshot or {}).get("policy_version_id")
-                if not policy_id or not await self.repository.get_review_policy(policy_id):
-                    raise JobExecutionError(
-                        "review_policy_unavailable", "没有可用的审查策略快照", retryable=True
-                    )
-                artifact = {**artifact, "policy_version_id": policy_id}
             with tempfile.TemporaryDirectory(prefix="artifact-publish-") as directory:
                 path = Path(directory) / "source.zip"
                 await self.storage.download_quarantine(artifact["quarantine_key"], path)
@@ -841,9 +824,10 @@ class ArtifactJobRunner:
             "review_target_changed",
             "approved_version_conflict",
             "published_version_conflict",
+            "quarantine_object_missing",
         }:
             risk = "none"
-        rejected = await self.repository.decide_artifact(
+        await self.repository.decide_artifact(
             artifact["id"],
             action="auto_reject",
             target_status=ReviewStatus.REJECTED.value,
@@ -853,11 +837,13 @@ class ArtifactJobRunner:
             idempotency_key=f"whitelist-package-reject:{artifact['id']}",
             rejection_code=error.code,
             risk_level=risk,
+            notification=artifact_status_event(
+                artifact,
+                "artifact_publish_failed",
+                f"publish-failed:{error.code}",
+                {"code": error.code},
+            ),
         )
-        if rejected:
-            await self._status_event(
-                rejected, "artifact_rejected", "rejected", {"code": error.code}
-            )
 
     async def _publish_approved(
         self,
@@ -1088,19 +1074,7 @@ class ArtifactJobRunner:
         extra: Mapping[str, Any] | None = None,
     ) -> None:
         await self.repository.enqueue_outbox(
-            {
-                "event_type": event_type,
-                "aggregate_type": "artifact",
-                "aggregate_id": artifact["id"],
-                "recipient_user_id": artifact.get("submitted_by"),
-                "payload": {
-                    "artifact_id": artifact["id"],
-                    "plugin_id": artifact["plugin_id"],
-                    **({"suppress_email": True} if artifact.get("suppress_email") is True else {}),
-                    **dict(extra or {}),
-                },
-                "dedupe_key": f"artifact:{artifact['id']}:{suffix}",
-            }
+            artifact_status_event(artifact, event_type, suffix, extra)
         )
 
 

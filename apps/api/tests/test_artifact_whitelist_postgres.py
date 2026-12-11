@@ -3,24 +3,30 @@
 import asyncio
 import uuid
 from contextlib import asynccontextmanager
+from email import policy
+from email.parser import BytesParser
 from pathlib import Path
 from types import SimpleNamespace
 
 import asyncpg
 import pytest
+import httpx
 from fastapi import HTTPException
 
 from app.artifacts.archive import ArchivePrechecker
 from app.artifacts.jobs import ArtifactJobRunner
 from app.artifacts.models import new_domain_id
+from app.artifacts.notifications import ArtifactNotificationDispatcher
 from app.artifacts.publication_authorization import PublicationAuthorizationError
 from app.artifacts.repository import PgArtifactRepository
+from app.artifacts.service import ArtifactService
 from app.artifacts.static_scan import StaticScanner
 from app.artifacts.storage import LocalArtifactStorage, build_quarantine_key
 from app.artifacts.whitelist import inspect_whitelist_archive
 from app.cdn import CdnSubscriptions
 from app.config import load_settings
 from app.github_authorization import verify_publication_access
+from app.main import create_app
 from app.schema_migrations import apply_schema_migrations
 from app.store import SCHEMA_SQL, PgRedisMarketStore
 from test_advanced_artifact_postgres import _configure_json_codec, database_url, seed_market
@@ -190,10 +196,91 @@ async def queue_package(
     )
 
 
+async def assert_publication_delivery(db, repo, artifact_id, event_type, status):
+    messages = []
+
+    async def receive_smtp(reader, writer):
+        writer.write(b"220 localhost ready\r\n")
+        try:
+            while line := await reader.readline():
+                command = line.split()[0].upper()
+                if command == b"DATA":
+                    writer.write(b"354 send message\r\n")
+                    await writer.drain()
+                    message = await reader.readuntil(b"\r\n.\r\n")
+                    messages.append(BytesParser(policy=policy.default).parsebytes(message[:-3]))
+                elif command == b"QUIT":
+                    writer.write(b"221 goodbye\r\n")
+                    break
+                elif command not in {b"EHLO", b"HELO", b"MAIL", b"RCPT"}:
+                    writer.write(b"502 unsupported\r\n")
+                    continue
+                writer.write(b"250 OK\r\n")
+                await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    await db.execute(
+        "UPDATE market_users SET notification_email='owner@example.test' WHERE id='owner-1'"
+    )
+    async with await asyncio.start_server(receive_smtp, "127.0.0.1", 0) as smtp:
+        settings = load_settings(
+            {
+                "APP_ENV_FILE": "/dev/null",
+                "EMAIL_PROVIDER": "smtp",
+                "SMTP_HOST": "127.0.0.1",
+                "SMTP_PORT": str(smtp.sockets[0].getsockname()[1]),
+                "SMTP_ENCRYPTION": "none",
+                "SMTP_FROM": "market@example.test",
+            }
+        )
+        dispatcher = ArtifactNotificationDispatcher(
+            repository=repo,
+            store=repo.store,
+            settings=settings,
+            worker_id="test-mail",
+            lease_seconds=60,
+        )
+        assert await dispatcher.run_once() == 1
+        assert await dispatcher.run_once() == 0
+
+    (station,) = await db.fetch("SELECT * FROM market_notifications")
+    assert station["metadata"]["event_type"] == event_type
+    assert station["metadata"]["artifact_id"] == artifact_id
+    assert station["user_id"] == "owner-1"
+    (email,) = messages
+    assert email["To"] == "owner@example.test" and station["title"] in email["Subject"]
+    body = email.get_body(preferencelist=("plain",)).get_content()
+    assert f"状态：{status}" in body
+    for content in (body, station["body"]):
+        assert "过审" not in content and "通过审查" not in content
+
+
 def test_whitelist_publish_and_redelivery_against_postgres(tmp_path):
     async def run():
-        async with whitelist_market(tmp_path) as (_, repo, storage, worker):
-            artifact = await queue_package(repo, storage)
+        async with whitelist_market(tmp_path) as (db, repo, storage, worker):
+            worker.configure_advanced_review(True)
+            assert await repo.get_active_review_policy() is None
+            service = ArtifactService(
+                repository=repo, storage=storage, github=None, max_upload_bytes=65536
+            )
+            plugin = await repo.store.get_plugin("plugin-1")
+            user = await repo.store.get_user_by_id("owner-1")
+            user["_repository_authorization"] = {
+                "mode": "site_admin",
+                "user_id": user["id"],
+                "normalized_repo": REPO,
+            }
+            archive = plugin_zip()
+            artifact = await service.submit_upload(
+                plugin=plugin, user=user, stream=byte_stream(archive)
+            )
+            duplicate = await service.submit_upload(
+                plugin=plugin, user=user, stream=byte_stream(archive)
+            )
+            assert duplicate["id"] == artifact["id"]
+            assert not await repo.list_pending_outbox(10)
             (job,) = await repo.list_artifact_jobs(artifact["id"])
             assert job["type"] == "publish" and artifact["review_status"] == "quarantined"
             assert not await repo.list_current_publications(["plugin-1"])
@@ -215,6 +302,10 @@ def test_whitelist_publish_and_redelivery_against_postgres(tmp_path):
             assert decision["metadata"]["tree_sha256"] == current["tree_sha256"]
             (finished,) = await repo.list_artifact_jobs(artifact["id"])
             assert finished["id"] == job["id"] and finished["status"] == "succeeded"
+            assert current["policy_version_id"] is None
+            await assert_publication_delivery(
+                db, repo, artifact["id"], "artifact_published", "已发布"
+            )
 
     asyncio.run(run())
 
@@ -311,6 +402,15 @@ def test_whitelist_worker_validates_quarantine_before_publish(tmp_path, case, co
             assert not await repo.list_review_runs(artifact["id"])
             (decision,) = await repo.list_review_decisions(artifact["id"])
             assert decision["action"] == "auto_reject"
+            (event,) = await repo.list_pending_outbox(10)
+            assert (
+                event["event_type"] == "artifact_publish_failed"
+                and event["payload"]["code"] == code
+            )
+            if case == "sha":
+                await assert_publication_delivery(
+                    db, repo, artifact["id"], "artifact_publish_failed", "发布失败"
+                )
 
     asyncio.run(run())
 
@@ -527,7 +627,7 @@ def test_empty_market_id_requires_valid_binding_history(tmp_path, missing):
     asyncio.run(run())
 
 
-def test_whitelist_missing_quarantine_returns_to_review_after_last_attempt(tmp_path):
+def test_whitelist_missing_quarantine_reports_publish_failure_after_last_attempt(tmp_path):
     async def run():
         async with whitelist_market(tmp_path) as (db, repo, storage, worker):
             artifact = await queue_package(repo, storage)
@@ -537,11 +637,10 @@ def test_whitelist_missing_quarantine_returns_to_review_after_last_attempt(tmp_p
             )
             assert await worker.run_once() == 1
             jobs = await repo.list_artifact_jobs(artifact["id"])
-            assert {(job["type"], job["status"]) for job in jobs} == {
-                ("publish", "failed"),
-                ("precheck", "queued"),
-            }
-            assert not await repo.list_review_decisions(artifact["id"])
+            assert [(job["type"], job["status"]) for job in jobs] == [("publish", "failed")]
+            (event,) = await repo.list_pending_outbox(10)
+            assert event["event_type"] == "artifact_publish_failed"
+            assert event["payload"]["code"] == "quarantine_object_missing"
 
     asyncio.run(run())
 
@@ -554,6 +653,61 @@ def test_demoted_owner_new_package_queues_only_precheck(tmp_path):
             (job,) = await repo.list_artifact_jobs(artifact["id"])
             assert job["type"] == "precheck" and job["payload"] == {}
             assert artifact["review_status"] == "quarantined"
+            (event,) = await repo.list_pending_outbox(10)
+            assert event["event_type"] == "artifact_submitted"
+
+    asyncio.run(run())
+
+
+def test_whitelist_patch_and_owner_refresh_against_postgres(tmp_path):
+    async def run():
+        async with whitelist_market(tmp_path) as (db, repo, _, _):
+            await db.execute("UPDATE market_plugins SET metadata=metadata-'cdn_whitelist'")
+            settings = load_settings({"APP_ENV_FILE": "/dev/null"})
+            app = create_app(settings, store=repo.store)
+            session = await repo.store.create_session("owner-1")
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://market.test",
+                cookies={settings.session_cookie_name: session["token"]},
+            ) as client:
+
+                async def refreshed():
+                    response = await client.get("/v1/me/plugins")
+                    assert response.status_code == 200
+                    (plugin,) = response.json()["items"]
+                    return plugin.get("cdn_whitelist", False)
+
+                assert await refreshed() is False
+                for enabled in (True, True, False):
+                    response = await client.patch(
+                        "/v1/plugins/plugin-1/cdn", json={"enabled": True, "whitelist": enabled}
+                    )
+                    assert (
+                        response.status_code == 200 and response.json()["cdn_whitelist"] is enabled
+                    )
+                    assert await refreshed() is enabled
+                await db.execute("UPDATE market_users SET role='core_admin' WHERE id='reviewer-1'")
+                other = await repo.store.create_session("reviewer-1")
+                core_headers = {"cookie": f"{settings.session_cookie_name}={other['token']}"}
+                allowed = await client.patch(
+                    "/v1/plugins/plugin-1/cdn",
+                    json={"enabled": True, "whitelist": True},
+                    headers=core_headers,
+                )
+                assert allowed.status_code == 200 and await refreshed() is True
+                disabled = await client.patch(
+                    "/v1/plugins/plugin-1/cdn", json={"enabled": True, "whitelist": False}
+                )
+                assert disabled.status_code == 200
+                await db.execute("UPDATE market_users SET role='user' WHERE id='owner-1'")
+                denied = await client.patch(
+                    "/v1/plugins/plugin-1/cdn",
+                    json={"enabled": True, "whitelist": True},
+                    headers=core_headers,
+                )
+                assert denied.status_code == 403
+                assert (await repo.store.get_plugin("plugin-1"))["cdn_whitelist"] is False
 
     asyncio.run(run())
 
@@ -578,6 +732,11 @@ def test_whitelist_revoked_before_approval_returns_to_ordinary_review(tmp_path):
             assert await worker.run_once(limit=2) == 2
             assert await worker.run_once() == 1
             assert (await repo.get_artifact(artifact["id"]))["review_status"] == "pending_review"
+            events = await repo.list_pending_outbox(10)
+            assert [e["event_type"] for e in events] == [
+                "artifact_submitted",
+                "artifact_pending_review",
+            ]
             await repo.approve_artifact(
                 artifact["id"],
                 reviewer=await repo.store.get_user_by_id("reviewer-1"),

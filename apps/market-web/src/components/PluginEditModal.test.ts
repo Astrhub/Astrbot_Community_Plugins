@@ -81,7 +81,7 @@ describe("PluginEditModal", () => {
     await wrapper.setProps({ plugin: { ...plugin, cdn_enabled: false } });
     expect(control.attributes("aria-checked")).toBe("false");
     expect((displayInput.element as HTMLInputElement).value).toBe("Draft Name");
-    expect(wrapper.text()).toContain("通过前不提供该版本的 CDN 链接");
+    expect(wrapper.text()).toContain("CDN 已关闭，仍可通过原 Git 仓库安装");
     wrapper.unmount();
   });
 
@@ -92,18 +92,34 @@ describe("PluginEditModal", () => {
     wrapper.unmount();
   });
 
-  it("shows admin-only CDN whitelist switch and emits whitelist toggle", async () => {
-    const targetPlugin = { ...plugin, cdn_whitelist: false };
-    const wrapper = mountModal({ plugin: targetPlugin, isAdminUser: true });
-    const switches = wrapper.findAll('[role="switch"]');
-    expect(switches.length).toBe(2);
-    expect(wrapper.text()).toContain("白名单直发");
-    await switches[1]!.trigger("click");
-    expect(wrapper.emitted("toggleCdn")).toEqual([
-      [{ plugin: targetPlugin, enabled: true, whitelist: true }],
-    ]);
-    wrapper.unmount();
-  });
+  it.each([undefined, false, true])(
+    "keeps whitelist %s until confirmed by the server",
+    async (value) => {
+      const targetPlugin = { ...plugin, ...(value === undefined ? {} : { cdn_whitelist: value }) };
+      const wrapper = mountModal({ plugin: targetPlugin, isAdminUser: true });
+      const control = wrapper.get('[aria-labelledby="modal-cdn-wl-label-demo"]');
+      const state = wrapper.get("#modal-cdn-wl-state-demo");
+      const enabled = value === true;
+      expect(control.attributes("aria-checked")).toBe(String(enabled));
+      expect(state.text()).toBe(enabled ? "已开启" : "已关闭");
+      await control.trigger("click");
+      await wrapper.setProps({ busyAction: "whitelist" });
+      await control.trigger("click");
+      expect(control.attributes("tabindex")).toBe("0");
+      expect(control.attributes("aria-checked")).toBe(String(enabled));
+      expect(state.text()).toBe("保存中…");
+      expect(wrapper.emitted("toggleCdn")).toEqual([
+        [{ plugin: targetPlugin, enabled: true, whitelist: !enabled }],
+      ]);
+      await wrapper.setProps({
+        busyAction: "",
+        plugin: { ...targetPlugin, cdn_whitelist: !enabled },
+      });
+      expect(control.attributes("aria-checked")).toBe(String(!enabled));
+      expect(state.text()).toBe(enabled ? "已关闭" : "已开启");
+      wrapper.unmount();
+    },
+  );
 
   it("submits trimmed draft changes via save event", async () => {
     const wrapper = mountModal();

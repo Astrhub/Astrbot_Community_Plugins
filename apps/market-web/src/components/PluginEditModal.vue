@@ -114,6 +114,8 @@ watch(
 );
 
 const isBusy = computed(() => Boolean(props.busyAction));
+const cdnEnabled = computed(() => props.plugin?.cdn_enabled === true);
+const whitelistEnabled = computed(() => cdnEnabled.value && props.plugin?.cdn_whitelist === true);
 const pluginKey = computed(() => (props.plugin ? String(props.plugin.id) : ""));
 const pluginTitle = computed(() => {
   if (!props.plugin) return "编辑插件";
@@ -324,32 +326,44 @@ function handleToggleCdn(enabled: boolean, whitelist?: boolean): void {
           <div class="cdn-switch-item">
             <span :id="`modal-cdn-label-${pluginKey}`" class="cdn-label">社区源 CDN</span>
             <n-switch
-              :value="plugin.cdn_enabled === true"
+              :value="cdnEnabled"
               :aria-labelledby="`modal-cdn-label-${pluginKey}`"
-              :disabled="isBusy"
+              :aria-describedby="`modal-cdn-state-${pluginKey}`"
+              :disabled="isBusy && busyAction !== 'cdn'"
+              :aria-disabled="isBusy"
+              :rubber-band="false"
               :loading="busyAction === 'cdn'"
               @update:value="(enabled: boolean) => handleToggleCdn(enabled)"
             />
+            <span :id="`modal-cdn-state-${pluginKey}`" role="status">
+              {{ busyAction === "cdn" ? "保存中…" : cdnEnabled ? "已开启" : "已关闭" }}
+            </span>
           </div>
-          <div v-if="isAdminUser && plugin.cdn_enabled === true" class="cdn-switch-item">
+          <div v-if="isAdminUser && cdnEnabled" class="cdn-switch-item">
             <span :id="`modal-cdn-wl-label-${pluginKey}`" class="cdn-label">白名单直发</span>
             <n-switch
-              :value="plugin.cdn_whitelist === true"
+              :value="whitelistEnabled"
               :aria-labelledby="`modal-cdn-wl-label-${pluginKey}`"
-              :disabled="isBusy"
-              :loading="busyAction === 'cdn'"
+              :aria-describedby="`modal-cdn-wl-state-${pluginKey}`"
+              :disabled="isBusy && busyAction !== 'whitelist'"
+              :aria-disabled="isBusy"
+              :rubber-band="false"
+              :loading="busyAction === 'whitelist'"
               @update:value="(whitelist: boolean) => handleToggleCdn(true, whitelist)"
             />
+            <span :id="`modal-cdn-wl-state-${pluginKey}`" role="status">
+              {{ busyAction === "whitelist" ? "保存中…" : whitelistEnabled ? "已开启" : "已关闭" }}
+            </span>
           </div>
         </div>
         <p class="cdn-note">
-          开启后每次新版本都会自动送审，通过前不提供该版本的 CDN 链接；关闭后仍可通过原 Git
-          仓库安装，不影响插件上架。
-          <template
-            v-if="isAdminUser && plugin.cdn_enabled === true && plugin.cdn_whitelist === true"
-          >
-            已开启管理员白名单直发。发布服务会验证新包和仓库权限，通过后才提供 CDN 下载。
+          <template v-if="whitelistEnabled">
+            符合白名单条件的新版本直接进入发布队列，插件包和仓库权限验证通过后提供 CDN 下载。
           </template>
+          <template v-else-if="cdnEnabled">
+            新版本自动送审，通过前不提供该版本的 CDN 链接。
+          </template>
+          <template v-else>CDN 已关闭，仍可通过原 Git 仓库安装，不影响插件上架。</template>
           <template
             v-if="plugin.repo && !isGithubRepoUrl(plugin.repo) && plugin.cdn_enabled !== true"
           >
@@ -570,6 +584,11 @@ function handleToggleCdn(enabled: boolean, whitelist?: boolean): void {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+}
+
+.cdn-switch-item :deep(.n-switch .n-switch__rail),
+.cdn-switch-item :deep(.n-switch .n-switch__button) {
+  transition: none;
 }
 
 .cdn-label {

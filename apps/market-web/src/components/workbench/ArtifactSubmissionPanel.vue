@@ -76,7 +76,7 @@ function submitGithub(): void {
     </NAlert>
     <template v-else>
       <NAlert class="submission-panel__notice" type="info" :bordered="false">
-        包审查用于社区源 CDN。请先在个人界面开启 CDN；每个新版本通过审查后才提供对应资源链接。
+        请先在个人界面开启 CDN。普通版本通过审查后提供下载；符合管理员白名单条件的版本在发布时验证。
       </NAlert>
       <NSelect
         v-model:value="pluginId"
@@ -100,7 +100,7 @@ function submitGithub(): void {
               :disabled="!pluginId || !selectedFile"
               @click="submitUpload"
             >
-              {{ isResubmission ? "重新提交 ZIP" : "上传并进入隔离审查" }}
+              {{ isResubmission ? "重新提交 ZIP" : "提交 ZIP" }}
             </NButton>
           </div>
         </NTabPane>

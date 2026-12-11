@@ -224,7 +224,11 @@ def build_artifact_router() -> APIRouter:
                 plugin["id"],
                 enabled=True,
                 actor=user,
-                authorization=proof,
+                authorization=(
+                    None
+                    if plugin.get("cdn_whitelist") is True and proof.get("mode") == "site_admin"
+                    else proof
+                ),
                 queue_review=False,
             )
         except PermissionError as exc:
