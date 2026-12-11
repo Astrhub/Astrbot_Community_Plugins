@@ -74,7 +74,7 @@ class PostgresGithubAppStore:
             )
             yield connection, unpack(row)
 
-    async def _save_installation(
+    async def _pg_save_installation(
         self,
         connection: asyncpg.Connection,
         installation: Record,
@@ -157,7 +157,7 @@ class PostgresGithubAppStore:
         async with self._installation_transaction(iid) as (connection, current):
             if not claim_matches(record, current, expected_updated_at):
                 return None
-            return await self._save_installation(
+            return await self._pg_save_installation(
                 connection,
                 installation_record(record, current),
                 repository_records(iid, repos) if repos is not None else None,
@@ -170,7 +170,7 @@ class PostgresGithubAppStore:
         async with self._installation_transaction(iid) as (connection, current):
             if not snapshot_matches(current, record, expected_updated_at):
                 return None
-            return await self._save_installation(
+            return await self._pg_save_installation(
                 connection, installation_record(record, current), repository_records(iid, repos)
             )
 
@@ -209,7 +209,7 @@ class PostgresGithubAppStore:
             ):
                 return current
             now = timestamp(current["updated_at"])
-            return await self._save_installation(
+            return await self._pg_save_installation(
                 connection,
                 {
                     **current,
@@ -221,7 +221,7 @@ class PostgresGithubAppStore:
                 {},
             )
 
-    async def _change_repos(
+    async def _pg_change_repos(
         self, installation_id: str, added: list[Record], removed: list[str] | None
     ) -> list[Record]:
         iid = str(installation_id)
@@ -229,7 +229,7 @@ class PostgresGithubAppStore:
             if not current or current["status"] != "active":
                 return []
             try:
-                await self._save_installation(
+                await self._pg_save_installation(
                     connection,
                     {**current, "updated_at": timestamp(current["updated_at"])},
                     repository_records(iid, added),
@@ -244,12 +244,12 @@ class PostgresGithubAppStore:
     async def replace_github_app_installation_repos(
         self, installation_id: str, repos: list[Record]
     ) -> list[Record]:
-        return await self._change_repos(installation_id, repos, None)
+        return await self._pg_change_repos(installation_id, repos, None)
 
     async def apply_github_app_installation_repo_delta(
         self, installation_id: str, added: list[Record], removed: list[str]
     ) -> list[Record]:
-        return await self._change_repos(installation_id, added, removed)
+        return await self._pg_change_repos(installation_id, added, removed)
 
     async def list_github_app_installation_repos(self, installation_id: str) -> list[Record]:
         return [unpack(row) for row in await self._pool().fetch(LIST_REPOS, str(installation_id))]

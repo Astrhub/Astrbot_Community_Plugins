@@ -556,7 +556,13 @@ def create_app(
 
     register_routes(app)
     app.include_router(build_artifact_router())
-    app.include_router(build_github_app_router(runtime_settings_for_app=runtime_settings_for_app))
+    app.include_router(
+        build_github_app_router(
+            runtime_settings_for_app=runtime_settings_for_app,
+            set_cookie=set_cookie,
+            delete_cookie=delete_cookie,
+        )
+    )
     app.include_router(
         build_email_account_router(
             runtime_settings_for_app=runtime_settings_for_app,

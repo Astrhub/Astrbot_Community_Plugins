@@ -89,9 +89,41 @@ def _return_path(target: str, result: str = "") -> str:
     return destination
 
 
-def _redirect_back(request: Request, settings: Settings, result: str) -> Response:
-    from .main import delete_cookie
+def _default_set_cookie(
+    response: Response,
+    name: str,
+    value: str,
+    settings: Settings,
+    max_age: int | None = None,
+) -> None:
+    response.set_cookie(
+        name,
+        value,
+        httponly=True,
+        secure=settings.cookie_secure,
+        samesite=settings.cookie_same_site.lower(),
+        max_age=max_age or settings.session_max_age_seconds,
+        path="/",
+    )
 
+
+def _default_delete_cookie(response: Response, name: str, settings: Settings) -> None:
+    response.delete_cookie(
+        name,
+        path="/",
+        httponly=True,
+        secure=settings.cookie_secure,
+        samesite=settings.cookie_same_site.lower(),
+    )
+
+
+def _redirect_back(
+    request: Request,
+    settings: Settings,
+    result: str,
+    *,
+    delete_cookie: Callable[[Response, str, Settings], None] = _default_delete_cookie,
+) -> Response:
     target = _return_path(request.cookies.get(NEXT_COOKIE, ""), result)
     response = RedirectResponse(
         settings.web_url.rstrip("/") + target, status_code=302, headers=github.PRIVATE
@@ -244,6 +276,9 @@ async def _dispatch(
 
 def build_github_app_router(
     runtime_settings_for_app: Callable[[Any], Awaitable[Settings]] | None = None,
+    *,
+    set_cookie: Callable[..., None] = _default_set_cookie,
+    delete_cookie: Callable[[Response, str, Settings], None] = _default_delete_cookie,
 ) -> APIRouter:
     router = APIRouter(tags=["user"])
 
@@ -254,8 +289,6 @@ def build_github_app_router(
 
     @router.get("/v1/auth/github-app/install", summary="发起 GitHub App 安装授权")
     async def install(request: Request, return_to: str = "", next: str = "") -> Response:
-        from .main import set_cookie
-
         settings = await _settings(request)
         session = _session_token(request, settings)
         uid = await _session_user(request, session)
@@ -290,7 +323,9 @@ def build_github_app_router(
         uid = await _session_user(request, session)
         github.require_app(settings)
         if setup_action == "request":
-            return _redirect_back(request, settings, "pending_approval")
+            return _redirect_back(
+                request, settings, "pending_approval", delete_cookie=delete_cookie
+            )
         iid = github.github_id(installation_id)
         if setup_action not in {"install", "update"} or not code or not iid:
             raise github.app_error(
@@ -335,7 +370,7 @@ def build_github_app_router(
             )
             if not claimed:
                 raise _conflict()
-        return _redirect_back(request, settings, "connected")
+        return _redirect_back(request, settings, "connected", delete_cookie=delete_cookie)
 
     @router.get(INSTALLATIONS, summary="列出当前账号的 GitHub App 安装与授权仓库")
     async def installations(request: Request, response: Response) -> dict[str, Any]:
