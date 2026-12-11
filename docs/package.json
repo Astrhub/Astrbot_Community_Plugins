@@ -1,0 +1,12 @@
+{
+  "name": "astrhub-market-handbook",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vitepress build",
+    "preview": "python3 -m http.server 4174 --bind 127.0.0.1 --directory .vitepress/dist"
+  },
+  "devDependencies": {
+    "vitepress": "1.6.4"
+  }
+}
