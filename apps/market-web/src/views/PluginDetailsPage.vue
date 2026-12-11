@@ -53,6 +53,7 @@ import { useExternalOpenConfirm } from "../composables/useExternalOpenConfirm";
 import AppFooter from "../components/AppFooter.vue";
 import AppHeader from "../components/AppHeader.vue";
 import GitProviderIcon from "../components/GitProviderIcon.vue";
+import PluginInstallDialog from "../components/plugin/PluginInstallDialog.vue";
 import PluginReportForm from "../components/plugin/PluginReportForm.vue";
 import { pluginDetailPath } from "../utils/pluginRoute";
 import { resolvePluginCredits } from "../utils/pluginCredits";
@@ -633,6 +634,11 @@ async function toggleCommentLike(payload: { comment: Comment; liked: boolean }):
           </div>
 
           <div class="plugin-hero__actions">
+            <PluginInstallDialog
+              :key="plugin.id"
+              :plugin="plugin"
+              :registry-url="store.pluginSourceUrl"
+            />
             <n-button
               v-if="likesEnabled"
               type="primary"
