@@ -11,6 +11,7 @@
 - **浏览、检索与 SEO**：插件卡片网格、关键词与模糊搜索、标签与官方分类筛选、多种排序（更新时间、星标、点赞、评论、随机）与 URL 查询分页；插件详情页（`/plugin/{username}/{name}`）与作者页（`/author/{username}`）支持独立路由、Markdown README 渲染、仓库目录浏览、文本/图片预览以及运行时 SEO 与 Sitemap；海外平台（`GitLab.com` / `Gitea`）的插件 Logo、README 仓库内图片与海外用户头像提供受限服务端代理，国内平台（Gitee / AtomGit）保持直连。
 - **可选社区源 CDN 与插件包审查**：提交插件默认关闭 CDN（通过原仓库直连安装，非 GitHub 仓库直连需 AstrBot `v4.27.0+`）；按插件开启 CDN 后，ZIP、公开 GitHub 仓库（优先采用正式 Release ZIP）或受支持第三方 OAuth 平台仓库（`source_type="git"`，按固定 commit SHA 拉取官方 HTTPS 归档）会固定为不可变 artifact 进入私有隔离区，经预检、静态分析、依赖漏洞/ClamAV/YARA/LLM 辅助审查、一次性容器运行时探针和人工复核后才发布到 CDN；管理员自有 CDN 插件可选白名单直发，在通过压缩包预检并写入审计决策后直接发布。
 - **版本审查工作台**：`/plugin-workbench` 提供作者版本历史、文件 diff 与自动审查发现，以及管理员待审队列、评论、人工批准、重跑审查、重试发布与安全下架。
+- **插件协作管理**：主号可通过 `/v1/me/plugin-grants` 显式邀请协作者按指定插件（`selected`）或全部插件（`all_future`，含未来新增）协助管理，邀请 7 天有效；协作者可编辑展示元数据、刷新仓库、上下架、开关 CDN、上传版本、回复审查评论，`all_future` 协作者还可代主号提交新插件（插件归属主号）。协作者不能修改插件 `repo`、开启 CDN 白名单直发或参与自审批准；主号撤销、协作者退出或缩减范围后立即失效，基于协作者个人 OAuth 的 CDN 订阅会同步阻断并提醒主号重新确认。
 - **站内插件举报**：登录后可在已上架插件的详情页选择“举报插件”。管理员在工作台的“插件举报”中核查并结案，无需插件开启 CDN。
 - **GitHub 元数据同步**：后台任务周期性同步仓库星标、版本与 README，支持多 API Token 轮转应对速率限制；插件所有者与管理员也可手动触发刷新。
 - **社区互动与通知中心**：服务端持久化嵌套评论（Markdown + 语法高亮）、插件与评论点赞；回复、点赞、审核与下架事件自动触发站内通知，支持按维度配置站内与邮件通知偏好。
@@ -335,7 +336,7 @@ EMAIL_PROVIDER=disabled
 
 邮箱注册账号与 GitHub OAuth 身份解耦，OAuth 绑定记录保存在通用 `market_oauth_identities` 表中。OAuth 用户不会自动成为核心管理员；受信任组织成员（`GITHUB_ADMIN_ORG`）登录后可自动提权为 `admin`。权限实现位于 [apps/api/app/auth.py](apps/api/app/auth.py) 与 [apps/api/app/oauth_identities.py](apps/api/app/oauth_identities.py)，完整安全模型见 [docs/security.md](docs/security.md)。
 
-团队可通过 [GitHub App 安装授权](docs/github-repository-selection.md#团队-github-app-授权) 管理组织插件仓库，无需绑定员工个人 OAuth。
+团队可通过 [GitHub App 安装授权](docs/github-repository-selection.md#团队-github-app-授权) 管理组织插件仓库，无需绑定员工个人 OAuth。主号也可通过协作授权邀请其他用户协助管理插件：纯邮箱用户持有有效被授权记录即可查看协管插件与审查工作台；协作者开启 CDN 或代提交时优先复用主号 GitHub App 安装，无安装时回退协作者个人 OAuth 写权限，规则详见 [docs/github-repository-selection.md](docs/github-repository-selection.md)。
 
 ## AstrBot 集成
 

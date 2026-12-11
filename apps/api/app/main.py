@@ -59,13 +59,12 @@ from .cdn import (
 from .artifacts.github_source import COMMIT_PATTERN, GithubSourceError, ResolvedGithubSource
 from .artifacts.review_source import ReviewSource, github_version_target
 from .auth import (
+    PluginManagementAccess,
     Role,
     authenticate_api_key,
-    can_configure_plugin_cdn,
-    can_edit_plugin,
     can_issue_write_api_key,
     can_manage_admins,
-    can_manage_plugin_submission,
+    can_manage_plugin_submission_async,
     can_moderate_community,
     can_moderate_plugins,
     can_publish_announcement,
@@ -74,6 +73,7 @@ from .auth import (
     is_core_admin,
     normalize_role,
     require_api_key,
+    resolve_plugin_management_access,
     verify_password,
 )
 from .config import (
@@ -122,9 +122,12 @@ from .git_sources.registry import (
 )
 from .git_sources.routes import build_git_provider_router, normalize_oauth_return_path
 from .github_app_routes import build_github_app_router
+from .plugin_grant_routes import build_plugin_grant_router
 from .github_read_access import optional_installation_token
 from .github_authorization import (
     access_for_request,
+    require_plugin_repository_access,
+    require_plugin_submission_gate,
     require_repository_access,
     save_authorization,
     verify_publication_access,
@@ -572,6 +575,13 @@ def create_app(
             set_cookie=set_cookie,
             is_valid_email=is_valid_email,
             send_email=send_email,
+        )
+    )
+    app.include_router(
+        build_plugin_grant_router(
+            runtime_settings_for_app=runtime_settings_for_app,
+            call_store=call_store,
+            require_user=require_user,
         )
     )
     app.include_router(
@@ -1230,8 +1240,12 @@ def register_routes(app: FastAPI) -> None:
     )
     async def my_plugins(request: Request) -> dict[str, list[dict[str, Any]]]:
         user = await require_user(request)
-        tier = await resolve_account_tier(get_store(request), user)
-        if not is_developer_tier(tier):
+        store = get_store(request)
+        tier = await resolve_account_tier(store, user)
+        is_developer = is_developer_tier(tier)
+        if not is_developer and not await call_store(
+            request, "has_any_active_incoming_plugin_grant", user["id"]
+        ):
             raise HTTPException(
                 403,
                 {
@@ -1239,14 +1253,18 @@ def register_routes(app: FastAPI) -> None:
                     "error": "仅开发者及以上身份可查看自己的插件",
                 },
             )
-        return {
-            "items": await call_store(
+        items = (
+            await call_store(
                 request,
                 "list_user_plugins",
                 user["id"],
                 user.get("github_login") or "",
             )
-        }
+            if is_developer
+            else []
+        )
+        delegated = await call_store(request, "list_delegated_plugins_for_user", user["id"])
+        return {"items": items, "delegated_items": delegated}
 
     @app.get(
         "/v1/me/api-keys",
@@ -1899,15 +1917,30 @@ def register_routes(app: FastAPI) -> None:
         settings = await runtime_settings_for_app(request.app)
         if not settings.market_submissions_enabled:
             raise error(403, "Plugin submissions are closed")
-        local_override = allow_local_admin_repo_override(settings, user)
-        await require_submission_oauth_gate(request, user, allow_override=local_override)
-        proof = await require_repository_access(
-            request,
-            user,
-            payload.repo,
-            admin_override=local_override,
-            expected_repository_id=payload.repository_id,
+        target_owner, delegated_access = await resolve_submission_owner(
+            request, user, payload.owner_user_id
         )
+        local_override = allow_local_admin_repo_override(settings, user) and not delegated_access
+        if delegated_access:
+            await require_plugin_submission_gate(
+                get_store(request), user, target_owner["id"], allow_override=local_override
+            )
+            proof = await require_plugin_repository_access(
+                request,
+                user,
+                {"id": "", "owner_user_id": target_owner["id"], "repo": payload.repo},
+                delegated_access,
+                expected_repository_id=payload.repository_id,
+            )
+        else:
+            await require_submission_oauth_gate(request, user, allow_override=local_override)
+            proof = await require_repository_access(
+                request,
+                user,
+                payload.repo,
+                admin_override=local_override,
+                expected_repository_id=payload.repository_id,
+            )
         try:
             return await fetch_plugin_submission_metadata_preview(
                 proof["repo"],
@@ -1941,11 +1974,14 @@ def register_routes(app: FastAPI) -> None:
         settings = await runtime_settings_for_app(request.app)
         if not settings.market_submissions_enabled:
             raise error(403, "Plugin submissions are closed")
-        data = payload.model_dump(exclude={"cdn_whitelist"})
+        data = payload.model_dump(exclude={"cdn_whitelist", "owner_user_id"})
+        target_owner, delegated_access = await resolve_submission_owner(
+            request, user, payload.owner_user_id
+        )
         cdn_whitelist_flag = (
             payload.cdn_whitelist if "cdn_whitelist" in payload.model_fields_set else None
         )
-        if cdn_whitelist_flag and not is_admin(user):
+        if cdn_whitelist_flag and (delegated_access or not is_admin(user)):
             raise HTTPException(
                 403,
                 {"code": "cdn_whitelist_admin_only", "error": "CDN 白名单直发仅限管理员使用"},
@@ -1956,20 +1992,37 @@ def register_routes(app: FastAPI) -> None:
         )
         data["category_explicit"] = explicit_category_submitted
         if explicit_category_submitted:
-            data["category_source"] = "reviewer" if is_admin(user) else "user"
-        local_admin_override = allow_local_admin_repo_override(
-            settings,
-            user,
-            cdn_enabled_flag=data["cdn_enabled"],
+            data["category_source"] = (
+                "reviewer" if is_admin(user) and not delegated_access else "user"
+            )
+        local_admin_override = (
+            allow_local_admin_repo_override(
+                settings,
+                user,
+                cdn_enabled_flag=data["cdn_enabled"],
+            )
+            and not delegated_access
         )
-        await require_submission_oauth_gate(request, user, allow_override=local_admin_override)
-        proof = await require_repository_access(
-            request,
-            user,
-            data["repo"],
-            admin_override=local_admin_override,
-            expected_repository_id=data.pop("repository_id", ""),
-        )
+        if delegated_access:
+            await require_plugin_submission_gate(
+                get_store(request), user, target_owner["id"], allow_override=local_admin_override
+            )
+            proof = await require_plugin_repository_access(
+                request,
+                user,
+                {"id": "", "owner_user_id": target_owner["id"], "repo": data["repo"]},
+                delegated_access,
+                expected_repository_id=data.pop("repository_id", ""),
+            )
+        else:
+            await require_submission_oauth_gate(request, user, allow_override=local_admin_override)
+            proof = await require_repository_access(
+                request,
+                user,
+                data["repo"],
+                admin_override=local_admin_override,
+                expected_repository_id=data.pop("repository_id", ""),
+            )
         data["repo"] = proof["repo"]
         data["repo_provider"] = str(
             proof.get("provider") or parse_repository_ref(proof["repo"]).provider
@@ -1978,14 +2031,20 @@ def register_routes(app: FastAPI) -> None:
         data["normalized_repo"] = str(
             proof.get("normalized_repo") or parse_repository_ref(proof["repo"]).normalized_repo
         )
-        existing = await call_store(request, "get_owned_plugin_by_name", user["id"], data["name"])
+        existing = await call_store(
+            request, "get_owned_plugin_by_name", target_owner["id"], data["name"]
+        )
         if existing:
-            if not can_edit_plugin(user, existing):
+            existing_access = await resolve_plugin_management_access(
+                get_store(request), user, existing
+            )
+            if existing_access.role == "none":
                 raise error(403, "Plugin is already owned by another user")
-            current_proof = await require_repository_access(
+            current_proof = await require_plugin_repository_access(
                 request,
                 user,
-                existing["repo"],
+                existing,
+                existing_access,
                 admin_override=local_admin_override,
             )
             if not local_admin_override and current_proof.get("id") != proof.get("id"):
@@ -2022,7 +2081,7 @@ def register_routes(app: FastAPI) -> None:
                         "error": "CDN 审查服务暂不可用，请稍后再试或取消 CDN",
                     },
                 )
-            plugin = await call_store(request, "register_plugin", user, data)
+            plugin = await call_store(request, "register_plugin", target_owner, data)
             if existing:
                 metadata = {
                     key: value
@@ -2043,7 +2102,9 @@ def register_routes(app: FastAPI) -> None:
             )
             queued = await CdnSubscriptions(request.app.state.store).get(plugin["id"])
             return {**plugin, "cdn_review_pending": queued["state"] != "submitted"}
-        plugin = await call_store(request, "submit_plugin", user, data)
+        plugin = await call_store(
+            request, "submit_plugin", target_owner, data, submitted_by=user["id"]
+        )
         plugin = await CdnSubscriptions(request.app.state.store).configure(
             plugin["id"],
             enabled=False,
@@ -2067,9 +2128,21 @@ def register_routes(app: FastAPI) -> None:
     ) -> dict[str, Any]:
         user = await require_user(request)
         plugin = await get_plugin_or_404(request, plugin_id)
-        if not can_configure_plugin_cdn(user, plugin):
-            raise error(403, "Forbidden")
-        subscriptions = CdnSubscriptions(request.app.state.store)
+        store = get_store(request)
+        is_owner = plugin.get("owner_user_id") == user.get("id")
+        access = await resolve_plugin_management_access(store, user, plugin)
+        if not (is_core_admin(user) or is_owner):
+            grant = await call_store(
+                request,
+                "find_active_plugin_management_grant",
+                user["id"],
+                owner_user_id=plugin["owner_user_id"],
+                plugin_id=plugin["id"],
+            )
+            if not grant:
+                raise error(403, "Forbidden")
+            access = PluginManagementAccess("collaborator", grant)
+        subscriptions = CdnSubscriptions(store)
         existing_sub = await subscriptions.get(plugin_id)
         whitelist_unchanged = payload.whitelist is None or bool(payload.whitelist) == cdn_whitelist(
             plugin
@@ -2077,7 +2150,7 @@ def register_routes(app: FastAPI) -> None:
         if cdn_enabled(plugin) == payload.enabled and existing_sub and whitelist_unchanged:
             return plugin
         if payload.whitelist is True:
-            if not is_admin(user):
+            if access.role == "collaborator" or not is_admin(user):
                 raise HTTPException(
                     403,
                     {"code": "cdn_whitelist_admin_only", "error": "CDN 白名单直发仅限管理员使用"},
@@ -2094,13 +2167,15 @@ def register_routes(app: FastAPI) -> None:
                 )
         proof = None
         if payload.enabled and (not cdn_enabled(plugin) or not existing_sub):
-            await require_submission_oauth_gate(request, user, allow_override=is_core_admin(user))
+            await require_plugin_submission_gate(
+                store, user, plugin["owner_user_id"], allow_override=is_core_admin(user)
+            )
             runtime = request.app.state.artifact_runtime
             if not runtime.available or runtime.service is None:
                 raise HTTPException(
                     503, {"code": "cdn_unavailable", "error": "CDN 审查服务暂不可用"}
                 )
-            proof = await require_repository_access(request, user, plugin["repo"])
+            proof = await require_plugin_repository_access(request, user, plugin, access)
         configured = await subscriptions.configure(
             plugin_id,
             enabled=payload.enabled,
@@ -2250,14 +2325,25 @@ def register_routes(app: FastAPI) -> None:
     ) -> dict[str, Any]:
         user = await require_user(request)
         plugin = await get_plugin_or_404(request, plugin_id)
-        if not can_edit_plugin(user, plugin):
+        store = get_store(request)
+        access = await resolve_plugin_management_access(store, user, plugin)
+        if access.role == "none":
             raise error(403, "Forbidden")
         patch = payload.model_dump(exclude_unset=True)
+        if access.role == "collaborator" and "repo" in patch:
+            raise HTTPException(
+                403,
+                {
+                    "code": "collaborator_repo_change_forbidden",
+                    "error": "协作者无权修改插件仓库地址",
+                },
+            )
         category_in_patch = "category" in patch
         requested_category = patch.get("category")
         if "repo" in patch:
             await require_submission_oauth_gate(request, user, allow_override=is_admin(user))
-        await require_repository_access(request, user, plugin["repo"], admin_override=True)
+        if access.role != "collaborator":
+            await require_repository_access(request, user, plugin["repo"], admin_override=True)
         if "name" in patch:
             validate_plugin_name(patch["name"])
         if "author" in patch:
@@ -2341,10 +2427,14 @@ def register_routes(app: FastAPI) -> None:
     async def request_plugin_list(request: Request, plugin_id: str) -> dict[str, Any]:
         user = await require_user(request)
         plugin = await get_plugin_or_404(request, plugin_id)
-        if not can_edit_plugin(user, plugin):
+        store = get_store(request)
+        access = await resolve_plugin_management_access(store, user, plugin)
+        if access.role == "none":
             raise error(403, "Forbidden")
-        await require_submission_oauth_gate(request, user, allow_override=is_admin(user))
-        await require_repository_access(request, user, plugin["repo"], admin_override=True)
+        await require_plugin_submission_gate(
+            store, user, plugin["owner_user_id"], allow_override=is_admin(user)
+        )
+        await require_plugin_repository_access(request, user, plugin, access, admin_override=True)
         if plugin.get("status") == "listed":
             return plugin
         updated = await call_store(request, "request_plugin_listing", plugin_id, user["id"])
@@ -2371,9 +2461,11 @@ def register_routes(app: FastAPI) -> None:
     ) -> dict[str, Any]:
         user = await require_user(request)
         plugin = await get_plugin_or_404(request, plugin_id)
-        if not can_edit_plugin(user, plugin):
+        access = await resolve_plugin_management_access(get_store(request), user, plugin)
+        if access.role == "none":
             raise error(403, "Forbidden")
-        reason = (payload.reason if payload else "").strip() or "作者主动下架"
+        default_reason = "协作者主动下架" if access.role == "collaborator" else "作者主动下架"
+        reason = (payload.reason if payload else "").strip() or default_reason
         updated = await call_store(request, "unlist_plugin", plugin_id, user["id"], reason)
         if not updated:
             raise error(404, "Plugin not found")
@@ -2398,9 +2490,10 @@ def register_routes(app: FastAPI) -> None:
     ) -> dict[str, Any]:
         user = await require_user(request)
         plugin = await get_plugin_or_404(request, plugin_id)
-        if not can_edit_plugin(user, plugin):
+        access = await resolve_plugin_management_access(get_store(request), user, plugin)
+        if access.role == "none":
             raise error(403, "Forbidden")
-        await require_repository_access(request, user, plugin["repo"], admin_override=True)
+        await require_plugin_repository_access(request, user, plugin, access, admin_override=True)
         refresh_payload = payload or PluginGithubRefreshPayload()
         updated = await refresh_plugin_github_metadata(
             request,
@@ -2577,7 +2670,7 @@ def register_routes(app: FastAPI) -> None:
     async def reindex_plugin(request: Request, plugin_id: str) -> dict[str, bool]:
         user = await require_user(request)
         plugin = await get_plugin_or_404(request, plugin_id)
-        if not can_manage_plugin_submission(user, plugin):
+        if not await can_manage_plugin_submission_async(get_store(request), user, plugin):
             raise error(403, "Forbidden")
         return {"ok": True}
 
@@ -3790,12 +3883,27 @@ def private_user(user: dict[str, Any]) -> dict[str, Any]:
 
 async def enrich_private_user(request: Request, user: dict[str, Any]) -> dict[str, Any]:
     tier_ctx = await user_tier_context(get_store(request), user)
+    delegated_all_future = await call_store(
+        request,
+        "find_active_plugin_management_grant",
+        user["id"],
+        require_all_future=True,
+    )
+    has_delegated = bool(delegated_all_future) or await call_store(
+        request, "has_any_active_incoming_plugin_grant", user["id"]
+    )
     can_submit = (
         tier_ctx["has_oauth_binding"]
         or tier_ctx["has_github_app_installation"]
         or allow_local_admin_repo_override(get_settings(request), user)
+        or bool(delegated_all_future)
     )
-    return {**private_user(user), **tier_ctx, "can_submit_plugin": can_submit}
+    return {
+        **private_user(user),
+        **tier_ctx,
+        "can_submit_plugin": can_submit,
+        "has_delegated_plugins": has_delegated,
+    }
 
 
 async def enrich_admin_user(request: Request, user: dict[str, Any]) -> dict[str, Any]:
@@ -4711,9 +4819,11 @@ async def plugin_with_interaction_state(
         liked_comment_ids = set(
             await call_store(request, "list_liked_comment_ids", plugin["id"], user["id"])
         )
+    access = await resolve_plugin_management_access(get_store(request), user, plugin)
     return {
         **public_market_plugin(plugin),
-        "can_manage": bool(user and can_edit_plugin(user, plugin)),
+        "can_manage": access.role != "none",
+        "management_role": access.role,
         "liked": plugin_liked,
         "comments": [
             with_comment_permissions(
@@ -4782,6 +4892,33 @@ def is_plugin_author_comment(
         and comment.get("github_login")
         and plugin["owner_github_login"] == comment["github_login"]
     )
+
+
+async def resolve_submission_owner(
+    request: Request, user: dict[str, Any], owner_user_id: str
+) -> tuple[dict[str, Any], PluginManagementAccess | None]:
+    target_id = str(owner_user_id or "").strip()
+    if not target_id or target_id == user["id"]:
+        return user, None
+    grant = await call_store(
+        request,
+        "find_active_plugin_management_grant",
+        user["id"],
+        owner_user_id=target_id,
+        require_all_future=True,
+    )
+    if not grant:
+        raise HTTPException(
+            403,
+            {
+                "code": "plugin_delegated_submission_forbidden",
+                "error": "仅拥有全部插件管理授权的协作者可代主号提交新插件",
+            },
+        )
+    target_owner = await call_store(request, "get_user_by_id", target_id)
+    if not target_owner:
+        raise error(404, "Target owner not found")
+    return target_owner, PluginManagementAccess("collaborator", grant)
 
 
 def validate_plugin_submission(payload: dict[str, Any], settings: Settings | None = None) -> None:

@@ -799,7 +799,15 @@ onMounted(async () => {
   if (!isAdmin.value) {
     const plugins = await pluginStore.loadMyPlugins().catch(() => []);
     if (disposed) return;
-    myPlugins.value = plugins;
+    const merged = [...plugins];
+    const seen = new Set(merged.map((item) => String(item.id)));
+    for (const item of pluginStore.myDelegatedPlugins) {
+      if (!seen.has(String(item.id))) {
+        seen.add(String(item.id));
+        merged.push(item);
+      }
+    }
+    myPlugins.value = merged;
   }
   initialized.value = true;
   await refreshAll();

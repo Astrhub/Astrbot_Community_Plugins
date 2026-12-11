@@ -64,7 +64,15 @@ Cookie 安全属性如下：
 | 管理员（`admin`） | `role = admin` | 审核上架/下架插件、处理包审查、删除评论、禁言用户、刷新任意插件元数据、颁发全局 API Key（`/v1/admin/*`） |
 | 核心管理员（`core_admin`） | `role = core_admin` | 管理系统设置、认证/验证开关、邮件、审查策略、管理员队伍、本地用户与全站公告（`/v1/core/*`、`/v1/admin/settings`）；可管理任意插件 CDN |
 
-权限检查函数集中在 `apps/api/app/auth.py` 与 `apps/api/app/oauth_identities.py`（包括 `resolve_account_tier()`、`can_issue_write_api_key()`、`can_edit_plugin()`、`can_configure_plugin_cdn()` 与 `can_manage_plugin_submission()`）。所有敏感接口均在后端路由层强制鉴权，个人 `market:write` API Key 在签发及写权限校验时还会实时重检持有者的五级身份及有效 OAuth 绑定（管理员除外）；前端界面上的角色显隐仅用于交互展示，不作为安全边界。
+权限检查函数集中在 `apps/api/app/auth.py` 与 `apps/api/app/oauth_identities.py`（包括 `resolve_account_tier()`、`can_issue_write_api_key()`、`can_edit_plugin()`、`can_configure_plugin_cdn()`、`can_manage_plugin_submission()` 与 `resolve_plugin_management_access()`）。所有敏感接口均在后端路由层强制鉴权，个人 `market:write` API Key 在签发及写权限校验时还会实时重检持有者的五级身份及有效 OAuth 绑定（管理员除外）；前端界面上的角色显隐仅用于交互展示，不作为安全边界。
+
+### 插件协作授权边界
+
+- **显式邀请与最小授权**：主号通过 `/v1/me/plugin-grants` 按用户名显式邀请协作者，禁止自邀；同一主号与协作者最多存在一条 `pending` 或 `active` 授权。邀请默认 7 天有效，`pending` 状态不具备任何插件管理权限，过期后无法接受，必须重新邀请。
+- **范围与归属实时校验**：`selected` 授权仅覆盖主号当前拥有的指定插件，`all_future` 授权覆盖主号现有及未来新增的插件。每次解析权限都会核对 `grant.owner_user_id == plugin.owner_user_id`，插件转让、主号撤销、协作者退出或缩减范围后立即失效（403）。
+- **敏感操作保留给主号或管理员**：协作者不能修改插件 `repo`（`collaborator_repo_change_forbidden`），不能开启 CDN 白名单直发（`cdn_whitelist_admin_only`），也不能管理主号下的其他协作者；只有 `all_future` 协作者可传 `owner_user_id` 代主号提交新插件，且插件始终归属主号。
+- **防自审利益冲突**：普通 `admin` 若同时持有某插件的 `active` 协作授权，在 `manual_approve` 与 `approve_artifact` 中均返回 403 `self_approval_forbidden`；管理员身份不会掩盖其协作者冲突。
+- **撤销即失效**：协作者退出或被撤销后，立即无法查看 `/v1/me/artifacts` 中对应协管插件的产物、详情或回复审查评论；邀请、变更、接受、拒绝、撤销与退出均直接写入站内通知（不受点赞/评论偏好屏蔽），深链固定为 `/settings/personal?section=collaboration`。
 
 ### 接口文档裁剪与公开字段白名单
 
@@ -130,6 +138,7 @@ GitHub App 的 Client Secret、RSA 私钥和 Webhook Secret 只从部署环境�
 - 运行时烟雾测试通过独立 `runtime-runner` 和一次性隔离容器执行，不复用 API 或 `artifact-worker` 进程。
 - **管理员 CDN 白名单直发**：仅限管理员本人名下且仓库身份匹配的插件。发布 worker 对同一份隔离文件核对实际 SHA-256 和大小，使用 `ArchivePrechecker.inspect` 执行原有 ZIP 限额、路径、内容、元数据和 Release 标签检查，并比对包内版本与固定的送审版本。只有通过验证的文件才能写入发布存储。
 - 白名单决定与包版本、文件树摘要一起写入事务：`review_decisions.action=auto_approve`、`source=system`、`metadata.cdn_whitelist=true`，不引用预检 run。发布时复核仓库授权，发布事务再次核对仓库 ID、提交者与当前所有者的管理员身份、有效白名单及 CDN 代次。关闭再开启白名单不会恢复旧决定，未发布的包没有 Feed 下载链接。
+- **协作场景下的 CDN 授权快照**：协作者开启 CDN 或代提交时，优先复用主号有效 GitHub App 安装（`user_id` 与 `plugin_owner_user_id` 均为主号，另记 `acting_user_id` 为实际操作者，绑定写在主号名下），协作者退出不影响主号 CDN 订阅。主号无对应安装时回退协作者个人 OAuth，快照记录 `management_grant_id`；`verify_subscription()`、`lock_binding()` / `check_memory_binding()` 与 `verify_publication_access()` 会实时复核该授权仍为 `active` 且覆盖当前插件，一旦撤销、退出或移出范围即返回 403 `plugin_management_grant_revoked`，将自动送审请求标记为 `blocked` 并阻止发布，同时通知主号重新确认 CDN 授权。
 - LLM 分析结果仅作为辅助建议展示，不能直接背书或绕过人工决策。
 
 已发布对象路径固定为 `/{author_id}/{repo_name}/{version}/{plugin_name}-{version}-{suffix}.zip`，其中 `suffix` 首次生成后持久化。目标路径已存在时，仅在 SHA-256 完全一致时视为幂等成功，否则发布失败。

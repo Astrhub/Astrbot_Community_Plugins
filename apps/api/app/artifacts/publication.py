@@ -85,14 +85,20 @@ def check_package_generation(artifact: Mapping[str, Any], generation: int) -> No
 
 
 def check_submission_owner(artifact: Mapping[str, Any]) -> None:
-    submitter = artifact.get("submitted_by")
-    owner = artifact.get("owner_user_id")
+    submitter = str(artifact.get("submitted_by") or "")
+    owner = str(artifact.get("owner_user_id") or "")
     proof = (artifact.get("submitted_by_snapshot") or {}).get("repository_authorization")
     if not owner or not submitter:
         raise ValueError("repository_authorization_changed")
     if proof:
-        if proof.get("user_id") != submitter or proof.get("plugin_owner_user_id") != owner:
+        if str(proof.get("plugin_owner_user_id") or "") != owner:
             raise ValueError("repository_authorization_changed")
+        expected_submitter = str(proof.get("acting_user_id") or proof.get("user_id") or "")
+        if expected_submitter != submitter:
+            raise ValueError("repository_authorization_changed")
+        if proof.get("acting_user_id") and str(proof.get("user_id") or "") != owner:
+            if not proof.get("management_grant_id"):
+                raise ValueError("repository_authorization_changed")
     elif submitter != owner:
         raise ValueError("repository_authorization_changed")
 

@@ -168,6 +168,7 @@ def test_artifact_foundation_migration_declares_required_schema() -> None:
         "20261209_021_comment_image_storage_purpose",
         "20261209_022_plugin_reports",
         "20261211_023_github_app_installations",
+        "20261211_024_plugin_management_grants",
     ]
     sql = migrations[0].sql
     for table in (
@@ -335,6 +336,7 @@ async def run_artifact_migrations(database_url: str) -> None:
             "20261209_021_comment_image_storage_purpose",
             "20261209_022_plugin_reports",
             "20261211_023_github_app_installations",
+            "20261211_024_plugin_management_grants",
         ]
         assert second == []
         table_names = await connection.fetch(
@@ -351,6 +353,8 @@ async def run_artifact_migrations(database_url: str) -> None:
             "market_github_app_installations",
             "market_github_app_installation_repos",
             "market_github_app_webhook_deliveries",
+            "plugin_management_grants",
+            "plugin_management_grant_plugins",
             "plugin_artifacts",
             "artifact_files",
             "review_runs",
@@ -435,7 +439,43 @@ async def run_artifact_migrations(database_url: str) -> None:
             "review_policies_active_default_idx",
             "artifact_file_diffs_identity_idx",
             "runtime_dispatches_active_run_idx",
+            "uq_plugin_management_grants_live",
+            "idx_plugin_management_grants_owner",
+            "idx_plugin_management_grants_grantee",
+            "idx_plugin_management_grant_plugins_plugin",
         } <= indexes
     finally:
         await transaction.rollback()
         await connection.close()
+
+
+def test_plugin_management_grants_migration_and_inline_schema_declare_grants() -> None:
+    migration_sql = discover_schema_migrations()[-1].sql
+
+    for sql in (migration_sql, SCHEMA_SQL):
+        for table in ("plugin_management_grants", "plugin_management_grant_plugins"):
+            assert f"CREATE TABLE IF NOT EXISTS {table}" in sql
+        for index in (
+            "uq_plugin_management_grants_live",
+            "idx_plugin_management_grants_owner",
+            "idx_plugin_management_grants_grantee",
+            "idx_plugin_management_grant_plugins_plugin",
+        ):
+            assert index in sql
+    for column in (
+        "owner_user_id",
+        "grantee_user_id",
+        "scope",
+        "status",
+        "note",
+        "invited_at",
+        "expires_at",
+        "accepted_at",
+        "ended_at",
+        "updated_at",
+    ):
+        assert column in migration_sql
+    assert "REFERENCES market_users(id) ON DELETE CASCADE" in migration_sql
+    assert "REFERENCES market_plugins(id) ON DELETE CASCADE" in migration_sql
+    assert "CHECK (owner_user_id <> grantee_user_id)" in migration_sql
+    assert "WHERE status IN ('pending', 'active')" in migration_sql

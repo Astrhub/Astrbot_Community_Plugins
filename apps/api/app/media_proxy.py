@@ -15,7 +15,7 @@ from urllib.parse import unquote, urlsplit
 import httpx
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 
-from .auth import can_edit_plugin
+from .auth import resolve_plugin_management_access
 from .git_sources.models import GitSourceError, parse_repository_ref
 from .git_sources.registry import get_provider_adapter
 
@@ -234,7 +234,8 @@ def build_media_proxy_router(
             raise HTTPException(404, {"error": "Plugin not found"})
         if plugin.get("status") != "listed":
             user = await current_user_fn(request)
-            if not user or not can_edit_plugin(user, plugin):
+            access = await resolve_plugin_management_access(store, user, plugin)
+            if access.role == "none":
                 raise HTTPException(404, {"error": "Plugin not found"})
         try:
             ref = parse_repository_ref(str(plugin.get("repo") or ""))

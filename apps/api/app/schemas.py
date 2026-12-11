@@ -21,6 +21,7 @@ class PluginSubmission(BaseModel):
     cdn_enabled: bool = Field(default=False, strict=True)
     cdn_whitelist: bool = Field(default=False, strict=True)
     repository_id: str = ""
+    owner_user_id: str = ""
     name: str
     display_name: str | None = None
     desc: str
@@ -40,6 +41,7 @@ class PluginSubmission(BaseModel):
         "repo",
         "social_link",
         "category",
+        "owner_user_id",
         mode="before",
     )
     @classmethod
@@ -56,8 +58,9 @@ class PluginSubmissionMetadataPreviewPayload(BaseModel):
     repo: str
     repository_id: str = ""
     strict: bool = False
+    owner_user_id: str = ""
 
-    @field_validator("repo", mode="before")
+    @field_validator("repo", "owner_user_id", mode="before")
     @classmethod
     def strip_repo(cls, value: str | None) -> str:
         return str(value or "").strip()

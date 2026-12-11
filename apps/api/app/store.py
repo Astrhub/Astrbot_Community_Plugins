@@ -25,7 +25,9 @@ from redis.exceptions import RedisError
 from .auth import Role, normalize_role
 from .cdn import CdnObservation, CdnSubscriptions
 from . import github_app_store as app_grants
+from . import plugin_grant_store as plugin_grants
 from .github_app_pg_store import PostgresGithubAppStore
+from .plugin_grant_pg_store import PostgresPluginGrantStore
 from .git_sources.models import GitSourceError, parse_repository_ref
 from .metadata_version_history import normalize_commit_timestamp
 from .schema_migrations import apply_schema_migrations
@@ -171,7 +173,7 @@ USER_PROFILE_FIELDS = (
 )
 
 
-class InMemoryMarketStore(app_grants.MemoryGithubAppStore):
+class InMemoryMarketStore(app_grants.MemoryGithubAppStore, plugin_grants.MemoryPluginGrantStore):
     """Development store. Production will persist data in PostgreSQL and Redis."""
 
     def __init__(
@@ -199,6 +201,11 @@ class InMemoryMarketStore(app_grants.MemoryGithubAppStore):
             "githubAppInstallations": dict(state.get("githubAppInstallations", {})),
             "githubAppRepos": dict(state.get("githubAppRepos", {})),
             "githubAppDeliveries": dict(state.get("githubAppDeliveries", {})),
+            "pluginManagementGrants": dict(state.get("pluginManagementGrants", {})),
+            "pluginManagementGrantPlugins": {
+                str(key): list(value)
+                for key, value in state.get("pluginManagementGrantPlugins", {}).items()
+            },
             "emailChallenges": state.get("emailChallenges", {}),
             "rateLimits": state.get("rateLimits", {}),
             "cooldowns": state.get("cooldowns", {}),
@@ -1433,7 +1440,9 @@ class InMemoryMarketStore(app_grants.MemoryGithubAppStore):
     def get_comment(self, comment_id: str) -> dict[str, Any] | None:
         return self._find("comments", "id", comment_id)
 
-    def submit_plugin(self, user: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    def submit_plugin(
+        self, user: dict[str, Any], payload: dict[str, Any], *, submitted_by: str = ""
+    ) -> dict[str, Any]:
         plugin_id, existing = self._plugin_registration_identity(user, payload)
         incoming_version = str(payload.get("repo_version") or payload.get("version") or "")
         explicit_version_updated_at = normalize_commit_timestamp(payload.get("version_updated_at"))
@@ -1501,7 +1510,7 @@ class InMemoryMarketStore(app_grants.MemoryGithubAppStore):
             {
                 "id": self._next_id("submission"),
                 "plugin_id": plugin["id"],
-                "user_id": user["id"],
+                "user_id": submitted_by or user["id"],
                 "payload": deepcopy(payload),
                 "status": "pending",
                 "created_at": utc_now(),
@@ -1877,6 +1886,7 @@ class InMemoryMarketStore(app_grants.MemoryGithubAppStore):
                 binding["credential_ref"] = ""
                 binding["binding_generation"] = int(binding.get("binding_generation") or 1) + 1
                 binding["updated_at"] = utc_now()
+        self._drop_user_plugin_grants_locked(user_id)
         self.state["users"] = [item for item in self.state["users"] if item["id"] != user_id]
         self._refresh_like_counts()
         for plugin in self.state["plugins"]:
@@ -1989,6 +1999,7 @@ class InMemoryMarketStore(app_grants.MemoryGithubAppStore):
         for user in self.state["users"]:
             if user.get("muted_by") == from_user_id:
                 user["muted_by"] = to_user_id
+        self._drop_user_plugin_grants_locked(from_user_id)
         # An uploaded avatar is a first-class profile field: carry it over when the surviving
         # account has none, so a merge never silently degrades the target to the fallback image.
         if not (target.get("uploaded_avatar_object_id") or "") and source.get(
@@ -2580,6 +2591,16 @@ class InMemoryMarketStore(app_grants.MemoryGithubAppStore):
         self.state["nextNumericId"] += 1
         return next_id
 
+    def _drop_user_plugin_grants_locked(self, user_id: str) -> None:
+        removed = {
+            grant_id
+            for grant_id, grant in self.state["pluginManagementGrants"].items()
+            if user_id in {grant.get("owner_user_id"), grant.get("grantee_user_id")}
+        }
+        for grant_id in removed:
+            self.state["pluginManagementGrants"].pop(grant_id, None)
+            self.state["pluginManagementGrantPlugins"].pop(grant_id, None)
+
     def _find(self, collection: str, key: str, value: str) -> dict[str, Any] | None:
         return next((item for item in self.state[collection] if item.get(key) == value), None)
 
@@ -2844,6 +2865,11 @@ class LocalFileMarketStore(InMemoryMarketStore):
             "githubAppInstallations": dict(data.get("githubAppInstallations", {})),
             "githubAppRepos": dict(data.get("githubAppRepos", {})),
             "githubAppDeliveries": dict(data.get("githubAppDeliveries", {})),
+            "pluginManagementGrants": dict(data.get("pluginManagementGrants", {})),
+            "pluginManagementGrantPlugins": {
+                str(key): list(value)
+                for key, value in data.get("pluginManagementGrantPlugins", {}).items()
+            },
             "emailChallenges": dict(data.get("emailChallenges", {})),
             "rateLimits": dict(data.get("rateLimits", {})),
             "cooldowns": dict(data.get("cooldowns", {})),
@@ -3144,13 +3170,97 @@ class LocalFileMarketStore(InMemoryMarketStore):
                 reason=reason,
             )
 
+    @contextmanager
+    def _plugin_grant_write(self) -> Iterator[None]:
+        keys = ("pluginManagementGrants", "pluginManagementGrantPlugins")
+        with self._lock:
+            previous = {key: deepcopy(self.state[key]) for key in keys}
+            try:
+                with self._persist():
+                    yield
+            except Exception:
+                self.state.update(previous)
+                raise
+
+    def create_plugin_management_grant(
+        self,
+        owner_user_id: str,
+        grantee_user_id: str,
+        scope: str,
+        plugin_ids: list[str] | None,
+        note: str = "",
+        expires_at: str | None = None,
+    ) -> dict[str, Any]:
+        with self._plugin_grant_write():
+            return super().create_plugin_management_grant(
+                owner_user_id, grantee_user_id, scope, plugin_ids, note, expires_at
+            )
+
+    @contextmanager
+    def _plugin_grant_read(self) -> Iterator[None]:
+        key = "pluginManagementGrants"
+        with self._lock:
+            previous = deepcopy(self.state[key])
+            try:
+                yield
+                if self.state[key] != previous:
+                    self._save_locked()
+            except Exception:
+                self.state[key] = previous
+                raise
+
+    def get_plugin_management_grant(self, grant_id: str) -> dict[str, Any] | None:
+        with self._plugin_grant_read():
+            return super().get_plugin_management_grant(grant_id)
+
+    def list_plugin_management_grants(self, user_id: str) -> dict[str, list[dict[str, Any]]]:
+        with self._plugin_grant_read():
+            return super().list_plugin_management_grants(user_id)
+
+    def update_plugin_management_grant(
+        self,
+        grant_id: str,
+        owner_user_id: str,
+        *,
+        scope: str,
+        plugin_ids: list[str] | None,
+    ) -> dict[str, Any]:
+        with self._plugin_grant_write():
+            return super().update_plugin_management_grant(
+                grant_id, owner_user_id, scope=scope, plugin_ids=plugin_ids
+            )
+
+    def accept_plugin_management_grant(self, grant_id: str, grantee_user_id: str) -> dict[str, Any]:
+        with self._plugin_grant_write():
+            return super().accept_plugin_management_grant(grant_id, grantee_user_id)
+
+    def decline_plugin_management_grant(
+        self, grant_id: str, grantee_user_id: str
+    ) -> dict[str, Any]:
+        with self._plugin_grant_write():
+            return super().decline_plugin_management_grant(grant_id, grantee_user_id)
+
+    def revoke_plugin_management_grant(
+        self, grant_id: str, actor_user_id: str, *, allow_admin: bool = False
+    ) -> dict[str, Any]:
+        with self._plugin_grant_write():
+            return super().revoke_plugin_management_grant(
+                grant_id, actor_user_id, allow_admin=allow_admin
+            )
+
+    def leave_plugin_management_grant(self, grant_id: str, grantee_user_id: str) -> dict[str, Any]:
+        with self._plugin_grant_write():
+            return super().leave_plugin_management_grant(grant_id, grantee_user_id)
+
     def upsert_options(self, values: dict[str, str]) -> dict[str, str]:
         with self._persist():
             return super().upsert_options(values)
 
-    def submit_plugin(self, user: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    def submit_plugin(
+        self, user: dict[str, Any], payload: dict[str, Any], *, submitted_by: str = ""
+    ) -> dict[str, Any]:
         with self._persist():
-            return super().submit_plugin(user, payload)
+            return super().submit_plugin(user, payload, submitted_by=submitted_by)
 
     def register_plugin(self, user: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         with self._persist():
@@ -3710,10 +3820,40 @@ CREATE TABLE IF NOT EXISTS market_options (
     option_value text NOT NULL,
     updated_at timestamptz NOT NULL DEFAULT now()
 );
+
+CREATE TABLE IF NOT EXISTS plugin_management_grants (
+    id text PRIMARY KEY,
+    owner_user_id text NOT NULL REFERENCES market_users(id) ON DELETE CASCADE,
+    grantee_user_id text NOT NULL REFERENCES market_users(id) ON DELETE CASCADE,
+    scope text NOT NULL CHECK (scope IN ('selected', 'all_future')),
+    status text NOT NULL CHECK (status IN ('pending', 'active', 'declined', 'revoked', 'left', 'expired')),
+    note text NOT NULL DEFAULT '',
+    invited_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz NOT NULL,
+    accepted_at timestamptz,
+    ended_at timestamptz,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    CHECK (owner_user_id <> grantee_user_id)
+);
+CREATE TABLE IF NOT EXISTS plugin_management_grant_plugins (
+    grant_id text NOT NULL REFERENCES plugin_management_grants(id) ON DELETE CASCADE,
+    plugin_id text NOT NULL REFERENCES market_plugins(id) ON DELETE CASCADE,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (grant_id, plugin_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_plugin_management_grants_live
+    ON plugin_management_grants (owner_user_id, grantee_user_id)
+    WHERE status IN ('pending', 'active');
+CREATE INDEX IF NOT EXISTS idx_plugin_management_grants_owner
+    ON plugin_management_grants (owner_user_id, status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_plugin_management_grants_grantee
+    ON plugin_management_grants (grantee_user_id, status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_plugin_management_grant_plugins_plugin
+    ON plugin_management_grant_plugins (plugin_id);
 """
 
 
-class PgRedisMarketStore(PostgresGithubAppStore, InMemoryMarketStore):
+class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMemoryMarketStore):
     """Production store backed by PostgreSQL for durable data and Redis for sessions."""
 
     def __init__(self, database_url: str, redis_url: str, session_ttl_seconds: int) -> None:
@@ -5205,7 +5345,9 @@ class PgRedisMarketStore(PostgresGithubAppStore, InMemoryMarketStore):
         return self._comment_from_record(row) if row else None
 
     @plugin_identity_write
-    async def submit_plugin(self, user: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    async def submit_plugin(
+        self, user: dict[str, Any], payload: dict[str, Any], *, submitted_by: str = ""
+    ) -> dict[str, Any]:
         metadata = plugin_metadata_from_payload(payload)
         explicit_version_updated_at = _parse_utc_timestamp(payload.get("version_updated_at"))
         repo_provider, repo_external_id, normalized_repo = _canonical_repo_fields(
@@ -5302,7 +5444,7 @@ class PgRedisMarketStore(PostgresGithubAppStore, InMemoryMarketStore):
                     """,
                     new_id("submission"),
                     plugin_id,
-                    user["id"],
+                    submitted_by or user["id"],
                     payload,
                 )
                 return self._plugin_from_record(row)

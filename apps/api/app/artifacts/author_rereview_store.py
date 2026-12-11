@@ -32,11 +32,22 @@ class Consent:
     ref: RepositoryRef
     generation: int
     authorization: Mapping[str, Any]
+    owner_user_id: str = ""
+    grant_id: str = ""
 
     @classmethod
-    def from_plugin(cls, plugin, user_id: str, subscription) -> Consent:
-        if not user_id or user_id != plugin.get("owner_user_id"):
-            raise cdn_error("plugin_owner_required", "只能重新审查自己名下的插件", 403)
+    def from_plugin(
+        cls,
+        plugin,
+        user_id: str,
+        subscription,
+        *,
+        owner_user_id: str | None = None,
+        grant_id: str = "",
+    ) -> Consent:
+        owner_id = str(owner_user_id or plugin.get("owner_user_id") or "")
+        if not user_id or not owner_id:
+            raise cdn_error("plugin_owner_required", "只能重新审查自己名下或协管的插件", 403)
         if (
             not cdn_enabled(plugin)
             or not subscription
@@ -51,10 +62,12 @@ class Consent:
             raise cdn_error("repository_changed", "登记的仓库平台或地址与仓库标识不符")
         proof = subscription["authorization"]
         if not matches_authorized_repository(
-            proof, ref.repo_url, user_id, plugin.get("repo_external_id")
+            proof, ref.repo_url, owner_id, plugin.get("repo_external_id")
         ):
             raise cdn_error("cdn_authorization_required", "CDN 授权与登记的仓库或所有者不符", 403)
-        return cls(plugin["id"], user_id, ref, subscription["generation"], proof)
+        return cls(
+            plugin["id"], user_id, ref, subscription["generation"], proof, owner_id, grant_id
+        )
 
     @property
     def provider_user_id(self) -> str:
@@ -73,7 +86,8 @@ async def _locked_target(
             WHERE a.id=$1 FOR NO KEY UPDATE OF a,p""",
         target_id,
     )
-    if not row or row["plugin_id"] != consent.plugin_id or row["owner_user_id"] != consent.actor_id:
+    owner_id = consent.owner_user_id or consent.actor_id
+    if not row or row["plugin_id"] != consent.plugin_id or row["owner_user_id"] != owner_id:
         raise cdn_error("plugin_owner_required", "插件所有者已变化", 403)
     sub = await db.fetchrow(
         'SELECT generation, state, "authorization" '
@@ -81,8 +95,34 @@ async def _locked_target(
         consent.plugin_id,
     )
     plugin = {**row["cdn"], **dict(row), "id": row["plugin_id"]}
-    if Consent.from_plugin(plugin, consent.actor_id, sub) != consent:
+    if (
+        Consent.from_plugin(
+            plugin,
+            consent.actor_id,
+            sub,
+            owner_user_id=owner_id,
+            grant_id=consent.grant_id,
+        )
+        != consent
+    ):
         raise cdn_error("cdn_disabled_or_changed", "取包期间 CDN 授权已变化")
+    if consent.grant_id:
+        active_grant = await db.fetchval(
+            """SELECT true FROM plugin_management_grants g
+                WHERE g.id=$1 AND g.grantee_user_id=$2 AND g.owner_user_id=$3 AND g.status='active'
+                  AND (g.scope='all_future' OR EXISTS (
+                      SELECT 1 FROM plugin_management_grant_plugins gp
+                       WHERE gp.grant_id=g.id AND gp.plugin_id=$4))
+                FOR SHARE""",
+            consent.grant_id,
+            consent.actor_id,
+            owner_id,
+            consent.plugin_id,
+        )
+        if not active_grant:
+            raise cdn_error(
+                "plugin_management_grant_revoked", "协作者管理授权已撤销、退出或不再覆盖该插件", 403
+            )
     ref = consent.ref
     if parse_repository_ref(row["source_repo"]).normalized_repo != ref.normalized_repo:
         raise cdn_error("repository_changed", "旧审查记录不属于当前登记仓库")

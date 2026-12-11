@@ -958,4 +958,262 @@ describe("SubmitPlugin repository selection", () => {
     expect(wrapper.text()).toContain("v4.27.0");
     wrapper.unmount();
   });
+
+  it("lets a pure email all_future collaborator pick owner repos and submits with owner_user_id", async () => {
+    const context = setup();
+    context.store.siteConfig.market.plugin_auto_approve_enabled = true;
+    context.store.currentUser = {
+      id: "email-bob",
+      public_username: "bob",
+      role: "user",
+      is_developer: false,
+      has_oauth_binding: false,
+      has_github_app_installation: false,
+      can_submit_plugin: true,
+      has_delegated_plugins: true,
+    } as never;
+    const delegatedRepo = {
+      id: "repo-next",
+      name: "astrbot_plugin_next",
+      full_name: "my-org/astrbot_plugin_next",
+      repo: "https://github.com/my-org/astrbot_plugin_next",
+      owner: "my-org",
+      owner_type: "Organization",
+      description: "Next plugin",
+      auth_source: "github_app" as const,
+    };
+    vi.mocked(context.store.loadMyPluginGrants).mockResolvedValue({
+      outgoing: [],
+      incoming: [
+        {
+          id: "grant-1",
+          owner_user_id: "owner-1",
+          owner_username: "alice",
+          owner_display_name: "Alice",
+          owner_avatar_url: "",
+          grantee_user_id: "email-bob",
+          grantee_username: "bob",
+          grantee_display_name: "Bob",
+          grantee_avatar_url: "",
+          scope: "all_future",
+          status: "active",
+          note: "",
+          plugin_ids: [],
+          plugins: [],
+          invited_at: "2026-12-11T00:00:00Z",
+          expires_at: "2026-12-18T00:00:00Z",
+          updated_at: "2026-12-11T00:00:00Z",
+        },
+      ],
+    });
+    vi.mocked(context.store.loadDelegatedGrantRepositories).mockResolvedValue({
+      items: [delegatedRepo],
+      has_github_app_installations: true,
+    });
+    vi.mocked(context.store.fetchPluginSubmissionMetadata).mockResolvedValue({
+      name: "astrbot_plugin_next",
+      display_name: "Next Plugin",
+      desc: "代主号提交",
+      author: "Alice",
+      repo: delegatedRepo.repo,
+    } as never);
+    vi.mocked(context.store.submitPlugin).mockResolvedValue({
+      id: "p-next",
+      cdn_enabled: false,
+      status: "listed",
+    });
+
+    const wrapper = context.mount();
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="submission-owner-select"]').exists()).toBe(true);
+    expect(context.store.loadDelegatedGrantRepositories).toHaveBeenCalledWith("grant-1");
+    expect(wrapper.text()).toContain("提交后的插件将归属 @alice 主号名下");
+    expect(wrapper.text()).not.toContain("当前账号尚未绑定 OAuth 身份");
+
+    const selects = wrapper.findAllComponents(NSelect);
+    expect(selects.length).toBeGreaterThanOrEqual(2);
+    const repoSelect = selects[1]!;
+    const optionLabels = (repoSelect.props("options") as Array<{ label: string }>).map(
+      (option) => option.label,
+    );
+    expect(optionLabels[0]).toContain("[主号 GitHub App]");
+
+    repoSelect.vm.$emit("update:value", "repo-next");
+    await flushPromises();
+    expect(context.store.fetchPluginSubmissionMetadata).toHaveBeenCalledWith(
+      delegatedRepo.repo,
+      "repo-next",
+      false,
+      "owner-1",
+    );
+
+    const submitButton = wrapper
+      .findAll("button")
+      .find((button) => button.text() === "提交并上架")!;
+    expect(submitButton.attributes("disabled")).toBeUndefined();
+    await submitButton.trigger("click");
+    await flushPromises();
+
+    expect(context.store.submitPlugin).toHaveBeenCalledWith(
+      expect.objectContaining({
+        owner_user_id: "owner-1",
+        repo: delegatedRepo.repo,
+        name: "astrbot_plugin_next",
+      }),
+    );
+    const payload = vi.mocked(context.store.submitPlugin).mock.calls[0]![0];
+    expect(payload).not.toHaveProperty("cdn_whitelist");
+    wrapper.unmount();
+  });
+
+  it("keeps owner GitHub App repositories when the collaborator personal OAuth request fails", async () => {
+    const context = setup();
+    context.store.siteConfig.market.plugin_auto_approve_enabled = true;
+    context.store.currentUser = {
+      id: "gitlab-bob",
+      public_username: "bob",
+      role: "user",
+      is_developer: true,
+      has_oauth_binding: true,
+      has_github_app_installation: false,
+    } as never;
+    const delegatedRepo = {
+      id: "repo-owner-app",
+      name: "astrbot_plugin_owner_app",
+      full_name: "my-org/astrbot_plugin_owner_app",
+      repo: "https://github.com/my-org/astrbot_plugin_owner_app",
+      owner: "my-org",
+      owner_type: "Organization",
+      description: "Owner App repo",
+      auth_source: "github_app" as const,
+    };
+    vi.mocked(context.store.loadMyPluginGrants).mockResolvedValue({
+      outgoing: [],
+      incoming: [
+        {
+          id: "grant-fallback",
+          owner_user_id: "owner-1",
+          owner_username: "alice",
+          owner_display_name: "Alice",
+          owner_avatar_url: "",
+          grantee_user_id: "gitlab-bob",
+          grantee_username: "bob",
+          grantee_display_name: "Bob",
+          grantee_avatar_url: "",
+          scope: "all_future",
+          status: "active",
+          note: "",
+          plugin_ids: [],
+          plugins: [],
+          invited_at: "2026-12-11T00:00:00Z",
+          expires_at: "2026-12-18T00:00:00Z",
+          updated_at: "2026-12-11T00:00:00Z",
+        },
+      ],
+    });
+    vi.mocked(context.store.loadDelegatedGrantRepositories).mockResolvedValue({
+      items: [delegatedRepo],
+      has_github_app_installations: true,
+    });
+    vi.mocked(context.store.loadGithubRepositories).mockRejectedValue(
+      Object.assign(new Error("GitHub 授权已失效，请重新连接"), {
+        code: "github_authorization_required",
+      }),
+    );
+    vi.mocked(context.store.fetchPluginSubmissionMetadata).mockResolvedValue({
+      name: "astrbot_plugin_owner_app",
+      display_name: "Owner App Plugin",
+      desc: "主号仓库",
+      author: "Alice",
+      repo: delegatedRepo.repo,
+    } as never);
+    vi.mocked(context.store.submitPlugin).mockResolvedValue({
+      id: "p-owner-app",
+      cdn_enabled: false,
+      status: "listed",
+    });
+
+    const wrapper = context.mount();
+    await flushPromises();
+
+    wrapper.findAllComponents(NSelect)[0]!.vm.$emit("update:value", "grant:grant-fallback");
+    await flushPromises();
+
+    expect(context.store.loadGithubRepositories).toHaveBeenCalledWith(1);
+    expect(wrapper.text()).not.toContain("GitHub 授权已失效");
+    expect(wrapper.text()).not.toContain("当前账号尚未绑定 OAuth 身份");
+
+    const repoSelect = wrapper.findAllComponents(NSelect)[1]!;
+    const options = repoSelect.props("options") as Array<{ label: string; value: string }>;
+    expect(options).toHaveLength(1);
+    expect(options[0]?.label).toContain("my-org/astrbot_plugin_owner_app");
+    expect(options[0]?.label).toContain("[主号 GitHub App]");
+
+    repoSelect.vm.$emit("update:value", "repo-owner-app");
+    await flushPromises();
+    const submitButton = wrapper
+      .findAll("button")
+      .find((button) => button.text() === "提交并上架")!;
+    await submitButton.trigger("click");
+    await flushPromises();
+
+    expect(context.store.submitPlugin).toHaveBeenCalledWith(
+      expect.objectContaining({
+        owner_user_id: "owner-1",
+        repository_id: "repo-owner-app",
+        repo: delegatedRepo.repo,
+      }),
+    );
+    wrapper.unmount();
+  });
+
+  it("hides admin whitelist switch when submitting on behalf of an owner", async () => {
+    const context = setup();
+    context.store.currentUser = {
+      id: "admin-bob",
+      github_login: "bob",
+      role: "admin",
+      is_developer: true,
+      has_oauth_binding: true,
+    } as never;
+    vi.mocked(context.store.loadMyPluginGrants).mockResolvedValue({
+      outgoing: [],
+      incoming: [
+        {
+          id: "grant-admin",
+          owner_user_id: "owner-1",
+          owner_username: "alice",
+          owner_display_name: "Alice",
+          owner_avatar_url: "",
+          grantee_user_id: "admin-bob",
+          grantee_username: "bob",
+          grantee_display_name: "Bob",
+          grantee_avatar_url: "",
+          scope: "all_future",
+          status: "active",
+          note: "",
+          plugin_ids: [],
+          plugins: [],
+          invited_at: "2026-12-11T00:00:00Z",
+          expires_at: "2026-12-18T00:00:00Z",
+          updated_at: "2026-12-11T00:00:00Z",
+        },
+      ],
+    });
+    vi.mocked(context.store.loadDelegatedGrantRepositories).mockResolvedValue({
+      items: [],
+      has_github_app_installations: false,
+    });
+    const wrapper = context.mount();
+    await flushPromises();
+
+    await wrapper.get('.cdn-options [role="switch"]').trigger("click");
+    expect(wrapper.find(".cdn-whitelist-switch").exists()).toBe(true);
+
+    wrapper.findAllComponents(NSelect)[0]!.vm.$emit("update:value", "grant:grant-admin");
+    await flushPromises();
+    expect(wrapper.find(".cdn-whitelist-switch").exists()).toBe(false);
+    wrapper.unmount();
+  });
 });

@@ -44,6 +44,11 @@ const isCoreAdmin = computed(() => currentUser.value?.role === "core_admin");
 const isAdminUser = computed(() =>
   ["core_admin", "admin"].includes(String(currentUser.value?.role || "")),
 );
+const canAccessWorkbench = computed(
+  () =>
+    isAdminUser.value ||
+    Boolean(currentUser.value?.is_developer || currentUser.value?.has_delegated_plugins),
+);
 const hasUnreadNotifications = computed(() => unreadNotificationCount.value > 0);
 const myPublicUsername = computed(() =>
   String(currentUser.value?.public_username || currentUser.value?.github_login || "").trim(),
@@ -102,7 +107,7 @@ const userMenuOptions = computed(() => [
     label: renderMenuLink("/settings/personal", "个人设置"),
     icon: renderIcon(PersonOutline),
   },
-  ...(isAdminUser.value
+  ...(canAccessWorkbench.value
     ? [
         {
           key: "workbench",

@@ -149,7 +149,7 @@
           <div class="section-heading__right">
             <span v-if="!isOwnProfile" class="section-count">共 {{ publicPlugins.length }} 个</span>
             <n-button
-              v-else-if="isDeveloper"
+              v-else-if="canLoadMyPlugins"
               quaternary
               circle
               size="small"
@@ -179,7 +179,7 @@
         </n-alert>
 
         <n-alert
-          v-if="isOwnProfile && !isDeveloper && !ownerPlugins.length"
+          v-if="isOwnProfile && !isDeveloper && !ownerPlugins.length && !delegatedPlugins.length"
           type="info"
           :bordered="false"
           class="developer-onboarding-alert"
@@ -255,7 +255,9 @@
               {{
                 isDeveloper
                   ? "提交你的第一个社区插件，即可在此统一编辑与管理。"
-                  : "绑定 OAuth 账号成为开发者后，即可在这里提交并管理插件。"
+                  : delegatedPlugins.length
+                    ? "你还没有自己名下的插件，可在下方协助管理主号授权给你的插件。"
+                    : "绑定 OAuth 账号成为开发者后，即可在这里提交并管理插件。"
               }}
             </p>
             <router-link v-if="canSubmitPlugin" to="/submit" class="empty-cta-link">
@@ -313,7 +315,11 @@
                       {{ plugin.cdn_enabled === true ? "CDN 已开启" : "CDN 未开启" }}
                     </span>
                     <span
-                      v-if="isAdminUser && plugin.cdn_enabled === true"
+                      v-if="
+                        isAdminUser &&
+                        plugin.management_role !== 'collaborator' &&
+                        plugin.cdn_enabled === true
+                      "
                       class="cdn-chip"
                       :class="
                         plugin.cdn_whitelist === true ? 'cdn-chip--whitelist' : 'cdn-chip--off'
@@ -379,6 +385,127 @@
               </template>
             </plugin-card>
           </div>
+
+          <section
+            v-if="delegatedPlugins.length"
+            class="delegated-plugins"
+            aria-label="协助管理的插件"
+          >
+            <div class="section-heading delegated-heading">
+              <div class="section-heading__left">
+                <h2>协助管理的插件</h2>
+                <span class="section-count">{{ delegatedPlugins.length }} 个</span>
+              </div>
+              <router-link
+                to="/settings/personal?section=collaboration"
+                class="delegated-manage-link"
+              >
+                管理协作授权
+              </router-link>
+            </div>
+
+            <div class="plugins-grid">
+              <plugin-card
+                v-for="(plugin, index) in delegatedPlugins"
+                :key="plugin.id"
+                :plugin="plugin"
+                :index="index"
+                :masonry="true"
+                :show-admin-actions="false"
+                :show-social-link="false"
+                :disable-detail-link="plugin.status !== 'listed'"
+              >
+                <template #title-extra>
+                  <span class="owner-status-tag" :class="pluginStatusMeta(plugin).className">
+                    {{ pluginStatusMeta(plugin).label }}
+                  </span>
+                  <span class="delegated-owner-badge">
+                    由 @{{ plugin.delegated_owner_username }} 授权
+                  </span>
+                </template>
+
+                <template #owner-actions>
+                  <div class="owner-card-category-row">
+                    <span class="owner-category-label">官方分类</span>
+                    <n-select
+                      class="owner-category-select"
+                      size="tiny"
+                      :value="plugin.category || 'other'"
+                      :options="categoryOptions"
+                      :disabled="isPluginBusy(plugin)"
+                      :loading="pluginBusyAction(plugin) === 'category'"
+                      :aria-label="`${plugin.display_name || plugin.name} 官方分类`"
+                      @update:value="(value: PluginCategory) => updatePluginCategory(plugin, value)"
+                    />
+                  </div>
+
+                  <div class="owner-card-toolbar">
+                    <div class="owner-card-meta">
+                      <span
+                        class="cdn-chip"
+                        :class="plugin.cdn_enabled === true ? 'cdn-chip--on' : 'cdn-chip--off'"
+                      >
+                        {{ plugin.cdn_enabled === true ? "CDN 已开启" : "CDN 未开启" }}
+                      </span>
+                    </div>
+
+                    <div class="owner-card-actions">
+                      <n-button
+                        secondary
+                        size="tiny"
+                        :disabled="isPluginBusy(plugin)"
+                        @click="openEditModal(plugin)"
+                      >
+                        <template #icon>
+                          <n-icon><create-outline /></n-icon>
+                        </template>
+                        编辑
+                      </n-button>
+
+                      <n-button
+                        v-if="plugin.status === 'listed'"
+                        secondary
+                        size="tiny"
+                        type="warning"
+                        :loading="pluginBusyAction(plugin) === 'unlist'"
+                        :disabled="isPluginBusy(plugin) && pluginBusyAction(plugin) !== 'unlist'"
+                        @click="unlistPlugin(plugin)"
+                      >
+                        <template #icon>
+                          <n-icon><archive-outline /></n-icon>
+                        </template>
+                        下架
+                      </n-button>
+
+                      <n-button
+                        v-else-if="plugin.status === 'pending'"
+                        secondary
+                        size="tiny"
+                        disabled
+                      >
+                        审查中
+                      </n-button>
+
+                      <n-button
+                        v-else
+                        secondary
+                        size="tiny"
+                        type="primary"
+                        :loading="pluginBusyAction(plugin) === 'request'"
+                        :disabled="isPluginBusy(plugin) && pluginBusyAction(plugin) !== 'request'"
+                        @click="requestListPlugin(plugin)"
+                      >
+                        <template #icon>
+                          <n-icon><cloud-upload-outline /></n-icon>
+                        </template>
+                        申请上架
+                      </n-button>
+                    </div>
+                  </div>
+                </template>
+              </plugin-card>
+            </div>
+          </section>
         </template>
 
         <template v-else>
@@ -518,6 +645,7 @@ const notFound = shallowRef(false);
 const errorMessage = shallowRef("");
 
 const ownerPlugins = shallowRef<Plugin[]>([]);
+const delegatedPlugins = shallowRef<Plugin[]>([]);
 const loadingOwnerPlugins = shallowRef(false);
 const ownerPluginsError = shallowRef("");
 const statusFilter = shallowRef<OwnerStatusFilter>("all");
@@ -579,10 +707,15 @@ const isDeveloper = computed(() => {
   return Boolean(currentUser.value?.github_login || isAdminUser.value);
 });
 
+const canLoadMyPlugins = computed(
+  () =>
+    isOwnProfile.value && (isDeveloper.value || Boolean(currentUser.value?.has_delegated_plugins)),
+);
+
 const canSubmitPlugin = computed(
   () =>
     Boolean(siteConfig.value.market?.submissions_enabled) &&
-    (isDeveloper.value || isAdminUser.value),
+    (isDeveloper.value || isAdminUser.value || Boolean(currentUser.value?.can_submit_plugin)),
 );
 
 const maxPluginTags = computed(() => Number(siteConfig.value.market?.max_plugin_tags || 8));
@@ -754,7 +887,7 @@ const displayedOwnerPlugins = computed(() => {
 
 const allOwnerTags = computed(() => {
   const tags = new Set<string>();
-  for (const plugin of ownerPlugins.value) {
+  for (const plugin of [...ownerPlugins.value, ...delegatedPlugins.value]) {
     for (const tag of plugin.tags || []) tags.add(tag);
   }
   return Array.from(tags);
@@ -762,7 +895,11 @@ const allOwnerTags = computed(() => {
 
 const editingPlugin = computed<Plugin | null>(() => {
   if (!editingPluginId.value) return null;
-  return ownerPlugins.value.find((item) => String(item.id) === editingPluginId.value) ?? null;
+  return (
+    ownerPlugins.value.find((item) => String(item.id) === editingPluginId.value) ??
+    delegatedPlugins.value.find((item) => String(item.id) === editingPluginId.value) ??
+    null
+  );
 });
 
 const enabledOAuthProviders = computed(() => {
@@ -869,6 +1006,9 @@ function replacePlugin(updatedPlugin: Plugin): void {
   ownerPlugins.value = ownerPlugins.value.map((plugin) =>
     String(plugin.id) === targetId ? { ...plugin, ...updatedPlugin } : plugin,
   );
+  delegatedPlugins.value = delegatedPlugins.value.map((plugin) =>
+    String(plugin.id) === targetId ? { ...plugin, ...updatedPlugin } : plugin,
+  );
   if (updatedPlugin.status === "listed") {
     const exists = publicPlugins.value.some((plugin) => String(plugin.id) === targetId);
     publicPlugins.value = exists
@@ -908,14 +1048,14 @@ async function withPluginBusy(
 }
 
 async function refreshOwnerPlugins(): Promise<void> {
-  if (!isOwnProfile.value || !isDeveloper.value) return;
+  if (!canLoadMyPlugins.value) return;
   const reqId = ++ownerRequestId;
   const expectedAuthorReqId = authorRequestId;
   const mutationVersionAtStart = ownerMutationVersion;
   loadingOwnerPlugins.value = true;
   ownerPluginsError.value = "";
   try {
-    const items = await pluginStore.loadMyPlugins();
+    const portfolio = await pluginStore.loadMyPluginPortfolio();
     if (
       reqId !== ownerRequestId ||
       authorRequestId !== expectedAuthorReqId ||
@@ -924,7 +1064,8 @@ async function refreshOwnerPlugins(): Promise<void> {
     ) {
       return;
     }
-    ownerPlugins.value = items;
+    ownerPlugins.value = portfolio.items;
+    delegatedPlugins.value = portfolio.delegated_items;
   } catch (error) {
     if (reqId !== ownerRequestId || authorRequestId !== expectedAuthorReqId) return;
     const msg = error instanceof Error ? error.message : "插件加载失败";
@@ -1010,7 +1151,9 @@ function unlistPlugin(plugin: Plugin): void {
     onPositiveClick: async () => {
       try {
         await withPluginBusy(plugin, "unlist", () =>
-          pluginStore.unlistOwnPlugin(plugin.id, { reason: "作者主动下架" }),
+          pluginStore.unlistOwnPlugin(plugin.id, {
+            reason: plugin.management_role === "collaborator" ? "协作者主动下架" : "作者主动下架",
+          }),
         );
         message.success("插件已下架");
       } catch (error) {
@@ -1047,6 +1190,7 @@ async function retryCurrentUser(): Promise<void> {
 function resetOwnerState(): void {
   ownerRequestId += 1;
   ownerPlugins.value = [];
+  delegatedPlugins.value = [];
   ownerPluginsError.value = "";
   loadingOwnerPlugins.value = false;
   statusFilter.value = "all";
@@ -1098,18 +1242,18 @@ async function loadAuthorPage(): Promise<void> {
     }
   }
 
-  if (reqId === authorRequestId && isOwnProfile.value && isDeveloper.value) {
+  if (reqId === authorRequestId && canLoadMyPlugins.value) {
     await refreshOwnerPlugins();
   }
 }
 
-watch([isOwnProfile, isDeveloper], ([own, dev], [prevOwn, prevDev]) => {
+watch([isOwnProfile, canLoadMyPlugins], ([own, canLoad], [prevOwn, prevCanLoad]) => {
   if (isLoading.value) return;
   if (!own) {
     if (prevOwn) resetOwnerState();
     return;
   }
-  if (dev && (!prevOwn || !prevDev)) {
+  if (canLoad && (!prevOwn || !prevCanLoad)) {
     void refreshOwnerPlugins();
   }
 });
@@ -1419,6 +1563,46 @@ watch(username, () => {
 
 .owner-status-tag--unlisted {
   color: var(--accent-amber);
+}
+
+.delegated-plugins {
+  margin-top: 28px;
+  padding-top: 22px;
+  border-top: 1px solid var(--border-base);
+}
+
+.delegated-heading {
+  margin-bottom: 14px;
+}
+
+.delegated-owner-badge {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 2px 8px;
+  overflow: hidden;
+  color: var(--primary-color);
+  background: var(--primary-light);
+  border: 1px solid color-mix(in srgb, var(--primary-color) 28%, transparent);
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.delegated-manage-link {
+  color: var(--primary-color);
+  font-size: 13px;
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.delegated-manage-link:hover,
+.delegated-manage-link:focus-visible {
+  text-decoration: underline;
+  outline: 0;
 }
 
 .owner-card-category-row {

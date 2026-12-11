@@ -10,8 +10,9 @@ from typing import Annotated, Any, NoReturn
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Response, UploadFile
 from pydantic import ValidationError
 
-from ..auth import can_edit_plugin, is_admin, is_core_admin
-from ..github_authorization import require_repository_access
+from ..auth import is_admin, is_core_admin, resolve_plugin_management_access
+from ..github_authorization import require_plugin_repository_access, require_repository_access
+from ..github_app_recheck import store_call
 from ..oauth_identities import has_submission_authorization, is_developer_tier, resolve_account_tier
 from .archive import PLUGIN_NAME_PATTERN, PrecheckError, normalize_supported_git_repo
 from .author_rereview import request_author_rereview
@@ -182,7 +183,8 @@ def build_artifact_router() -> APIRouter:
                 "idempotency_key_conflict": "重复请求内容不一致，请刷新后重试",
             }
             code = getattr(exc, "code", str(exc))
-            raise _http_error(409, code, messages.get(code, "审查操作未通过校验")) from exc
+            status = 403 if code == "self_approval_forbidden" else 409
+            raise _http_error(status, code, messages.get(code, "审查操作未通过校验")) from exc
 
     @router.post(
         "/v1/plugins/registrations",
@@ -307,8 +309,11 @@ def build_artifact_router() -> APIRouter:
     ) -> dict[str, Any]:
         service = _require_service(request)
         user = await _require_user(request)
-        tier = await resolve_account_tier(request.app.state.store, user)
-        if not is_developer_tier(tier):
+        store = request.app.state.store
+        tier = await resolve_account_tier(store, user)
+        if not is_developer_tier(tier) and not await store_call(
+            store, "has_any_active_incoming_plugin_grant", str(user["id"])
+        ):
             raise _http_error(
                 403,
                 "developer_required",
@@ -1199,9 +1204,11 @@ async def _owned_plugin(
     plugin = await _call_store(request, "get_plugin", plugin_id)
     if not plugin:
         raise _http_error(404, "plugin_not_found", "插件不存在")
-    if not can_edit_plugin(user, plugin):
-        raise _http_error(403, "plugin_owner_required", "只能提交自己名下的插件")
-    await require_repository_access(request, user, plugin["repo"], admin_override=True)
+    store = request.app.state.store
+    access = await resolve_plugin_management_access(store, user, plugin)
+    if access.role == "none":
+        raise _http_error(403, "plugin_owner_required", "只能提交自己名下或协管的插件")
+    await require_plugin_repository_access(request, user, plugin, access, admin_override=True)
     return plugin
 
 
@@ -1211,8 +1218,16 @@ async def _visible_artifact(
     artifact = await service.repository.get_artifact(artifact_id)
     if not artifact:
         raise _http_error(404, "artifact_not_found", "Artifact 不存在")
-    visible = is_admin(user) or str(artifact.get("submitted_by") or "") == str(user.get("id"))
-    visible = visible or str(artifact.get("owner_user_id") or "") == str(user.get("id"))
+    user_id = str(user.get("id") or "")
+    owner_id = str(artifact.get("owner_user_id") or "")
+    visible = is_admin(user) or bool(user_id) and user_id == owner_id
+    if not visible and user_id and str(artifact.get("submitted_by") or "") == user_id:
+        visible = not owner_id
+    if not visible:
+        store = getattr(service.repository, "store", None)
+        plugin = await store_call(store, "get_plugin", str(artifact.get("plugin_id") or ""))
+        access = await resolve_plugin_management_access(store, user, plugin)
+        visible = access.role == "collaborator"
     if not visible:
         raise _http_error(403, "artifact_forbidden", "无权查看该 Artifact")
     return artifact

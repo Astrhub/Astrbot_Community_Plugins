@@ -27,7 +27,11 @@ from .cdn import (
     same_subscription_scope,
     verify_subscription,
 )
-from .auth import is_admin
+from .auth import (
+    PluginManagementAccess,
+    is_admin,
+    resolve_plugin_management_access,
+)
 from .git_sources.credentials import CredentialStore, oauth_credential_cipher
 from .git_sources.models import (
     THIRD_PARTY_PROVIDERS,
@@ -46,6 +50,8 @@ from .github_app_recheck import (
     store_call,
     uses_installation,
 )
+from .oauth_identities import has_submission_authorization
+from .plugin_grant_store import require_active_delegated_grant
 
 OAUTH_TTL = 8 * 60 * 60
 
@@ -752,6 +758,111 @@ async def require_repository_access(
     return proof
 
 
+async def require_plugin_submission_gate(
+    store: Any,
+    actor: Mapping[str, Any],
+    owner_user_id: str | None = None,
+    *,
+    allow_override: bool = False,
+) -> None:
+    if allow_override or await has_submission_authorization(store, actor):
+        return
+    if owner_user_id:
+        installations = await store_call(store, "list_user_github_app_installations", owner_user_id)
+        if any(row.get("status") == "active" for row in installations or []):
+            return
+    raise auth_error(
+        403,
+        "oauth_binding_required",
+        "请先绑定 OAuth 账号或 GitHub App 安装后再提交或上架插件",
+    )
+
+
+async def require_plugin_repository_access(
+    request: Request,
+    actor: dict[str, Any],
+    plugin: Mapping[str, Any],
+    access: PluginManagementAccess | None = None,
+    *,
+    admin_override: bool = False,
+    expected_repository_id: str = "",
+) -> dict[str, Any]:
+    store = request.app.state.store
+    if access is None:
+        access = await resolve_plugin_management_access(store, actor, plugin)
+    owner_id = str(plugin.get("owner_user_id") or "")
+    if access.role != "collaborator":
+        proof = await require_repository_access(
+            request,
+            actor,
+            str(plugin["repo"]),
+            admin_override=admin_override,
+            expected_repository_id=expected_repository_id,
+        )
+        if owner_id:
+            proof["plugin_owner_user_id"] = owner_id
+        actor["_repository_authorization"] = proof
+        return proof
+
+    grant = access.grant or {}
+    try:
+        ref = parse_repository_ref(str(plugin["repo"]))
+    except GitSourceError as exc:
+        raise auth_error(exc.status_code, exc.code, exc.message) from exc
+    settings = await runtime_github_app_settings(request.app)
+    if ref.provider == "github" and app_available(settings):
+        installation_grant = await store_call(
+            store, "find_active_github_app_repo_for_user", owner_id, ref.normalized_repo
+        )
+        if installation_grant:
+            from .github_app import verify_installation_repository
+
+            verified = await verify_installation_repository(
+                settings,
+                installation_grant["installation_id"],
+                ref.repo_url,
+                expected_repository_id or str(installation_grant["repo_external_id"]),
+                transport=getattr(request.app.state, "github_app_transport", None),
+            )
+            if (
+                not same_grant(installation_grant, verified)
+                or resolved_github_repo_url(verified.get("repo")) != ref.normalized_repo
+            ):
+                raise grant_changed()
+            proof = {
+                **verified,
+                "user_id": owner_id,
+                "plugin_owner_user_id": owner_id,
+                "acting_user_id": str(actor["id"]),
+                "auth_source": "github_app",
+                "verification_method": "github_app",
+                "provider": "github",
+                "normalized_repo": ref.normalized_repo,
+                "repo_external_id": str(verified["id"]),
+            }
+            binding = await _upsert_repository_binding(store, owner_id, proof)
+            if binding:
+                proof["binding_generation"] = int(binding.get("binding_generation") or 1)
+            else:
+                raise grant_changed()
+            actor["_repository_authorization"] = proof
+            return proof
+
+    proof = await require_repository_access(
+        request,
+        actor,
+        str(plugin["repo"]),
+        expected_repository_id=expected_repository_id,
+    )
+    proof.update(
+        plugin_owner_user_id=owner_id,
+        acting_user_id=str(actor["id"]),
+        management_grant_id=str(grant.get("id") or ""),
+    )
+    actor["_repository_authorization"] = proof
+    return proof
+
+
 async def _verify_admin_publication(
     store: Any,
     user: Mapping[str, Any],
@@ -972,8 +1083,10 @@ async def verify_publication_access(
         or str(plugin.get("owner_user_id")) != proof.get("plugin_owner_user_id")
     ):
         raise auth_error(403, "plugin_owner_changed", "插件维护者已变化，需要重新提交")
-    if str(user["id"]) != proof.get("user_id"):
+    expected_submitter = str(proof.get("acting_user_id") or proof.get("user_id") or "")
+    if str(user["id"]) != expected_submitter:
         raise auth_error(403, "github_identity_changed", "提交身份已变化")
+    await require_active_delegated_grant(store, plugin, proof)
     if proof.get("origin") == "admin_cdn_submission" and not is_admin(user):
         raise auth_error(403, "cdn_role_changed", "提交者的管理权限已失效")
     app_proof = uses_installation(proof)
@@ -1045,7 +1158,7 @@ async def verify_publication_access(
             adapter_factory=getattr(request.app.state, "git_provider_adapter_factory", None),
         )
         if (
-            str(actor["id"]) != str(user["id"])
+            str(actor["id"]) != str(proof.get("user_id") or "")
             or not _same_repo(artifact["source_repo"], plugin["repo"])
             or any(str(proof.get(key)) != str(bound.get(key)) for key in ("id", "owner_id"))
             or not _same_repo(proof.get("repo"), bound.get("repo"))
