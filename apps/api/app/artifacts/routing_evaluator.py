@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
+from .metadata_runtime import MINIMUM_STAGE, SHADOW_TOOL, precheck_selection, runtime_units
 from .publication import reviewed_package_version
 from .models import FindingSeverity, ReviewStatus, risk_rank
 from .policy import ReviewPolicyStage, ReviewPolicyV1, ToolFailureAction
@@ -87,10 +88,14 @@ class RoutingEvaluator:
         if not policy_id:
             raise ValueError("review_policy_unavailable")
         current_runs = [
-            item for item in runs if str(item.get("policy_version_id") or "") == policy_id
+            item
+            for item in runs
+            if str(item.get("policy_version_id") or "") == policy_id
+            and item.get("tool_name") != SHADOW_TOOL
         ]
         current_run_ids = {str(item.get("id") or "") for item in current_runs}
-        units, missing = _required_unit_results(policy, current_runs)
+        selection = precheck_selection(current_runs, policy_id)
+        units, missing = _required_unit_results(policy, current_runs, selection)
         open_findings = [
             item
             for item in findings
@@ -123,6 +128,26 @@ class RoutingEvaluator:
         deterministic_degraded = [
             item for item in degraded if item.run_type in _DETERMINISTIC_GATE_TYPES
         ]
+        platform_unverified = any(
+            u.name == MINIMUM_STAGE and u.outcome == "degraded" for u in units
+        )
+        if platform_unverified:
+            # A synthetic skip is not an independent tool failure when all its causes trace to runtime.
+            exempt = {"runtime"}
+            by_id = {r.get("id"): r for r in current_runs}
+            downstream = {
+                u.run_type: set((by_id[u.run_id].get("coverage") or {}).get("upstream") or {})
+                for u in units
+                if u.outcome == "skipped"
+                and (by_id[u.run_id].get("coverage") or {}).get("synthetic")
+            }
+            while causes := {
+                stage
+                for stage, upstream in downstream.items()
+                if stage not in exempt and upstream and upstream <= exempt
+            }:
+                exempt.update(causes)
+            deterministic_degraded = [u for u in deterministic_degraded if u.run_type not in exempt]
         advisory_degraded = [
             item for item in degraded if item.run_type not in _DETERMINISTIC_GATE_TYPES
         ]
@@ -179,6 +204,7 @@ class RoutingEvaluator:
         ):
             kind = RouteKind.MANUAL_REVIEW
             reasons = _reasons(
+                "runtime_platform_unverified" if platform_unverified else "",
                 "required_stage_missing" if missing else "",
                 "required_stage_degraded" if degraded else "",
                 "advisory_stage_degraded" if advisory_degraded else "",
@@ -220,6 +246,8 @@ class RoutingEvaluator:
                 "advisory_blocked_count": len(advisory_blocked),
             },
         }
+        if policy.metadata_runtime and policy.metadata_runtime.mode == "minimum":
+            audit["runtime_selection"] = selection
         canonical = json.dumps(
             audit,
             ensure_ascii=True,
@@ -247,18 +275,19 @@ class RoutingEvaluator:
 def _required_unit_results(
     policy: ReviewPolicyV1,
     runs: Sequence[Mapping[str, Any]],
+    selection: Mapping[str, Any],
 ) -> tuple[tuple[RoutingUnitResult, ...], tuple[str, ...]]:
     expected: list[tuple[str, str, str, str]] = []
     for stage in policy.required_stages:
         if stage is ReviewPolicyStage.RUNTIME:
             expected.extend(
                 (
-                    f"runtime:{target.astrbot}:python-{target.python}",
+                    target.name,
                     ReviewPolicyStage.RUNTIME.value,
                     target.astrbot,
                     target.python,
                 )
-                for target in policy.runtime_targets
+                for target in runtime_units(policy, selection)
             )
         else:
             expected.append((stage.value, stage.value, "", ""))
@@ -277,6 +306,18 @@ def _required_unit_results(
             missing.append(stage_name)
             continue
         coverage = run.get("coverage") if isinstance(run.get("coverage"), Mapping) else {}
+        if (
+            stage_name == MINIMUM_STAGE
+            and run.get("status") == "succeeded"
+            and (
+                not selection.get("target")
+                or coverage.get("stage_name") != MINIMUM_STAGE
+                or run.get("container_image_digest") != selection.get("image_digest")
+                or not (run.get("raw_result") or {}).get("result_valid")
+            )
+        ):
+            missing.append(stage_name)
+            continue
         outcome = str(coverage.get("outcome") or "")
         status = str(run.get("status") or "")
         complete = bool(
@@ -313,6 +354,11 @@ def _latest_unit_run(
         if str(run.get("type") or "") != run_type:
             continue
         if run_type == ReviewPolicyStage.RUNTIME.value:
+            if (
+                stage_name == MINIMUM_STAGE
+                and (run.get("coverage") or {}).get("stage_name") != stage_name
+            ):
+                continue
             if (
                 str(run.get("astrbot_version") or "") != astrbot_version
                 or str(run.get("python_version") or "") != python_version

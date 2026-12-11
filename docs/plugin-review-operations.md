@@ -42,7 +42,7 @@ Docker Compose 为兼容共享命名卷，三个服务默认复用同一非 root
 ## 版本与 Feed 语义
 
 > [!WARNING]
-> 当前 source-backed 运行时探针适配器固定对应 AstrBot `4.26.6`（源码提交 `5d10e0d428b41308cc63215db00359c61ee17195`）。升级 AstrBot 版本前必须先比对插件生命周期、管理器、处理器与工具注册路径，并同步更新适配器、镜像目录与策略目标；仅修改版本号不符合升级要求。
+> 4.26.6 仍以 `5d10e0d428b41308cc63215db00359c61ee17195` 为源码对照。新策略可按 ZIP 声明运行最低匹配稳定版，影子试跑、启用与回退见[运行版本选择](runtime-runner.md#按-zip-声明选择运行版本)。
 
 市场插件源（`/plugins.json`）始终保留规范化仓库地址 `repo`，`version` 跟随仓库 `metadata.yaml` 更新；仅当仓库版本与当前已发布 artifact 的规范化版本一致时，Feed 才输出 HTTPS CDN `download_url`。当仓库出现尚未过审的新版本时，旧 CDN 对象保持不动但不会冒充新版本，此时省略 `download_url`，用户仍可通过原仓库直连安装（非 GitHub 仓库在关闭 CDN 时需 AstrBot `v4.27.0` 及以上版本）。
 
@@ -164,6 +164,6 @@ Compose 默认将 Runner 指向 `/run/user/10001/docker.sock`、UID/GID `10001:1
 - ClamAV、YARA 与依赖漏洞库只能覆盖已知特征和当前已同步的数据，未命中告警并不代表插件完全安全。
 - LLM 仅生成结构化审查建议，不能单独批准版本、关联稳定风险或充当安全背书。
 - 外部邮件投递可能存在重复，且邮件服务商返回成功不代表收件人已查收。
-- 每次升级 AstrBot 运行时基线版本后，都必须重新构建探针镜像、审计适配器并使用真实插件 fixture 完成验收。
+- 更换 AstrBot 检查目标不需要重建探针镜像。更新 Python 基础环境或探针代码时，须重建镜像、固定新 digest，并用真实插件验证加载和终止流程。
 
 运行时容器隔离细则见 [runtime-runner.md](runtime-runner.md)，系统整体边界见 [architecture.md](architecture.md)，安全模型与假设见 [security.md](security.md)。

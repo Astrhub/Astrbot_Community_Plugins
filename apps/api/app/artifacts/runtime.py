@@ -642,7 +642,7 @@ def _finalize_review_status(
     components["policy"] = policy
     if policy_model:
         policy_tools = {
-            "runtime": bool(policy_model.runtime_targets),
+            "runtime": bool(policy_model.runtime_targets or policy_model.metadata_runtime),
             "llm": policy_model.llm.enabled or policy_model.category.enabled,
             "clamav": policy_model.malware.clamav,
             "yara": bool(policy_model.malware.yara_ruleset),
@@ -823,7 +823,7 @@ def _resolved_tool_health(
         return result
 
     enabled = {
-        "runtime": bool(policy.runtime_targets),
+        "runtime": bool(policy.runtime_targets or policy.metadata_runtime),
         "llm": policy.llm.enabled or policy.category.enabled,
         "clamav": policy.malware.clamav,
         "yara": bool(policy.malware.yara_ruleset),

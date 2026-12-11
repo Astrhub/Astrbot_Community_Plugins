@@ -4,6 +4,7 @@ import asyncio
 import importlib
 import importlib.metadata
 import inspect
+import logging
 import os
 import re
 import sys
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from ...artifacts.runner_contract import (
+    ASTRBOT_4266_SOURCE_COMMIT,
     FailedPluginRecord,
     MetadataProbeResult,
     ProbeResult,
@@ -27,8 +29,7 @@ from ...artifacts.runner_contract import (
 from .command import redact_probe_text
 
 ASTRBOT_4266_VERSION = "4.26.6"
-ASTRBOT_4266_SOURCE_COMMIT = "5d10e0d428b41308cc63215db00359c61ee17195"
-# 适配器按运行时结构契约校验支持任意 AstrBot 版本；此处仅为已核验源码快照保留 commit 钉。
+# 该版本保留经源码核对的提交号，其他版本在加载时检查生命周期接口。
 _ASTRBOT_SOURCE_COMMITS = {ASTRBOT_4266_VERSION: ASTRBOT_4266_SOURCE_COMMIT}
 
 _PLUGIN_DIR = re.compile(r"^astrbot_plugin_[a-z0-9][a-z0-9_]{0,95}$")
@@ -85,6 +86,14 @@ SessionFactory = Callable[
     [RuntimeDispatchRequest, Path, str],
     AstrBotLifecycleSession,
 ]
+
+
+class SubmittedHookError(RuntimeError):
+    """A submitted plugin's identified lifecycle callback raised an exception."""
+
+
+class PlatformSmokeError(RuntimeError):
+    pass
 
 
 class AstrBotSmokeProbe:
@@ -171,16 +180,18 @@ class AstrBotSmokeProbe:
                 try:
                     await session.startup()
                 except Exception as exc:
+                    code = (
+                        "plugin_startup_failed"
+                        if isinstance(exc, SubmittedHookError)
+                        else "runtime_startup_unverified"
+                    )
                     startup = StartupProbeResult(
                         status=ProbeStatus.FAILED,
                         duration_ms=_duration_ms(startup_started),
-                        error_code="plugin_startup_failed",
-                        message=_safe_message(f"Plugin startup hook failed: {_exc_detail(exc)}"),
+                        error_code=code,
+                        message=_exc_detail(exc),
                     )
-                    smoke_error = startup.error_code
-                    smoke_message = _safe_message(
-                        f"Plugin startup hook did not pass: {_exc_detail(exc)}"
-                    )
+                    smoke_error, smoke_message = code, startup.message
                 else:
                     startup_duration = _duration_ms(startup_started)
                     startup = StartupProbeResult(
@@ -193,18 +204,19 @@ class AstrBotSmokeProbe:
             try:
                 await session.terminate_plugin()
             except Exception as exc:
+                code = (
+                    "plugin_terminate_failed"
+                    if isinstance(exc, SubmittedHookError)
+                    else "runtime_termination_unverified"
+                )
                 termination = ProbeResult(
                     status=ProbeStatus.FAILED,
                     duration_ms=_duration_ms(termination_started),
-                    error_code="plugin_terminate_failed",
-                    message=_safe_message(
-                        f"Plugin termination did not complete: {_exc_detail(exc)}"
-                    ),
+                    error_code=code,
+                    message=_exc_detail(exc),
                 )
-                smoke_error = smoke_error or termination.error_code
-                smoke_message = smoke_message or _safe_message(
-                    f"Plugin termination did not pass: {_exc_detail(exc)}"
-                )
+                smoke_error = smoke_error or code
+                smoke_message = smoke_message or termination.message
             else:
                 termination = ProbeResult(
                     status=ProbeStatus.PASSED,
@@ -215,17 +227,30 @@ class AstrBotSmokeProbe:
             import_probe = ProbeResult(
                 status=ProbeStatus.FAILED,
                 duration_ms=_duration_ms(started),
-                error_code="astrbot_lifecycle_failed",
+                error_code=(
+                    "unsupported_astrbot_smoke_adapter"
+                    if "unsupported_astrbot_smoke_adapter" in detail
+                    else "astrbot_lifecycle_failed"
+                ),
                 message=_safe_message(
                     f"AstrBot lifecycle could not initialize the smoke environment: {detail}"
                 ),
             )
-            smoke_error = "astrbot_lifecycle_failed"
+            smoke_error = import_probe.error_code
             smoke_message = _safe_message(f"AstrBot lifecycle initialization failed: {detail}")
         finally:
             if session is not None:
-                with suppress(Exception):
+                try:
                     await session.close()
+                except Exception as exc:
+                    if termination.status != ProbeStatus.FAILED:
+                        termination = ProbeResult(
+                            status=ProbeStatus.FAILED,
+                            error_code="runtime_shutdown_unverified",
+                            message=_exc_detail(exc),
+                        )
+                    smoke_error = smoke_error or termination.error_code
+                    smoke_message = smoke_message or termination.message
 
         status = ProbeStatus.PASSED if not smoke_error else ProbeStatus.FAILED
         return SmokeResult(
@@ -279,8 +304,6 @@ class AstrBot4266LifecycleSession:
         self.lifecycle: Any | None = None
         self.plugin_metadata: Any | None = None
         self._initialized = False
-        self._started = False
-        self._terminated = False
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._previous_environment: dict[str, str | None] = {}
         self._path_inserted = False
@@ -315,12 +338,30 @@ class AstrBot4266LifecycleSession:
         _verify_astrbot_contract(AstrBotCoreLifecycle, star_handlers_registry)
 
         self.lifecycle = AstrBotCoreLifecycle(LogBroker(), db_helper)
-        await self.lifecycle.initialize()
+        errors = _LegacyLoadErrors(self.plugin_dir_name)
+        logger = logging.getLogger("astrbot")
+        logger.addHandler(errors)
+        try:
+            await self.lifecycle.initialize()
+        finally:
+            logger.removeHandler(errors)
         self._initialized = True
         self._background_tasks = set(asyncio.all_tasks()) - before_tasks
         plugin_manager = self.lifecycle.plugin_manager
         _verify_plugin_manager_contract(plugin_manager)
-        failed = plugin_manager.failed_plugin_dict.get(self.plugin_dir_name) or {}
+        failed = getattr(plugin_manager, "failed_plugin_dict", {}).get(self.plugin_dir_name) or {}
+        if not failed and not hasattr(plugin_manager, "failed_plugin_dict"):
+            prefix = f"加载 {self.plugin_dir_name} 插件时出现问题，原因 "
+            message = next(
+                (
+                    line
+                    for line in plugin_manager.failed_plugin_info.splitlines()
+                    if line.startswith(prefix)
+                ),
+                errors.message,
+            )
+            if message:
+                failed = {"error": message, "traceback": errors.traceback}
         candidates = [
             item
             for item in plugin_manager.context.get_all_stars()
@@ -341,9 +382,8 @@ class AstrBot4266LifecycleSession:
                 ),
             )
         if metadata is None:
-            return AstrBotPluginObservation(
-                failed_error="AstrBot did not register exactly one submitted plugin",
-                failed_traceback="plugin registration missing",
+            raise RuntimeError(
+                "unsupported_astrbot_smoke_adapter: submitted plugin registration not observable"
             )
         module_path = str(metadata.module_path or "")
         registered = star_handlers_registry.get_handlers_by_module_name(module_path)
@@ -361,9 +401,7 @@ class AstrBot4266LifecycleSession:
                 if getattr(handler.event_type, "name", "") in _HOOK_EVENT_NAMES
             )
         )
-        tools = tuple(
-            sorted(tool.name for tool in plugin_manager._iter_plugin_llm_tools(module_path))
-        )
+        tools = _plugin_tool_names(plugin_manager, module_path)
         return AstrBotPluginObservation(
             name=str(metadata.name or ""),
             version=str(metadata.version or ""),
@@ -382,31 +420,59 @@ class AstrBot4266LifecycleSession:
         from astrbot.core.star.star_handler import EventType, star_handlers_registry
 
         before_tasks = set(asyncio.all_tasks())
-        self.lifecycle._load()
-        self._started = True
-        handlers = star_handlers_registry.get_handlers_by_event_type(EventType.OnAstrBotLoadedEvent)
+        try:
+            self.lifecycle._load()
+            handlers = star_handlers_registry.get_handlers_by_event_type(
+                EventType.OnAstrBotLoadedEvent
+            )
+        except Exception as exc:
+            raise PlatformSmokeError("AstrBot startup is unavailable") from exc
+        framework_error = None
         for handler in handlers:
-            await handler.handler()
+            owner = handler.handler_module_path
+            callback = handler.handler
+            try:
+                await callback()
+            except Exception as exc:
+                if owner == self.plugin_metadata.module_path:
+                    raise SubmittedHookError(_exc_detail(exc)) from exc
+                framework_error = PlatformSmokeError(f"Startup handler {owner}: {_exc_detail(exc)}")
+        if framework_error is not None:
+            raise framework_error
         self._background_tasks.update(set(asyncio.all_tasks()) - before_tasks)
 
     async def terminate_plugin(self) -> None:
         if self.plugin_metadata is None:
-            self._terminated = True
             return
         plugin_class = getattr(self.plugin_metadata, "star_cls_type", None)
         if plugin_class is not None and "__del__" in plugin_class.__dict__:
-            raise RuntimeError("deprecated_plugin_del_termination_unverifiable")
-        await self.lifecycle.plugin_manager._terminate_plugin(self.plugin_metadata)
-        self.plugin_metadata.activated = False
-        self._terminated = True
+            raise PlatformSmokeError("unsupported_astrbot_smoke_adapter: legacy plugin finalizer")
+        try:
+            await self.lifecycle.plugin_manager._terminate_plugin(self.plugin_metadata)
+        except Exception as exc:
+            plugin_root = self.runtime_root / "data" / "plugins" / self.plugin_dir_name
+            tb = exc.__traceback__
+            while tb is not None:
+                if Path(tb.tb_frame.f_code.co_filename).is_relative_to(plugin_root):
+                    raise SubmittedHookError(_exc_detail(exc)) from exc
+                tb = tb.tb_next
+            raise PlatformSmokeError(f"Framework termination: {_exc_detail(exc)}") from exc
+        finally:
+            self.plugin_metadata.activated = False
 
     async def close(self) -> None:
+        stop_error = None
         if self.lifecycle is not None and self._initialized:
-            if not self._terminated:
-                with suppress(Exception):
-                    await self.terminate_plugin()
-            with suppress(Exception):
+            log = logging.getLogger("astrbot")
+            failures = _ShutdownErrors()
+            log.addHandler(failures)
+            try:
                 await self.lifecycle.stop()
+            except Exception as exc:
+                stop_error = _exc_detail(exc)
+            finally:
+                log.removeHandler(failures)
+            stop_error = stop_error or failures.message
         for task in self._background_tasks:
             if task is not asyncio.current_task() and not task.done():
                 task.cancel()
@@ -422,6 +488,8 @@ class AstrBot4266LifecycleSession:
             else:
                 os.environ[name] = previous
         self._previous_environment.clear()
+        if stop_error:
+            raise PlatformSmokeError(stop_error)
 
 
 def _validate_runtime_root(root: Path, plugin_dir_name: str) -> None:
@@ -606,12 +674,75 @@ def _verify_astrbot_contract(core_lifecycle_cls: Any, star_handlers_registry: An
         raise RuntimeError("unsupported_astrbot_smoke_adapter: missing " + ", ".join(problems))
 
 
+class _ShutdownErrors(logging.Handler):
+    """Old AstrBot logs and consumes exceptions from terminating other plugins."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.WARNING)
+        self.message = ""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.funcName == "stop" and record.pathname.endswith(
+            "/astrbot/core/core_lifecycle.py"
+        ):
+            message = record.getMessage()
+            if "未被正常终止" in message:
+                self.message = _safe_message(message)
+
+
+class _LegacyLoadErrors(logging.Handler):
+    """Capture only the old manager's errors for the submitted directory."""
+
+    def __init__(self, directory: str) -> None:
+        super().__init__(logging.ERROR)
+        self.directory = directory
+        self.message = ""
+        self.traceback = ""
+        self._in_trace = False
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.funcName != "load" or not record.pathname.endswith(
+            "/astrbot/core/star/star_manager.py"
+        ):
+            return
+        line = record.getMessage()
+        if line.startswith(f"插件 {self.directory} 导入失败。原因："):
+            self.message = line[:500]
+        elif line == f"----- 插件 {self.directory} 载入失败 -----":
+            self._in_trace = True
+        elif self._in_trace and line.startswith("| "):
+            self.traceback = (self.traceback + line + "\n")[-8192:]
+        else:
+            self._in_trace = False
+
+
+def _plugin_tool_names(manager: Any, module_path: str) -> tuple[str, ...]:
+    iterator = getattr(manager, "_iter_plugin_llm_tools", None)
+    if callable(iterator):
+        return tuple(sorted(tool.name for tool in iterator(module_path)))
+    from astrbot.core.agent.handoff import FunctionTool, HandoffTool
+    from astrbot.core.provider.register import llm_tools
+
+    names = []
+    for tool in llm_tools.func_list:
+        entries = (tool.agent.tools or ()) if isinstance(tool, HandoffTool) else (tool,)
+        for entry in entries:
+            if (
+                isinstance(entry, FunctionTool)
+                and getattr(entry, "handler_module_path", None) == module_path
+            ):
+                names.append(entry.name)
+    return tuple(sorted(names))
+
+
 def _verify_plugin_manager_contract(plugin_manager: Any) -> None:
-    problems = [
-        name
-        for name in ("failed_plugin_dict", "_iter_plugin_llm_tools", "_terminate_plugin")
-        if not hasattr(plugin_manager, name)
-    ]
+    problems = []
+    if not callable(getattr(plugin_manager, "_terminate_plugin", None)):
+        problems.append("_terminate_plugin")
+    if not isinstance(getattr(plugin_manager, "failed_plugin_dict", None), dict) and not isinstance(
+        getattr(plugin_manager, "failed_plugin_info", None), str
+    ):
+        problems.append("failed_plugin_dict or failed_plugin_info")
     context = getattr(plugin_manager, "context", None)
     if not callable(getattr(context, "get_all_stars", None)):
         problems.append("plugin_manager.context.get_all_stars")

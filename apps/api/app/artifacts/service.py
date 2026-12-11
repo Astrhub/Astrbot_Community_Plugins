@@ -258,7 +258,7 @@ class ArtifactService:
 
     async def artifact_detail(self, artifact: Mapping[str, Any]) -> dict[str, Any]:
         artifact_id = str(artifact["id"])
-        runs = await self.repository.list_review_runs(artifact_id)
+        runs = await self.repository.list_review_runs(artifact_id, include_shadow=True)
         plugin_metadata = None
         for run in reversed(runs):
             if run["type"] != "precheck" or run["status"] != "succeeded":
@@ -1003,6 +1003,9 @@ def public_review_run(run: Mapping[str, Any]) -> dict[str, Any]:
     advisory = str(run.get("type") or "") in _ADVISORY_RUN_TYPES
     result["advisory"] = advisory
     result["label"] = "自动审查建议" if advisory else "确定性检查"
+    if run.get("tool_name") == "runtime-shadow":
+        result["advisory"] = True
+        result["label"] = "影子检查（不参与审核）"
     return result
 
 

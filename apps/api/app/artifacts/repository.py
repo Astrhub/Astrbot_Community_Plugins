@@ -32,6 +32,7 @@ from .whitelist import (
     whitelist_identity,
 )
 from .manual_review import InMemoryManualReviewMixin, PgManualReviewMixin, REVIEW_JOB_TYPES
+from .metadata_runtime import is_shadow_collect
 from .publication import (
     approved_publish_payload,
     check_package_generation,
@@ -423,7 +424,9 @@ class ArtifactRepository(Protocol):
     ) -> dict[str, Any] | None:
         """Apply a manual comment, approval, or review retry to the specified archive."""
 
-    async def list_review_runs(self, artifact_id: str) -> list[dict[str, Any]]:
+    async def list_review_runs(
+        self, artifact_id: str, *, include_shadow: bool = False
+    ) -> list[dict[str, Any]]:
         """List the artifact's review runs in creation order, excluding superseded runs."""
 
     async def fail_open_review_runs(
@@ -1517,10 +1520,14 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
         )
         return _record(row) if row else None
 
-    async def list_review_runs(self, artifact_id: str) -> list[dict[str, Any]]:
+    async def list_review_runs(
+        self, artifact_id: str, *, include_shadow: bool = False
+    ) -> list[dict[str, Any]]:
         rows = await self._pool().fetch(
-            "SELECT * FROM review_runs WHERE artifact_id = $1 AND superseded_at IS NULL ORDER BY created_at",
+            "SELECT * FROM review_runs WHERE artifact_id = $1 AND superseded_at IS NULL "
+            "AND ($2::boolean OR tool_name <> 'runtime-shadow') ORDER BY created_at",
             artifact_id,
+            include_shadow,
         )
         return [_record(row) for row in rows]
 
@@ -1743,6 +1750,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                     if (
                         payload["type"] in REVIEW_JOB_TYPES
                         and artifact["review_status"] == "approved"
+                        and not is_shadow_collect(payload)
                     ):
                         raise ValueError("review_already_approved")
                     if (
@@ -3610,11 +3618,15 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
         )
         return deepcopy(run)
 
-    async def list_review_runs(self, artifact_id: str) -> list[dict[str, Any]]:
+    async def list_review_runs(
+        self, artifact_id: str, *, include_shadow: bool = False
+    ) -> list[dict[str, Any]]:
         values = [
             run
             for run in self.runs.values()
-            if run["artifact_id"] == artifact_id and not run.get("superseded_at")
+            if run["artifact_id"] == artifact_id
+            and not run.get("superseded_at")
+            and (include_shadow or run.get("tool_name") != "runtime-shadow")
         ]
         return deepcopy(sorted(values, key=lambda item: item["created_at"]))
 
@@ -3779,7 +3791,11 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
             artifact = self.artifacts.get(str(artifact_id))
             if not artifact:
                 raise ValueError(ArtifactErrorCode.RUNTIME_RESULT_INVALID.value)
-            if payload["type"] in REVIEW_JOB_TYPES and artifact["review_status"] == "approved":
+            if (
+                payload["type"] in REVIEW_JOB_TYPES
+                and artifact["review_status"] == "approved"
+                and not is_shadow_collect(payload)
+            ):
                 raise ValueError("review_already_approved")
             policy_version_id = _resolved_policy_snapshot(
                 artifact.get("policy_version_id"),

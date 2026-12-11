@@ -82,6 +82,34 @@ def prepare_paths(
     return workspace, plugin
 
 
+def test_minimum_install_attributes_package_changes_after_framework_install(tmp_path: Path) -> None:
+    before = package_list(("AstrBot", "4.16.0"), ("unchanged", "1.0"), ("updated", "1.0"))
+    after = package_list(
+        ("AstrBot", "4.16.0"), ("unchanged", "1.0"), ("updated", "2.0"), ("demo-lib", "1.0")
+    )
+    runner = FakeCommandRunner(
+        [command(), command(), command(before), command(), command(), command(), command(after)]
+    )
+    workspace, plugin = prepare_paths(tmp_path)
+    request = runtime_request()
+    request = request.model_copy(
+        update={
+            "metadata_probe": True,
+            "target": request.target.model_copy(
+                update={"astrbot_version": "4.16.0", "astrbot_commit": ""}
+            ),
+        }
+    )
+    output = asyncio.run(
+        InstallSandbox(runner, runtime_python_version="3.12.10").execute(
+            request, workspace=workspace, plugin_root=plugin
+        )
+    )
+    assert output.result.status.value == "passed"
+    assert "AstrBot==4.16.0" in runner.calls[1]
+    assert output.result.plugin_packages == ("demo-lib", "updated")
+
+
 def test_install_probe_uses_exact_argv_and_emits_dependency_snapshots_and_sbom(
     tmp_path: Path,
 ) -> None:

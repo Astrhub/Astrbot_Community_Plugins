@@ -7,6 +7,13 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from ..metadata_runtime import (
+    MINIMUM_STAGE,
+    SHADOW_STAGE,
+    SHADOW_TOOL,
+    precheck_selection,
+    runtime_units,
+)
 from ..models import JobType, ReviewStatus
 from ..policy import parse_review_policy
 from ..runner_contract import (
@@ -59,48 +66,70 @@ class RuntimeDispatchStage:
         assert context.policy is not None
         policy = parse_review_policy(context.policy.get("policy") or {})
         target_data = _target_payload(context.job)
-        target_policy = next(
+        stage_name = str((context.job.get("payload") or {}).get("stage_name") or "runtime")
+        selection = {}
+        if policy.metadata_runtime:
+            runs = await context.repository.list_review_runs(str(context.artifact["id"]))
+            selection = precheck_selection(runs, str(context.artifact["policy_version_id"]))
+        unit = next(
             (
-                target
-                for target in policy.runtime_targets
-                if target.astrbot == target_data["astrbot"]
-                and target.python == target_data["python"]
+                u
+                for u in runtime_units(policy, selection, shadow=True)
+                if u.astrbot == target_data["astrbot"]
+                and u.python == target_data["python"]
+                and (
+                    u.name == stage_name
+                    or (stage_name == "runtime" and not policy.metadata_runtime)
+                )
             ),
             None,
         )
-        if target_policy is None:
+        if unit is None:
             return StageOutcome.terminal_failure(
                 "runtime_target_snapshot_invalid",
-                "Runtime job target is not present in the fixed policy snapshot",
+                "Runtime job differs from its precheck or policy snapshot",
             )
-
-        stage_name = str((context.job.get("payload") or {}).get("stage_name") or "runtime")
+        dynamic = unit.name in {MINIMUM_STAGE, SHADOW_STAGE}
+        digest = unit.digest if dynamic else self.image_digest
+        coverage = {"outcome": "running", "stage_name": stage_name}
+        if dynamic:
+            coverage["runtime_selection"] = selection
         run = await context.repository.create_review_run(
             {
                 "artifact_id": context.artifact["id"],
                 "type": "runtime",
                 "status": "running",
                 "attempt": 1,
-                "tool_name": "runtime-runner",
-                "tool_version": self.version,
+                "tool_name": SHADOW_TOOL if stage_name == SHADOW_STAGE else "runtime-runner",
+                "tool_version": "metadata-runtime-v1" if dynamic else self.version,
                 "policy_version_id": context.artifact["policy_version_id"],
                 "input_sha256": str((context.job.get("payload") or {}).get("input_sha256") or ""),
-                "coverage": {"outcome": "running", "stage_name": stage_name},
-                "container_image_digest": self.image_digest,
-                "astrbot_version": target_policy.astrbot,
-                "python_version": target_policy.python,
+                "coverage": coverage,
+                "container_image_digest": digest,
+                "astrbot_version": unit.astrbot,
+                "python_version": unit.python,
                 "platform": self.platform,
                 "idempotency_key": _runtime_run_key(
                     str(context.artifact["id"]),
                     str(context.artifact["policy_version_id"]),
-                    target_policy.astrbot,
-                    target_policy.python,
-                    self.image_digest,
+                    unit.astrbot,
+                    unit.python,
+                    f"{stage_name}:{digest}" if dynamic else digest,
                 ),
             }
         )
         if str(run.get("status") or "") in _TERMINAL_RUN_STATUSES:
             return _terminal_run_outcome(run)
+        if dynamic and (selection.get("error") or not selection.get("target")):
+            code = selection.get("error") or "runtime_selection_missing"
+            return await _fail_run(
+                context,
+                run,
+                code,
+                f"无法验证声明的运行版本：{code}",
+                stage_name=stage_name,
+                degraded=code != "invalid_astrbot_specifier",
+            )
         if self.controller is None:
             return await _fail_run(
                 context,
@@ -123,22 +152,34 @@ class RuntimeDispatchStage:
                 private_error=type(exc).__name__,
             )
         try:
-            resolution = RuntimeTargetResolver(
-                (
-                    RuntimeImage(
-                        astrbot_version=target_policy.astrbot,
-                        python_version=target_policy.python,
-                        image_digest=self.image_digest,
-                        platform=self.platform,
-                        astrbot_commit=self.astrbot_commits.get(target_policy.astrbot, ""),
-                    ),
+            if dynamic:
+                resolved_target = selection["target"]
+                resolution = None
+            else:
+                target_policy = next(
+                    t
+                    for t in policy.runtime_targets
+                    if t.astrbot == unit.astrbot and t.python == unit.python
                 )
-            ).resolve(
-                policy.model_copy(update={"runtime_targets": (target_policy,)}),
-                metadata,
-                plugin_version=str(context.artifact.get("version") or ""),
-                plugin_normalized_version=str(context.artifact.get("normalized_version") or ""),
-            )
+                resolution = RuntimeTargetResolver(
+                    (
+                        RuntimeImage(
+                            unit.astrbot,
+                            unit.python,
+                            self.image_digest,
+                            self.platform,
+                            self.astrbot_commits.get(unit.astrbot, ""),
+                        ),
+                    )
+                ).resolve(
+                    policy.model_copy(update={"runtime_targets": (target_policy,)}),
+                    metadata,
+                    plugin_version=str(context.artifact.get("version") or ""),
+                    plugin_normalized_version=str(context.artifact.get("normalized_version") or ""),
+                )
+                resolved_target = (
+                    resolution.targets[0].model_dump(mode="json") if resolution.targets else None
+                )
         except (ValidationError, ValueError) as exc:
             return await _fail_run(
                 context,
@@ -148,7 +189,7 @@ class RuntimeDispatchStage:
                 stage_name=stage_name,
                 private_error=type(exc).__name__,
             )
-        if resolution.blocked or len(resolution.targets) != 1:
+        if resolution and resolution.blocked:
             finding = resolution.finding
             if finding is not None:
                 payload = finding.as_repository_payload()
@@ -157,13 +198,13 @@ class RuntimeDispatchStage:
                         "fingerprint": _fingerprint(
                             str(context.artifact["id"]),
                             finding.rule_id,
-                            target_policy.astrbot,
-                            target_policy.python,
+                            unit.astrbot,
+                            unit.python,
                         ),
                         "correlation": {
                             "runtime": {
-                                "astrbot_version": target_policy.astrbot,
-                                "python_version": target_policy.python,
+                                "astrbot_version": unit.astrbot,
+                                "python_version": unit.python,
                             }
                         },
                     }
@@ -184,7 +225,8 @@ class RuntimeDispatchStage:
         request = _dispatch_request(
             context,
             run_id=str(run["id"]),
-            target=resolution.targets[0].model_dump(mode="json"),
+            target=resolved_target,
+            metadata_probe=dynamic,
             metadata=metadata,
             policy=policy,
         )
@@ -210,7 +252,7 @@ class RuntimeDispatchStage:
             dispatch_id=str(dispatch["id"]),
             run_id=str(run["id"]),
             stage_name=stage_name,
-            tool_version=self.version,
+            tool_version=run["tool_version"],
             poll=0,
             delay_seconds=0,
         )
@@ -408,7 +450,8 @@ def _validate_context(context: StageContext) -> StageOutcome | None:
             "artifact_policy_snapshot_conflict",
             "Runtime job policy does not match the artifact snapshot",
         )
-    if context.artifact.get("review_status") != ReviewStatus.SCANNING.value:
+    shadow = context.job.get("stage_name") == SHADOW_STAGE
+    if context.artifact.get("review_status") != ReviewStatus.SCANNING.value and not shadow:
         return StageOutcome.terminal_failure(
             "artifact_not_scanning",
             "Artifact is not available for runtime validation",
@@ -448,6 +491,7 @@ def _dispatch_request(
     run_id: str,
     target: Mapping[str, Any],
     metadata: Mapping[str, Any],
+    metadata_probe: bool = False,
     policy: Any,
 ) -> RuntimeDispatchRequest:
     artifact_id = str(context.artifact["id"])
@@ -482,6 +526,7 @@ def _dispatch_request(
                 "source_repo": context.artifact["source_repo"],
                 "source_commit_sha": context.artifact.get("source_commit_sha") or "",
             },
+            "metadata_probe": metadata_probe,
             "target": dict(target),
             "limits": limits.model_dump(mode="json"),
             "install_network_profile": policy.network_profiles.install,
@@ -525,7 +570,9 @@ async def _enqueue_collect(
 
 
 async def _review_run(context: StageContext, run_id: str) -> Mapping[str, Any] | None:
-    runs = await context.repository.list_review_runs(str(context.artifact["id"]))
+    runs = await context.repository.list_review_runs(
+        str(context.artifact["id"]), include_shadow=True
+    )
     return next((run for run in runs if str(run.get("id") or "") == run_id), None)
 
 
@@ -566,8 +613,11 @@ async def _fail_run(
     degraded: bool = False,
     private_error: str = "",
 ) -> StageOutcome:
+    if stage_name in {MINIMUM_STAGE, SHADOW_STAGE} and error_code != "invalid_astrbot_specifier":
+        degraded = True
     outcome = "degraded" if degraded else "blocked"
     coverage = {
+        **(run.get("coverage") or {}),
         "outcome": outcome,
         "complete": False,
         "stage_name": stage_name,
@@ -596,7 +646,10 @@ def _terminal_run_outcome(run: Mapping[str, Any]) -> StageOutcome:
             coverage=coverage,
         )
     error_code = str(run.get("error_code") or "runtime_validation_failed")
-    return StageOutcome.blocked(
+    report = (
+        StageOutcome.degraded if coverage.get("outcome") == "degraded" else StageOutcome.blocked
+    )
+    return report(
         error_code,
         str(run.get("summary") or "Runtime validation did not pass"),
         coverage=coverage,

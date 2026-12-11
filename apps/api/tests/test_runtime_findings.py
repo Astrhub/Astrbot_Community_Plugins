@@ -71,6 +71,32 @@ def test_dependency_conflicts_are_normalized_per_package_with_stable_fingerprint
     assert package_finding.deterministic
 
 
+@pytest.mark.parametrize(
+    "code",
+    [
+        "runtime_framework_install_unavailable",
+        "runtime_python_version_mismatch",
+        "runtime_plugin_install_unverified",
+    ],
+)
+def test_platform_install_failure_preserves_independent_security_evidence(code):
+    payload = runtime_result().model_dump(mode="json")
+    payload["install"].update(status="failed", error_code=code, message="Install unavailable")
+    payload["smoke"]["violations"] = [
+        {"phase": "smoke", "category": "smoke_network_access", "message": "Unexpected egress"}
+    ]
+    findings = normalize_runtime_findings(
+        build_runtime_dispatch_result(payload),
+        tool_name="runtime-runner",
+        tool_version="1",
+        metadata_probe=True,
+    )
+    assert {f.rule_id: f.deterministic for f in findings} == {
+        code: False,
+        "smoke_network_access": True,
+    }
+
+
 def test_smoke_phase_failures_skip_unreached_phases_and_preserve_distinct_code() -> None:
     payload = runtime_result().model_dump(mode="json")
     payload.pop("result_sha256")

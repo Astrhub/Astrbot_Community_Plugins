@@ -419,6 +419,10 @@ def test_artifact_detail_uses_latest_successful_precheck_or_market_listing(tmp_p
         replaced = add_run("precheck", "succeeded", {"desc": "被替代的预检"})
         repository.runs[replaced]["superseded_at"] = datetime.now(UTC).isoformat()
         add_run("static", "succeeded", {"desc": "其他阶段"})
+        shadow = add_run("runtime", "failed", {})
+        repository.runs[shadow].update(
+            tool_name="runtime-shadow", coverage={"stage_name": "runtime:shadow"}
+        )
 
         assert client.get(path).status_code == 401
         assert client.get(path, headers={"x-dev-github-login": "mallory"}).status_code == 403
@@ -433,6 +437,33 @@ def test_artifact_detail_uses_latest_successful_precheck_or_market_listing(tmp_p
         }
         assert "raw_result" not in detail.text
         assert "private-report" not in detail.text
+        runs = client.get(f"{path}/runs", headers=headers)
+        assert runs.status_code == 200 and runs.json()["items"] == detail.json()["runs"]
+        shadow_report = next(r for r in runs.json()["items"] if r["id"] == shadow)
+        assert shadow_report["label"] == "影子检查（不参与审核）"
+        assert "private-report" not in runs.text
+        assert (
+            client.get(f"{path}/runs", headers={"x-dev-github-login": "mallory"}).status_code == 403
+        )
+        reviewer = app.state.store.upsert_github_user({"id": "201", "login": "reviewer"})
+        app.state.store.update_user_role(reviewer["id"], "admin")
+        job = asyncio.run(
+            repository.enqueue_job(
+                {
+                    "artifact_id": artifact_id,
+                    "type": "runtime_collect",
+                    "stage_name": "runtime:shadow",
+                    "idempotency_key": "shadow-preview",
+                }
+            )
+        )
+        repository.jobs[job["id"]]["status"] = "running"
+        preview = client.get(
+            f"/v1/admin/artifacts/{artifact_id}/retry-review-preview",
+            headers={"x-dev-github-login": "reviewer"},
+        )
+        assert preview.status_code == 200 and not preview.json()["running"]
+        assert shadow not in {r["id"] for r in preview.json()["runs"]}
         for other_path in (f"{path}/runs", f"{path}/review-context", "/v1/me/artifacts"):
             response = client.get(other_path, headers=headers)
             assert response.status_code == 200

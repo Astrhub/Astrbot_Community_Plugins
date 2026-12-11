@@ -14,6 +14,7 @@ from ..runtime_runner.queue import (
     RuntimeRunnerQueueError,
     RuntimeRunnerRepository,
 )
+from .metadata_runtime import MINIMUM_STAGE, SHADOW_STAGE, SHADOW_TOOL, precheck_selection
 from .models import ArtifactErrorCode, RuntimeDispatchStatus
 from .repository import ArtifactRepository
 from .runtime_findings import (
@@ -108,7 +109,7 @@ class RuntimeDispatchController:
         artifact = await self.repository.get_artifact(parsed.artifact_id)
         if artifact is None:
             raise RuntimeDispatchServiceError("artifact_not_found", "Artifact does not exist")
-        runs = await self.repository.list_review_runs(parsed.artifact_id)
+        runs = await self.repository.list_review_runs(parsed.artifact_id, include_shadow=True)
         run = next((item for item in runs if str(item["id"]) == run_id), None)
         if run is None or run["type"] != "runtime":
             raise RuntimeDispatchServiceError(
@@ -121,6 +122,20 @@ class RuntimeDispatchController:
                 "Runtime dispatch cannot target a terminal review run",
             )
         _validate_request_identity(parsed, artifact, run)
+        selected_run = (run.get("coverage") or {}).get("stage_name") in {
+            MINIMUM_STAGE,
+            SHADOW_STAGE,
+        }
+        if parsed.metadata_probe != selected_run:
+            raise RuntimeDispatchServiceError(
+                "runtime_target_snapshot_invalid", "Runtime probe mode differs from the job"
+            )
+        if selected_run:
+            selection = precheck_selection(runs, parsed.policy_version_id)
+            if selection.get("target") != parsed.target.model_dump(mode="json"):
+                raise RuntimeDispatchServiceError(
+                    "runtime_target_snapshot_invalid", "Target differs from precheck"
+                )
         request_payload = parsed.model_dump(mode="json")
         request_sha256 = contract_sha256(parsed)
         try:
@@ -244,6 +259,9 @@ class RuntimeDispatchController:
         elif status == RuntimeDispatchStatus.SUCCEEDED:
             validation_error = ArtifactErrorCode.RUNTIME_RESULT_INVALID.value
 
+        if validation_error and request and request.metadata_probe:
+            parsed_result = None
+            sbom_payload = None
         run_payload = _collection_run_payload(
             dispatch,
             parsed_result,
@@ -256,6 +274,7 @@ class RuntimeDispatchController:
                 finding.as_repository_payload()
                 for finding in normalize_runtime_findings(
                     parsed_result,
+                    metadata_probe=bool(request and request.metadata_probe),
                     tool_name="runtime-runner",
                     tool_version=f"contract-v{RUNTIME_CONTRACT_SCHEMA_VERSION}",
                 )
@@ -270,6 +289,26 @@ class RuntimeDispatchController:
                     tool_version=f"contract-v{RUNTIME_CONTRACT_SCHEMA_VERSION}",
                 ).as_repository_payload()
             )
+        runs = await self.repository.list_review_runs(
+            str(dispatch["artifact_id"]), include_shadow=True
+        )
+        run = next((r for r in runs if r["id"] == run_id), {})
+        previous = run.get("coverage") or {}
+        if previous.get("stage_name") in {MINIMUM_STAGE, SHADOW_STAGE}:
+            coverage = run_payload["coverage"]
+            coverage.update(
+                stage_name=previous["stage_name"],
+                runtime_selection=previous.get("runtime_selection", {}),
+            )
+            if run_payload["status"] != "succeeded" and not any(
+                f["deterministic"] for f in normalized_findings
+            ):
+                coverage["outcome"] = "degraded"
+                run_payload["summary"] = "平台未能验证运行目标：" + run_payload["error_code"]
+            if run.get("tool_name") == SHADOW_TOOL:
+                run_payload["raw_result"]["shadow_findings"] = normalized_findings
+                normalized_findings = []
+                sbom_payload = None
         collected = await self.repository.collect_runtime_dispatch(
             dispatch_id,
             run_payload,

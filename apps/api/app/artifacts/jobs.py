@@ -23,6 +23,7 @@ from .archive import (
     github_repo_name,
 )
 from ..cdn import CdnPublicationError, check_publication_cdn
+from .metadata_runtime import INDEX_FAILURE_TTL, SHADOW_STAGE
 from .models import JobType, PublicationStatus, ReviewStatus
 from .malware import (
     ClamAvScanner,
@@ -198,7 +199,9 @@ class ArtifactJobRunner:
         )
         self._stopping = asyncio.Event()
         default_stages: list[ReviewStage] = [
-            PrecheckStage(advanced_review_enabled=advanced_review_enabled),
+            PrecheckStage(
+                advanced_review_enabled=advanced_review_enabled, image_digest=runtime_image_digest
+            ),
             StaticScanStage(advanced_review_enabled=advanced_review_enabled),
             DiffGraphStage(ArtifactDiffService(), ImportGraphService()),
             ClamAvStage(self.clamav_scanner),
@@ -438,7 +441,11 @@ class ArtifactJobRunner:
             error_code=error_code,
             error_message=_safe_error(error),
             retry=retry,
-            retry_delay_seconds=_retry_delay(attempts),
+            retry_delay_seconds=(
+                max(INDEX_FAILURE_TTL, _retry_delay(attempts))
+                if error_code == "pypi_directory_unavailable"
+                else _retry_delay(attempts)
+            ),
         )
 
     async def _record_stage_failure(
@@ -476,6 +483,8 @@ class ArtifactJobRunner:
                     summary=_safe_error(error),
                 )
             if will_retry:
+                return
+            if job.get("stage_name") == SHADOW_STAGE:
                 return
             artifact = await self.repository.get_artifact(artifact_id)
             if artifact and artifact["review_status"] in {
@@ -540,7 +549,7 @@ class ArtifactJobRunner:
         explicit_run_id = str(job.get("run_id") or payload.get("run_id") or "")
         stage_name = str(job.get("stage_name") or payload.get("stage_name") or "")
         target = payload.get("target") if isinstance(payload.get("target"), Mapping) else {}
-        runs = await self.repository.list_review_runs(artifact_id)
+        runs = await self.repository.list_review_runs(artifact_id, include_shadow=True)
         matches = []
         for run in runs:
             coverage = run.get("coverage") if isinstance(run.get("coverage"), Mapping) else {}
@@ -593,7 +602,11 @@ class ArtifactJobRunner:
                     summary="Previous stage attempt lost its worker lease",
                 )
         artifact = await self._artifact_for_job(job)
-        if artifact["review_status"] in {"approved", "rejected", "withdrawn", "changes_requested"}:
+        shadow = job.get("stage_name") == SHADOW_STAGE
+        if artifact["review_status"] == "withdrawn" or (
+            not shadow
+            and artifact["review_status"] in {"approved", "rejected", "changes_requested"}
+        ):
             return
         policy = None
         policy_version_id = str(artifact.get("policy_version_id") or "")
@@ -610,9 +623,10 @@ class ArtifactJobRunner:
         )
         try:
             outcome = await stage.execute(context)
-            await self._emit_review_stage_notification(job, artifact, outcome)
-            if self.advanced_review_enabled and outcome.completes_job:
-                await self.review_orchestrator.reconcile(str(artifact["id"]))
+            if not shadow:
+                await self._emit_review_stage_notification(job, artifact, outcome)
+                if self.advanced_review_enabled and outcome.completes_job:
+                    await self.review_orchestrator.reconcile(str(artifact["id"]))
         except ArtifactStorageError as exc:
             if exc.code in {"quarantine_object_missing"}:
                 outcome = StageOutcome.retryable_failure(exc.code, _safe_error(exc))

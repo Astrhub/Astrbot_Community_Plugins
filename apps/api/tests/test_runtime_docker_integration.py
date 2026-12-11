@@ -28,21 +28,32 @@ FIXTURES = Path(__file__).parent / "fixtures/runtime_plugins"
 
 
 @pytest.mark.parametrize(
-    ("scenario", "install_status", "smoke_code", "finding_code"),
+    ("scenario", "astrbot_version", "install_status", "smoke_code", "finding_code"),
     [
-        ("pass", "passed", "", "runtime_rootless_unverified"),
+        ("pass", "4.26.6", "passed", "", "runtime_rootless_unverified"),
+        ("pass", "4.16.0", "passed", "", "runtime_rootless_unverified"),
+        (
+            "initialize_failure",
+            "4.16.0",
+            "passed",
+            "plugin_initialize_failed",
+            "plugin_initialize_failed",
+        ),
         (
             "dependency_conflict",
+            "4.26.6",
             "failed",
             "astrbot_lifecycle_failed",
             "astrbot_core_dependency_conflict",
         ),
-        ("import_failure", "passed", "plugin_import_failed", "plugin_import_failed"),
+        ("import_failure", "4.26.6", "passed", "plugin_import_failed", "plugin_import_failed"),
+        ("import_failure", "4.16.0", "passed", "plugin_import_failed", "plugin_import_failed"),
     ],
 )
 def test_real_docker_runtime_fixture_matrix(
     tmp_path: Path,
     scenario: str,
+    astrbot_version: str,
     install_status: str,
     smoke_code: str,
     finding_code: str,
@@ -50,7 +61,7 @@ def test_real_docker_runtime_fixture_matrix(
     async def run() -> tuple[object, tuple[object, ...]]:
         client = DockerCli()
         image_digest = await _image_digest(client)
-        work = _fixture_work(tmp_path, scenario, image_digest)
+        work = _fixture_work(tmp_path, scenario, image_digest, astrbot_version)
         executor = DockerContainerExecutor(
             client,
             DockerExecutorConfiguration(
@@ -163,20 +174,34 @@ async def _image_digest(client: DockerCli) -> str:
     return digest
 
 
-def _fixture_work(root: Path, scenario: str, image_digest: str) -> RuntimeDispatchWorkItem:
+def _fixture_work(
+    root: Path, scenario: str, image_digest: str, astrbot_version: str = "4.26.6"
+) -> RuntimeDispatchWorkItem:
     dispatch_id = f"docker_{scenario}"
     archive = root / f"artifacts/{dispatch_id}/source.zip"
     archive.parent.mkdir(parents=True)
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
         for path in sorted((FIXTURES / scenario).iterdir()):
-            bundle.write(path, arcname=path.name)
+            if path.name == "metadata.yaml" and astrbot_version == "4.16.0":
+                bundle.writestr(path.name, path.read_text().replace(">=4.26.5,<4.27.0", ">=4.16.0"))
+            else:
+                bundle.write(path, arcname=path.name)
     payload = archive.read_bytes()
     request = runtime_request(dispatch_id=dispatch_id, timeout_seconds=600).model_copy(
         update={
             "artifact_sha256": hashlib.sha256(payload).hexdigest(),
             "artifact_size_bytes": len(payload),
             "quarantine_key": f"artifacts/{dispatch_id}/source.zip",
-            "target": runtime_request().target.model_copy(update={"image_digest": image_digest}),
+            "metadata_probe": astrbot_version == "4.16.0",
+            "target": runtime_request().target.model_copy(
+                update={
+                    "image_digest": image_digest,
+                    "astrbot_version": astrbot_version,
+                    "astrbot_commit": runtime_request().target.astrbot_commit
+                    if astrbot_version == "4.26.6"
+                    else "",
+                }
+            ),
             "limits": runtime_request(timeout_seconds=600).limits.model_copy(
                 update={"memory_mb": 2048, "pids": 256, "tmpfs_mb": 1024}
             ),

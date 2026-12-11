@@ -137,6 +137,10 @@ class RuntimeTarget(FrozenPolicyModel):
         return normalized
 
 
+class MetadataRuntimePolicy(RuntimeTarget):
+    mode: Literal["shadow", "minimum"]
+
+
 class ResourceLimits(FrozenPolicyModel):
     cpu: float = Field(gt=0, le=16, allow_inf_nan=False)
     memory_mb: int = Field(ge=128, le=32768)
@@ -415,6 +419,9 @@ class ReviewPolicyV1(FrozenPolicyModel):
     schema_version: Literal[POLICY_SCHEMA_VERSION]
     required_stages: tuple[ReviewPolicyStage, ...]
     runtime_targets: tuple[RuntimeTarget, ...] = ()
+    metadata_runtime: MetadataRuntimePolicy | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     limits: ResourceLimits
     network_profiles: NetworkProfiles
     llm: LlmPolicy
@@ -453,7 +460,10 @@ class ReviewPolicyV1(FrozenPolicyModel):
         required = set(self.required_stages)
         if ReviewPolicyStage.STATIC not in required:
             raise ValueError("static must be a required stage")
-        if ReviewPolicyStage.RUNTIME in required and not self.runtime_targets:
+        if self.metadata_runtime and ReviewPolicyStage.RUNTIME not in required:
+            raise ValueError("metadata_runtime requires the runtime stage")
+        fixed_gate = not self.metadata_runtime or self.metadata_runtime.mode == "shadow"
+        if ReviewPolicyStage.RUNTIME in required and fixed_gate and not self.runtime_targets:
             raise ValueError("required runtime stage needs at least one exact runtime target")
         if ReviewPolicyStage.CATEGORY in required and not self.category.enabled:
             raise ValueError("required category stage must be enabled")

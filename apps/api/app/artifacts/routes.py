@@ -135,7 +135,10 @@ def build_artifact_router() -> APIRouter:
             "artifact_id": artifact_id,
             "archive_sha256": artifact["archive_sha256"],
             "policy_version_id": artifact.get("policy_version_id"),
-            "running": any(job["status"] == "running" for job in jobs),
+            "running": any(
+                job["status"] == "running" and job.get("stage_name") != "runtime:shadow"
+                for job in jobs
+            ),
             "runs": [
                 public_review_run(run)
                 for run in await service.repository.list_review_runs(artifact_id)
@@ -338,7 +341,9 @@ def build_artifact_router() -> APIRouter:
         return {
             "items": [
                 public_review_run(run)
-                for run in await service.repository.list_review_runs(artifact_id)
+                for run in await service.repository.list_review_runs(
+                    artifact_id, include_shadow=True
+                )
             ]
         }
 

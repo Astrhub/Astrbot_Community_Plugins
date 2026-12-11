@@ -74,6 +74,16 @@ function detailFixture(): ArtifactDetail {
 }
 
 describe("ReviewSummaryPanel", () => {
+  it("distinguishes an unverified shadow baseline from a tested minimum", () => {
+    const detail = detailFixture();
+    detail.runs[0]!.coverage = {
+      stage_name: "runtime:shadow",
+      outcome: "degraded",
+      runtime_selection: { reason: "baseline", astrbot: "4.30.3" },
+    };
+    const wrapper = mount(ReviewSummaryPanel, { props: { detail, loading: false } });
+    expect(wrapper.text()).toContain("影子检查 · 回退基线（非最低版） 4.30.3 · 平台未能验证");
+  });
   it("labels advisory evidence and exposes route coverage without claiming safety", () => {
     const wrapper = mount(ReviewSummaryPanel, {
       props: { detail: detailFixture(), loading: false },

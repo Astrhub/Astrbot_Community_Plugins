@@ -75,7 +75,9 @@ def decision_metadata(
         "archive_sha256": artifact["archive_sha256"],
         "review_coverage": deepcopy(artifact.get("review_coverage") or {}),
         "scan_snapshot": [
-            {key: run.get(key) for key in ("id", "type", "status", "error_code")} for run in runs
+            {key: run.get(key) for key in ("id", "type", "status", "error_code")}
+            for run in runs
+            if run.get("tool_name") != "runtime-shadow"
         ],
     }
 
@@ -135,11 +137,13 @@ class PgManualReviewMixin:
                 if action == "manual_approve":
                     await self._check_version_slot(connection, row)
                 jobs = await connection.fetch(
-                    "SELECT * FROM artifact_jobs WHERE artifact_id = $1 FOR UPDATE",
+                    "SELECT * FROM artifact_jobs WHERE artifact_id = $1 "
+                    "AND stage_name IS DISTINCT FROM 'runtime:shadow' FOR UPDATE",
                     artifact_id,
                 )
                 dispatches = await connection.fetch(
-                    "SELECT * FROM runtime_dispatches WHERE artifact_id = $1 FOR UPDATE",
+                    """SELECT d.* FROM runtime_dispatches d JOIN review_runs r ON r.id=d.run_id
+                        WHERE d.artifact_id=$1 AND r.tool_name <> 'runtime-shadow' FOR UPDATE OF d""",
                     artifact_id,
                 )
                 if action == "retry_review" and (
@@ -188,7 +192,8 @@ class PgManualReviewMixin:
                 await connection.execute(
                     """UPDATE artifact_jobs SET status='cancelled', lease_owner=NULL,
                         lease_expires_at=NULL, completed_at=now(), updated_at=now()
-                        WHERE artifact_id=$1 AND type=ANY($2::text[]) AND status IN ('queued','running','failed')""",
+                        WHERE artifact_id=$1 AND type=ANY($2::text[]) AND status IN ('queued','running','failed')
+                          AND stage_name IS DISTINCT FROM 'runtime:shadow'""",
                     artifact_id,
                     list(REVIEW_JOB_TYPES),
                 )
@@ -196,13 +201,15 @@ class PgManualReviewMixin:
                     await connection.execute(
                         """UPDATE review_runs SET status='cancelled', error_code='manual_review_completed',
                             summary='管理员已完成人工审查，取消自动检查', completed_at=now()
-                            WHERE artifact_id=$1 AND status IN ('queued','running')""",
+                            WHERE artifact_id=$1 AND status IN ('queued','running') AND tool_name <> 'runtime-shadow'""",
                         artifact_id,
                     )
                     await connection.execute(
                         """UPDATE runtime_dispatches SET status='cancelled', error_code='manual_review_completed',
                             completed_at=now(), lease_owner=NULL, lease_expires_at=NULL
-                            WHERE artifact_id=$1 AND status IN ('queued','running')""",
+                            WHERE artifact_id=$1 AND status IN ('queued','running') AND NOT EXISTS (
+                                SELECT 1 FROM review_runs r WHERE r.id=runtime_dispatches.run_id AND r.tool_name='runtime-shadow'
+                            )""",
                         artifact_id,
                     )
                     await connection.execute(
@@ -214,13 +221,15 @@ class PgManualReviewMixin:
                     await connection.execute(
                         """UPDATE review_runs SET superseded_at=now(),
                             idempotency_key=CASE WHEN idempotency_key IS NULL THEN NULL ELSE idempotency_key || ':superseded:' || id END
-                            WHERE artifact_id=$1 AND superseded_at IS NULL AND type <> 'precheck'""",
+                            WHERE artifact_id=$1 AND superseded_at IS NULL AND type <> 'precheck'
+                              AND tool_name <> 'runtime-shadow'""",
                         artifact_id,
                     )
                     await connection.execute(
                         """UPDATE artifact_jobs SET superseded_at=now(),
                             idempotency_key=idempotency_key || ':superseded:' || id
-                            WHERE artifact_id=$1 AND superseded_at IS NULL AND type=ANY($2::text[])""",
+                            WHERE artifact_id=$1 AND superseded_at IS NULL AND type=ANY($2::text[])
+                              AND stage_name IS DISTINCT FROM 'runtime:shadow'""",
                         artifact_id,
                         list(REVIEW_JOB_TYPES),
                     )
@@ -298,8 +307,17 @@ class InMemoryManualReviewMixin:
             payload = approved_publish_payload(row) if action == "manual_approve" else {}
             if action == "manual_approve":
                 self._check_version_slot(row)
-            jobs = [j for j in self.jobs.values() if j.get("artifact_id") == artifact_id]
-            dispatches = [d for d in self.dispatches.values() if d["artifact_id"] == artifact_id]
+            jobs = [
+                j
+                for j in self.jobs.values()
+                if j.get("artifact_id") == artifact_id and j.get("stage_name") != "runtime:shadow"
+            ]
+            dispatches = [
+                d
+                for d in self.dispatches.values()
+                if d["artifact_id"] == artifact_id
+                and self.runs[d["run_id"]].get("tool_name") != "runtime-shadow"
+            ]
             if action == "retry_review" and (
                 any(j["status"] == "running" for j in jobs)
                 or any(d["status"] in {"queued", "running"} for d in dispatches)
@@ -308,7 +326,9 @@ class InMemoryManualReviewMixin:
             runs = [
                 r
                 for r in self.runs.values()
-                if r["artifact_id"] == artifact_id and not r.get("superseded_at")
+                if r["artifact_id"] == artifact_id
+                and not r.get("superseded_at")
+                and r.get("tool_name") != "runtime-shadow"
             ]
             now = datetime.now(UTC).isoformat()
             target = artifact["review_status"]

@@ -178,7 +178,9 @@ class InstallSandbox:
             return _command_failure(
                 started,
                 installed_astrbot,
-                "dependency_install_failed",
+                "runtime_framework_install_unavailable"
+                if request.metadata_probe
+                else "dependency_install_failed",
                 requirements_sha256,
                 log_parts,
                 logs_truncated,
@@ -200,6 +202,20 @@ class InstallSandbox:
             )
         before_sha256 = _snapshot_sha256(before)
 
+        if request.metadata_probe:
+            baseline_check = await run(
+                "framework-pip-check", (str(venv_python), "-m", "pip", "check")
+            )
+            if not baseline_check.succeeded:
+                return _command_failure(
+                    started,
+                    baseline_check,
+                    "runtime_framework_dependencies_unavailable",
+                    requirements_sha256,
+                    log_parts,
+                    logs_truncated,
+                    max_log_bytes=command_limit,
+                )
         if requirements_sha256:
             installed_plugin = await run(
                 "plugin-requirements",
@@ -218,7 +234,9 @@ class InstallSandbox:
                 return _command_failure(
                     started,
                     installed_plugin,
-                    "dependency_install_failed",
+                    "runtime_plugin_install_unverified"
+                    if request.metadata_probe
+                    else "dependency_install_failed",
                     requirements_sha256,
                     log_parts,
                     logs_truncated,
@@ -247,7 +265,10 @@ class InstallSandbox:
                 max_log_bytes=command_limit,
             )
         after_sha256 = _snapshot_sha256(after)
-        conflicts = [*_core_dependency_conflicts(before, after), *_pip_check_conflicts(pip_check)]
+        conflicts = [
+            *_core_dependency_conflicts(before, after, pin_astrbot=request.metadata_probe),
+            *_pip_check_conflicts(pip_check),
+        ]
         status = ProbeStatus.PASSED
         error_code = ""
         message = ""
@@ -291,6 +312,11 @@ class InstallSandbox:
                 )
             ),
             packages=tuple(after.values()),
+            plugin_packages=(
+                tuple(key for key, pkg in after.items() if before.get(key) != pkg)
+                if request.metadata_probe
+                else None
+            ),
             conflicts=tuple(conflicts[:500]),
             core_before_sha256=before_sha256,
             core_after_sha256=after_sha256,
@@ -429,16 +455,20 @@ def _snapshot_sha256(packages: Mapping[str, InstalledPackage]) -> str:
 def _core_dependency_conflicts(
     before: Mapping[str, InstalledPackage],
     after: Mapping[str, InstalledPackage],
+    *,
+    pin_astrbot: bool = False,
 ) -> list[DependencyConflict]:
     conflicts: list[DependencyConflict] = []
     for key, original in before.items():
         current = after.get(key)
+        exact = pin_astrbot and key == "astrbot"
+        requirement = f"{'==' if exact else '>='}{original.version}"
         if current is None:
             conflicts.append(
                 DependencyConflict(
                     package=original.name,
                     installed_version="",
-                    requirement=f">={original.version}",
+                    requirement=requirement,
                     required_by="AstrBot",
                 )
             )
@@ -447,12 +477,12 @@ def _core_dependency_conflicts(
             downgraded = Version(current.version) < Version(original.version)
         except InvalidVersion:
             downgraded = current.version != original.version
-        if downgraded:
+        if downgraded or (exact and current.version != original.version):
             conflicts.append(
                 DependencyConflict(
                     package=original.name,
                     installed_version=current.version,
-                    requirement=f">={original.version}",
+                    requirement=requirement,
                     required_by="AstrBot",
                 )
             )

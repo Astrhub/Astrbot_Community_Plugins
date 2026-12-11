@@ -108,6 +108,7 @@ def normalize_runtime_findings(
     *,
     tool_name: str,
     tool_version: str,
+    metadata_probe: bool = False,
 ) -> tuple[NormalizedRuntimeFinding, ...]:
     base_metadata = _base_metadata(result, tool_name, tool_version)
     findings: list[NormalizedRuntimeFinding] = []
@@ -122,7 +123,16 @@ def normalize_runtime_findings(
                 category="dependency",
                 evidence=result.install.message or result.install.status.value,
                 metadata=base_metadata,
-                deterministic=_is_deterministic(code, result.install.status),
+                deterministic=(
+                    code
+                    in {
+                        "requirements_invalid",
+                        "dependency_conflict",
+                        "astrbot_core_dependency_conflict",
+                    }
+                    if metadata_probe
+                    else _is_deterministic(code, result.install.status)
+                ),
             )
         )
     for conflict in result.install.conflicts:
@@ -169,9 +179,26 @@ def normalize_runtime_findings(
                 code,
                 phase=phase,
                 category=_smoke_category(phase),
-                evidence=probe.message or probe.status.value,
+                evidence=(
+                    result.smoke.failed_plugin.message
+                    if result.smoke.failed_plugin.error_code == code
+                    else probe.message or probe.status.value
+                ),
                 metadata=base_metadata,
-                deterministic=_is_deterministic(code, probe.status),
+                deterministic=(
+                    result.install.status == ProbeStatus.PASSED
+                    and (
+                        result.smoke.failed_plugin.error_code == code
+                        or code
+                        in {
+                            "plugin_metadata_mismatch",
+                            "plugin_startup_failed",
+                            "plugin_terminate_failed",
+                        }
+                    )
+                    if metadata_probe
+                    else _is_deterministic(code, probe.status)
+                ),
             )
         )
 
@@ -387,7 +414,7 @@ def _runtime_violations(result: RuntimeDispatchResult) -> Iterable[RuntimeViolat
 
 def _is_deterministic(code: str, status: ProbeStatus) -> bool:
     return status != ProbeStatus.TIMED_OUT and not any(
-        marker in code for marker in ("timeout", "unavailable", "network", "cleanup")
+        marker in code for marker in ("timeout", "unavailable", "unverified", "network", "cleanup")
     )
 
 

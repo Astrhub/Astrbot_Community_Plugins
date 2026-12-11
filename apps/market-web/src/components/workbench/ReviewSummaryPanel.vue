@@ -73,6 +73,18 @@ function asRecord(value: unknown): Record<string, unknown> {
 
 function runTarget(run: ArtifactDetail["runs"][number]): string {
   const coverage = asRecord(run.coverage);
+  if (coverage.stage_name === "runtime:shadow" || coverage.stage_name === "runtime:minimum") {
+    const selection = asRecord(coverage.runtime_selection);
+    const mode = coverage.stage_name === "runtime:shadow" ? "影子检查 · " : "";
+    if (selection.error === "invalid_astrbot_specifier") {
+      return `${mode}astrbot_version 格式无效，请使用 >=4.16 等 PEP 440 范围`;
+    }
+    const target = selection.reason === "baseline" ? "回退基线（非最低版）" : "最低匹配稳定版";
+    const state = coverage.outcome === "degraded" ? " · 平台未能验证" : "";
+    const diagnostic =
+      selection.diagnostic === "non_string_ignored" ? " · 声明不是字符串，按未声明处理" : "";
+    return `${mode}${target} ${selection.astrbot || "未选定"}${state}${diagnostic}`;
+  }
   const target = coverage.target_status || coverage.stage_name || coverage.outcome;
   return target ? String(target) : "coverage 待生成";
 }
