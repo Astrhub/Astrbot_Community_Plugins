@@ -187,4 +187,16 @@ describe("ReviewPolicyPanel", () => {
     expect(wrapper.text()).toContain("static");
     expect(wrapper.text()).not.toContain("worker_id");
   });
+
+  it("visually mutes fixed targets when minimum runtime mode is active", async () => {
+    const item = policy("active");
+    item.policy.metadata_runtime = { mode: "minimum", astrbot: "4.26.6", python: "3.12" };
+    const wrapper = mountPanel(true, item);
+    await flushPromises();
+
+    expect(wrapper.get(".runtime-targets-block").classes()).toContain(
+      "runtime-targets-block--inactive",
+    );
+    expect(wrapper.text()).toContain("最低版模式下不执行");
+  });
 });

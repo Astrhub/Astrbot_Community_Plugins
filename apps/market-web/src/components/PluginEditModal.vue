@@ -331,11 +331,21 @@ function handleToggleCdn(enabled: boolean, whitelist?: boolean): void {
               :aria-describedby="`modal-cdn-state-${pluginKey}`"
               :disabled="isBusy && busyAction !== 'cdn'"
               :aria-disabled="isBusy"
-              :rubber-band="false"
               :loading="busyAction === 'cdn'"
               @update:value="(enabled: boolean) => handleToggleCdn(enabled)"
             />
-            <span :id="`modal-cdn-state-${pluginKey}`" role="status">
+            <span
+              :id="`modal-cdn-state-${pluginKey}`"
+              class="cdn-state"
+              :class="
+                busyAction === 'cdn'
+                  ? 'cdn-state--busy'
+                  : cdnEnabled
+                    ? 'cdn-state--on'
+                    : 'cdn-state--off'
+              "
+              role="status"
+            >
               {{ busyAction === "cdn" ? "保存中…" : cdnEnabled ? "已开启" : "已关闭" }}
             </span>
           </div>
@@ -347,11 +357,21 @@ function handleToggleCdn(enabled: boolean, whitelist?: boolean): void {
               :aria-describedby="`modal-cdn-wl-state-${pluginKey}`"
               :disabled="isBusy && busyAction !== 'whitelist'"
               :aria-disabled="isBusy"
-              :rubber-band="false"
               :loading="busyAction === 'whitelist'"
               @update:value="(whitelist: boolean) => handleToggleCdn(true, whitelist)"
             />
-            <span :id="`modal-cdn-wl-state-${pluginKey}`" role="status">
+            <span
+              :id="`modal-cdn-wl-state-${pluginKey}`"
+              class="cdn-state"
+              :class="
+                busyAction === 'whitelist'
+                  ? 'cdn-state--busy'
+                  : whitelistEnabled
+                    ? 'cdn-state--whitelist'
+                    : 'cdn-state--off'
+              "
+              role="status"
+            >
               {{ busyAction === "whitelist" ? "保存中…" : whitelistEnabled ? "已开启" : "已关闭" }}
             </span>
           </div>
@@ -586,15 +606,40 @@ function handleToggleCdn(enabled: boolean, whitelist?: boolean): void {
   gap: 8px;
 }
 
-.cdn-switch-item :deep(.n-switch .n-switch__rail),
-.cdn-switch-item :deep(.n-switch .n-switch__button) {
-  transition: none;
-}
-
 .cdn-label {
   color: var(--text-primary);
   font-size: 13px;
   font-weight: 600;
+}
+
+.cdn-state {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+  border-radius: 999px;
+  border: 1px solid var(--border-base);
+}
+
+.cdn-state--on {
+  color: var(--success-color);
+  background: color-mix(in srgb, var(--success-color) 10%, transparent);
+  border-color: color-mix(in srgb, var(--success-color) 32%, transparent);
+}
+
+.cdn-state--whitelist {
+  color: var(--primary-color);
+  background: var(--primary-light);
+  border-color: color-mix(in srgb, var(--primary-color) 32%, transparent);
+}
+
+.cdn-state--off,
+.cdn-state--busy {
+  color: var(--text-tertiary);
+  background: var(--bg-card);
 }
 
 .cdn-note {

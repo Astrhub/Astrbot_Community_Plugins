@@ -170,4 +170,18 @@ describe("PluginInstallDialog", () => {
     await dialog.get('[aria-label="close"]').trigger("click");
     expect((await open()).get<HTMLInputElement>("#install-webui-address").element.value).toBe(base);
   });
+
+  it("clears the saved WebUI address when using the input clear action", async () => {
+    const base = "https://bot.example/ui";
+    localStorage.setItem(storageKey, base);
+    const { open, dialog } = await openInstallDialog();
+    const clearTrigger = dialog.get(".n-base-clear__clear");
+    await clearTrigger.trigger("click");
+    await flushPromises();
+
+    expect(dialog.get<HTMLInputElement>("#install-webui-address").element.value).toBe("");
+    expect(localStorage.getItem(storageKey)).toBeNull();
+    await dialog.get('[aria-label="close"]').trigger("click");
+    expect((await open()).get<HTMLInputElement>("#install-webui-address").element.value).toBe("");
+  });
 });

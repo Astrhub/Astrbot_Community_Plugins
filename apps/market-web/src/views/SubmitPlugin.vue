@@ -376,37 +376,63 @@
               </n-grid-item>
               <n-grid-item v-if="!isLocalMode" span="2">
                 <n-form-item label="社区源 CDN">
-                  <div class="cdn-options">
-                    <n-checkbox v-model:checked="formData.cdn_enabled" :disabled="submitting">
-                      使用社区源 CDN：{{ formData.cdn_enabled ? "已开启" : "已关闭" }}
-                    </n-checkbox>
-                    <p
-                      v-if="!(isAdminUser && formData.cdn_enabled && formData.cdn_whitelist)"
-                      class="repository-hint"
-                    >
-                      开启 CDN 后自动跟踪新版本，每次版本更新都需要审查。通过前仍可通过原 Git
-                      仓库安装。
-                    </p>
-                    <div v-if="isAdminUser && formData.cdn_enabled" class="cdn-whitelist-box">
-                      <n-checkbox
-                        v-model:checked="formData.cdn_whitelist"
-                        :disabled="submitting"
-                        class="cdn-whitelist-checkbox"
-                      >
-                        管理员白名单直发：{{ formData.cdn_whitelist ? "已开启" : "已关闭" }}
-                      </n-checkbox>
-                      <p class="repository-hint">
-                        仅限管理员自有插件。符合条件的新包直接排队发布，发布时验证插件包、版本和仓库权限。
-                      </p>
+                  <section class="cdn-panel cdn-options" aria-label="社区源 CDN 设置">
+                    <div class="cdn-controls">
+                      <div class="cdn-switch-item">
+                        <span id="submit-cdn-label" class="cdn-label">社区源 CDN</span>
+                        <n-switch
+                          v-model:value="formData.cdn_enabled"
+                          aria-labelledby="submit-cdn-label"
+                          aria-describedby="submit-cdn-state"
+                          :disabled="submitting"
+                        />
+                        <span
+                          id="submit-cdn-state"
+                          class="cdn-state"
+                          :class="formData.cdn_enabled ? 'cdn-state--on' : 'cdn-state--off'"
+                        >
+                          {{ formData.cdn_enabled ? "已开启" : "已关闭" }}
+                        </span>
+                      </div>
+                      <div v-if="isAdminUser && formData.cdn_enabled" class="cdn-switch-item">
+                        <span id="submit-cdn-wl-label" class="cdn-label">管理员白名单直发</span>
+                        <n-switch
+                          v-model:value="formData.cdn_whitelist"
+                          class="cdn-whitelist-switch"
+                          aria-labelledby="submit-cdn-wl-label"
+                          aria-describedby="submit-cdn-wl-state"
+                          :disabled="submitting"
+                        />
+                        <span
+                          id="submit-cdn-wl-state"
+                          class="cdn-state"
+                          :class="
+                            formData.cdn_whitelist ? 'cdn-state--whitelist' : 'cdn-state--off'
+                          "
+                        >
+                          {{ formData.cdn_whitelist ? "已开启" : "已关闭" }}
+                        </span>
+                      </div>
                     </div>
-                    <p v-if="!formData.cdn_enabled" class="repository-hint">
-                      {{
-                        siteConfig.market.plugin_auto_approve_enabled
-                          ? "当前站点已开启自动通过，不使用 CDN 可直接上架。"
-                          : "不使用 CDN，仅按站点规则进行上架审核，不进入包审查。"
-                      }}
+                    <p class="cdn-note">
+                      <template
+                        v-if="isAdminUser && formData.cdn_enabled && formData.cdn_whitelist"
+                      >
+                        仅限管理员自有插件。符合条件的新包直接排队发布，发布时验证插件包、版本和仓库权限。
+                      </template>
+                      <template v-else-if="formData.cdn_enabled">
+                        开启 CDN 后自动跟踪新版本，每次版本更新都需要审查。通过前仍可通过原 Git
+                        仓库安装。
+                      </template>
+                      <template v-else>
+                        {{
+                          siteConfig.market.plugin_auto_approve_enabled
+                            ? "当前站点已开启自动通过，不使用 CDN 可直接上架。"
+                            : "不使用 CDN，仅按站点规则进行上架审核，不进入包审查。"
+                        }}
+                      </template>
                     </p>
-                  </div>
+                  </section>
                 </n-form-item>
               </n-grid-item>
             </n-grid>
@@ -566,25 +592,56 @@
         </div>
         <p v-else class="repository-hint">当前已加载的 GitHub 源仓库均已提交。</p>
 
-        <div v-if="!isLocalMode" class="batch-import-options cdn-options">
-          <n-checkbox v-model:checked="batchCdnEnabled" :disabled="batchRunning">
-            本次导入使用社区源 CDN：{{ batchCdnEnabled ? "已开启" : "已关闭" }}
-          </n-checkbox>
-          <n-checkbox
-            v-if="isAdminUser && batchCdnEnabled"
-            v-model:checked="batchCdnWhitelist"
-            :disabled="batchRunning"
-          >
-            管理员白名单直发：{{ batchCdnWhitelist ? "已开启" : "已关闭" }}
-          </n-checkbox>
-          <p v-if="batchCdnEnabled" class="repository-hint">
-            {{
-              isAdminUser && batchCdnWhitelist
-                ? "符合白名单条件的新包在发布时验证。"
-                : "新版本通过审查后提供 CDN 下载。"
-            }}
+        <section
+          v-if="!isLocalMode"
+          class="batch-import-options cdn-panel cdn-options"
+          aria-label="批量导入 CDN 设置"
+        >
+          <div class="cdn-controls">
+            <div class="cdn-switch-item">
+              <span id="batch-cdn-label" class="cdn-label">本次导入使用社区源 CDN</span>
+              <n-switch
+                v-model:value="batchCdnEnabled"
+                aria-labelledby="batch-cdn-label"
+                aria-describedby="batch-cdn-state"
+                :disabled="batchRunning"
+              />
+              <span
+                id="batch-cdn-state"
+                class="cdn-state"
+                :class="batchCdnEnabled ? 'cdn-state--on' : 'cdn-state--off'"
+              >
+                {{ batchCdnEnabled ? "已开启" : "已关闭" }}
+              </span>
+            </div>
+            <div v-if="isAdminUser && batchCdnEnabled" class="cdn-switch-item">
+              <span id="batch-cdn-wl-label" class="cdn-label">管理员白名单直发</span>
+              <n-switch
+                v-model:value="batchCdnWhitelist"
+                aria-labelledby="batch-cdn-wl-label"
+                aria-describedby="batch-cdn-wl-state"
+                :disabled="batchRunning"
+              />
+              <span
+                id="batch-cdn-wl-state"
+                class="cdn-state"
+                :class="batchCdnWhitelist ? 'cdn-state--whitelist' : 'cdn-state--off'"
+              >
+                {{ batchCdnWhitelist ? "已开启" : "已关闭" }}
+              </span>
+            </div>
+          </div>
+          <p class="cdn-note">
+            <template v-if="batchCdnEnabled">
+              {{
+                isAdminUser && batchCdnWhitelist
+                  ? "符合白名单条件的新包在发布时验证。"
+                  : "新版本通过审查后提供 CDN 下载。"
+              }}
+            </template>
+            <template v-else> 不使用 CDN，按站点默认规则提交。 </template>
           </p>
-        </div>
+        </section>
       </div>
 
       <template #footer>
@@ -649,6 +706,7 @@ import {
   NModal,
   NSelect,
   NSpace,
+  NSwitch,
   NTag,
   useMessage,
   type FormInst,
@@ -1484,16 +1542,68 @@ const handleSubmit = async () => {
   gap: 8px;
 }
 
-.cdn-options :deep(.n-checkbox .n-checkbox-box),
-.cdn-options :deep(.n-checkbox .n-checkbox-box__border),
-.cdn-options :deep(.n-checkbox .n-checkbox-icon .check-icon) {
-  transition: none;
+.cdn-panel {
+  width: 100%;
+  padding: 14px 16px;
+  background: color-mix(in srgb, var(--bg-hover) 72%, var(--bg-card));
+  border: 1px solid var(--border-base);
+  border-radius: 8px;
 }
 
-.cdn-whitelist-box {
-  margin-top: 10px;
-  padding-left: 12px;
-  border-left: 2px solid var(--border-base);
+.cdn-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px 18px;
+}
+
+.cdn-switch-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cdn-label {
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.cdn-state {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+  border-radius: 999px;
+  border: 1px solid var(--border-base);
+}
+
+.cdn-state--on {
+  color: var(--success-color);
+  background: color-mix(in srgb, var(--success-color) 10%, transparent);
+  border-color: color-mix(in srgb, var(--success-color) 32%, transparent);
+}
+
+.cdn-state--whitelist {
+  color: var(--primary-color);
+  background: var(--primary-light);
+  border-color: color-mix(in srgb, var(--primary-color) 32%, transparent);
+}
+
+.cdn-state--off {
+  color: var(--text-tertiary);
+  background: var(--bg-card);
+}
+
+.cdn-note {
+  margin: 8px 0 0;
+  color: var(--text-tertiary);
+  font-size: 12.5px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
 }
 
 .batch-import-body {
@@ -1590,11 +1700,7 @@ const handleSubmit = async () => {
 }
 
 .batch-import-options {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding-top: 8px;
-  border-top: 1px solid var(--border-base);
+  margin-top: 4px;
 }
 
 .batch-import-footer {

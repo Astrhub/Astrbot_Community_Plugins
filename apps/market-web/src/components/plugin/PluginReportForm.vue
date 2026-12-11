@@ -10,7 +10,14 @@ import {
   submitPluginReport,
 } from "@/utils/pluginReportApi";
 
-const props = defineProps<{ pluginId: string | number; pluginName: string }>();
+const props = withDefaults(
+  defineProps<{
+    pluginId: string | number;
+    pluginName: string;
+    size?: "tiny" | "small" | "medium" | "large";
+  }>(),
+  { size: "medium" },
+);
 const store = usePluginStore();
 const message = useMessage();
 const open = shallowRef(false);
@@ -58,7 +65,7 @@ async function submit() {
 </script>
 
 <template>
-  <NButton tertiary @click="showForm">
+  <NButton tertiary :size="props.size" @click="showForm">
     <template #icon>
       <NIcon><FlagOutline /></NIcon>
     </template>

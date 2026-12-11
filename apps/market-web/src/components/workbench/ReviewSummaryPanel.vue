@@ -89,6 +89,16 @@ function runTarget(run: ArtifactDetail["runs"][number]): string {
   return target ? String(target) : "coverage 待生成";
 }
 
+function showRunAstrbotVersion(run: ArtifactDetail["runs"][number]): boolean {
+  if (!run.astrbot_version) return false;
+  const coverage = asRecord(run.coverage);
+  if (coverage.stage_name !== "runtime:shadow" && coverage.stage_name !== "runtime:minimum") {
+    return true;
+  }
+  const selection = asRecord(coverage.runtime_selection);
+  return String(selection.astrbot || "") !== String(run.astrbot_version);
+}
+
 function runTool(run: ArtifactDetail["runs"][number]): string {
   const name = run.tool_name || run.model || "未记录工具";
   const version = run.tool_version || "";
@@ -209,7 +219,7 @@ function runTool(run: ArtifactDetail["runs"][number]): string {
             <div class="run-item__metadata">
               <span>{{ runTool(run) }}</span>
               <span>{{ runTarget(run) }}</span>
-              <span v-if="run.astrbot_version">AstrBot {{ run.astrbot_version }}</span>
+              <span v-if="showRunAstrbotVersion(run)">AstrBot {{ run.astrbot_version }}</span>
               <span v-if="run.python_version">Python {{ run.python_version }}</span>
             </div>
             <small>{{ formatArtifactTime(run.completed_at || run.created_at) }}</small>
