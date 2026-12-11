@@ -491,8 +491,13 @@ describe("AuthorPage visitor vs owner views and external link aggregation", () =
     await control.trigger("click");
     await control.trigger("click");
     const patches = () => fetchMock.mock.calls.filter(([, init]) => init?.method === "PATCH");
+    const patchBody = (index: number): unknown => {
+      const body = patches()[index]?.[1]?.body;
+      if (typeof body !== "string") throw new TypeError("Expected a JSON string in the PATCH body");
+      return JSON.parse(body);
+    };
     expect(patches()).toHaveLength(1);
-    expect(JSON.parse(String(patches()[0]![1]!.body))).toEqual({ enabled: true, whitelist: true });
+    expect(patchBody(0)).toEqual({ enabled: true, whitelist: true });
     expect(state.text()).toBe("保存中…");
     expect(control.attributes("aria-checked")).toBe("false");
 
@@ -506,7 +511,7 @@ describe("AuthorPage visitor vs owner views and external link aggregation", () =
     fetchMock.mockResolvedValueOnce(Response.json({ error: "保存失败" }, { status: 409 }));
     await control.trigger("click");
     await flushPromises();
-    expect(JSON.parse(String(patches()[1]![1]!.body))).toEqual({ enabled: true, whitelist: false });
+    expect(patchBody(1)).toEqual({ enabled: true, whitelist: false });
     expect(control.attributes("aria-checked")).toBe("true");
     expect(state.text()).toBe("已开启");
     expect(wrapper.get(".owner-card-meta").text()).toContain("白名单直发已开启");
