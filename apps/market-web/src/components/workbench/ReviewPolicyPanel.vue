@@ -138,6 +138,8 @@ function loadEditor(policy: ReviewPolicyRecord | null): void {
   }
 }
 
+const isMinimumRuntimeMode = computed(() => editor.value.metadata_runtime?.mode === "minimum");
+
 function setRuntimeMode(mode: "fixed" | "shadow" | "minimum"): void {
   if (mode === "fixed") {
     delete editor.value.metadata_runtime;
@@ -427,75 +429,88 @@ function formatDuration(milliseconds: number): string {
         </div>
 
         <div class="editor-band">
-          <NFormItem label="运行版本选择">
-            <NSelect
-              :value="editor.metadata_runtime?.mode ?? 'fixed'"
-              :disabled="!isCoreAdmin || busy"
-              :options="[
-                { value: 'fixed', label: '固定目标' },
-                { value: 'shadow', label: '影子检查（仍按固定目标审核）' },
-                { value: 'minimum', label: '按声明的最低匹配版本审核' },
-              ]"
-              @update:value="setRuntimeMode"
-            />
-          </NFormItem>
-          <div v-if="editor.metadata_runtime" class="form-grid">
-            <NFormItem label="无下限时的 AstrBot 基线">
-              <NInput
-                v-model:value="editor.metadata_runtime.astrbot"
+          <h4>运行版本选择</h4>
+          <div class="runtime-mode-grid">
+            <NFormItem label="运行模式">
+              <NSelect
+                :value="editor.metadata_runtime?.mode ?? 'fixed'"
                 :disabled="!isCoreAdmin || busy"
+                :options="[
+                  { value: 'fixed', label: '固定目标' },
+                  { value: 'shadow', label: '影子检查（仍按固定目标审核）' },
+                  { value: 'minimum', label: '按声明的最低匹配版本审核' },
+                ]"
+                @update:value="setRuntimeMode"
               />
             </NFormItem>
-            <NFormItem label="探针 Python 版本">
-              <NInput
-                v-model:value="editor.metadata_runtime.python"
-                :disabled="!isCoreAdmin || busy"
-              />
-            </NFormItem>
+            <template v-if="editor.metadata_runtime">
+              <NFormItem label="无下限时的 AstrBot 基线">
+                <NInput
+                  v-model:value="editor.metadata_runtime.astrbot"
+                  :disabled="!isCoreAdmin || busy"
+                />
+              </NFormItem>
+              <NFormItem label="探针 Python 版本">
+                <NInput
+                  v-model:value="editor.metadata_runtime.python"
+                  :disabled="!isCoreAdmin || busy"
+                />
+              </NFormItem>
+            </template>
           </div>
-          <div class="section-heading-row">
-            <h4>固定目标（最低版模式下不执行）</h4>
-            <NButton
-              v-if="isCoreAdmin"
-              quaternary
-              circle
-              :disabled="busy"
-              aria-label="添加 Runtime target"
-              @click="addRuntimeTarget"
-            >
-              <template #icon
-                ><NIcon><AddOutline /></NIcon
-              ></template>
-            </NButton>
-          </div>
-          <div v-if="editor.runtime_targets.length" class="runtime-targets">
-            <div
-              v-for="(target, index) in editor.runtime_targets"
-              :key="index"
-              class="runtime-target-row"
-            >
-              <NInput
-                v-model:value="target.astrbot"
-                :disabled="!isCoreAdmin || busy"
-                placeholder="AstrBot 4.26.6"
-              />
-              <NInput
-                v-model:value="target.python"
-                :disabled="!isCoreAdmin || busy"
-                placeholder="Python 3.12"
-              />
+          <div
+            class="runtime-targets-block"
+            :class="{ 'runtime-targets-block--inactive': isMinimumRuntimeMode }"
+          >
+            <div class="section-heading-row">
+              <div class="runtime-targets-heading">
+                <h4>固定目标</h4>
+                <NTag v-if="isMinimumRuntimeMode" size="small" :bordered="false">
+                  最低版模式下不执行
+                </NTag>
+              </div>
               <NButton
                 v-if="isCoreAdmin"
                 quaternary
                 circle
                 :disabled="busy"
-                aria-label="删除 Runtime target"
-                @click="removeRuntimeTarget(index)"
+                aria-label="添加固定目标"
+                @click="addRuntimeTarget"
               >
                 <template #icon
-                  ><NIcon><TrashOutline /></NIcon
+                  ><NIcon><AddOutline /></NIcon
                 ></template>
               </NButton>
+            </div>
+            <div v-if="editor.runtime_targets.length" class="runtime-targets">
+              <div
+                v-for="(target, index) in editor.runtime_targets"
+                :key="index"
+                class="runtime-target-row"
+              >
+                <NInput
+                  v-model:value="target.astrbot"
+                  :disabled="!isCoreAdmin || busy"
+                  placeholder="AstrBot 4.26.6"
+                />
+                <NInput
+                  v-model:value="target.python"
+                  :disabled="!isCoreAdmin || busy"
+                  placeholder="Python 3.12"
+                />
+                <NButton
+                  v-if="isCoreAdmin"
+                  quaternary
+                  circle
+                  :disabled="busy"
+                  aria-label="删除固定目标"
+                  @click="removeRuntimeTarget(index)"
+                >
+                  <template #icon
+                    ><NIcon><TrashOutline /></NIcon
+                  ></template>
+                </NButton>
+              </div>
             </div>
           </div>
         </div>
@@ -1085,6 +1100,25 @@ function formatDuration(milliseconds: number): string {
   grid-template-columns: repeat(4, minmax(120px, 1fr));
   gap: 10px;
 }
+.runtime-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(180px, 1fr));
+  gap: 0 14px;
+}
+.runtime-targets-block {
+  display: grid;
+  gap: 10px;
+  transition: opacity 0.2s ease;
+}
+.runtime-targets-block--inactive {
+  opacity: 0.55;
+}
+.runtime-targets-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
 .runtime-targets {
   display: grid;
   gap: 8px;
@@ -1112,6 +1146,7 @@ function formatDuration(milliseconds: number): string {
   .worker-grid,
   .metrics-strip,
   .form-grid,
+  .runtime-mode-grid,
   .checkbox-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -1143,6 +1178,7 @@ function formatDuration(milliseconds: number): string {
   .metrics-strip,
   .form-grid,
   .form-grid--wide,
+  .runtime-mode-grid,
   .checkbox-grid {
     grid-template-columns: 1fr;
   }

@@ -1446,7 +1446,7 @@ watch(username, () => {
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 8px 10px;
 }
 
 .owner-card-meta,
@@ -1457,12 +1457,18 @@ watch(username, () => {
   gap: 6px;
 }
 
+.owner-card-actions {
+  margin-left: auto;
+}
+
 .cdn-chip {
   display: inline-flex;
   align-items: center;
-  padding: 2px 8px;
+  padding: 2px 7px;
   font-size: 11px;
+  font-weight: 500;
   line-height: 1.35;
+  white-space: nowrap;
   border-radius: 999px;
   border: 1px solid var(--border-base);
 }

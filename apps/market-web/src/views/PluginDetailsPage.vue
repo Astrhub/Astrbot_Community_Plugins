@@ -639,69 +639,79 @@ async function toggleCommentLike(payload: { comment: Comment; liked: boolean }):
               :plugin="plugin"
               :registry-url="store.pluginSourceUrl"
             />
-            <n-button
-              v-if="likesEnabled"
-              type="primary"
-              :loading="liking"
-              data-testid="hero-like-button"
-              @click="toggleLike"
-            >
-              <template #icon>
-                <n-icon><heart-outline /></n-icon>
-              </template>
-              {{ plugin.liked ? "取消喜欢" : "喜欢" }} {{ plugin.likes || 0 }}
-            </n-button>
-            <span v-else class="sidebar-muted">点赞已关闭</span>
+            <div class="plugin-hero__secondary-actions">
+              <n-button
+                v-if="likesEnabled"
+                secondary
+                :type="plugin.liked ? 'primary' : 'default'"
+                class="plugin-hero__like-button"
+                :loading="liking"
+                data-testid="hero-like-button"
+                @click="toggleLike"
+              >
+                <template #icon>
+                  <n-icon><heart-outline /></n-icon>
+                </template>
+                {{ plugin.liked ? "取消喜欢" : "喜欢" }} {{ plugin.likes || 0 }}
+              </n-button>
+              <span v-else class="sidebar-muted">点赞已关闭</span>
 
-            <n-button
-              v-if="plugin.repo"
-              tag="a"
-              :href="plugin.repo"
-              target="_blank"
-              rel="noopener noreferrer"
-              secondary
-              data-testid="hero-repo-button"
-              @click="handleExternalLinkClick(plugin.repo, $event)"
-            >
-              <template #icon>
-                <git-provider-icon :provider="repoProvider" :size="16" />
-              </template>
-              查看 {{ repoProviderLabel }} 仓库
-            </n-button>
+              <n-button
+                v-if="plugin.repo"
+                tag="a"
+                :href="plugin.repo"
+                target="_blank"
+                rel="noopener noreferrer"
+                secondary
+                class="plugin-hero__repo-button"
+                data-testid="hero-repo-button"
+                @click="handleExternalLinkClick(plugin.repo, $event)"
+              >
+                <template #icon>
+                  <git-provider-icon :provider="repoProvider" :size="16" />
+                </template>
+                查看 {{ repoProviderLabel }} 仓库
+              </n-button>
+            </div>
 
-            <n-button
-              v-if="plugin.repo"
-              tertiary
-              class="plugin-hero__copy-repo"
-              data-testid="hero-copy-repo"
-              @click="copyRepoUrl"
-            >
-              <template #icon>
-                <n-icon>
-                  <checkmark-outline v-if="repoCopied" />
-                  <copy-outline v-else />
-                </n-icon>
-              </template>
-              {{ repoCopied ? "已复制" : "复制仓库地址" }}
-            </n-button>
+            <div class="plugin-hero__utility-actions">
+              <n-button
+                v-if="plugin.repo"
+                tertiary
+                size="small"
+                class="plugin-hero__copy-repo"
+                data-testid="hero-copy-repo"
+                @click="copyRepoUrl"
+              >
+                <template #icon>
+                  <n-icon>
+                    <checkmark-outline v-if="repoCopied" />
+                    <copy-outline v-else />
+                  </n-icon>
+                </template>
+                {{ repoCopied ? "已复制" : "复制仓库地址" }}
+              </n-button>
 
-            <n-button
-              v-if="canManagePlugin"
-              tertiary
-              :loading="refreshingMetadata"
-              data-testid="refresh-metadata-button"
-              @click="handleRefreshMetadataClick"
-            >
-              <template #icon>
-                <n-icon><refresh-outline /></n-icon>
-              </template>
-              刷新元数据
-            </n-button>
-            <PluginReportForm
-              :key="`${plugin.id}:${currentUser?.id ?? ''}`"
-              :plugin-id="plugin.id"
-              :plugin-name="displayName"
-            />
+              <n-button
+                v-if="canManagePlugin"
+                tertiary
+                size="small"
+                :loading="refreshingMetadata"
+                data-testid="refresh-metadata-button"
+                @click="handleRefreshMetadataClick"
+              >
+                <template #icon>
+                  <n-icon><refresh-outline /></n-icon>
+                </template>
+                刷新元数据
+              </n-button>
+              <PluginReportForm
+                :key="`${plugin.id}:${currentUser?.id ?? ''}`"
+                :plugin-id="plugin.id"
+                :plugin-name="displayName"
+                size="small"
+              />
+            </div>
           </div>
         </section>
 
@@ -1151,9 +1161,36 @@ async function toggleCommentLike(payload: { comment: Comment; liked: boolean }):
   display: flex;
   flex-direction: column;
   align-items: stretch;
-  gap: 10px;
-  min-width: 200px;
+  gap: 8px;
+  width: 268px;
   flex-shrink: 0;
+}
+
+.plugin-hero__secondary-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.plugin-hero__like-button {
+  flex: 1 0 auto;
+}
+
+.plugin-hero__repo-button {
+  flex: 1.25 1 auto;
+}
+
+.plugin-hero__utility-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.plugin-hero__utility-actions > * {
+  flex: 1 0 auto;
 }
 
 .plugin-tabs {
@@ -1453,9 +1490,18 @@ async function toggleCommentLike(payload: { comment: Comment; liked: boolean }):
 
   .plugin-hero__actions {
     width: 100%;
-    flex-direction: row;
-    flex-wrap: wrap;
-    min-width: 0;
+    gap: 8px;
+  }
+
+  .plugin-hero__secondary-actions,
+  .plugin-hero__utility-actions {
+    width: 100%;
+  }
+
+  .plugin-hero__like-button,
+  .plugin-hero__repo-button,
+  .plugin-hero__utility-actions > * {
+    flex: 0 1 auto;
   }
 
   .plugin-sidebar {

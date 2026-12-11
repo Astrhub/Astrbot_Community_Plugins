@@ -173,19 +173,19 @@ it("starts batch whitelist off independently and shows each server result", asyn
     .mockResolvedValueOnce({ cdn_enabled: true, cdn_whitelist: true });
   const wrapper = mount(SubmitPlugin, { global: { plugins: [pinia], stubs: { teleport: true } } });
   await flushPromises();
-  await wrapper.get('.cdn-options [role="checkbox"]').trigger("click");
-  await wrapper.get(".cdn-whitelist-checkbox").trigger("click");
+  await wrapper.get('.cdn-options [role="switch"]').trigger("click");
+  await wrapper.get(".cdn-whitelist-switch").trigger("click");
   await wrapper
     .findAll("button")
     .find((b) => b.text().includes("一键导入已有插件"))!
     .trigger("click");
   await flushPromises();
   const options = wrapper.get(".batch-import-options");
-  const whitelist = options.findAll('[role="checkbox"]')[1]!;
+  const whitelist = options.findAll('[role="switch"]')[1]!;
   expect(whitelist.attributes("aria-checked")).toBe("false");
-  expect(whitelist.text()).toContain("已关闭");
+  expect(options.get("#batch-cdn-wl-state").text()).toBe("已关闭");
   await whitelist.trigger("click");
-  expect(whitelist.text()).toContain("已开启");
+  expect(options.get("#batch-cdn-wl-state").text()).toBe("已开启");
   await wrapper
     .findAll("button")
     .find((b) => b.text().includes("一键导入并提交"))!
@@ -230,11 +230,16 @@ describe("SubmitPlugin repository selection", () => {
       });
       const wrapper = context.mount();
       await flushPromises();
-      expect(wrapper.get('[role="checkbox"]').attributes("aria-checked")).toBe("false");
+      expect(wrapper.get('.cdn-options [role="switch"]').attributes("aria-checked")).toBe("false");
       wrapper.findAllComponents(NSelect)[0]!.vm.$emit("update:value", "a");
       await flushPromises();
-      if (scenario.cdn) await wrapper.get('[role="checkbox"]').trigger("click");
-      expect(wrapper.text()).toContain("每次版本更新都需要审查");
+      if (scenario.cdn) {
+        await wrapper.get('.cdn-options [role="switch"]').trigger("click");
+        expect(wrapper.text()).toContain("每次版本更新都需要审查");
+      } else {
+        expect(wrapper.text()).toContain("不使用 CDN");
+        expect(wrapper.text()).not.toContain("每次版本更新都需要审查");
+      }
       const button = wrapper.findAll("button").find((item) => item.text() === scenario.label)!;
       await button.trigger("click");
       await flushPromises();
@@ -459,7 +464,7 @@ describe("SubmitPlugin repository selection", () => {
     await flushPromises();
 
     expect(context.store.loadGithubRepositories).not.toHaveBeenCalled();
-    expect(wrapper.find('[role="checkbox"]').exists()).toBe(false);
+    expect(wrapper.find(".cdn-panel").exists()).toBe(false);
 
     const repoInput = wrapper.get('input[name="plugin-repo"]');
     await repoInput.setValue("https://github.com/astrhub/astrbot_plugin_local");
@@ -589,16 +594,16 @@ describe("SubmitPlugin repository selection", () => {
     await flushPromises();
 
     expect(wrapper.text()).not.toContain("管理员白名单直发");
-    await wrapper.get('[role="checkbox"]').trigger("click");
+    await wrapper.get('.cdn-options [role="switch"]').trigger("click");
     await flushPromises();
 
     expect(wrapper.text()).toContain("管理员白名单直发");
-    expect(wrapper.text()).toContain("管理员白名单直发：已关闭");
-    const checkboxes = wrapper.findAll('[role="checkbox"]');
-    expect(checkboxes.length).toBe(2);
-    await checkboxes[1]!.trigger("click");
+    expect(wrapper.get("#submit-cdn-wl-state").text()).toBe("已关闭");
+    const switches = wrapper.findAll('.cdn-options [role="switch"]');
+    expect(switches.length).toBe(2);
+    await switches[1]!.trigger("click");
     await flushPromises();
-    expect(wrapper.text()).toContain("管理员白名单直发：已开启");
+    expect(wrapper.get("#submit-cdn-wl-state").text()).toBe("已开启");
     expect(wrapper.text()).not.toContain("每次版本更新都需要审查");
 
     const submitButton = wrapper
