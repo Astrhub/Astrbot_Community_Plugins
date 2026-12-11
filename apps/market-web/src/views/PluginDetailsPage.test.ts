@@ -411,7 +411,7 @@ describe("PluginDetailsPage", () => {
     expect(wrapper.get('[data-testid="hero-copy-repo"]').text()).toBe("复制仓库地址");
   });
 
-  it("keeps manual installation and official downloads when the original author is missing", async () => {
+  it("keeps manual repository copying on the detail page when the original author is missing", async () => {
     const { wrapper } = await mountPluginDetailsPage({ author: undefined });
     onTestFinished(() => wrapper.unmount());
     const writeText = vi.fn().mockResolvedValue(undefined);
@@ -422,12 +422,10 @@ describe("PluginDetailsPage", () => {
       '[role="dialog"][aria-label="安装到 AstrBot"]',
     );
     expect(dialog.text()).toContain("请手动安装");
-    expect(dialog.findAll("a").map((a) => a.attributes("href"))).toEqual([
-      "https://github.com/AstrBotDevs/AstrBot-desktop/releases/latest",
-      "https://github.com/AstrBotDevs/astrbot-launcher/releases/latest",
-    ]);
-    const copy = dialog.findAll("button").find((btn) => btn.text() === "复制仓库地址")!;
-    await copy.trigger("click");
+    expect(dialog.find("a[href], input").exists()).toBe(false);
+    expect(dialog.text()).not.toContain("复制仓库地址");
+    await dialog.get('[aria-label="close"]').trigger("click");
+    await wrapper.get('[data-testid="hero-copy-repo"]').trigger("click");
     expect(writeText).toHaveBeenCalledWith(basePlugin.repo);
   });
 
