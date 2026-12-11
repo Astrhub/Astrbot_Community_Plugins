@@ -19,6 +19,7 @@ from ..cdn import CdnSubscriptions, _same_cdn_repo, cdn_error, store_call, verif
 from ..github_authorization import _adapter_for_app, require_repository_access
 from ..github_app_recheck import runtime_github_app_settings, uses_installation
 from ..oauth_identities import is_developer_tier, list_active_oauth_identities, resolve_account_tier
+from ..plugin_grant_store import require_active_delegated_grant
 from .archive import ArchivePrechecker, PrecheckError
 from .author_rereview_store import FETCH_SECONDS, AuthorRereviewStore, Consent
 from .models import new_domain_id
@@ -52,6 +53,7 @@ async def _authorize(
         user,
         consent.ref.repo_url,
         expected_repository_id=str(consent.authorization["id"]),
+        allow_github_app=False,
     )
     provider_user_id = str(proof.get("github_user_id") or proof.get("provider_user_id") or "")
     identities = await list_active_oauth_identities(store, user["id"])
@@ -163,11 +165,12 @@ async def request_author_rereview(
         owner_user_id=str(plugin["owner_user_id"]),
         grant_id=str(access.grant["id"]) if access.role == "collaborator" and access.grant else "",
     )
+    await require_active_delegated_grant(store, plugin, subscription["authorization"])
     if not isinstance(service.repository, PgArtifactRepository):
         raise cdn_error("rereview_store_required", "作者重审需要 PostgreSQL 审查存储", 503)
     proof, adapter = await _authorize(request, user, plugin, subscription, consent, access)
     ledger = AuthorRereviewStore(service.repository)
-    request_id, replay = await ledger.reserve(consent, target_id, key)
+    request_id, replay = await ledger.reserve(consent, target_id, key, actor_proof=proof)
     if replay is not None:
         return replay
 
@@ -247,7 +250,13 @@ async def request_author_rereview(
                     },
                 }
                 result = await ledger.finish(
-                    consent, target_id, request_id, candidate, checked.tree_sha256, reuse
+                    consent,
+                    target_id,
+                    request_id,
+                    candidate,
+                    checked.tree_sha256,
+                    reuse,
+                    actor_proof=proof,
                 )
     except (Exception, asyncio.CancelledError) as exc:
         code = getattr(exc, "code", "rereview_failed")

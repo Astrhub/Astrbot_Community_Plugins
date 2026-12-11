@@ -646,6 +646,7 @@ async def require_repository_access(
     *,
     admin_override: bool = False,
     expected_repository_id: str = "",
+    allow_github_app: bool = True,
 ) -> dict[str, Any]:
     try:
         ref = parse_repository_ref(repo)
@@ -668,7 +669,7 @@ async def require_repository_access(
     if ref.provider == "github":
         user_id = str(user["id"])
         grant = None
-        if app_available(settings):
+        if allow_github_app and app_available(settings):
             grant = await store_call(
                 store, "find_active_github_app_repo_for_user", user_id, ref.normalized_repo
             )
@@ -853,6 +854,7 @@ async def require_plugin_repository_access(
         actor,
         str(plugin["repo"]),
         expected_repository_id=expected_repository_id,
+        allow_github_app=False,
     )
     proof.update(
         plugin_owner_user_id=owner_id,

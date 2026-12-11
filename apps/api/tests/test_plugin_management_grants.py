@@ -1748,3 +1748,319 @@ def test_email_notification_names_admin_emergency_revoke_and_private_user_flags(
         assert me_revoked["has_delegated_plugins"] is False
         assert me_revoked["can_submit_plugin"] is False
         assert admin["role"] == "admin"
+
+
+def test_pg_delegated_plugins_use_plugin_from_record_normalization():
+    now = datetime.now(UTC)
+    plugin_row = {
+        "id": "p1",
+        "name": "astrbot_plugin_demo",
+        "display_name": "Demo",
+        "desc_text": "原始描述",
+        "author": "Alice",
+        "repo": "https://github.com/alice/astrbot_plugin_demo",
+        "repo_provider": "github",
+        "repo_external_id": "21",
+        "normalized_repo": "github.com/alice/astrbot_plugin_demo",
+        "owner_user_id": "alice",
+        "owner_github_login": "alice",
+        "owner_username": "alice",
+        "status": "listed",
+        "tags": [],
+        "stars": 0,
+        "likes": 0,
+        "comments_count": 0,
+        "metadata": {"cdn_enabled": True, "repo_version": "v1.2.0"},
+        "category": "utility",
+        "category_source": "user",
+        "created_at": now,
+        "updated_at": now,
+        "version_updated_at": now,
+    }
+    grant_row = _pg_grant_row(status="active", scope="all_future")
+
+    class PluginPool:
+        async def fetch(self, sql: str, *args):
+            assert "JOIN market_users ou" in sql
+            return [grant_row]
+
+        def acquire(self):
+            return self
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def fetch_plugins(self, sql: str, *args):
+            if "FROM plugin_management_grant_plugins" in sql:
+                return []
+            if "FROM market_plugins" in sql:
+                assert "desc" not in plugin_row
+                return [plugin_row]
+            return []
+
+        async def fetchrow(self, sql: str, *args):
+            return None
+
+    pool = PluginPool()
+    original_fetch = pool.fetch
+
+    async def dispatch_fetch(sql: str, *args):
+        if "JOIN market_users ou" in sql:
+            return await original_fetch(sql, *args)
+        return await pool.fetch_plugins(sql, *args)
+
+    pool.fetch = dispatch_fetch  # type: ignore[method-assign]
+    store = PgRedisMarketStore("postgresql://unused", "redis://unused", 60)
+    store.pool = pool  # type: ignore[assignment]
+
+    async def scenario() -> None:
+        items = await store.list_delegated_plugins_for_user("bob")
+        assert len(items) == 1
+        item = items[0]
+        assert item["desc"] == "原始描述"
+        assert "desc_text" not in item
+        assert item["repo_version"] == "v1.2.0"
+        assert item["cdn_enabled"] is True
+        assert item["management_role"] == "collaborator"
+        assert item["delegated_owner_username"] == "alice"
+
+    asyncio.run(scenario())
+
+
+def test_collaborator_with_own_github_app_falls_back_to_personal_oauth(tmp_path, private_key):
+    cfg = app_settings(oauth_settings(tmp_path), private_key).with_updates(
+        enable_dev_auth=True,
+        web_url="https://market.example.test",
+        email_provider="disabled",
+        plugin_auto_approve_enabled=True,
+        database_url="postgresql://unused/market",
+        redis_url="redis://unused/0",
+    )
+    cfg = replace(
+        cfg,
+        artifacts=replace(
+            cfg.artifacts,
+            enabled=True,
+            local_root=str(tmp_path / "artifacts"),
+            cdn_base_url="https://cdn.example.test",
+            submission_rpm=0,
+        ),
+    )
+    store = InMemoryMarketStore()
+    alice = store.upsert_github_user({"id": "11", "login": "alice", "name": "Alice"})
+    bob = store.upsert_github_user({"id": "22", "login": "bob", "name": "Bob"})
+    plugin = _register(alice, store, "astrbot_plugin_demo", login="my-org")
+    store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.0.0"})
+    grant = store.create_plugin_management_grant(alice["id"], bob["id"], "all_future", [])
+    store.accept_plugin_management_grant(grant["id"], bob["id"])
+
+    # Bob has his own GitHub App installation covering the repo, while Alice has none.
+    raw = github_repo(full_name="my-org/astrbot_plugin_demo")
+    asyncio.run(install(store, bob, raw))
+
+    async def seed_oauth() -> dict:
+        session = store.create_session(bob["id"])
+        await save_authorization(store, cfg, session["token"], bob["id"], "22", "bob", "bob-token")
+        return session
+
+    bob_session = asyncio.run(seed_oauth())
+    app = create_app(cfg, store)
+    app.state.github_app_transport = _app_transport_repos(raw)
+
+    def oauth_handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["authorization"] == "Bearer bob-token"
+        return httpx.Response(
+            200,
+            json=github_repo(
+                full_name="my-org/astrbot_plugin_demo",
+                owner={"id": 10, "login": "my-org", "type": "Organization"},
+                permissions={"push": True},
+            ),
+        )
+
+    app.state.github_access_factory = lambda s, c, u, r: GithubRepositoryAccess(
+        s, c, u, r, transport=httpx.MockTransport(oauth_handler)
+    )
+
+    with TestClient(app) as client:
+        client.cookies.set(cfg.session_cookie_name, bob_session["token"])
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(
+                "app.main.fetch_plugin_github_metadata",
+                AsyncMock(
+                    return_value={
+                        "version": "v1.0.0",
+                        "_review_source": ReviewSource(
+                            "https://github.com/my-org/astrbot_plugin_demo",
+                            "default_branch",
+                            "main",
+                            "a" * 40,
+                            repo_external_id="21",
+                        ),
+                    }
+                ),
+            )
+            cdn_on = client.patch(f"/v1/plugins/{plugin['id']}/cdn", json={"enabled": True})
+            assert cdn_on.status_code == 200, cdn_on.text
+            sub = asyncio.run(CdnSubscriptions(store).get(plugin["id"]))
+            assert sub["authorization"]["auth_source"] == "oauth"
+            assert sub["authorization"]["management_grant_id"] == grant["id"]
+
+            submitted = client.post(
+                "/v1/plugins/submissions",
+                json={
+                    "owner_user_id": alice["id"],
+                    "name": "astrbot_plugin_demo",
+                    "repo": "https://github.com/my-org/astrbot_plugin_demo",
+                    "desc": "代提交 CDN 插件",
+                    "author": "Alice",
+                    "cdn_enabled": True,
+                },
+            )
+            assert submitted.status_code == 201, submitted.text
+            created = submitted.json()
+            assert created["owner_user_id"] == alice["id"]
+            created_sub = asyncio.run(CdnSubscriptions(store).get(created["id"]))
+            assert created_sub["authorization"]["auth_source"] == "oauth"
+            assert created_sub["authorization"]["verification_method"] == "oauth"
+            assert created_sub["authorization"]["management_grant_id"] == grant["id"]
+
+
+def test_rereview_consent_supports_collaborator_oauth_subscription_and_revocation():
+    from app.artifacts.author_rereview_store import Consent, _locked_target
+    from app.artifacts.whitelist import matches_authorized_repository
+    from app.plugin_grant_store import require_active_delegated_grant
+
+    store = InMemoryMarketStore()
+    alice = store.upsert_github_user({"id": "1", "login": "alice"})
+    bob = store.upsert_github_user({"id": "2", "login": "bob"})
+    plugin = _register(alice, store, "astrbot_plugin_demo")
+    store.update_plugin_metadata(
+        plugin["id"],
+        {
+            "repo_external_id": "21",
+            "cdn_enabled": True,
+            "cdn_generation": 1,
+        },
+    )
+    plugin = store.get_plugin(plugin["id"])
+    grant = store.create_plugin_management_grant(alice["id"], bob["id"], "all_future", [])
+    store.accept_plugin_management_grant(grant["id"], bob["id"])
+
+    oauth_proof = {
+        "id": "21",
+        "owner_id": "1",
+        "user_id": bob["id"],
+        "plugin_owner_user_id": alice["id"],
+        "repo": plugin["repo"],
+        "normalized_repo": plugin["repo"],
+        "provider": "github",
+        "verification_method": "oauth",
+        "management_grant_id": grant["id"],
+        "binding_generation": 1,
+        "github_user_id": "2",
+    }
+    subscription = {
+        "plugin_id": plugin["id"],
+        "generation": 1,
+        "state": "submitted",
+        "authorization": oauth_proof,
+    }
+
+    # Whitelist matching stays strict and does not accept delegated OAuth snapshots.
+    assert matches_authorized_repository(oauth_proof, plugin["repo"], alice["id"], "21") is False
+    collaborator_consent = Consent.from_plugin(
+        plugin, bob["id"], subscription, owner_user_id=alice["id"], grant_id=grant["id"]
+    )
+    owner_consent = Consent.from_plugin(
+        plugin, alice["id"], subscription, owner_user_id=alice["id"]
+    )
+    assert collaborator_consent.actor_id == bob["id"]
+    assert owner_consent.actor_id == alice["id"]
+
+    with pytest.raises(HTTPException) as missing_grant:
+        Consent.from_plugin(
+            plugin,
+            alice["id"],
+            {
+                **subscription,
+                "authorization": {
+                    k: v for k, v in oauth_proof.items() if k != "management_grant_id"
+                },
+            },
+            owner_user_id=alice["id"],
+        )
+    assert missing_grant.value.detail["code"] == "cdn_authorization_required"
+
+    class RereviewDb:
+        def __init__(self) -> None:
+            self.grant_active = True
+            self.identity_args = None
+
+        async def fetchrow(self, sql: str, *args):
+            if "FROM plugin_artifacts a JOIN market_plugins p" in sql:
+                return {
+                    "id": "a1",
+                    "plugin_id": plugin["id"],
+                    "owner_user_id": alice["id"],
+                    "source_repo": plugin["repo"],
+                    "repo": plugin["repo"],
+                    "repo_provider": "github",
+                    "normalized_repo": plugin["normalized_repo"],
+                    "repo_external_id": "21",
+                    "cdn": {"cdn_enabled": True, "cdn_generation": 1},
+                }
+            if "FROM plugin_cdn_subscriptions" in sql:
+                return {
+                    "generation": 1,
+                    "state": "submitted",
+                    "authorization": oauth_proof,
+                }
+            if "FROM market_git_repository_bindings" in sql:
+                return {
+                    "user_id": alice["id"],
+                    "binding_generation": 3,
+                    "repo_external_id": "21",
+                    "owner_id": "1",
+                    "provider": "github",
+                    "verification_method": "oauth",
+                    "installation_id": "",
+                    "revoked_at": None,
+                    "repo_url": plugin["repo"],
+                }
+            return None
+
+        async def fetchval(self, sql: str, *args):
+            if "FROM plugin_management_grants" in sql:
+                return True if self.grant_active else None
+            if "FROM market_oauth_identities" in sql:
+                self.identity_args = args
+                return "identity-1"
+            return None
+
+        async def execute(self, sql: str, *args):
+            return "OK"
+
+    owner_proof = {
+        **oauth_proof,
+        "user_id": alice["id"],
+        "github_user_id": "1",
+        "binding_generation": 3,
+    }
+    db = RereviewDb()
+    asyncio.run(_locked_target(db, "a1", owner_consent, actor_proof=owner_proof))
+    assert db.identity_args == (alice["id"], "github", "https://github.com", "1")
+
+    db.grant_active = False
+    with pytest.raises(HTTPException) as revoked_lock:
+        asyncio.run(_locked_target(db, "a1", owner_consent, actor_proof=owner_proof))
+    assert revoked_lock.value.status_code == 403
+    assert revoked_lock.value.detail["code"] == "plugin_management_grant_revoked"
+
+    store.revoke_plugin_management_grant(grant["id"], alice["id"])
+    with pytest.raises(HTTPException) as revoked_guard:
+        asyncio.run(require_active_delegated_grant(store, plugin, oauth_proof))
+    assert revoked_guard.value.detail["code"] == "plugin_management_grant_revoked"

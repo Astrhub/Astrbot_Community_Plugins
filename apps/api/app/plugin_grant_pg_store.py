@@ -420,12 +420,7 @@ class PostgresPluginGrantStore:
                 WHERE owner_user_id = ANY($1::text[]) ORDER BY updated_at DESC, id""",
             owner_ids,
         )
-        plugins: list[Record] = []
-        for row in rows:
-            data = unpack(row)
-            metadata = data.pop("metadata", None) or {}
-            data.update(metadata)
-            plugins.append(data)
+        plugins: list[Record] = [self._plugin_from_record(row) for row in rows]
         by_id = {plugin["id"]: plugin for plugin in plugins}
         matched: dict[str, tuple[Record, Record]] = {}
         for record in records:

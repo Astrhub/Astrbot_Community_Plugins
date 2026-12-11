@@ -25,6 +25,29 @@ WINDOW_LIMIT = 5
 FETCH_SECONDS = 240
 
 
+def _matches_rereview_subscription(
+    proof: Mapping[str, Any],
+    repo: str,
+    owner_user_id: str,
+    market_repo_id: str | None,
+) -> bool:
+    if not isinstance(proof, Mapping):
+        return False
+    if str(proof.get("user_id") or "") == owner_user_id:
+        return matches_authorized_repository(proof, repo, owner_user_id, market_repo_id)
+    if (
+        uses_installation(proof)
+        or not proof.get("management_grant_id")
+        or not proof.get("user_id")
+        or proof.get("plugin_owner_user_id") != owner_user_id
+        or proof.get("mode") == "site_admin"
+    ):
+        return False
+    return matches_authorized_repository(
+        {**proof, "user_id": owner_user_id}, repo, owner_user_id, market_repo_id
+    )
+
+
 @dataclass(frozen=True)
 class Consent:
     plugin_id: str
@@ -61,7 +84,7 @@ class Consent:
         ) != ref.normalized_repo:
             raise cdn_error("repository_changed", "登记的仓库平台或地址与仓库标识不符")
         proof = subscription["authorization"]
-        if not matches_authorized_repository(
+        if not _matches_rereview_subscription(
             proof, ref.repo_url, owner_id, plugin.get("repo_external_id")
         ):
             raise cdn_error("cdn_authorization_required", "CDN 授权与登记的仓库或所有者不符", 403)
@@ -76,7 +99,11 @@ class Consent:
 
 
 async def _locked_target(
-    db: asyncpg.Connection, target_id: str, consent: Consent
+    db: asyncpg.Connection,
+    target_id: str,
+    consent: Consent,
+    *,
+    actor_proof: Mapping[str, Any] | None = None,
 ) -> asyncpg.Record:
     row = await db.fetchrow(
         """SELECT a.*, p.name AS plugin_name, p.owner_user_id, p.repo, p.repo_external_id,
@@ -123,6 +150,28 @@ async def _locked_target(
             raise cdn_error(
                 "plugin_management_grant_revoked", "协作者管理授权已撤销、退出或不再覆盖该插件", 403
             )
+    subscription_grant_id = (
+        ""
+        if uses_installation(consent.authorization)
+        else str(consent.authorization.get("management_grant_id") or "")
+    )
+    if subscription_grant_id and subscription_grant_id != consent.grant_id:
+        subscription_grant_active = await db.fetchval(
+            """SELECT true FROM plugin_management_grants g
+                WHERE g.id=$1 AND g.grantee_user_id=$2 AND g.owner_user_id=$3 AND g.status='active'
+                  AND (g.scope='all_future' OR EXISTS (
+                      SELECT 1 FROM plugin_management_grant_plugins gp
+                       WHERE gp.grant_id=g.id AND gp.plugin_id=$4))
+                FOR SHARE""",
+            subscription_grant_id,
+            str(consent.authorization.get("user_id") or ""),
+            owner_id,
+            consent.plugin_id,
+        )
+        if not subscription_grant_active:
+            raise cdn_error(
+                "plugin_management_grant_revoked", "协作者管理授权已撤销、退出或不再覆盖该插件", 403
+            )
     ref = consent.ref
     if parse_repository_ref(row["source_repo"]).normalized_repo != ref.normalized_repo:
         raise cdn_error("repository_changed", "旧审查记录不属于当前登记仓库")
@@ -134,6 +183,15 @@ async def _locked_target(
         if not user_id:
             raise cdn_error("user_muted", "账号不可提交插件版本", 403)
     else:
+        effective_proof = actor_proof or consent.authorization
+        provider_user_id = str(
+            (
+                effective_proof.get("github_user_id")
+                if ref.provider == "github"
+                else effective_proof.get("provider_user_id")
+            )
+            or ""
+        )
         identity = await db.fetchval(
             """SELECT i.id FROM market_oauth_identities i JOIN market_users u ON u.id=i.user_id
                 WHERE i.user_id=$1 AND i.provider=$2 AND i.instance_url=$3 AND i.provider_user_id=$4
@@ -143,7 +201,7 @@ async def _locked_target(
             consent.actor_id,
             ref.provider,
             ref.instance_url,
-            consent.provider_user_id,
+            provider_user_id,
         )
         if not identity:
             raise cdn_error(
@@ -160,7 +218,8 @@ async def _locked_target(
             ORDER BY binding_generation DESC LIMIT 1 FOR SHARE""",
         ref.normalized_repo,
     )
-    if not matches_binding(consent.authorization, binding) or (
+    effective_proof = actor_proof or consent.authorization
+    if not matches_binding(effective_proof, binding) or (
         binding and not _same_cdn_repo(binding["repo_url"], ref.repo_url)
     ):
         raise cdn_error("git_binding_changed", "仓库绑定已撤销或变更，请重新授权", 403)
@@ -203,13 +262,20 @@ class AuthorRereviewStore:
         self.repository = repository
         self.pool = repository.store._pool()
 
-    async def reserve(self, consent: Consent, target_id: str, key: UUID) -> tuple[str, dict | None]:
+    async def reserve(
+        self,
+        consent: Consent,
+        target_id: str,
+        key: UUID,
+        *,
+        actor_proof: Mapping[str, Any] | None = None,
+    ) -> tuple[str, dict | None]:
         async with self.pool.acquire() as db, db.transaction():
             await db.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
                 f"author_rereview:{consent.actor_id}",
             )
-            target = await _locked_target(db, target_id, consent)
+            target = await _locked_target(db, target_id, consent, actor_proof=actor_proof)
             await db.execute(
                 """UPDATE author_rereview_requests SET state='failed', result='{"code":"rereview_expired"}'
                     WHERE plugin_id=$1 AND state='fetching'
@@ -294,10 +360,12 @@ class AuthorRereviewStore:
         candidate: dict,
         tree: str,
         reuse: Mapping | None,
+        *,
+        actor_proof: Mapping[str, Any] | None = None,
     ) -> dict:
         observed_sha = candidate["archive_sha256"]
         async with self.pool.acquire() as db, db.transaction():
-            target = await _locked_target(db, target_id, consent)
+            target = await _locked_target(db, target_id, consent, actor_proof=actor_proof)
             reservation = await db.fetchrow(
                 """SELECT * FROM author_rereview_requests WHERE id=$1 AND target_id=$2 AND state='fetching'
                     AND started_at > statement_timestamp() - $3 * interval '1 second' FOR UPDATE""",
