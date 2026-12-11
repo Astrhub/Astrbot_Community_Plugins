@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import inspect
 import json
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -20,7 +19,14 @@ from .artifacts.whitelist import (
     check_verified_repository,
     check_whitelist_approval,
 )
-from .cdn import CdnPublicationError
+from .cdn import (
+    CdnPublicationError,
+    CdnSubscriptions,
+    cdn_enabled,
+    cdn_generation,
+    same_subscription_scope,
+    verify_subscription,
+)
 from .auth import is_admin
 from .git_sources.credentials import CredentialStore, oauth_credential_cipher
 from .git_sources.models import (
@@ -31,17 +37,21 @@ from .git_sources.models import (
     parse_repository_ref,
 )
 from .git_sources.registry import ensure_valid_provider_token, get_provider_adapter
+from .github_app_recheck import (
+    app_available,
+    grant_changed,
+    recheck_installation,
+    runtime_github_app_settings,
+    same_grant,
+    store_call,
+    uses_installation,
+)
 
 OAUTH_TTL = 8 * 60 * 60
 
 
 def auth_error(status: int, code: str, message: str) -> HTTPException:
     return HTTPException(status, {"code": code, "error": message})
-
-
-async def store_call(store: Any, method: str, *args: Any, **kwargs: Any) -> Any:
-    result = getattr(store, method)(*args, **kwargs)
-    return await result if inspect.isawaitable(result) else result
 
 
 def authorization_reference(session_token: str) -> str:
@@ -427,7 +437,7 @@ class GithubRepositoryAccess:
             "submitted": False,
         }
 
-    async def list_repositories(self, page: int) -> dict[str, Any]:
+    async def _oauth_page(self, page: int, restricted: set[str]) -> tuple[list[dict], bool]:
         response = await self.request(
             "/user/repos",
             params={
@@ -442,12 +452,6 @@ class GithubRepositoryAccess:
         if response.status_code != 200 or not isinstance(response.json(), list):
             raise auth_error(503, "github_unavailable", "GitHub 未返回有效的仓库列表")
 
-        plugins = await store_call(self.store, "list_plugins")
-        submitted_repos = {
-            str(plugin.get("repo") or "").lower().removesuffix(".git").rstrip("/")
-            for plugin in plugins
-        }
-
         items = []
         for repository in response.json():
             if not (
@@ -459,16 +463,102 @@ class GithubRepositoryAccess:
                 continue
             try:
                 if await self.can_manage(repository):
-                    item = self.public_repository(repository)
-                    item["submitted"] = item["repo"].lower() in submitted_repos
-                    items.append(item)
+                    items.append(
+                        {
+                            **self.public_repository(repository),
+                            "auth_source": "oauth",
+                            "installation_id": None,
+                        }
+                    )
             except HTTPException as exc:
                 if exc.status_code != 403:
                     raise
-                # One restricted organization must not hide other accessible repositories.
+                owner = repository["owner"]
+                if owner["type"] == "Organization":
+                    restricted.add(owner["login"])
+        return items, "next" in response.links
 
+    async def list_repositories(self, page: int) -> dict[str, Any]:
+        user_id = str(self.user["id"])
+        installations = {}
+        app_items = []
+        seen_ids, seen_repos = set(), set()
+        if app_available(self.settings):
+            installations = {
+                row["installation_id"]: row
+                for row in await store_call(
+                    self.store, "list_user_github_app_installations", user_id
+                )
+                if row["status"] == "active"
+            }
+            if installations:
+                rows = await store_call(self.store, "list_user_github_app_repos", user_id)
+                for row in rows:
+                    installation = installations.get(row["installation_id"])
+                    if not installation or row["owner_id"] != installation["account_id"]:
+                        continue
+                    item = self._installation_item(row, installation["account_type"])
+                    if item and item["id"] not in seen_ids and item["repo"] not in seen_repos:
+                        seen_ids.add(item["id"])
+                        seen_repos.add(item["repo"])
+                        app_items.append(item)
+
+        restricted: set[str] = set()
+        try:
+            oauth_items, has_next = await self._oauth_page(page, restricted)
+        except HTTPException as exc:
+            if not installations or exc.detail.get("code") not in {
+                "github_authorization_required",
+                "github_authorization_denied",
+            }:
+                raise
+            oauth_items, has_next = [], False
+
+        # Keep each upstream OAuth page intact and show each installation repository on one page only.
+        items = app_items[(page - 1) * 100 : page * 100]
+        for item in oauth_items:
+            if item["id"] not in seen_ids and item["repo"] not in seen_repos:
+                items.append(item)
+                seen_ids.add(item["id"])
+                seen_repos.add(item["repo"])
+        plugins = await store_call(self.store, "list_plugins")
+        submitted = {
+            str(p.get("repo") or "").lower().rstrip("/").removesuffix(".git") for p in plugins
+        }
+        for item in items:
+            item["submitted"] = item["repo"] in submitted
         items.sort(key=lambda item: (item["submitted"], item["fork"]))
-        return {"items": items, "next_page": page + 1 if "next" in response.links else None}
+        return {
+            "items": items,
+            "next_page": page + 1 if has_next or len(app_items) > page * 100 else None,
+            "restricted_organizations": sorted(restricted, key=str.lower),
+        }
+
+    @staticmethod
+    def _installation_item(row: Mapping[str, Any], owner_type: str) -> dict[str, Any] | None:
+        full_name = row["full_name"]
+        owner, name = full_name.split("/", 1)
+        if (
+            not name.startswith("astrbot_plugin_")
+            or not row["active"]
+            or row["is_private"]
+            or row["is_archived"]
+            or row["disabled"]
+        ):
+            return None
+        return {
+            "id": str(row["repo_external_id"]),
+            "name": name,
+            "full_name": full_name,
+            "repo": row["normalized_repo"],
+            "owner": owner,
+            "owner_id": str(row["owner_id"]),
+            "owner_type": owner_type,
+            "description": row.get("description") or "",
+            "fork": bool(row.get("fork")),
+            "auth_source": "github_app",
+            "installation_id": row["installation_id"],
+        }
 
     async def verify(self, repo: str, expected_repository_id: str = "") -> dict[str, Any]:
         canonical = normalize_github_repo(repo)
@@ -499,9 +589,9 @@ class GithubRepositoryAccess:
         }
 
 
-def access_for_request(request: Request, user: Mapping[str, Any]) -> GithubRepositoryAccess:
+async def access_for_request(request: Request, user: Mapping[str, Any]) -> GithubRepositoryAccess:
     factory = getattr(request.app.state, "github_access_factory", GithubRepositoryAccess)
-    settings = request.app.state.settings
+    settings = await runtime_github_app_settings(request.app)
     session = request.cookies.get(settings.session_cookie_name, "")
     return factory(request.app.state.store, settings, user, authorization_reference(session))
 
@@ -535,6 +625,7 @@ async def _upsert_repository_binding(
         instance_url=f"https://{urlsplit(repo_url).netloc}",
         repo_external_id=str(proof.get("repo_external_id") or proof.get("id") or ""),
         owner_id=str(proof.get("owner_id") or ""),
+        installation_id=str(proof.get("installation_id") or ""),
         permission_level=str(proof.get("permission_level") or "write"),
         verification_method=str(proof.get("verification_method") or "oauth"),
         credential_ref=str(proof.get("credential_ref") or ""),
@@ -567,25 +658,55 @@ async def require_repository_access(
         return proof
 
     store = request.app.state.store
+    settings = await runtime_github_app_settings(request.app)
     if ref.provider == "github":
-        proof = await access_for_request(request, user).verify(ref.repo_url, expected_repository_id)
-        proof = {
-            **proof,
-            "provider": "github",
-            "normalized_repo": ref.normalized_repo,
-            "repo_external_id": str(proof.get("id") or ""),
-            "verification_method": "oauth",
-        }
+        user_id = str(user["id"])
+        grant = None
+        if app_available(settings):
+            grant = await store_call(
+                store, "find_active_github_app_repo_for_user", user_id, ref.normalized_repo
+            )
+        if grant:
+            from .github_app import verify_installation_repository
+
+            verified = await verify_installation_repository(
+                settings,
+                grant["installation_id"],
+                ref.repo_url,
+                expected_repository_id or str(grant["repo_external_id"]),
+                transport=getattr(request.app.state, "github_app_transport", None),
+            )
+            if (
+                not same_grant(grant, verified)
+                or resolved_github_repo_url(verified.get("repo")) != ref.normalized_repo
+            ):
+                raise grant_changed()
+            proof = {
+                **verified,
+                "user_id": user_id,
+                "auth_source": "github_app",
+                "verification_method": "github_app",
+            }
+        else:
+            access = await access_for_request(request, user)
+            proof = await access.verify(ref.repo_url, expected_repository_id)
+            proof.update(auth_source="oauth", verification_method="oauth")
+        proof.update(
+            provider="github",
+            normalized_repo=ref.normalized_repo,
+            repo_external_id=str(proof["id"]),
+        )
         binding = await _upsert_repository_binding(store, str(user["id"]), proof)
         if binding:
             proof["binding_generation"] = int(binding.get("binding_generation") or 1)
+        elif grant:
+            raise grant_changed()
         user["_repository_authorization"] = proof
         return proof
 
     if ref.provider not in THIRD_PARTY_PROVIDERS:
         raise auth_error(400, "unsupported_git_provider", "不支持的 Git 仓库平台")
 
-    settings = request.app.state.settings
     adapter = _adapter_for_app(request.app, settings, ref.provider)
     identity, token_set = await ensure_valid_provider_token(
         store, settings, user, ref.provider, adapter=adapter
@@ -768,11 +889,71 @@ async def _verify_third_party_publication(
         raise auth_error(403, "git_repository_changed", "第三方平台身份或仓库归属已变化")
 
 
+async def _verify_app_publication_evidence(
+    store: Any,
+    artifact: Mapping[str, Any],
+    plugin: Mapping[str, Any],
+    proof: Mapping[str, Any],
+    decisions: list[dict[str, Any]],
+) -> None:
+    canonical = resolved_github_repo_url(plugin.get("repo"))
+    if (
+        not canonical
+        or proof.get("provider") != "github"
+        or proof.get("mode") == "site_admin"
+        or not proof.get("verified_at")
+        or resolved_github_repo_url(proof.get("repo")) != canonical
+        or resolved_github_repo_url(artifact.get("source_repo")) != canonical
+        or (
+            plugin.get("repo_external_id")
+            and str(plugin["repo_external_id"]) != str(proof.get("id"))
+        )
+    ):
+        raise auth_error(409, "github_repository_changed", "送审来源与授权仓库不符")
+    approval = next(
+        (
+            d
+            for d in reversed(decisions)
+            if d.get("to_status") == "approved"
+            and d.get("action") in {"approve", "manual_approve", "auto_approve"}
+        ),
+        None,
+    )
+    if not approval or artifact.get("review_status") != "approved":
+        raise auth_error(403, "cdn_authorization_required", "缺少有效的插件包批准记录")
+    metadata = approval.get("metadata") or {}
+    manual = approval["action"] != "auto_approve"
+    if manual:
+        reviewer = await store_call(store, "get_user_by_id", approval.get("reviewer_user_id"))
+        if approval.get("source") != "admin" or not reviewer or not is_admin(reviewer):
+            raise auth_error(403, "reviewer_role_changed", "批准人的管理权限已失效")
+    elif approval.get("source") != "policy" or metadata.get("cdn_whitelist"):
+        raise auth_error(403, "cdn_whitelist_ineligible", "安装授权不支持管理员白名单直发")
+    review = artifact["submitted_by_snapshot"].get("review_snapshot")
+    digest = artifact["archive_sha256"]
+    approved_sha = metadata.get("archive_sha256")
+    if not manual and approved_sha is None and review:
+        approved_sha = review.get("archive_sha256")
+    if not digest or approved_sha != digest:
+        raise auth_error(409, "artifact_identity_changed", "批准的包与当前包不一致")
+    if review is not None:
+        if type(review.get("cdn_generation")) is not int or review[
+            "cdn_generation"
+        ] != cdn_generation(plugin):
+            raise auth_error(409, "cdn_disabled_or_changed", "送审后的 CDN 授权已变化")
+        if (
+            review.get("archive_sha256") != digest
+            or resolved_github_repo_url(review.get("source_repo")) != canonical
+        ):
+            raise auth_error(409, "artifact_identity_changed", "送审快照与当前插件包不一致")
+
+
 async def verify_publication_access(
     request: Request,
     artifact_id: str,
     *,
     site_repository_loader: Callable[[str], Awaitable[Mapping[str, Any]]] | None = None,
+    oauth_repository_loader: Callable[[str], Awaitable[Mapping[str, Any]]] | None = None,
 ) -> dict[str, str]:
     repository = request.app.state.artifact_runtime.repository
     artifact = await repository.get_artifact(artifact_id)
@@ -782,6 +963,7 @@ async def verify_publication_access(
     if not proof:
         raise auth_error(403, "github_authorization_required", "该版本缺少仓库权限凭据")
     store = request.app.state.store
+    settings = await runtime_github_app_settings(request.app)
     user = await store_call(store, "get_user_by_id", artifact.get("submitted_by"))
     plugin = await store_call(store, "get_plugin", artifact["plugin_id"])
     if (
@@ -794,6 +976,8 @@ async def verify_publication_access(
         raise auth_error(403, "github_identity_changed", "提交身份已变化")
     if proof.get("origin") == "admin_cdn_submission" and not is_admin(user):
         raise auth_error(403, "cdn_role_changed", "提交者的管理权限已失效")
+    app_proof = uses_installation(proof)
+    decisions = []
     whitelist_approval = None
     admin_approval = None
     if artifact.get("review_status") == "approved":
@@ -826,7 +1010,6 @@ async def verify_publication_access(
             ),
             None,
         )
-    from .cdn import CdnSubscriptions, cdn_enabled, verify_subscription
 
     if not cdn_enabled(plugin):
         raise auth_error(409, "cdn_disabled_or_changed", "该插件已关闭 CDN")
@@ -837,21 +1020,30 @@ async def verify_publication_access(
     except GitSourceError:
         provider = str(proof.get("provider") or "github").lower()
 
+    transport = getattr(request.app.state, "github_app_transport", None)
+    oauth_loader = None if app_proof else site_repository_loader or oauth_repository_loader
+
     if proof.get("mode") == "cdn_subscription":
         subscription = await CdnSubscriptions(store).get(plugin["id"])
         if subscription is None or artifact.get("review_status") != "approved":
             raise auth_error(403, "cdn_authorization_required", "缺少有效的 CDN 授权或批准")
-        if provider == "github" and site_repository_loader is None:
+        bound = subscription["authorization"]
+        if (app_proof or uses_installation(bound)) and not same_subscription_scope(proof, bound):
+            raise auth_error(403, "cdn_identity_changed", "CDN 提交来源或仓库绑定代次已变化")
+        if app_proof:
+            await _verify_app_publication_evidence(store, artifact, plugin, proof, decisions)
+        if provider == "github" and not app_proof and oauth_loader is None:
             raise auth_error(403, "cdn_authorization_required", "缺少有效的 CDN 授权或批准")
         actor, platform_repository = await verify_subscription(
             store,
             plugin,
             subscription,
-            site_repository_loader,
-            settings=request.app.state.settings,
+            oauth_loader,
+            settings=settings,
+            github_app_transport=transport,
+            installation_repository_loader=site_repository_loader if app_proof else None,
             adapter_factory=getattr(request.app.state, "git_provider_adapter_factory", None),
         )
-        bound = subscription["authorization"]
         if (
             str(actor["id"]) != str(user["id"])
             or not _same_repo(artifact["source_repo"], plugin["repo"])
@@ -859,7 +1051,7 @@ async def verify_publication_access(
             or not _same_repo(proof.get("repo"), bound.get("repo"))
         ):
             raise auth_error(403, "cdn_identity_changed", "CDN 提交来源已变化")
-        if admin_approval:
+        if admin_approval and not app_proof:
             reviewer = await store_call(
                 store, "get_user_by_id", admin_approval.get("reviewer_user_id")
             )
@@ -892,7 +1084,17 @@ async def verify_publication_access(
             "owner_user_id": str(plugin["owner_user_id"]),
             **verified_ids,
         }
-    if proof.get("mode") == "site_admin":
+    if app_proof:
+        await _verify_app_publication_evidence(store, artifact, plugin, proof, decisions)
+        await recheck_installation(
+            store,
+            settings,
+            proof,
+            normalize_github_repo(plugin["repo"]),
+            transport=transport,
+            installation_repository_loader=site_repository_loader,
+        )
+    elif proof.get("mode") == "site_admin":
         if not is_admin(user) or not _same_repo(plugin["repo"], proof.get("repo")):
             raise auth_error(403, "github_identity_changed", "管理权限或插件仓库已变化")
     elif provider in THIRD_PARTY_PROVIDERS:
@@ -901,11 +1103,11 @@ async def verify_publication_access(
         )
     elif admin_approval is not None:
         await _verify_admin_publication(
-            store, user, artifact, plugin, proof, admin_approval, site_repository_loader
+            store, user, artifact, plugin, proof, admin_approval, oauth_loader
         )
     else:
         factory = getattr(request.app.state, "github_access_factory", GithubRepositoryAccess)
-        access = factory(store, request.app.state.settings, user, proof["auth_reference"])
+        access = factory(store, settings, user, proof["auth_reference"])
         try:
             current = await access.verify(plugin["repo"], proof["id"])
         except HTTPException as exc:
@@ -917,7 +1119,7 @@ async def verify_publication_access(
             reference = await store_call(store, "get_latest_github_authorization", str(user["id"]))
             if not reference or reference == proof["auth_reference"]:
                 raise
-            current = await factory(store, request.app.state.settings, user, reference).verify(
+            current = await factory(store, settings, user, reference).verify(
                 plugin["repo"], proof["id"]
             )
         if (

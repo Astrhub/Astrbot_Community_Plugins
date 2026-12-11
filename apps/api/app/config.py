@@ -331,6 +331,14 @@ class Settings:
     local_data_path: str = ""
     core_admin_password: str = field(default="", repr=False)
     oauth_credential_key: str = field(default="", repr=False)
+    github_app_enabled: bool = False
+    github_app_id: str = ""
+    github_app_slug: str = ""
+    github_app_client_id: str = ""
+    github_app_callback_url: str = ""
+    github_app_client_secret: str = field(default="", repr=False)
+    github_app_private_key: str = field(default="", repr=False)
+    github_app_webhook_secret: str = field(default="", repr=False)
     gitlab_login_enabled: bool = False
     gitlab_client_id: str = ""
     gitlab_client_secret: str = field(default="", repr=False)
@@ -352,6 +360,19 @@ class Settings:
     gitea_client_secret: str = field(default="", repr=False)
     gitea_callback_url: str = ""
     gitea_scope: str = "read:user read:repository read:organization"
+
+    @property
+    def github_app_configured(self) -> bool:
+        return all(
+            value.strip()
+            for value in (
+                self.github_app_id,
+                self.github_app_slug,
+                self.github_app_client_id,
+                self.github_app_client_secret,
+                self.github_app_private_key,
+            )
+        )
 
     def is_local_storage(self) -> bool:
         return self.storage_mode == "local"
@@ -394,6 +415,14 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         local_data_path=local_data_path,
         core_admin_password=merged.get("CORE_ADMIN_PASSWORD", ""),
         oauth_credential_key=merged.get("OAUTH_CREDENTIAL_KEY", ""),
+        github_app_enabled=_bool(merged.get("GITHUB_APP_ENABLED")),
+        github_app_id=merged.get("GITHUB_APP_ID", "").strip(),
+        github_app_slug=merged.get("GITHUB_APP_SLUG", "").strip(),
+        github_app_client_id=merged.get("GITHUB_APP_CLIENT_ID", "").strip(),
+        github_app_callback_url=merged.get("GITHUB_APP_CALLBACK_URL", "").strip(),
+        github_app_client_secret=merged.get("GITHUB_APP_CLIENT_SECRET", ""),
+        github_app_private_key=_github_app_private_key(merged),
+        github_app_webhook_secret=merged.get("GITHUB_APP_WEBHOOK_SECRET", ""),
         gitlab_login_enabled=_bool(merged.get("GITLAB_LOGIN_ENABLED")),
         gitlab_client_id=merged.get("GITLAB_CLIENT_ID", ""),
         gitlab_client_secret=merged.get("GITLAB_CLIENT_SECRET", ""),
@@ -739,6 +768,19 @@ def _valid_timestamp(value: str) -> bool:
     except ValueError:
         return False
     return parsed.tzinfo is not None
+
+
+def _github_app_private_key(env: Mapping[str, str]) -> str:
+    inline = env.get("GITHUB_APP_PRIVATE_KEY", "")
+    key_file = env.get("GITHUB_APP_PRIVATE_KEY_PATH", "")
+    if inline and key_file:
+        raise ValueError("Set only one of GITHUB_APP_PRIVATE_KEY and GITHUB_APP_PRIVATE_KEY_PATH")
+    if key_file:
+        try:
+            return Path(key_file).read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            raise ValueError("Cannot read GITHUB_APP_PRIVATE_KEY_PATH as UTF-8") from None
+    return inline.replace("\\n", "\n")
 
 
 def _normalize_env(env: Mapping[str, str]) -> dict[str, str]:

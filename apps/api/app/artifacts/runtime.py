@@ -25,7 +25,7 @@ from .advisory import (
 )
 from .archive import ArchivePrechecker
 from .category import OpenAICompatibleCategoryProvider
-from .github_source import GithubSourceClient
+from .github_source import GithubSourceClient, RepositoryTokenLoader
 from .jobs import ArtifactJobRunner, worker_id
 from .publication_authorization import PublicationAuthorizationClient
 from .malware import (
@@ -63,6 +63,7 @@ class ArtifactRuntime:
     database_url: str
     store: Any
     github_api_token: str = ""
+    github_token_loader: RepositoryTokenLoader | None = None
     allow_in_memory_artifacts: bool = False
     worker_execution_enabled: bool = False
     started: bool = False
@@ -126,7 +127,10 @@ class ArtifactRuntime:
                 service = ArtifactService(
                     repository=repository,
                     storage=storage,
-                    github=GithubSourceClient(self.github_api_token),
+                    github=GithubSourceClient(
+                        "" if self.github_token_loader else self.github_api_token,
+                        token_loader=self.github_token_loader,
+                    ),
                     max_upload_bytes=self.config.max_upload_bytes,
                 )
                 identity = worker_id()

@@ -25,6 +25,7 @@ import {
   UnlinkOutline,
 } from "@vicons/ionicons5";
 import AvatarCropperModal from "@/components/settings/AvatarCropperModal.vue";
+import GithubAppInstallations from "@/components/settings/GithubAppInstallations.vue";
 import GitProviderIcon from "@/components/GitProviderIcon.vue";
 import { usePluginStore } from "@/stores/plugins";
 import { avatarVariantUrl, getGitProviderLabel, resolveMyAvatarUrl } from "@/utils/github";
@@ -86,6 +87,12 @@ const hasPassword = computed(() => Boolean(props.currentUser?.has_password));
 const userEmail = computed(() => String(props.currentUser?.email || "").trim());
 const emailVerified = computed(() => Boolean(props.currentUser?.email_verified));
 const oauthIdentities = computed<OAuthIdentity[]>(() => props.currentUser?.oauth_identities || []);
+const showGithubAppSection = computed(() =>
+  Boolean(
+    (props.authConfig?.github_app_enabled && props.authConfig?.github_app_configured) ||
+    props.currentUser?.has_github_app_installation,
+  ),
+);
 const ALL_OAUTH_PROVIDERS: OAuthProviderKey[] = ["github", "gitlab", "gitee", "atomgit", "gitea"];
 function isProviderEnabled(provider: OAuthProviderKey): boolean {
   const configured = props.authConfig?.oauth_providers;
@@ -539,6 +546,12 @@ function confirmUnbind(identity: OAuthIdentity): void {
         账号，请先在下方设置登录密码，以免无法登录。
       </p>
     </section>
+
+    <GithubAppInstallations
+      v-if="showGithubAppSection"
+      :auth-config="authConfig"
+      :has-installation="Boolean(currentUser?.has_github_app_installation)"
+    />
 
     <section class="settings-section">
       <div class="section-heading">

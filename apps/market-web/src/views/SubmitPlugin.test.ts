@@ -6,7 +6,14 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { usePluginStore } from "../stores/plugins";
 import SubmitPlugin from "./SubmitPlugin.vue";
 
-const messages = vi.hoisted(() => ({ success: vi.fn(), warning: vi.fn(), error: vi.fn() }));
+const messages = vi.hoisted(() => ({
+  success: vi.fn(),
+  warning: vi.fn(),
+  error: vi.fn(),
+  info: vi.fn(),
+}));
+const routeState = vi.hoisted(() => ({ query: {} as Record<string, string> }));
+const routerReplace = vi.hoisted(() => vi.fn());
 
 vi.mock("../composables/useSeo", async () => {
   const { ref } = await import("vue");
@@ -20,7 +27,10 @@ vi.mock("../composables/useSeo", async () => {
     }),
   };
 });
-vi.mock("vue-router", () => ({ useRouter: () => ({ push: vi.fn(), back: vi.fn() }) }));
+vi.mock("vue-router", () => ({
+  useRoute: () => ({ query: routeState.query }),
+  useRouter: () => ({ push: vi.fn(), back: vi.fn(), replace: routerReplace }),
+}));
 vi.mock("naive-ui", async (original) => ({
   ...(await original<typeof import("naive-ui")>()),
   useMessage: () => messages,
@@ -59,6 +69,9 @@ const forkRepository = {
 
 function setup() {
   messages.success.mockClear();
+  messages.info.mockClear();
+  routeState.query = {};
+  routerReplace.mockResolvedValue(undefined);
   const pinia = createTestingPinia({ createSpy: vi.fn });
   const store = usePluginStore(pinia);
   store.currentUser = { id: "user-1", github_login: "alice" } as never;
@@ -509,6 +522,295 @@ describe("SubmitPlugin repository selection", () => {
     expect(wrapper.text()).toContain("当前账号尚未绑定 OAuth 身份");
     const submitButton = wrapper.findAll("button").find((button) => button.text() === "提交审核")!;
     expect(submitButton.attributes("disabled")).toBeDefined();
+    wrapper.unmount();
+  });
+
+  it("lets email-only developers with a GitHub App installation select and submit App repositories", async () => {
+    const context = setup();
+    context.store.siteConfig.auth.github_app_enabled = true;
+    context.store.siteConfig.auth.github_app_configured = true;
+    context.store.currentUser = {
+      id: "email-dev-1",
+      public_username: "email_dev",
+      role: "user",
+      account_tier: "developer",
+      is_developer: true,
+      has_oauth_binding: false,
+      has_github_app_installation: true,
+    } as never;
+    const appRepo = {
+      ...repositories[0]!,
+      auth_source: "github_app" as const,
+      installation_id: "42",
+    };
+    vi.mocked(context.store.loadGithubRepositories).mockResolvedValue({
+      items: [appRepo],
+      next_page: null,
+      restricted_organizations: [],
+    });
+    vi.mocked(context.store.fetchPluginSubmissionMetadata).mockResolvedValue({
+      name: "astrbot_plugin_a",
+      desc: "组织插件简介",
+      author: "my-org",
+    } as never);
+    vi.mocked(context.store.submitPlugin).mockResolvedValue({
+      cdn_enabled: false,
+      status: "pending",
+    });
+
+    const wrapper = context.mount();
+    await flushPromises();
+
+    expect(context.store.loadGithubRepositories).toHaveBeenCalledWith(1);
+    expect(wrapper.text()).not.toContain("当前账号尚未绑定 OAuth 身份");
+    const select = wrapper.findAllComponents(NSelect)[0]!;
+    const options = select.props("options") as Array<{ label: string; value: string }>;
+    expect(options[0]?.label).toContain("[GitHub App]");
+
+    select.vm.$emit("update:value", "a");
+    await flushPromises();
+    const submitButton = wrapper.findAll("button").find((button) => button.text() === "提交审核")!;
+    expect(submitButton.attributes("disabled")).toBeUndefined();
+    await submitButton.trigger("click");
+    await flushPromises();
+
+    expect(context.store.submitPlugin).toHaveBeenCalledWith(
+      expect.objectContaining({
+        repository_id: "a",
+        repo: appRepo.repo,
+        name: "astrbot_plugin_a",
+      }),
+    );
+    wrapper.unmount();
+  });
+
+  it("keeps GitHub available and marked bound when only GitHub App and GitLab OAuth are enabled", async () => {
+    const context = setup();
+    context.store.siteConfig.auth.github_login_enabled = false;
+    context.store.siteConfig.auth.gitlab_login_enabled = true;
+    context.store.siteConfig.auth.github_app_enabled = true;
+    context.store.siteConfig.auth.github_app_configured = true;
+    context.store.siteConfig.auth.oauth_providers = [
+      {
+        provider: "github",
+        label: "GitHub",
+        host: "github.com",
+        instance_url: "https://github.com",
+        enabled: false,
+        configured: false,
+        login_path: "/v1/auth/github/login",
+      },
+      {
+        provider: "gitlab",
+        label: "GitLab",
+        host: "gitlab.com",
+        instance_url: "https://gitlab.com",
+        enabled: true,
+        configured: true,
+        login_path: "/v1/auth/oauth/gitlab/login",
+      },
+    ];
+    context.store.currentUser = {
+      id: "email-dev-app",
+      public_username: "email_dev",
+      role: "user",
+      has_oauth_binding: false,
+      has_github_app_installation: true,
+      oauth_identities: [],
+    } as never;
+    vi.mocked(context.store.loadGithubRepositories).mockResolvedValue({
+      items: [{ ...repositories[0]!, auth_source: "github_app", installation_id: "42" }],
+      next_page: null,
+      restricted_organizations: [],
+    });
+
+    const wrapper = context.mount();
+    await flushPromises();
+
+    expect(context.store.loadGithubRepositories).toHaveBeenCalledWith(1);
+    expect(context.store.loadProviderRepositories).not.toHaveBeenCalled();
+    const dropdown = wrapper.findComponent(NDropdown);
+    const options = dropdown.props("options") as Array<{ key: string; label: string }>;
+    expect(options).toEqual([
+      expect.objectContaining({ key: "github", label: "GitHub · 已绑定" }),
+      expect.objectContaining({ key: "gitlab", label: "GitLab · 未绑定" }),
+    ]);
+    const select = wrapper.findAllComponents(NSelect)[0]!;
+    expect(select.props("disabled")).toBe(false);
+    expect((select.props("options") as Array<{ label: string }>)[0]?.label).toContain(
+      "[GitHub App]",
+    );
+    expect(wrapper.text()).not.toContain("当前账号尚未绑定 OAuth 身份");
+    wrapper.unmount();
+  });
+
+  it("hides the GitHub OAuth connect button when only GitHub App can authorize GitHub", async () => {
+    const context = setup();
+    context.store.siteConfig.auth.github_login_enabled = false;
+    context.store.siteConfig.auth.gitlab_login_enabled = true;
+    context.store.siteConfig.auth.github_app_enabled = true;
+    context.store.siteConfig.auth.github_app_configured = true;
+    context.store.siteConfig.auth.oauth_providers = [
+      {
+        provider: "gitlab",
+        label: "GitLab",
+        host: "gitlab.com",
+        instance_url: "https://gitlab.com",
+        enabled: true,
+        configured: true,
+        login_path: "/v1/auth/oauth/gitlab/login",
+      },
+    ];
+    context.store.currentUser = {
+      id: "gitlab-user",
+      public_username: "gitlab_user",
+      role: "developer",
+      has_oauth_binding: true,
+      has_github_app_installation: false,
+      oauth_identities: [{ id: "id-1", provider: "gitlab", provider_login: "gitlab_user" }],
+    } as never;
+    vi.mocked(context.store.loadProviderRepositories).mockResolvedValue({
+      items: [],
+      next_page: null,
+    });
+    vi.mocked(context.store.loadGithubRepositories).mockRejectedValue(
+      Object.assign(new Error("请连接 GitHub"), { code: "github_authorization_required" }),
+    );
+
+    const wrapper = context.mount();
+    await flushPromises();
+    wrapper.findComponent(NDropdown).vm.$emit("select", "github");
+    await flushPromises();
+
+    expect(wrapper.text()).toContain("通过 GitHub App 授权组织仓库后");
+    expect(wrapper.findAll("button").some((button) => button.text().trim() === "连接 GitHub")).toBe(
+      false,
+    );
+    const installButton = wrapper
+      .findAll("button")
+      .find((button) => button.text().includes("安装 GitHub App 授权组织仓库"));
+    expect(installButton).toBeDefined();
+    await installButton!.trigger("click");
+    expect(context.store.installGithubApp).toHaveBeenCalledWith("/submit");
+    wrapper.unmount();
+  });
+
+  it("preserves restricted organizations from earlier pages when loading more repositories", async () => {
+    const context = setup();
+    vi.mocked(context.store.loadGithubRepositories).mockImplementation(async (page = 1) => {
+      if (page === 1) {
+        return {
+          items: [repositories[0]!],
+          next_page: 2,
+          restricted_organizations: ["locked-org"],
+        };
+      }
+      if (page === 11) {
+        return {
+          items: [repositories[1]!],
+          next_page: null,
+          restricted_organizations: [],
+        };
+      }
+      return { items: [], next_page: page + 1, restricted_organizations: [] };
+    });
+
+    const wrapper = context.mount();
+    await flushPromises();
+    expect(wrapper.text()).toContain("locked-org");
+
+    const moreButton = wrapper
+      .findAll("button")
+      .find((button) => button.text().includes("继续加载仓库"));
+    expect(moreButton).toBeDefined();
+    await moreButton!.trigger("click");
+    await flushPromises();
+
+    expect(context.store.loadGithubRepositories).toHaveBeenLastCalledWith(11);
+    expect(wrapper.text()).toContain("locked-org");
+    const options = wrapper.findAllComponents(NSelect)[0]!.props("options") as Array<{
+      value: string;
+    }>;
+    expect(options.map((option) => option.value)).toEqual(["a", "b"]);
+    wrapper.unmount();
+  });
+
+  it("warns about organizations that restrict third-party OAuth access", async () => {
+    const context = setup();
+    vi.mocked(context.store.loadGithubRepositories).mockResolvedValue({
+      items: repositories,
+      next_page: null,
+      restricted_organizations: ["locked-org", "security-team"],
+    });
+
+    const wrapper = context.mount();
+    await flushPromises();
+
+    expect(wrapper.text()).toContain("locked-org、security-team");
+    expect(wrapper.text()).toContain("限制了第三方 OAuth 应用访问");
+    expect(wrapper.text()).toContain("改用 GitHub App 授权组织仓库");
+    wrapper.unmount();
+  });
+
+  it("shows the GitHub App install entry when no authorization exists or GitHub needs reconnect", async () => {
+    const context = setup();
+    context.store.siteConfig.auth.github_login_enabled = true;
+    context.store.siteConfig.auth.github_app_enabled = true;
+    context.store.siteConfig.auth.github_app_configured = true;
+    context.store.currentUser = {
+      id: "email-user-2",
+      role: "user",
+      has_oauth_binding: false,
+      has_github_app_installation: false,
+    } as never;
+
+    const wrapper = context.mount();
+    await flushPromises();
+
+    const installButton = wrapper
+      .findAll("button")
+      .find((button) => button.text().includes("安装 GitHub App 授权组织仓库"));
+    expect(installButton).toBeDefined();
+    await installButton!.trigger("click");
+    expect(context.store.installGithubApp).toHaveBeenCalledWith("/submit");
+    wrapper.unmount();
+
+    const reconnect = setup();
+    reconnect.store.siteConfig.auth.github_login_enabled = true;
+    reconnect.store.siteConfig.auth.github_app_enabled = true;
+    reconnect.store.siteConfig.auth.github_app_configured = true;
+    reconnect.store.currentUser = {
+      id: "oauth-user-1",
+      github_login: "alice",
+      has_oauth_binding: true,
+      has_github_app_installation: false,
+    } as never;
+    vi.mocked(reconnect.store.loadGithubRepositories).mockRejectedValue(
+      Object.assign(new Error("请连接 GitHub"), { code: "github_authorization_required" }),
+    );
+    const reconnectWrapper = reconnect.mount();
+    await flushPromises();
+
+    expect(reconnectWrapper.text()).toContain("连接 GitHub");
+    expect(
+      reconnectWrapper
+        .findAll("button")
+        .some((button) => button.text().includes("安装 GitHub App 授权组织仓库")),
+    ).toBe(true);
+    reconnectWrapper.unmount();
+  });
+
+  it("refreshes the user and repositories after a connected GitHub App callback", async () => {
+    const context = setup();
+    routeState.query = { github_app_status: "connected" };
+
+    const wrapper = context.mount();
+    await flushPromises();
+
+    expect(messages.success).toHaveBeenCalledWith("GitHub App 安装授权已连接");
+    expect(context.store.loadCurrentUser).toHaveBeenCalledWith({ force: true });
+    expect(context.store.loadGithubRepositories).toHaveBeenCalled();
+    expect(routerReplace).toHaveBeenCalledWith({ query: {} });
     wrapper.unmount();
   });
 

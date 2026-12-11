@@ -1,0 +1,212 @@
+// @vitest-environment jsdom
+import { flushPromises, mount } from "@vue/test-utils";
+import { createTestingPinia } from "@pinia/testing";
+import { NInput, NSwitch } from "naive-ui";
+import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { usePluginStore } from "@/stores/plugins";
+import type { SetupConfig } from "@/types";
+import Settings from "./Settings.vue";
+
+const messages = vi.hoisted(() => ({
+  success: vi.fn(),
+  warning: vi.fn(),
+  error: vi.fn(),
+}));
+
+vi.mock("naive-ui", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("naive-ui")>()),
+  useMessage: () => messages,
+}));
+vi.mock("vue-router", () => ({
+  useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
+}));
+
+const githubAppSettings = {
+  enabled: true,
+  app_id: "12345",
+  slug: "astrhub-market",
+  client_id: "Iv1.client123",
+  callback_url: "https://market.example.com/v1/auth/github-app/callback",
+  configured: true,
+  client_secret_configured: true,
+  private_key_configured: false,
+  webhook_secret_configured: true,
+};
+
+function createAdminSettings(): SetupConfig {
+  return {
+    site: {
+      name: "AstrBot 插件市场",
+      icon_url: "/logo.webp",
+      web_url: "https://market.example.com",
+      subtitle: "",
+      description: "",
+      contact_email: "",
+      docs_url: "",
+    },
+    admin: { username: "admin", password: "" },
+    auth: {
+      github_login_enabled: false,
+      public_login_enabled: true,
+      email_registration_enabled: true,
+      email_verification_required: true,
+      login_agreement_enabled: false,
+      login_agreement_text: "",
+      service_terms_enabled: false,
+      service_terms_text: "",
+      terms_revision: "",
+    },
+    github: {
+      client_id: "",
+      client_secret: "",
+      callback_url: "",
+      scope: "read:user user:email read:org",
+      admin_org: "",
+    },
+    github_app: { ...githubAppSettings },
+    market: {
+      submissions_enabled: true,
+      comments_enabled: true,
+      likes_enabled: true,
+      max_plugin_tags: 8,
+      api_token: "",
+      api_token_configured: false,
+      api_token_previews: [],
+      api_token_statuses: [],
+      api_token_remove_indexes: [],
+      metadata_sync_enabled: true,
+      metadata_sync_interval_seconds: 3600,
+    },
+    email: {
+      provider: "disabled",
+      smtp: {
+        host: "",
+        port: 587,
+        username: "",
+        password: "",
+        from_address: "",
+        from_name: "Astrhub Plugins Market",
+        ssl: false,
+        encryption: "auto",
+        auth_method: "auto",
+        validate_certs: true,
+      },
+      cloudflare: {
+        account_id: "",
+        api_token: "",
+        from_address: "",
+        from_name: "Astrhub Plugins Market",
+      },
+      daily_limit: 0,
+      verification_daily_limit_per_user: 5,
+    },
+    postgres: {
+      host: "127.0.0.1",
+      port: 5432,
+      database: "market",
+      username: "market",
+      password: "",
+      ssl: false,
+    },
+    redis: {
+      host: "127.0.0.1",
+      port: 6379,
+      database: 0,
+      username: "",
+      password: "",
+      ssl: false,
+    },
+  };
+}
+
+async function mountSettings() {
+  const pinia = createTestingPinia({ createSpy: vi.fn });
+  const store = usePluginStore(pinia);
+  store.currentUser = { id: "admin-1", role: "core_admin" } as never;
+  vi.mocked(store.loadCurrentUser).mockResolvedValue(undefined);
+  vi.mocked(store.loadAdminSetupStatus).mockResolvedValue(store.setupStatus);
+  vi.mocked(store.loadSystemSettings).mockResolvedValue(createAdminSettings());
+  vi.mocked(store.loadAdminUsers).mockResolvedValue([]);
+  vi.mocked(store.saveSystemSettings).mockResolvedValue({ saved: true, settings: {} });
+
+  const wrapper = mount(Settings, {
+    global: {
+      plugins: [pinia],
+      stubs: {
+        SiteAnnouncementPanel: true,
+        AdminUserManagement: true,
+        InfrastructureStoragePanel: true,
+      },
+    },
+  });
+  await flushPromises();
+  return { wrapper, store };
+}
+
+describe("Settings GitHub App configuration", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("renders editable public fields and read-only environment secret statuses", async () => {
+    const { wrapper } = await mountSettings();
+    await flushPromises();
+
+    const card = wrapper.get(".github-app-settings");
+    expect(card.text()).toContain("GitHub App（组织仓库授权）");
+    expect(card.text()).toContain("GITHUB_APP_CLIENT_SECRET");
+    expect(card.text()).toContain("GITHUB_APP_PRIVATE_KEY");
+    expect(card.text()).toContain("GITHUB_APP_WEBHOOK_SECRET");
+    expect(card.text()).toContain("已配置");
+    expect(card.text()).toContain("未配置");
+
+    const values = card.findAll("input").map((input) => (input.element as HTMLInputElement).value);
+    expect(values).toEqual([
+      "12345",
+      "astrhub-market",
+      "Iv1.client123",
+      "https://market.example.com/v1/auth/github-app/callback",
+    ]);
+    expect(card.find('input[type="password"]').exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  it("saves only writable github_app fields without read-only status flags", async () => {
+    const { wrapper, store } = await mountSettings();
+    await flushPromises();
+
+    const saveButton = wrapper.findAll("button").find((button) => button.text().trim() === "保存");
+    await saveButton!.trigger("click");
+    await flushPromises();
+
+    expect(store.saveSystemSettings).toHaveBeenCalledTimes(1);
+    const payload = vi.mocked(store.saveSystemSettings).mock.calls[0]![0];
+    expect(payload.github_app).toEqual({
+      enabled: true,
+      app_id: "12345",
+      slug: "astrhub-market",
+      client_id: "Iv1.client123",
+      callback_url: "https://market.example.com/v1/auth/github-app/callback",
+    });
+    wrapper.unmount();
+  });
+
+  it("blocks saving when GitHub App is enabled without required non-sensitive fields", async () => {
+    const { wrapper, store } = await mountSettings();
+    await flushPromises();
+
+    const card = wrapper.get(".github-app-settings");
+    const appIdInput = card.findAllComponents(NInput)[0]!;
+    appIdInput.vm.$emit("update:value", "");
+    await flushPromises();
+    expect(card.findComponent(NSwitch).props("value")).toBe(true);
+
+    const saveButton = wrapper.findAll("button").find((button) => button.text().trim() === "保存");
+    await saveButton!.trigger("click");
+    await flushPromises();
+
+    expect(store.saveSystemSettings).not.toHaveBeenCalled();
+    expect(messages.error).toHaveBeenCalledWith("请完善设置项");
+    wrapper.unmount();
+  });
+});

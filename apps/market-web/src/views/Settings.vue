@@ -236,6 +236,88 @@
                   </div>
                 </section>
 
+                <section class="settings-section github-app-settings">
+                  <div class="section-title">
+                    <h2 class="provider-heading">
+                      <git-provider-icon provider="github" :size="18" />
+                      GitHub App（组织仓库授权）
+                    </h2>
+                    <p>用于团队或组织授权公开插件仓库，无需成员绑定个人 GitHub OAuth。</p>
+                  </div>
+                  <div class="switch-grid">
+                    <setting-switch
+                      v-model="formData.github_app.enabled"
+                      label="启用 GitHub App"
+                      enabled="允许安装 GitHub App 授权组织仓库"
+                      disabled="关闭 GitHub App 授权"
+                    />
+                  </div>
+                  <div class="form-grid">
+                    <n-form-item label="App ID" path="github_app.app_id">
+                      <n-input v-model:value="formData.github_app.app_id" placeholder="123456" />
+                    </n-form-item>
+                    <n-form-item label="App Slug" path="github_app.slug">
+                      <n-input
+                        v-model:value="formData.github_app.slug"
+                        placeholder="例如：astrhub-market"
+                      />
+                    </n-form-item>
+                    <n-form-item label="Client ID" path="github_app.client_id">
+                      <n-input v-model:value="formData.github_app.client_id" />
+                    </n-form-item>
+                    <n-form-item label="Callback URL" path="github_app.callback_url">
+                      <n-input
+                        v-model:value="formData.github_app.callback_url"
+                        placeholder="https://your-domain/v1/auth/github-app/callback"
+                      />
+                    </n-form-item>
+                    <n-form-item label="Client Secret">
+                      <div class="secret-status">
+                        <n-tag
+                          :type="
+                            formData.github_app.client_secret_configured ? 'success' : 'warning'
+                          "
+                          :bordered="false"
+                        >
+                          {{ formData.github_app.client_secret_configured ? "已配置" : "未配置" }}
+                        </n-tag>
+                        <span class="secret-status-text"
+                          >由部署环境变量 GITHUB_APP_CLIENT_SECRET 管理</span
+                        >
+                      </div>
+                    </n-form-item>
+                    <n-form-item label="Private Key">
+                      <div class="secret-status">
+                        <n-tag
+                          :type="formData.github_app.private_key_configured ? 'success' : 'warning'"
+                          :bordered="false"
+                        >
+                          {{ formData.github_app.private_key_configured ? "已配置" : "未配置" }}
+                        </n-tag>
+                        <span class="secret-status-text"
+                          >由部署环境变量 GITHUB_APP_PRIVATE_KEY（或
+                          GITHUB_APP_PRIVATE_KEY_PATH）管理</span
+                        >
+                      </div>
+                    </n-form-item>
+                    <n-form-item label="Webhook Secret" class="form-row-full">
+                      <div class="secret-status">
+                        <n-tag
+                          :type="
+                            formData.github_app.webhook_secret_configured ? 'success' : 'warning'
+                          "
+                          :bordered="false"
+                        >
+                          {{ formData.github_app.webhook_secret_configured ? "已配置" : "未配置" }}
+                        </n-tag>
+                        <span class="secret-status-text"
+                          >由部署环境变量 GITHUB_APP_WEBHOOK_SECRET 管理</span
+                        >
+                      </div>
+                    </n-form-item>
+                  </div>
+                </section>
+
                 <section
                   v-for="providerItem in thirdPartyOAuthSections"
                   :key="providerItem.key"
@@ -929,7 +1011,8 @@ function anyOAuthLoginEnabled() {
     formData.auth.gitlab_login_enabled ||
     formData.auth.gitee_login_enabled ||
     formData.auth.atomgit_login_enabled ||
-    formData.auth.gitea_login_enabled,
+    formData.auth.gitea_login_enabled ||
+    formData.github_app.enabled,
   );
 }
 
@@ -951,7 +1034,7 @@ const rules = {
     },
     {
       validator: (_, value) => !anyOAuthLoginEnabled() || isPublicHttpUrl(value),
-      message: "启用 OAuth 登录后必须填写公网站点访问地址",
+      message: "启用 OAuth 登录或 GitHub App 后必须填写公网站点访问地址",
       trigger: "blur",
     },
   ],
@@ -1001,6 +1084,35 @@ const rules = {
         return isPublicHttpUrl(value);
       },
       message: "启用 GitHub 登录后必须填写公网 http(s) 回调地址",
+      trigger: "blur",
+    },
+  ],
+  "github_app.app_id": [
+    {
+      validator: () => !formData.github_app.enabled || Boolean(formData.github_app.app_id.trim()),
+      message: "启用 GitHub App 后必须填写 App ID",
+      trigger: "blur",
+    },
+  ],
+  "github_app.slug": [
+    {
+      validator: () => !formData.github_app.enabled || Boolean(formData.github_app.slug.trim()),
+      message: "启用 GitHub App 后必须填写 App Slug",
+      trigger: "blur",
+    },
+  ],
+  "github_app.client_id": [
+    {
+      validator: () =>
+        !formData.github_app.enabled || Boolean(formData.github_app.client_id.trim()),
+      message: "启用 GitHub App 后必须填写 Client ID",
+      trigger: "blur",
+    },
+  ],
+  "github_app.callback_url": [
+    {
+      validator: (_, value) => !formData.github_app.enabled || !value || isPublicHttpUrl(value),
+      message: "启用 GitHub App 后回调地址必须是公网 http(s) 地址",
       trigger: "blur",
     },
   ],
@@ -1113,6 +1225,17 @@ function createSettingsForm() {
       scope: "read:user user:email read:org",
       admin_org: "",
     },
+    github_app: {
+      enabled: false,
+      app_id: "",
+      slug: "",
+      client_id: "",
+      callback_url: "",
+      configured: false,
+      client_secret_configured: false,
+      private_key_configured: false,
+      webhook_secret_configured: false,
+    },
     gitlab: {
       client_id: "",
       client_secret: "",
@@ -1188,6 +1311,7 @@ function applySettings(config = {}) {
   Object.assign(formData.site, config.site || {});
   Object.assign(formData.auth, config.auth || {});
   Object.assign(formData.github, config.github || {});
+  Object.assign(formData.github_app, config.github_app || {});
   Object.assign(formData.gitlab, config.gitlab || {});
   Object.assign(formData.gitee, config.gitee || {});
   Object.assign(formData.atomgit, config.atomgit || {});
@@ -1240,6 +1364,12 @@ function settingsPayload() {
       delete payload[key].client_secret;
       delete payload[key].client_secret_configured;
     }
+  }
+  if (payload.github_app) {
+    delete payload.github_app.configured;
+    delete payload.github_app.client_secret_configured;
+    delete payload.github_app.private_key_configured;
+    delete payload.github_app.webhook_secret_configured;
   }
   payload.market.api_token = secretInputPayload(payload.market.api_token);
   delete payload.market.api_token_configured;
@@ -1414,29 +1544,29 @@ async function deleteUser(user) {
   }
 }
 
-function save() {
+async function save() {
   if (!isCoreAdmin.value) {
     message.warning("只有核心管理员可以保存设置");
     return;
   }
-  formRef.value?.validate(async (errors) => {
-    if (errors) {
-      message.error("请完善设置项");
-      return;
-    }
-    saving.value = true;
-    try {
-      const result = await saveSystemSettings(settingsPayload());
-      applySettings(result.settings);
-      message.success(
-        result.restart_required ? "设置已保存，数据库或 Redis 变更需重启生效" : "设置已保存",
-      );
-    } catch (error) {
-      message.error(error.message || "保存失败");
-    } finally {
-      saving.value = false;
-    }
-  });
+  try {
+    await formRef.value?.validate();
+  } catch {
+    message.error("请完善设置项");
+    return;
+  }
+  saving.value = true;
+  try {
+    const result = await saveSystemSettings(settingsPayload());
+    applySettings(result.settings);
+    message.success(
+      result.restart_required ? "设置已保存，数据库或 Redis 变更需重启生效" : "设置已保存",
+    );
+  } catch (error) {
+    message.error(error.message || "保存失败");
+  } finally {
+    saving.value = false;
+  }
 }
 
 async function sendEmailTest() {

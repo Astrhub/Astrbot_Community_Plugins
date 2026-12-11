@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
@@ -11,6 +10,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import httpx
 from fastapi import HTTPException
 
 from .artifacts.archive import (
@@ -31,6 +31,17 @@ from .git_sources.models import (
     parse_repository_ref,
 )
 from .git_sources.registry import ensure_valid_provider_token, get_provider_adapter
+from .github_app_recheck import (
+    installation_owner_id,
+    lock_installation_grant,
+    matches_binding,
+    recheck_installation,
+    require_linked_installation,
+    runtime_github_app_settings,
+    same_grant,
+    store_call,
+    uses_installation,
+)
 
 PERMANENT_CDN_HTTP_STATUSES = {400, 403, 404, 409, 413, 422}
 
@@ -84,9 +95,19 @@ def version_key(version: Any) -> str:
         return str(version or "").strip()
 
 
-async def store_call(store: Any, method: str, *args: Any) -> Any:
-    value = getattr(store, method)(*args)
-    return await value if inspect.isawaitable(value) else value
+def same_subscription_scope(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+    if not _same_cdn_repo(left.get("repo"), right.get("repo")):
+        return False
+    scope = ("provider", "id", "owner_id", "user_id", "plugin_owner_user_id", "binding_generation")
+    if uses_installation(left) or uses_installation(right):
+        return (
+            uses_installation(left)
+            and uses_installation(right)
+            and type(left.get("binding_generation")) is int
+            and type(right.get("binding_generation")) is int
+            and all(left.get(key) == right.get(key) for key in (*scope, "installation_id"))
+        )
+    return all(str(left.get(key)) == str(right.get(key)) for key in scope)
 
 
 def cdn_error(code: str, message: str, status: int = 409) -> HTTPException:
@@ -184,8 +205,15 @@ class CdnSubscriptions:
                         "SELECT * FROM plugin_cdn_subscriptions WHERE plugin_id=$1 FOR UPDATE",
                         plugin_id,
                     )
-                    values = self._configuration(
-                        plugin, old, enabled, authorization, queue_review, effective_whitelist
+                    values = await self._configuration(
+                        plugin,
+                        old,
+                        enabled,
+                        authorization,
+                        queue_review,
+                        effective_whitelist,
+                        actor,
+                        connection=connection,
                     )
                     if values.get("unchanged"):
                         if source_target:
@@ -245,13 +273,14 @@ class CdnSubscriptions:
             effective_whitelist = await self._resolve_whitelist(
                 plugin, enabled=enabled, actor=actor, whitelist=whitelist
             )
-            values = self._configuration(
+            values = await self._configuration(
                 plugin,
                 self.rows.get(plugin_id),
                 enabled,
                 authorization,
                 queue_review,
                 effective_whitelist,
+                actor,
             )
             if values.get("unchanged"):
                 if source_target:
@@ -318,8 +347,18 @@ class CdnSubscriptions:
         if not can_configure_plugin_cdn(actor, plugin):
             raise cdn_error("plugin_owner_changed", "无权管理此插件的 CDN", 403)
 
-    @staticmethod
-    def _configuration(plugin, old, enabled, authorization, queue_review, effective_whitelist):
+    async def _configuration(
+        self,
+        plugin,
+        old,
+        enabled,
+        authorization,
+        queue_review,
+        effective_whitelist,
+        actor,
+        *,
+        connection=None,
+    ):
         generation = cdn_generation(plugin) + int(enabled != cdn_enabled(plugin))
         proof = dict(authorization or (old or {}).get("authorization") or {})
         proof.pop("auth_reference", None)
@@ -336,20 +375,16 @@ class CdnSubscriptions:
             if not matches:
                 raise cdn_error("cdn_authorization_required", "开启 CDN 前需要验证仓库权限", 403)
             proof["plugin_owner_user_id"] = str(plugin["owner_user_id"])
+            if uses_installation(proof):
+                if actor["id"] != proof.get("user_id"):
+                    raise cdn_error("github_app_owner_mismatch", "只能使用当前主号的安装授权", 403)
+                repo = normalize_git_repo_key(plugin_repo)
+                if connection is None:
+                    await require_linked_installation(self.store, proof, repo)
+                else:
+                    await lock_installation_grant(connection, proof, repo)
         target = version_key(plugin.get("repo_version") or plugin.get("version"))
-        scope = (
-            "provider",
-            "id",
-            "owner_id",
-            "user_id",
-            "plugin_owner_user_id",
-            "binding_generation",
-        )
-        same_scope = (
-            old
-            and _same_cdn_repo(proof.get("repo"), old["authorization"].get("repo"))
-            and all(str(proof.get(key)) == str(old["authorization"].get(key)) for key in scope)
-        )
+        same_scope = old and same_subscription_scope(proof, old["authorization"])
         if (
             old
             and enabled
@@ -542,11 +577,13 @@ class CdnSubscriptions:
 
     @staticmethod
     async def lock_binding(connection: Any, proof: Mapping[str, Any], repo: str) -> None:
+        if uses_installation(proof):
+            await lock_installation_grant(connection, proof, repo)
         await connection.execute(
             "SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))", f"git_binding:{repo}"
         )
         binding = await connection.fetchrow(
-            """SELECT user_id,repo_external_id,owner_id,binding_generation,revoked_at
+            """SELECT *
                FROM market_git_repository_bindings WHERE lower(normalized_repo)=$1
                ORDER BY binding_generation DESC LIMIT 1 FOR SHARE""",
             repo,
@@ -561,6 +598,12 @@ class CdnSubscriptions:
             default=None,
         )
         _check_review_binding(proof, binding)
+        if uses_installation(proof):
+            row = self.store.find_active_github_app_repo_for_user(
+                installation_owner_id(proof), repo
+            )
+            if not same_grant(row, proof):
+                raise PrecheckError("github_app_authorization_changed", "GitHub App 安装授权已变化")
 
     def active_request(self, claim: Mapping[str, Any]) -> dict[str, Any]:
         row = self.requests.get(self.key(claim))
@@ -660,17 +703,7 @@ class CdnSubscriptions:
 
 
 def _check_review_binding(proof: Mapping[str, Any], binding: Mapping[str, Any] | None) -> None:
-    generation = proof.get("binding_generation")
-    if binding is None and generation is None and (proof.get("provider") or "github") == "github":
-        return
-    if (
-        not binding
-        or binding["revoked_at"] is not None
-        or binding["user_id"] != proof["user_id"]
-        or binding["binding_generation"] != (generation if generation is not None else 1)
-        or str(binding["repo_external_id"]) != str(proof["id"])
-        or str(binding["owner_id"]) != str(proof["owner_id"])
-    ):
+    if not matches_binding(proof, binding):
         raise PrecheckError("git_binding_changed", "仓库归属绑定已撤销或变更")
 
 
@@ -695,6 +728,8 @@ async def verify_subscription(
     loader: Callable[[str], Awaitable[Mapping[str, Any]]] | None,
     *,
     settings: Any = None,
+    github_app_transport: httpx.AsyncBaseTransport | None = None,
+    installation_repository_loader: Callable[[str], Awaitable[Mapping[str, Any]]] | None = None,
     adapter_factory: Callable[[Any, str], Any] | None = None,
 ) -> tuple[dict[str, Any], Mapping[str, Any]]:
     if not cdn_enabled(plugin) or cdn_generation(plugin) != subscription["generation"]:
@@ -708,6 +743,28 @@ async def verify_subscription(
     except GitSourceError as exc:
         raise cdn_error(exc.code, exc.message, exc.status_code) from exc
 
+    if uses_installation(proof):
+        if subscription.get("state") == "disabled" or subscription["plugin_id"] != plugin["id"]:
+            raise cdn_error("cdn_disabled_or_changed", "CDN 授权不属于当前插件或已关闭")
+        if plugin.get("repo_external_id") and str(plugin["repo_external_id"]) != str(
+            proof.get("id")
+        ):
+            raise cdn_error("cdn_repository_changed", "登记的仓库身份与 CDN 授权不一致", 403)
+        if (
+            proof.get("provider") != "github"
+            or ref.provider != "github"
+            or proof.get("mode") == "site_admin"
+        ):
+            raise cdn_error("cdn_authorization_required", "GitHub App 授权与仓库来源不符", 403)
+        current = await recheck_installation(
+            store,
+            settings,
+            proof,
+            ref.normalized_repo,
+            transport=github_app_transport,
+            installation_repository_loader=installation_repository_loader,
+        )
+        return user, current
     if ref.provider in THIRD_PARTY_PROVIDERS:
         if proof.get("mode") == "site_admin":
             if not is_admin(user):
@@ -823,6 +880,7 @@ async def process_cdn_reviews(
     runtime = app.state.artifact_runtime
     if not runtime.available or runtime.service is None:
         return 0
+    settings = await runtime_github_app_settings(app)
     subscriptions = CdnSubscriptions(app.state.store)
     claims = await subscriptions.claim(limit)
 
@@ -837,7 +895,8 @@ async def process_cdn_reviews(
                     plugin,
                     claim,
                     repository_loader,
-                    settings=app.state.settings,
+                    settings=settings,
+                    github_app_transport=getattr(app.state, "github_app_transport", None),
                     adapter_factory=getattr(app.state, "git_provider_adapter_factory", None),
                 )
                 ensure_cdn_submission_allowed(user)
@@ -866,10 +925,20 @@ async def process_cdn_reviews(
                     original = (published.get("submitted_by_snapshot") or {}).get(
                         "repository_authorization"
                     ) or {}
-                    if any(
-                        str(original.get(key)) != str(claim["authorization"].get(key))
-                        for key in ("id", "owner_id", "plugin_owner_user_id", "binding_generation")
-                    ):
+                    bound = claim["authorization"]
+                    if uses_installation(original) or uses_installation(bound):
+                        matches = same_subscription_scope(original, bound)
+                    else:
+                        matches = all(
+                            str(original.get(key)) == str(bound.get(key))
+                            for key in (
+                                "id",
+                                "owner_id",
+                                "plugin_owner_user_id",
+                                "binding_generation",
+                            )
+                        )
+                    if not matches:
                         raise cdn_error("cdn_repository_changed", "已发布版本的仓库授权不一致", 403)
                     await subscriptions.finish(claim, artifact_id=published["id"])
                     return

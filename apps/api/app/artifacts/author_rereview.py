@@ -16,6 +16,7 @@ from fastapi import HTTPException, Request
 
 from ..cdn import CdnSubscriptions, _same_cdn_repo, cdn_error, store_call, verify_subscription
 from ..github_authorization import access_for_request
+from ..github_app_recheck import runtime_github_app_settings, uses_installation
 from ..oauth_identities import is_developer_tier, list_active_oauth_identities, resolve_account_tier
 from .archive import ArchivePrechecker, PrecheckError
 from .author_rereview_store import FETCH_SECONDS, AuthorRereviewStore, Consent
@@ -29,6 +30,17 @@ async def _authorize(
     request: Request, user: dict, plugin: dict, subscription: dict, consent: Consent
 ):
     store = request.app.state.store
+    settings = await runtime_github_app_settings(request.app)
+    if uses_installation(consent.authorization):
+        await verify_subscription(
+            store,
+            plugin,
+            subscription,
+            None,
+            settings=settings,
+            github_app_transport=getattr(request.app.state, "github_app_transport", None),
+        )
+        return dict(consent.authorization), None
     identities = await list_active_oauth_identities(store, consent.actor_id)
     if not any(
         identity["provider"] == consent.ref.provider
@@ -39,9 +51,8 @@ async def _authorize(
         raise cdn_error("oauth_binding_required", "请先绑定 CDN 授权对应的平台账号", 403)
     provider_context = None
     if consent.ref.provider == "github":
-        proof = await access_for_request(request, user).verify(
-            consent.ref.repo_url, str(consent.authorization["id"])
-        )
+        access = await access_for_request(request, user)
+        proof = await access.verify(consent.ref.repo_url, str(consent.authorization["id"]))
         provider_user_id = proof.get("github_user_id")
     else:
         _, provider_context = await verify_subscription(
@@ -49,7 +60,7 @@ async def _authorize(
             plugin,
             subscription,
             None,
-            settings=request.app.state.settings,
+            settings=settings,
             adapter_factory=getattr(request.app.state, "git_provider_adapter_factory", None),
         )
         proof = provider_context["proof"].to_dict()

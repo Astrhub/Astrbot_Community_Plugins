@@ -9,6 +9,7 @@ from ..cdn import _same_cdn_repo, cdn_generation, check_publication_cdn
 from .publication import check_package_generation, reviewed_package_version
 from .review_source import artifact_review_snapshot
 from ..git_sources.models import GitSourceError, parse_repository_ref
+from ..github_app_recheck import uses_installation
 from .archive import (
     ArchivePrechecker,
     PrecheckError,
@@ -32,7 +33,7 @@ def _external_id(value: Any) -> str:
     return str(value) if type(value) is int and value > 0 else ""
 
 
-def matches_whitelist_repository(
+def matches_authorized_repository(
     proof: Mapping[str, Any], repo: str, owner_user_id: str, market_repo_id: str | None
 ) -> bool:
     try:
@@ -54,6 +55,14 @@ def matches_whitelist_repository(
         and (not market_repo_id or market_repo_id == repo_id)
         and ("repo_external_id" not in proof or str(proof["repo_external_id"]) == repo_id)
     )
+
+
+def matches_whitelist_repository(
+    proof: Mapping[str, Any], repo: str, owner_user_id: str, market_repo_id: str | None
+) -> bool:
+    return matches_authorized_repository(
+        proof, repo, owner_user_id, market_repo_id
+    ) and not uses_installation(proof)
 
 
 def whitelist_identity(

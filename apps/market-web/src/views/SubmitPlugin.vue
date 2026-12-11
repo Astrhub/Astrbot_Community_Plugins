@@ -68,8 +68,8 @@
             仓库地址并自动读取元数据。
           </p>
           <p v-else>
-            普通邮箱注册用户可先浏览、点赞与评论；提交或上架插件前需绑定至少一个 OAuth
-            账号成为开发者，用于校验仓库归属。
+            普通邮箱注册用户可先浏览、点赞与评论；提交或上架插件前需绑定至少一个 OAuth 账号或安装
+            GitHub App 授权组织仓库，成为开发者并校验仓库归属。
           </p>
           <ul>
             <li>仓库必须是 GitHub、GitLab、Gitee、AtomGit 或 Gitea 上的公开 HTTPS 仓库。</li>
@@ -79,7 +79,7 @@
             {{
               isLocalMode
                 ? "输入仓库地址后点击“读取信息”可自动填充插件字段，确认后即可提交。"
-                : "连接受支持的 Git 平台后选择你可管理的插件仓库，信息会自动填充，确认后即可提交。"
+                : "连接受支持的 Git 平台后选择你可管理的插件仓库（团队组织仓库可通过 GitHub App 授权），信息会自动填充，确认后即可提交。"
             }}
           </p>
         </n-card>
@@ -183,9 +183,31 @@
                           @update:show="refreshRepositoriesOnOpen"
                         />
                       </div>
+                      <n-alert
+                        v-if="restrictedOrganizations.length"
+                        type="warning"
+                        :bordered="false"
+                        class="restricted-orgs-alert"
+                      >
+                        以下 GitHub 组织限制了第三方 OAuth 应用访问：{{
+                          restrictedOrganizations.join("、")
+                        }}。这些组织下的仓库暂未显示，可在 GitHub 组织设置中放行 OAuth 应用，或改用
+                        GitHub App 授权组织仓库。
+                        <div v-if="githubAppAvailable" class="connect-actions">
+                          <n-button
+                            class="connect-github"
+                            size="small"
+                            secondary
+                            type="primary"
+                            @click="installGithubApp"
+                          >
+                            安装 GitHub App 授权组织仓库
+                          </n-button>
+                        </div>
+                      </n-alert>
                       <n-alert v-if="needsOAuthBinding" type="warning" :bordered="false">
-                        当前账号尚未绑定 OAuth 身份。绑定至少一个 OAuth
-                        账号成为开发者后即可提交与上架插件。
+                        当前账号尚未绑定 OAuth 身份或安装 GitHub App。绑定至少一个 OAuth 账号或安装
+                        GitHub App 授权组织仓库成为开发者后，即可提交与上架插件。
                         <div class="connect-actions">
                           <n-button
                             v-for="item in enabledOAuthProviders"
@@ -204,6 +226,17 @@
                             连接 {{ item.label }}
                           </n-button>
                           <n-button
+                            v-if="githubAppAvailable"
+                            class="connect-github"
+                            :type="enabledOAuthProviders.length ? 'default' : 'primary'"
+                            @click="installGithubApp"
+                          >
+                            <template #icon>
+                              <git-provider-icon provider="github" :size="15" />
+                            </template>
+                            安装 GitHub App 授权组织仓库
+                          </n-button>
+                          <n-button
                             class="connect-github"
                             tertiary
                             tag="a"
@@ -213,19 +246,37 @@
                         </div>
                       </n-alert>
                       <n-alert v-else-if="needsProviderConnection" type="info" :bordered="false">
-                        连接
-                        {{ selectedProviderLabel }}
-                        后即可选择你可管理的公开插件仓库，无需填写访问令牌。
-                        <n-button
-                          class="connect-github"
-                          type="primary"
-                          @click="connectSelectedProvider"
-                        >
-                          <template #icon>
-                            <git-provider-icon :provider="selectedProvider" :size="15" />
-                          </template>
-                          连接 {{ selectedProviderLabel }}
-                        </n-button>
+                        <template v-if="githubAppOnlyConnection">
+                          通过 GitHub App
+                          授权组织仓库后，即可选择你可管理的公开插件仓库，无需填写访问令牌。
+                        </template>
+                        <template v-else>
+                          连接
+                          {{ selectedProviderLabel }}
+                          后即可选择你可管理的公开插件仓库，无需填写访问令牌。
+                        </template>
+                        <div class="connect-actions">
+                          <n-button
+                            v-if="showConnectProviderButton"
+                            class="connect-github"
+                            type="primary"
+                            @click="connectSelectedProvider"
+                          >
+                            <template #icon>
+                              <git-provider-icon :provider="selectedProvider" :size="15" />
+                            </template>
+                            连接 {{ selectedProviderLabel }}
+                          </n-button>
+                          <n-button
+                            v-if="selectedProvider === 'github' && githubAppAvailable"
+                            class="connect-github"
+                            :type="githubAppOnlyConnection ? 'primary' : 'default'"
+                            :secondary="!githubAppOnlyConnection"
+                            @click="installGithubApp"
+                          >
+                            安装 GitHub App 授权组织仓库
+                          </n-button>
+                        </div>
                       </n-alert>
                       <p
                         v-else-if="repositoriesError"
@@ -537,6 +588,14 @@
                   组织
                 </n-tag>
                 <n-tag
+                  v-if="repo.auth_source === 'github_app'"
+                  size="small"
+                  type="info"
+                  :bordered="false"
+                >
+                  GitHub App
+                </n-tag>
+                <n-tag
                   v-if="batchStates[repo.id]?.status === 'ready'"
                   size="small"
                   type="info"
@@ -715,6 +774,7 @@ import { ArrowBack, ChevronDownOutline } from "@vicons/ionicons5";
 import { PLUGIN_CATEGORY_OPTIONS, usePluginStore } from "@/stores/plugins";
 import GitProviderIcon from "@/components/GitProviderIcon.vue";
 import ThemeModeButton from "@/components/ThemeModeButton.vue";
+import { useGithubAppCallback } from "@/composables/useGithubAppCallback";
 import { getGitProviderLabel, isGithubRepoUrl, isSupportedGitRepoUrl } from "@/utils/github";
 import type {
   GithubPluginRepository,
@@ -732,7 +792,13 @@ useSeo({
 });
 const message = useMessage();
 const store = usePluginStore();
+const { handleGithubAppCallback } = useGithubAppCallback();
 const { currentUser, siteConfig } = storeToRefs(store);
+const githubAppAvailable = computed(() =>
+  Boolean(
+    siteConfig.value.auth?.github_app_enabled && siteConfig.value.auth?.github_app_configured,
+  ),
+);
 const isAdminUser = computed(
   () => currentUser.value?.role === "core_admin" || currentUser.value?.role === "admin",
 );
@@ -763,20 +829,39 @@ const enabledOAuthProviders = computed(() => {
     }));
 });
 const hasEnabledOAuthLogin = computed(() => enabledOAuthProviders.value.length > 0);
-const availableProviders = computed(() =>
-  enabledOAuthProviders.value.length > 0
-    ? enabledOAuthProviders.value
-    : [
-        {
-          provider: "github" as OAuthProviderKey,
-          label: "GitHub",
-          enabled: true,
-          login_path: "/v1/auth/github/login",
-        },
-      ],
-);
+const githubProviderOption = {
+  provider: "github" as OAuthProviderKey,
+  label: "GitHub",
+  enabled: true,
+  login_path: "/v1/auth/github/login",
+};
+const availableProviders = computed(() => {
+  const providers = [...enabledOAuthProviders.value];
+  if (
+    (githubAppAvailable.value || currentUser.value?.has_github_app_installation) &&
+    !providers.some((item) => item.provider === "github")
+  ) {
+    providers.unshift(githubProviderOption);
+  }
+  return providers.length > 0 ? providers : [githubProviderOption];
+});
 const selectedProvider = shallowRef<OAuthProviderKey>("github");
 const selectedProviderLabel = computed(() => getGitProviderLabel(selectedProvider.value));
+const selectedProviderOAuthEnabled = computed(() =>
+  enabledOAuthProviders.value.some((item) => item.provider === selectedProvider.value),
+);
+const githubAppOnlyConnection = computed(
+  () =>
+    selectedProvider.value === "github" &&
+    githubAppAvailable.value &&
+    !selectedProviderOAuthEnabled.value,
+);
+const showConnectProviderButton = computed(
+  () =>
+    selectedProvider.value !== "github" ||
+    selectedProviderOAuthEnabled.value ||
+    !githubAppAvailable.value,
+);
 const boundProviders = computed(
   () => new Set((currentUser.value?.oauth_identities || []).map((item) => item.provider)),
 );
@@ -784,7 +869,8 @@ const providerDropdownOptions = computed(() =>
   availableProviders.value.map((item) => {
     const isBound =
       boundProviders.value.has(item.provider) ||
-      (item.provider === "github" && Boolean(currentUser.value?.github_login));
+      (item.provider === "github" &&
+        Boolean(currentUser.value?.github_login || currentUser.value?.has_github_app_installation));
     const statusSuffix = currentUser.value ? (isBound ? " · 已绑定" : " · 未绑定") : "";
     return {
       key: item.provider,
@@ -814,6 +900,7 @@ function connectProvider(provider: OAuthProviderKey): void {
   store.loginWithOAuth(provider, "/submit");
 }
 const connectSelectedProvider = () => connectProvider(selectedProvider.value);
+const installGithubApp = () => store.installGithubApp("/submit");
 
 const formRef = ref<FormInst | null>(null);
 const submitting = shallowRef(false);
@@ -883,8 +970,11 @@ const needsOAuthBinding = computed(
   () =>
     Boolean(currentUser.value) &&
     !isLocalAdminDirectSubmit.value &&
-    (currentUser.value?.has_oauth_binding === false || oauthBindingBlocked.value),
+    ((currentUser.value?.has_oauth_binding === false &&
+      !currentUser.value?.has_github_app_installation) ||
+      oauthBindingBlocked.value),
 );
+const restrictedOrganizations = shallowRef<string[]>([]);
 const nextRepositoryPage = shallowRef<number | null>(null);
 const selectedRepositoryId = shallowRef<string | null>(null);
 const unsubmittedGithubSourceRepos = computed(() =>
@@ -903,7 +993,7 @@ const showGithubOneClickImport = computed(
 );
 const repositoryOptions = computed(() =>
   repositories.value.map((repo) => ({
-    label: `${repo.full_name}${repo.owner_type === "Organization" ? " · 组织" : ""}${repo.fork ? " · Fork" : ""}${repo.submitted ? " · 已提交" : ""}`,
+    label: `${repo.full_name}${repo.auth_source === "github_app" ? " · [GitHub App]" : ""}${repo.owner_type === "Organization" ? " · 组织" : ""}${repo.fork ? " · Fork" : ""}${repo.submitted ? " · 已提交" : ""}`,
     value: repo.id,
     disabled: !!repo.submitted,
   })),
@@ -935,7 +1025,12 @@ let repositoryRequestId = 0;
 let lastRepositoryRefreshAt = 0;
 let repositoryRefreshTimer: number | undefined;
 onMounted(() => {
-  void store.loadCurrentUser();
+  void store.loadCurrentUser().then(() =>
+    handleGithubAppCallback(async () => {
+      await store.loadCurrentUser({ force: true });
+      await loadRepositories(false);
+    }),
+  );
   window.addEventListener("focus", refreshRepositoriesAutomatically);
   window.addEventListener("online", refreshRepositoriesAutomatically);
   document.addEventListener("visibilitychange", refreshRepositoriesAutomatically);
@@ -960,6 +1055,7 @@ function switchProvider(provider: OAuthProviderKey): void {
   batchSelectedIds.value = [];
   formData.repo = "";
   formData.repository_id = "";
+  restrictedOrganizations.value = [];
   metadataRequestId++;
   metadataLoading.value = false;
   clearMetadataStatus();
@@ -1002,7 +1098,9 @@ watch(
   [
     () => currentUser.value?.id,
     () => currentUser.value?.has_oauth_binding,
+    () => currentUser.value?.has_github_app_installation,
     () => currentUser.value?.oauth_identities,
+    githubAppAvailable,
     isLocalAdminDirectSubmit,
   ],
   () => {
@@ -1010,7 +1108,10 @@ watch(
     const identities = currentUser.value?.oauth_identities || [];
     const allowed = new Set(availableProviders.value.map((item) => item.provider));
     if (identities.length > 0) {
-      const boundSelected = identities.some((item) => item.provider === selectedProvider.value);
+      const boundSelected =
+        identities.some((item) => item.provider === selectedProvider.value) ||
+        (selectedProvider.value === "github" &&
+          Boolean(currentUser.value?.has_github_app_installation));
       if (!boundSelected) {
         const firstBound = identities.find((item) => allowed.has(item.provider));
         if (firstBound) selectedProvider.value = firstBound.provider;
@@ -1030,6 +1131,7 @@ async function loadRepositories(append: boolean, silent = false): Promise<void> 
     repositoriesLoading.value = false;
     repositoriesRefreshing.value = false;
     needsProviderConnection.value = false;
+    restrictedOrganizations.value = [];
     repositoriesError.value = "";
     return;
   }
@@ -1042,6 +1144,7 @@ async function loadRepositories(append: boolean, silent = false): Promise<void> 
   }
   let page = append ? nextRepositoryPage.value : 1;
   const found = new Map((append ? repositories.value : []).map((repo) => [repo.id, repo]));
+  const restricted = new Set<string>(append ? restrictedOrganizations.value : []);
   const provider = selectedProvider.value;
   try {
     // Keep each interaction bounded while retaining an explicit continuation for large accounts.
@@ -1052,6 +1155,9 @@ async function loadRepositories(append: boolean, silent = false): Promise<void> 
           : await store.loadProviderRepositories(provider, page);
       if (requestId !== repositoryRequestId) return;
       result.items.forEach((repo) => found.set(repo.id, repo));
+      if (provider === "github") {
+        (result.restricted_organizations || []).forEach((org) => restricted.add(org));
+      }
       page = result.next_page;
     }
     // Passive updates and partial pages must not replace the current selection or draft.
@@ -1061,6 +1167,7 @@ async function loadRepositories(append: boolean, silent = false): Promise<void> 
       if (selected) found.set(selected.id, selected);
     }
     repositories.value = Array.from(found.values());
+    restrictedOrganizations.value = Array.from(restricted);
     repositoriesError.value = "";
     nextRepositoryPage.value = page;
     if (!page && selectedRepositoryId.value && !found.has(selectedRepositoryId.value)) {
@@ -1724,6 +1831,10 @@ const handleSubmit = async () => {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+.restricted-orgs-alert {
+  margin-top: 10px;
 }
 
 .connect-github {

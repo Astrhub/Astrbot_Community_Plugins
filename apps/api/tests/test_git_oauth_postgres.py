@@ -251,6 +251,7 @@ def test_pg_store_converts_iso_timestamps_for_asyncpg() -> None:
                     "credential_ref": args[10],
                     "binding_generation": args[11],
                     "verified_at": args[12],
+                    "installation_id": args[13],
                 }
                 return self.active_binding
             if "UPDATE market_git_repository_bindings" in query:
@@ -259,6 +260,7 @@ def test_pg_store_converts_iso_timestamps_for_asyncpg() -> None:
                     **self.active_binding,
                     "binding_generation": args[9],
                     "verified_at": args[10],
+                    "installation_id": args[11],
                 }
                 return self.active_binding
             return {

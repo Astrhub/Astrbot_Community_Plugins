@@ -293,6 +293,22 @@ paths:
           description: 凭证无效
         "403":
           description: 公开登录已关闭
+  /v1/auth/github-app/install:
+    get:
+      tags: [Auth]
+      summary: 为当前账号发起 GitHub App 安装授权
+      security: [{cookieAuth: []}]
+      responses:
+        '302': {description: 跳转 GitHub 安装页}
+  /v1/auth/github-app/callback:
+    get:
+      tags: [Auth]
+      summary: 核验一次性 state 与 GitHub 所有者身份并绑定安装
+      security: [{cookieAuth: []}]
+      responses:
+        '302': {description: 返回已连接或待审批状态}
+        '403': {description: 无权认领安装}
+        '409': {description: 安装已经绑定其他账号}
   /v1/auth/github/login:
     get:
       tags: [Auth]
@@ -390,6 +406,31 @@ paths:
           description: 资料已更新
         "401":
           description: 未认证
+  /v1/me/github-app/installations:
+    get:
+      tags: [Me]
+      summary: 列出本账号的 GitHub App 安装及公开插件仓库
+      security: [{cookieAuth: []}]
+      responses:
+        '200': {description: 安装与仓库摘要}
+  /v1/me/github-app/installations/{installation_id}/sync:
+    parameters:
+      - {name: installation_id, in: path, required: true, schema: {type: string}}
+    post:
+      tags: [Me]
+      summary: 同步自己绑定的安装状态与授权仓库
+      security: [{cookieAuth: []}]
+      responses:
+        '200': {description: 同步结果}
+  /v1/me/github-app/installations/{installation_id}:
+    parameters:
+      - {name: installation_id, in: path, required: true, schema: {type: string}}
+    delete:
+      tags: [Me]
+      summary: 解除本站安装与仓库绑定
+      security: [{cookieAuth: []}]
+      responses:
+        '200': {description: 绑定已解除}
   /v1/me/plugins:
     get:
       tags: [Me]

@@ -24,6 +24,8 @@ from redis.exceptions import RedisError
 
 from .auth import Role, normalize_role
 from .cdn import CdnObservation, CdnSubscriptions
+from . import github_app_store as app_grants
+from .github_app_pg_store import PostgresGithubAppStore
 from .git_sources.models import GitSourceError, parse_repository_ref
 from .metadata_version_history import normalize_commit_timestamp
 from .schema_migrations import apply_schema_migrations
@@ -169,7 +171,7 @@ USER_PROFILE_FIELDS = (
 )
 
 
-class InMemoryMarketStore:
+class InMemoryMarketStore(app_grants.MemoryGithubAppStore):
     """Development store. Production will persist data in PostgreSQL and Redis."""
 
     def __init__(
@@ -193,7 +195,10 @@ class InMemoryMarketStore:
             "apiKeys": state.get("apiKeys", []),
             "oauthIdentities": state.get("oauthIdentities", []),
             "oauthCredentials": dict(state.get("oauthCredentials", {})),
-            "gitBindings": list(state.get("gitBindings", [])),
+            "gitBindings": [{"installation_id": "", **row} for row in state.get("gitBindings", [])],
+            "githubAppInstallations": dict(state.get("githubAppInstallations", {})),
+            "githubAppRepos": dict(state.get("githubAppRepos", {})),
+            "githubAppDeliveries": dict(state.get("githubAppDeliveries", {})),
             "emailChallenges": state.get("emailChallenges", {}),
             "rateLimits": state.get("rateLimits", {}),
             "cooldowns": state.get("cooldowns", {}),
@@ -940,6 +945,7 @@ class InMemoryMarketStore:
             target["updated_at"] = utc_now()
         return True
 
+    @app_grants.app_write
     def upsert_git_repository_binding(
         self,
         user_id: str,
@@ -952,11 +958,27 @@ class InMemoryMarketStore:
         owner_id: str = "",
         permission_level: str = "",
         verification_method: str = "oauth",
+        installation_id: str = "",
         credential_ref: str = "",
         verified_at: str | None = None,
     ) -> dict[str, Any]:
         bindings = self.state.setdefault("gitBindings", [])
-        norm_key = str(normalized_repo or "").strip().lower()
+        installation_id = str(installation_id or "")
+        norm_key = app_grants.binding_key(
+            verification_method, installation_id, provider, repo_url, normalized_repo
+        )
+        if installation_id:
+            installation = self.state["githubAppInstallations"].get(installation_id)
+            repo = self.state["githubAppRepos"].get(installation_id, {}).get(str(repo_external_id))
+            granted = (
+                installation
+                and installation["linked_user_id"] == user_id
+                and repo
+                and repo["normalized_repo"] == norm_key
+                and app_grants.usable(installation, repo)
+            )
+            app_grants.check_binding(repo if granted else None, repo_external_id, owner_id)
+            credential_ref = ""
         now = utc_now()
         active = next(
             (
@@ -980,7 +1002,11 @@ class InMemoryMarketStore:
                 and bool(owner_id)
                 and str(active.get("owner_id")) != str(owner_id)
             )
-            if identity_changed:
+            if (
+                identity_changed
+                or active.get("verification_method", "oauth") != verification_method
+                or active.get("installation_id", "") != installation_id
+            ):
                 gen += 1
             active.update(
                 {
@@ -995,7 +1021,10 @@ class InMemoryMarketStore:
                         permission_level or active.get("permission_level") or ""
                     ),
                     "verification_method": str(verification_method or "oauth"),
-                    "credential_ref": str(credential_ref or active.get("credential_ref") or ""),
+                    "installation_id": installation_id,
+                    "credential_ref": ""
+                    if installation_id
+                    else str(credential_ref or active.get("credential_ref") or ""),
                     "binding_generation": gen,
                     "verified_at": verified_at or now,
                     "updated_at": now,
@@ -1022,6 +1051,7 @@ class InMemoryMarketStore:
             "owner_id": str(owner_id or ""),
             "permission_level": str(permission_level or ""),
             "verification_method": str(verification_method or "oauth"),
+            "installation_id": installation_id,
             "credential_ref": str(credential_ref or ""),
             "binding_generation": prior_max + 1,
             "verified_at": verified_at or now,
@@ -1034,6 +1064,7 @@ class InMemoryMarketStore:
         bindings.append(record)
         return deepcopy(record)
 
+    @app_grants.locked
     def get_active_git_repository_binding(self, normalized_repo: str) -> dict[str, Any] | None:
         norm_key = str(normalized_repo or "").strip().lower()
         return next(
@@ -1046,6 +1077,7 @@ class InMemoryMarketStore:
             None,
         )
 
+    @app_grants.locked
     def list_git_repository_bindings(self, include_revoked: bool = False) -> list[dict[str, Any]]:
         return [
             deepcopy(item)
@@ -1053,6 +1085,7 @@ class InMemoryMarketStore:
             if include_revoked or item.get("revoked_at") is None
         ]
 
+    @app_grants.locked
     def revoke_git_repository_binding(
         self,
         binding_id: str,
@@ -1077,6 +1110,7 @@ class InMemoryMarketStore:
         target["updated_at"] = now
         return deepcopy(target)
 
+    @app_grants.locked
     def transfer_git_repository_binding(
         self,
         binding_id: str,
@@ -1096,6 +1130,10 @@ class InMemoryMarketStore:
         )
         if not old:
             return None
+        if old.get("installation_id"):
+            raise app_grants.conflict(
+                "github_app_binding_transfer", "请先解除安装关联，再由目标用户重新授权"
+            )
         now = utc_now()
         old["revoked_at"] = now
         old["revoked_by"] = str(actor_user_id)
@@ -1112,6 +1150,7 @@ class InMemoryMarketStore:
             "owner_id": old.get("owner_id") or "",
             "permission_level": old.get("permission_level") or "",
             "verification_method": old.get("verification_method") or "oauth",
+            "installation_id": "",
             "credential_ref": "",
             "binding_generation": int(old.get("binding_generation") or 1) + 1,
             "verified_at": now,
@@ -1775,10 +1814,12 @@ class InMemoryMarketStore:
         user["updated_at"] = utc_now()
         return deepcopy(user)
 
+    @app_grants.locked
     def delete_user(self, user_id: str, replacement_user_id: str) -> dict[str, Any] | None:
         user = self.get_user_by_id(user_id)
         if not user:
             return None
+        self._check_retained_installations(user_id)
         for plugin in self.state["plugins"]:
             if plugin.get("owner_user_id") == user_id:
                 self._check_plugin_identity({**plugin, "owner_user_id": replacement_user_id})
@@ -1900,11 +1941,13 @@ class InMemoryMarketStore:
         user["updated_at"] = utc_now()
         return deepcopy(user)
 
+    @app_grants.locked
     def merge_user_into_user(self, from_user_id: str, to_user_id: str) -> dict[str, Any] | None:
         source = self.get_user_by_id(from_user_id)
         target = self.get_user_by_id(to_user_id)
         if not source or not target:
             return target
+        self._check_retained_installations(from_user_id)
 
         for plugin in self.state["plugins"]:
             if plugin.get("owner_user_id") == from_user_id:
@@ -2797,7 +2840,10 @@ class LocalFileMarketStore(InMemoryMarketStore):
             "apiKeys": list(data.get("apiKeys", [])),
             "oauthIdentities": list(data.get("oauthIdentities", [])),
             "oauthCredentials": dict(data.get("oauthCredentials", {})),
-            "gitBindings": list(data.get("gitBindings", [])),
+            "gitBindings": [{"installation_id": "", **row} for row in data.get("gitBindings", [])],
+            "githubAppInstallations": dict(data.get("githubAppInstallations", {})),
+            "githubAppRepos": dict(data.get("githubAppRepos", {})),
+            "githubAppDeliveries": dict(data.get("githubAppDeliveries", {})),
             "emailChallenges": dict(data.get("emailChallenges", {})),
             "rateLimits": dict(data.get("rateLimits", {})),
             "cooldowns": dict(data.get("cooldowns", {})),
@@ -3044,35 +3090,23 @@ class LocalFileMarketStore(InMemoryMarketStore):
                 rotation_status=rotation_status,
             )
 
-    def upsert_git_repository_binding(
-        self,
-        user_id: str,
-        *,
-        normalized_repo: str,
-        repo_url: str,
-        provider: str,
-        instance_url: str = "",
-        repo_external_id: str = "",
-        owner_id: str = "",
-        permission_level: str = "",
-        verification_method: str = "oauth",
-        credential_ref: str = "",
-        verified_at: str | None = None,
-    ) -> dict[str, Any]:
-        with self._persist():
-            return super().upsert_git_repository_binding(
-                user_id,
-                normalized_repo=normalized_repo,
-                repo_url=repo_url,
-                provider=provider,
-                instance_url=instance_url,
-                repo_external_id=repo_external_id,
-                owner_id=owner_id,
-                permission_level=permission_level,
-                verification_method=verification_method,
-                credential_ref=credential_ref,
-                verified_at=verified_at,
-            )
+    @contextmanager
+    def _github_app_write(self) -> Iterator[None]:
+        keys = (
+            "githubAppInstallations",
+            "githubAppRepos",
+            "githubAppDeliveries",
+            "gitBindings",
+            "nextNumericId",
+        )
+        with self._lock:
+            previous = {key: deepcopy(self.state[key]) for key in keys}
+            try:
+                with self._persist():
+                    yield
+            except Exception:
+                self.state.update(previous)
+                raise
 
     def get_active_git_repository_binding(self, normalized_repo: str) -> dict[str, Any] | None:
         with self._lock:
@@ -3679,7 +3713,7 @@ CREATE TABLE IF NOT EXISTS market_options (
 """
 
 
-class PgRedisMarketStore(InMemoryMarketStore):
+class PgRedisMarketStore(PostgresGithubAppStore, InMemoryMarketStore):
     """Production store backed by PostgreSQL for durable data and Redis for sessions."""
 
     def __init__(self, database_url: str, redis_url: str, session_ttl_seconds: int) -> None:
@@ -4710,12 +4744,21 @@ class PgRedisMarketStore(InMemoryMarketStore):
         owner_id: str = "",
         permission_level: str = "",
         verification_method: str = "oauth",
+        installation_id: str = "",
         credential_ref: str = "",
         verified_at: str | None = None,
     ) -> dict[str, Any]:
-        norm_key = str(normalized_repo or "").strip().lower()
+        installation_id = str(installation_id or "")
+        norm_key = app_grants.binding_key(
+            verification_method, installation_id, provider, repo_url, normalized_repo
+        )
         async with self._pool().acquire() as connection:
             async with connection.transaction():
+                if installation_id:
+                    await self._check_app_binding(
+                        connection, installation_id, user_id, norm_key, repo_external_id, owner_id
+                    )
+                    credential_ref = ""
                 await connection.execute(
                     "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
                     f"git_binding:{norm_key}",
@@ -4743,7 +4786,11 @@ class PgRedisMarketStore(InMemoryMarketStore):
                         and bool(owner_id)
                         and str(active["owner_id"]) != str(owner_id)
                     )
-                    if identity_changed:
+                    if (
+                        identity_changed
+                        or active["verification_method"] != verification_method
+                        or active["installation_id"] != installation_id
+                    ):
                         gen += 1
                     row = await connection.fetchrow(
                         """
@@ -4755,7 +4802,9 @@ class PgRedisMarketStore(InMemoryMarketStore):
                                owner_id = COALESCE(NULLIF($6, ''), owner_id),
                                permission_level = COALESCE(NULLIF($7, ''), permission_level),
                                verification_method = $8,
-                               credential_ref = COALESCE(NULLIF($9, ''), credential_ref),
+                               installation_id = $12,
+                               credential_ref = CASE WHEN $12 <> '' THEN ''
+                                   ELSE COALESCE(NULLIF($9, ''), credential_ref) END,
                                binding_generation = $10,
                                verified_at = COALESCE($11::timestamptz, now()),
                                updated_at = now()
@@ -4773,6 +4822,7 @@ class PgRedisMarketStore(InMemoryMarketStore):
                         str(credential_ref or ""),
                         gen,
                         _oauth_timestamp(verified_at),
+                        installation_id,
                     )
                     return serialize_value(dict(row))
 
@@ -4792,9 +4842,10 @@ class PgRedisMarketStore(InMemoryMarketStore):
                     INSERT INTO market_git_repository_bindings (
                         id, user_id, normalized_repo, repo_url, provider, instance_url,
                         repo_external_id, owner_id, permission_level, verification_method,
-                        credential_ref, binding_generation, verified_at
+                        credential_ref, binding_generation, verified_at, installation_id
                     )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, COALESCE($13::timestamptz, now()))
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
+                            COALESCE($13::timestamptz, now()), $14)
                     RETURNING *
                     """,
                     new_id("gitbind"),
@@ -4810,6 +4861,7 @@ class PgRedisMarketStore(InMemoryMarketStore):
                     str(credential_ref or ""),
                     prior_max + 1,
                     _oauth_timestamp(verified_at),
+                    installation_id,
                 )
                 return serialize_value(dict(row))
 
@@ -4898,6 +4950,10 @@ class PgRedisMarketStore(InMemoryMarketStore):
                 )
                 if not old:
                     return None
+                if old["installation_id"]:
+                    raise app_grants.conflict(
+                        "github_app_binding_transfer", "请先解除安装关联，再由目标用户重新授权"
+                    )
                 row = await connection.fetchrow(
                     """
                     INSERT INTO market_git_repository_bindings (
@@ -5899,6 +5955,7 @@ class PgRedisMarketStore(InMemoryMarketStore):
                 )
                 if not target:
                     return None
+                await self._check_pg_retained_installations(connection, user_id)
                 session_rows = await connection.fetch(
                     """
                     SELECT token_hash
@@ -6025,6 +6082,7 @@ class PgRedisMarketStore(InMemoryMarketStore):
                 )
                 if not source or not target:
                     return self._user_from_record(target) if target else None
+                await self._check_pg_retained_installations(connection, from_user_id)
 
                 await connection.execute(
                     """

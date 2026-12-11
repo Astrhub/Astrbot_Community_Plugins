@@ -145,6 +145,19 @@ async def has_bound_oauth_identity(store: Any, user: Mapping[str, Any] | None) -
     return bool(user.get("github_id") or user.get("github_login"))
 
 
+async def has_active_github_app_installation(store: Any, user: Mapping[str, Any] | None) -> bool:
+    if not user or not user.get("id"):
+        return False
+    installations = await _call_store(store, "list_user_github_app_installations", str(user["id"]))
+    return any(item["status"] == "active" for item in installations or [])
+
+
+async def has_submission_authorization(store: Any, user: Mapping[str, Any]) -> bool:
+    return await has_bound_oauth_identity(store, user) or await has_active_github_app_installation(
+        store, user
+    )
+
+
 async def has_active_plugins(store: Any, user_id: str) -> bool:
     if not user_id:
         return False
@@ -161,7 +174,7 @@ async def resolve_account_tier(store: Any, user: Mapping[str, Any] | None) -> Ac
         return AccountTier.CORE_ADMIN
     if is_admin(user):
         return AccountTier.ADMIN
-    if await has_bound_oauth_identity(store, user) or await has_active_plugins(
+    if await has_submission_authorization(store, user) or await has_active_plugins(
         store, str(user.get("id") or "")
     ):
         return AccountTier.DEVELOPER
@@ -197,12 +210,13 @@ async def user_tier_context(store: Any, user: Mapping[str, Any]) -> dict[str, An
         if hasattr(store, "list_oauth_identities")
         else bool(user.get("github_id") or user.get("github_login"))
     )
+    has_installation = await has_active_github_app_installation(store, user)
     active_plugins = await has_active_plugins(store, user_id)
     if is_core_admin(user):
         tier = AccountTier.CORE_ADMIN
     elif is_admin(user):
         tier = AccountTier.ADMIN
-    elif has_oauth or active_plugins:
+    elif has_oauth or has_installation or active_plugins:
         tier = AccountTier.DEVELOPER
     else:
         tier = AccountTier.USER
@@ -210,6 +224,7 @@ async def user_tier_context(store: Any, user: Mapping[str, Any]) -> dict[str, An
         "account_tier": tier.value,
         "is_developer": is_developer_tier(tier),
         "has_oauth_binding": has_oauth,
+        "has_github_app_installation": has_installation,
         "has_active_plugins": active_plugins,
         "has_password": bool(str(user.get("password_hash") or "").strip()),
         "oauth_identities": [public_oauth_identity(item) for item in identities],

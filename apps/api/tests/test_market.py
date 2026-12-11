@@ -2141,6 +2141,9 @@ def test_public_site_config_uses_settings() -> None:
         "setup_required": True,
         "auth": {
             "github_login_enabled": False,
+            "github_app_enabled": False,
+            "github_app_configured": False,
+            "github_app_slug": "",
             "gitlab_login_enabled": False,
             "gitee_login_enabled": False,
             "atomgit_login_enabled": False,

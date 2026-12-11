@@ -1,0 +1,561 @@
+from __future__ import annotations
+
+import asyncio
+import inspect
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import asyncpg
+import pytest
+from fastapi import HTTPException
+
+from app.schema_migrations import apply_schema_migrations, discover_schema_migrations
+from app.store import SCHEMA_SQL, InMemoryMarketStore, LocalFileMarketStore, PgRedisMarketStore
+from test_advanced_artifact_postgres import database_url, seed_market
+from test_git_oauth_postgres import oauth_schema
+
+
+OWNER, OTHER = "owner-1", "reviewer-1"
+INSTALL = {
+    "installation_id": "10",
+    "app_id": "11",
+    "linked_user_id": OWNER,
+    "account_type": "Organization",
+    "account_login": "Demo",
+    "account_id": "22",
+    "installed_by_github_id": "33",
+    "installed_by_github_login": "Alice",
+    "permissions": {"contents": "read"},
+    "repository_selection": "selected",
+}
+REPO = {
+    "repo_external_id": "101",
+    "repo_url": "https://github.com/Demo/One.git",
+    "normalized_repo": "https://github.com/demo/one",
+    "owner_id": "22",
+    "is_private": False,
+    "is_archived": False,
+}
+SECOND = {
+    **REPO,
+    "repo_external_id": "102",
+    "repo_url": "https://github.com/Demo/Two",
+    "normalized_repo": "https://github.com/demo/two",
+}
+BIND = {
+    "normalized_repo": REPO["normalized_repo"],
+    "repo_url": REPO["repo_url"],
+    "provider": "github",
+    "verification_method": "github_app",
+    "installation_id": "10",
+    "repo_external_id": "101",
+    "owner_id": "22",
+}
+
+
+@asynccontextmanager
+async def open_store(kind: str, path: Path) -> AsyncIterator[Any]:
+    if kind == "postgres":
+        async with oauth_schema() as (store, _):
+            yield store
+        return
+    seed = {"users": [{"id": OWNER}, {"id": OTHER}]}
+    if kind == "memory":
+        yield InMemoryMarketStore(seed)
+    else:
+        store = LocalFileMarketStore(path, seed=seed)
+        store.connect()
+        try:
+            yield store
+        finally:
+            store.close()
+
+
+async def call(store: Any, name: str, *args: Any, **kwargs: Any) -> Any:
+    method = getattr(store, name)
+    if inspect.iscoroutinefunction(method):
+        return await method(*args, **kwargs)
+    return await asyncio.to_thread(method, *args, **kwargs)
+
+
+@pytest.mark.parametrize("kind", ["memory", "local", "postgres"])
+def test_installation_claim_snapshot_and_revocation(kind: str, tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with open_store(kind, tmp_path / "market.json") as store:
+            claims = await asyncio.gather(
+                *(
+                    call(
+                        store,
+                        "upsert_github_app_installation",
+                        {**INSTALL, "linked_user_id": u},
+                        repos=[REPO],
+                    )
+                    for u in (OWNER, OTHER)
+                ),
+                return_exceptions=True,
+            )
+            (winner,) = [c for c in claims if isinstance(c, dict)]
+            (conflict,) = [c for c in claims if isinstance(c, HTTPException)]
+            assert (conflict.status_code, conflict.detail["code"]) == (
+                409,
+                "github_app_installation_conflict",
+            )
+            uid = winner["linked_user_id"]
+            other = OTHER if uid == OWNER else OWNER
+            assert winner["synced_at"] and winner["revoked_at"] is None
+            assert winner["installed_by_github_login"] == "Alice"
+            assert await call(store, "list_user_github_app_installations", uid) == [winner]
+            assert await call(store, "list_user_github_app_repos", other) == []
+            assert (
+                await call(store, "revoke_github_app_installation", "10", linked_user_id=other)
+                is None
+            )
+            assert await call(store, "get_github_app_installation", "10") == winner
+            found = await call(
+                store, "find_active_github_app_installation_for_repo", REPO["repo_url"]
+            )
+            assert (found["installation_id"], found["owner_id"], found["repo_external_id"]) == (
+                "10",
+                "22",
+                "101",
+            )
+            assert found == await call(
+                store, "find_active_github_app_repo_for_user", uid, REPO["normalized_repo"]
+            )
+            assert not await call(
+                store, "find_active_github_app_repo_for_user", other, REPO["repo_url"]
+            )
+            for user, changes in (
+                (other, {}),
+                (uid, {"repo_external_id": "99"}),
+                (uid, {"owner_id": "123"}),
+                (uid, {"installation_id": "999"}),
+            ):
+                with pytest.raises(HTTPException):
+                    await call(store, "upsert_git_repository_binding", user, **{**BIND, **changes})
+            original = await call(store, "upsert_git_repository_binding", uid, **BIND)
+            snapshots = await asyncio.gather(
+                *(
+                    call(
+                        store,
+                        "update_github_app_installation_snapshot",
+                        winner,
+                        [REPO, SECOND],
+                        expected_updated_at=winner["updated_at"],
+                    )
+                    for _ in range(2)
+                )
+            )
+            (current,) = [s for s in snapshots if s]
+            assert snapshots.count(None) == 1
+            assert datetime.fromisoformat(current["updated_at"]) > datetime.fromisoformat(
+                winner["updated_at"]
+            )
+            assert (
+                await call(store, "get_active_git_repository_binding", REPO["normalized_repo"])
+                == original
+            )
+            await call(store, "apply_github_app_installation_repo_delta", "10", [], ["101"])
+            assert (
+                await call(store, "get_active_git_repository_binding", REPO["normalized_repo"])
+                is None
+            )
+            assert (
+                await call(
+                    store,
+                    "update_github_app_installation_snapshot",
+                    current,
+                    [REPO],
+                    expected_updated_at=current["updated_at"],
+                )
+                is None
+            )
+            assert [
+                r["repo_external_id"]
+                for r in await call(store, "list_github_app_installation_repos", "10")
+            ] == ["102"]
+            if isinstance(store, PgRedisMarketStore):
+                active = await store.pool.fetchval(
+                    "SELECT active FROM market_github_app_installation_repos WHERE installation_id='10' AND repo_external_id='101'"
+                )
+            else:
+                active = store.state["githubAppRepos"]["10"]["101"]["active"]
+            assert active is False
+            # A concurrent writer either binds first and is revoked, or sees the removal and fails.
+            await call(store, "replace_github_app_installation_repos", "10", [REPO])
+            rebound, revoked = await asyncio.gather(
+                call(store, "upsert_git_repository_binding", uid, **BIND),
+                call(
+                    store,
+                    "revoke_github_app_installation",
+                    "10",
+                    linked_user_id=uid,
+                    reason="unlink",
+                ),
+                return_exceptions=True,
+            )
+            assert isinstance(rebound, (dict, HTTPException))
+            assert revoked["revoked_at"] and revoked["revoke_reason"] == "unlink"
+            assert (
+                await call(store, "get_active_git_repository_binding", REPO["normalized_repo"])
+                is None
+            )
+            assert (
+                await call(store, "apply_github_app_installation_repo_delta", "10", [REPO], [])
+                == []
+            )
+            assert await call(store, "replace_github_app_installation_repos", "10", [REPO]) == []
+            assert (
+                await call(
+                    store,
+                    "update_github_app_installation_snapshot",
+                    {**revoked, "status": "active"},
+                    [REPO],
+                    expected_updated_at=revoked["updated_at"],
+                )
+                is None
+            )
+            claimed = await call(
+                store,
+                "upsert_github_app_installation",
+                {**INSTALL, "linked_user_id": other},
+                repos=[REPO],
+            )
+            assert claimed["status"] == "active"
+            assert (
+                await call(store, "revoke_github_app_installation", "10", linked_user_id=uid)
+                is None
+            )
+            tombstone = await call(store, "revoke_github_app_installation", "10", status="deleted")
+            assert tombstone["status"] == "deleted" and tombstone["revoked_at"]
+            assert (
+                await call(
+                    store,
+                    "update_github_app_installation_snapshot",
+                    claimed,
+                    [REPO],
+                    expected_updated_at=tombstone["updated_at"],
+                )
+                is None
+            )
+            with pytest.raises(HTTPException):
+                await call(store, "upsert_github_app_installation", claimed)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("kind", ["memory", "local", "postgres"])
+@pytest.mark.parametrize("initial", ["missing", "revoked"])
+def test_callback_claim_cannot_restore_removed_repo(
+    kind: str, initial: str, tmp_path: Path
+) -> None:
+    async def scenario() -> None:
+        async with open_store(kind, tmp_path / "market.json") as store:
+            upsert = "upsert_github_app_installation"
+            get = "get_github_app_installation"
+            iid = INSTALL["installation_id"]
+            if initial == "revoked":
+                await call(store, upsert, INSTALL)
+                await call(store, "revoke_github_app_installation", iid)
+
+            observed = await call(store, get, iid)
+            expected = observed["updated_at"] if observed else None
+            claim = {"repos": [REPO, SECOND], "expected_updated_at": expected}
+            results = await asyncio.gather(
+                call(store, upsert, INSTALL, **claim),
+                call(store, upsert, INSTALL, **claim),
+                return_exceptions=True,
+            )
+            (winner,) = [result for result in results if isinstance(result, dict)]
+            assert winner["status"] == "active" and results.count(None) == 1
+
+            await call(store, "upsert_git_repository_binding", OWNER, **BIND)
+            remaining = await call(
+                store,
+                "apply_github_app_installation_repo_delta",
+                iid,
+                [],
+                [REPO["repo_external_id"]],
+            )
+            after_removal = await call(store, get, iid)
+            assert [r["repo_external_id"] for r in remaining] == [SECOND["repo_external_id"]]
+
+            # The delayed callback still holds its original observation and pre-webhook repository list.
+            assert await call(store, upsert, INSTALL, **claim) is None
+            with pytest.raises(HTTPException) as exc:
+                await call(store, upsert, {**INSTALL, "linked_user_id": OTHER}, **claim)
+            assert (exc.value.status_code, exc.value.detail["code"]) == (
+                409,
+                "github_app_installation_conflict",
+            )
+            assert await call(store, get, iid) == after_removal
+            assert await call(store, "list_github_app_installation_repos", iid) == remaining
+            assert not await call(
+                store, "find_active_github_app_repo_for_user", OWNER, REPO["repo_url"]
+            )
+            assert not await call(
+                store, "get_active_git_repository_binding", REPO["normalized_repo"]
+            )
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("kind", ["memory", "local", "postgres"])
+def test_app_binding_generations_isolation_and_delivery_retry(kind: str, tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with open_store(kind, tmp_path / "market.json") as store:
+            await call(store, "upsert_github_app_installation", INSTALL, repos=[REPO, SECOND])
+            await call(
+                store,
+                "upsert_github_app_installation",
+                {**INSTALL, "installation_id": "20"},
+                repos=[REPO],
+            )
+            oauth = {
+                **BIND,
+                "installation_id": "",
+                "verification_method": "oauth",
+                "credential_ref": "cred",
+            }
+            first = await call(store, "upsert_git_repository_binding", OWNER, **oauth)
+            app = await call(store, "upsert_git_repository_binding", OWNER, **BIND)
+            assert (
+                app["binding_generation"] == first["binding_generation"] + 1
+                and app["credential_ref"] == ""
+            )
+            repeat = await call(store, "upsert_git_repository_binding", OWNER, **BIND)
+            assert repeat["binding_generation"] == app["binding_generation"]
+            identity = await call(
+                store,
+                "upsert_oauth_identity",
+                OWNER,
+                provider="github",
+                instance_url="https://github.com",
+                provider_user_id="42",
+                provider_login="installer",
+                credential_ref="cred",
+            )
+            await call(store, "revoke_oauth_identity", OWNER, identity["id"])
+            assert (
+                await call(store, "get_active_git_repository_binding", BIND["normalized_repo"])
+                == repeat
+            )
+            switch = await call(
+                store, "upsert_git_repository_binding", OWNER, **{**BIND, "installation_id": "20"}
+            )
+            assert switch["binding_generation"] == app["binding_generation"] + 1
+            await call(store, "replace_github_app_installation_repos", "10", [])
+            assert (
+                await call(store, "get_active_git_repository_binding", BIND["normalized_repo"])
+                == switch
+            )
+            assert (
+                await call(
+                    store,
+                    "revoke_git_repository_bindings_for_installation",
+                    "20",
+                    normalized_repos=[],
+                )
+                == 0
+            )
+            assert (
+                await call(
+                    store,
+                    "revoke_git_repository_bindings_for_installation",
+                    "20",
+                    normalized_repos=[SECOND["repo_url"]],
+                )
+                == 0
+            )
+            assert (
+                await call(
+                    store,
+                    "revoke_git_repository_bindings_for_installation",
+                    "20",
+                    normalized_repos=[REPO["repo_url"]],
+                    reason="removed",
+                )
+                == 1
+            )
+            assert (
+                await call(store, "get_active_git_repository_binding", BIND["normalized_repo"])
+                is None
+            )
+            restored = await call(
+                store, "upsert_git_repository_binding", OWNER, **{**BIND, "installation_id": "20"}
+            )
+            back = await call(store, "upsert_git_repository_binding", OWNER, **oauth)
+            assert (
+                back["installation_id"] == ""
+                and back["binding_generation"] == restored["binding_generation"] + 1
+            )
+            await call(store, "revoke_github_app_installation", "20", status="suspended")
+            assert (
+                await call(store, "get_active_git_repository_binding", BIND["normalized_repo"])
+                == back
+            )
+            recorded = await asyncio.gather(
+                *(
+                    call(store, "record_github_app_webhook_delivery", "delivery", 60)
+                    for _ in range(6)
+                )
+            )
+            assert recorded.count(True) == 1
+            assert await call(store, "record_github_app_webhook_delivery", "state:delivery")
+            assert await call(store, "forget_github_app_webhook_delivery", "delivery")
+            assert await call(store, "record_github_app_webhook_delivery", "delivery")
+            assert not await call(store, "record_github_app_webhook_delivery", "state:delivery")
+            assert await call(store, "record_github_app_webhook_delivery", "expires", 1)
+            assert not await call(store, "record_github_app_webhook_delivery", "expires")
+            await asyncio.sleep(1.05)
+            assert await call(store, "record_github_app_webhook_delivery", "expires")
+            with pytest.raises(ValueError):
+                await call(store, "revoke_git_repository_bindings_for_installation", "")
+            assert (
+                await call(store, "get_active_git_repository_binding", BIND["normalized_repo"])
+                == back
+            )
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("kind", ["memory", "local", "postgres"])
+def test_snapshot_preserves_identity_and_rolls_back_invalid_input(
+    kind: str, tmp_path: Path
+) -> None:
+    async def scenario() -> None:
+        async with open_store(kind, tmp_path / "market.json") as store:
+            initial = await call(
+                store, "upsert_github_app_installation", INSTALL, repos=[REPO, SECOND]
+            )
+            binding = await call(store, "upsert_git_repository_binding", OWNER, **BIND)
+            with pytest.raises(ValueError):
+                await call(
+                    store,
+                    "upsert_github_app_installation",
+                    {**INSTALL, "account_login": "changed"},
+                    repos=[SECOND, {**REPO, "normalized_repo": SECOND["normalized_repo"]}],
+                )
+            with pytest.raises(ValueError, match="Duplicate active repository"):
+                await call(
+                    store,
+                    "apply_github_app_installation_repo_delta",
+                    "10",
+                    [{**REPO, "repo_external_id": "303"}],
+                    ["102"],
+                )
+            assert await call(
+                store, "find_active_github_app_repo_for_user", OWNER, SECOND["repo_url"]
+            )
+            assert await call(store, "get_github_app_installation", "10") == initial
+            assert (
+                await call(store, "get_active_git_repository_binding", BIND["normalized_repo"])
+                == binding
+            )
+            await call(store, "upsert_github_app_installation", INSTALL)
+            assert await call(
+                store, "find_active_github_app_repo_for_user", OWNER, REPO["repo_url"]
+            )
+            for changes in (
+                {"is_private": True},
+                {"is_archived": True},
+                {"disabled": True},
+                {"owner_id": "other"},
+                {"active": False},
+            ):
+                await call(
+                    store, "replace_github_app_installation_repos", "10", [{**REPO, **changes}]
+                )
+                assert not await call(
+                    store, "find_active_github_app_repo_for_user", OWNER, REPO["repo_url"]
+                )
+                assert not await call(
+                    store, "get_active_git_repository_binding", BIND["normalized_repo"]
+                )
+                with pytest.raises(HTTPException):
+                    await call(store, "upsert_git_repository_binding", OWNER, **BIND)
+            await call(store, "apply_github_app_installation_repo_delta", "10", [REPO], [])
+            restored = await call(store, "upsert_git_repository_binding", OWNER, **BIND)
+            assert restored["binding_generation"] > binding["binding_generation"]
+            await call(
+                store,
+                "replace_github_app_installation_repos",
+                "10",
+                [{**REPO, "repo_external_id": "303"}],
+            )
+            assert not await call(
+                store, "get_active_git_repository_binding", BIND["normalized_repo"]
+            )
+            replacement = await call(
+                store, "find_active_github_app_repo_for_user", OWNER, REPO["repo_url"]
+            )
+            assert replacement["repo_external_id"] == "303"
+
+    asyncio.run(scenario())
+
+
+def test_local_failed_write_rolls_back_and_restart_retains_grants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "store.json"
+    store = LocalFileMarketStore(path, seed={"users": [{"id": OWNER}]})
+    store.connect()
+    row = store.upsert_github_app_installation(INSTALL, repos=[REPO])
+    binding = store.upsert_git_repository_binding(OWNER, **BIND)
+    assert store.record_github_app_webhook_delivery("state:nonce")
+    with monkeypatch.context() as patch:
+
+        def fail() -> None:
+            raise OSError("disk is full")
+
+        patch.setattr(store, "_save_locked", fail)
+        with pytest.raises(OSError, match="disk is full"):
+            store.revoke_github_app_installation("10")
+    restarted = LocalFileMarketStore(path)
+    restarted.connect()
+    for current in (store, restarted):
+        assert current.get_github_app_installation("10") == row
+        assert current.get_active_git_repository_binding(REPO["normalized_repo"]) == binding
+        assert current.find_active_github_app_repo_for_user(OWNER, REPO["repo_url"])
+        assert not current.record_github_app_webhook_delivery("state:nonce")
+
+
+def test_upgrade_preserves_legacy_oauth_bindings_and_restricts_user_deletion() -> None:
+    async def scenario() -> None:
+        conn = await asyncpg.connect(database_url())
+        try:
+            async with conn.transaction():
+                await conn.execute("SET LOCAL search_path TO pg_temp")
+                await conn.execute(SCHEMA_SQL)
+                migrations = discover_schema_migrations()
+                previous = [m for m in migrations if m.version < "20261211_023"]
+                await apply_schema_migrations(conn, previous)
+                await seed_market(conn)
+                await conn.execute("""
+                    ALTER TABLE market_git_repository_bindings RENAME CONSTRAINT
+                        market_git_repository_bindings_verification_method_check TO legacy_method;
+                    INSERT INTO market_git_repository_bindings(id,user_id,normalized_repo,repo_url,provider)
+                    VALUES ('legacy','owner-1','https://github.com/demo/one','https://github.com/Demo/One','github');
+                """)
+                await apply_schema_migrations(conn, migrations)
+                assert tuple(
+                    await conn.fetchrow(
+                        "SELECT verification_method, installation_id FROM market_git_repository_bindings WHERE id='legacy'"
+                    )
+                ) == ("oauth", "")
+                await conn.execute("""
+                    INSERT INTO market_github_app_installations
+                        (installation_id,linked_user_id,account_id,account_login,account_type,repository_selection,status)
+                    VALUES ('10','reviewer-1','22','Demo','Organization','selected','deleted')
+                """)
+                with pytest.raises(asyncpg.ForeignKeyViolationError) as exc:
+                    async with conn.transaction():
+                        await conn.execute("DELETE FROM market_users WHERE id='reviewer-1'")
+                assert exc.value.table_name == "market_github_app_installations"
+        finally:
+            await conn.close()
+
+    asyncio.run(scenario())
