@@ -1,19 +1,18 @@
 // @vitest-environment jsdom
-import { h } from "vue";
 import { DOMWrapper, flushPromises, mount } from "@vue/test-utils";
-import { NMessageProvider } from "naive-ui";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 import PluginInstallDialog from "./PluginInstallDialog.vue";
 
-const plugin = { author: "饰乐 +&", name: "MiX", repo: "https://github.com/publisher/repository" };
-const registryUrl = "https://team.example/registry/plugins.json";
+const plugin = { author: "饰乐 +&", name: "MiX" };
+const registryUrl = "https://team.example/registry/plugins.json?channel=A%2BB";
+const storageKey = "astrhub_webui_base_url_v1";
 
 async function openInstallDialog() {
   const host = document.body.appendChild(document.createElement("div"));
-  const wrapper = mount(NMessageProvider, {
+  const wrapper = mount(PluginInstallDialog, {
+    props: { plugin, registryUrl },
     attachTo: host,
     global: { stubs: { transition: false } },
-    slots: { default: () => h(PluginInstallDialog, { plugin, registryUrl }) },
   });
   onTestFinished(() => {
     wrapper.unmount();
@@ -30,10 +29,24 @@ async function openInstallDialog() {
   return { open, dialog: await open() };
 }
 
-function button(dialog: Pick<DOMWrapper<HTMLElement>, "findAll">, text: string) {
-  const match = dialog.findAll("button").find((button) => button.text() === text);
-  expect(match, text).toBeDefined();
-  return match!;
+async function typeAddress(dialog: Pick<DOMWrapper<HTMLElement>, "get">, value: string) {
+  const address = dialog.get<HTMLInputElement>("#install-webui-address");
+  address.element.value = value;
+  await address.trigger("input");
+}
+
+async function clickNativeLink(anchor: Pick<DOMWrapper<HTMLAnchorElement>, "trigger">) {
+  let intercepted: boolean | undefined;
+  document.addEventListener(
+    "click",
+    (event) => {
+      intercepted = event.defaultPrevented;
+      event.preventDefault();
+    },
+    { once: true },
+  );
+  await anchor.trigger("click");
+  expect(intercepted).toBe(false);
 }
 
 describe("PluginInstallDialog", () => {
@@ -43,98 +56,118 @@ describe("PluginInstallDialog", () => {
     localStorage.clear();
   });
 
-  it("offers native browser navigation and copies each client's actual href without opening or probing it", async () => {
-    const writeText = vi.fn().mockResolvedValue(undefined);
+  it("offers only native install links and remembers the first WebUI address on activation", async () => {
+    const writeText = vi.fn();
     vi.stubGlobal("navigator", { clipboard: { writeText } });
     const popup = vi.spyOn(window, "open").mockReturnValue(null);
     const fetch = vi.fn();
     vi.stubGlobal("fetch", fetch);
     const { dialog } = await openInstallDialog();
+    const route = `extension/plugins?${new URLSearchParams({
+      market_plugin_id: "饰乐 +&/MiX",
+      registry_url: registryUrl,
+    })}`;
+    expect(dialog.findAll("a[href]").map((link) => link.attributes("href"))).toEqual([
+      `astrbot://${route}`,
+      `astrbot-launcher://${route}`,
+    ]);
     expect(dialog.get('section[aria-label="Launcher"]').text()).toContain(
       "Core/WebUI 需要 v4.30.0",
     );
-    await dialog.get("#install-webui-address").setValue("https://bot.example/ui/");
 
-    for (const name of ["WebUI", "Desktop", "Launcher"]) {
+    const base = "http://localhost:6185/team/bot";
+    await typeAddress(dialog, `${base}/?token=private#/settings`);
+    expect(localStorage.getItem(storageKey)).toBeNull();
+    expect(dialog.findAll("input, textarea")).toHaveLength(1);
+    expect(dialog.findAll("button")).toHaveLength(1);
+    expect(dialog.text()).not.toMatch(/复制|剪贴板|记住|忘记|手动安装|下载/);
+    expect(dialog.findAll("a[href]")).toHaveLength(3);
+    for (const [name, href] of [
+      ["WebUI", `${base}/#/${route}`],
+      ["Desktop", `astrbot://${route}`],
+      ["Launcher", `astrbot-launcher://${route}`],
+    ]) {
       const anchor = dialog.get<HTMLAnchorElement>(`section[aria-label="${name}"] a[href]`);
+      expect(anchor.attributes("href")).toBe(href);
       expect(anchor.text()).toContain(`打开 ${name}`);
-      expect(anchor.element.tabIndex).toBe(0);
       expect(anchor.attributes("target")).toBeUndefined();
+      expect(anchor.element.tabIndex).toBe(0);
       anchor.element.focus();
       expect(document.activeElement).toBe(anchor.element);
-      let intercepted: boolean | undefined;
-      document.addEventListener(
-        "click",
-        (event) => {
-          intercepted = event.defaultPrevented;
-          event.preventDefault();
-        },
-        { once: true },
-      );
-      await anchor.trigger("click");
-      expect(intercepted).toBe(false);
-      await button(dialog, `复制 ${name} 安装链接`).trigger("click");
-      expect(writeText).toHaveBeenLastCalledWith(anchor.attributes("href"));
+      await clickNativeLink(anchor);
+      expect(localStorage.getItem(storageKey)).toBe(base);
     }
+    expect(writeText).not.toHaveBeenCalled();
     expect(popup).not.toHaveBeenCalled();
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  it("remembers only the base on request, restores it on reopening and can forget it", async () => {
+  it("restores the existing key and saves finished edits even when closing before change", async () => {
+    const original = "https://bot.example/old";
+    localStorage.setItem(storageKey, original);
     const { open, dialog } = await openInstallDialog();
-    const base = "http://localhost:6185/team/bot";
     const address = dialog.get<HTMLInputElement>("#install-webui-address");
-    await address.setValue(`${base}/?token=private#/extension?session=private`);
-    expect(localStorage.length).toBe(0);
-    expect(dialog.get('section[aria-label="WebUI"] a').attributes("href")).toMatch(
-      `${base}/#/extension/plugins?`,
-    );
-    await button(dialog, "记住地址").trigger("click");
-    expect(localStorage.length).toBe(1);
-    expect(localStorage.getItem(localStorage.key(0)!)).toBe(base);
-    expect(address.element.value).toBe(base);
+    expect(address.element.value).toBe(original);
+    const base = "https://bot.example:8443/proxy/ui";
+    await address.setValue(`${base}/?token=private#/settings`);
+    expect(localStorage.getItem(storageKey)).toBe(base);
+
     await dialog.get('[aria-label="close"]').trigger("click");
     const reopened = await open();
     expect(reopened.get<HTMLInputElement>("#install-webui-address").element.value).toBe(base);
-    await button(reopened, "忘记地址").trigger("click");
-    expect(localStorage.length).toBe(0);
+    const edited = "http://localhost:6185/new/prefix";
+    await typeAddress(reopened, `${edited}/?token=private#fragment`);
+    expect(localStorage.getItem(storageKey)).toBe(base);
+    await reopened.get('[aria-label="close"]').trigger("click");
+    expect(localStorage.getItem(storageKey)).toBe(edited);
+    const next = await open();
+    expect(next.get<HTMLInputElement>("#install-webui-address").element.value).toBe(edited);
+    expect(next.get('section[aria-label="WebUI"] a').attributes("href")).toContain(
+      `${edited}/#/extension/plugins?`,
+    );
+  });
+
+  it("preserves the saved address during invalid edits and forgets a committed empty field", async () => {
+    const base = "https://bot.example/ui";
+    localStorage.setItem(storageKey, base);
+    const { open, dialog } = await openInstallDialog();
+    await typeAddress(dialog, "");
+    await typeAddress(dialog, "https://user");
+    expect(localStorage.getItem(storageKey)).toBe(base);
+    const address = dialog.get("#install-webui-address");
+    for (const invalid of ["localhost:bad", "https://user:password@bot.example"]) {
+      await address.setValue(invalid);
+      expect(dialog.get('[role="alert"]').text()).toContain("请输入");
+      expect(dialog.find('section[aria-label="WebUI"] a[href]').exists()).toBe(false);
+      expect(dialog.findAll("a[href]")).toHaveLength(2);
+      expect(localStorage.getItem(storageKey)).toBe(base);
+    }
+    await dialog.get('[aria-label="close"]').trigger("click");
+    const reopened = await open();
+    const restored = reopened.get<HTMLInputElement>("#install-webui-address");
+    expect(restored.element.value).toBe(base);
+    await restored.setValue("");
+    expect(localStorage.getItem(storageKey)).toBeNull();
     await reopened.get('[aria-label="close"]').trigger("click");
     expect((await open()).get<HTMLInputElement>("#install-webui-address").element.value).toBe("");
   });
 
-  it("rejects credentials and still accepts manual input when storage is blocked", async () => {
-    const blocked = () => {
+  it.each(["blocked", "read-only"])("opens WebUI with %s storage", async (mode) => {
+    const denied = () => {
       throw new DOMException("Storage blocked", "SecurityError");
     };
-    vi.spyOn(Storage.prototype, "getItem").mockImplementation(blocked);
-    const write = vi.spyOn(Storage.prototype, "setItem").mockImplementation(blocked);
-    const { dialog } = await openInstallDialog();
-    expect(dialog.text()).toContain("无法读取");
-    const address = dialog.get("#install-webui-address");
-    await address.setValue("https://user:password@bot.example");
-    expect(dialog.find('section[aria-label="WebUI"] a').exists()).toBe(false);
-    expect(button(dialog, "记住地址").element.disabled).toBe(true);
-    expect(button(dialog, "复制 WebUI 安装链接").element.disabled).toBe(true);
-    expect(write).not.toHaveBeenCalled();
-    await address.setValue("http://localhost:6185/proxy/");
-    await button(dialog, "记住地址").trigger("click");
-    expect(dialog.text()).toContain("仍可手动输入");
-    const webUiLink = dialog.get<HTMLAnchorElement>('section[aria-label="WebUI"] a');
-    const url = new URL(webUiLink.element.href);
-    expect(url.origin + url.pathname).toBe("http://localhost:6185/proxy/");
-    expect(url.hash).toContain("#/extension/plugins?");
-  });
-
-  it("selects a manually copyable link if the clipboard refuses the write", async () => {
-    vi.stubGlobal("navigator", {
-      clipboard: { writeText: vi.fn().mockRejectedValue(new Error("denied")) },
-    });
-    const { dialog } = await openInstallDialog();
-    await button(dialog, "复制 Desktop 安装链接").trigger("click");
-    await flushPromises();
-    const field = dialog.get<HTMLInputElement>("input[readonly]").element;
-    expect(field.value).toBe(dialog.get('a[href^="astrbot://"]').attributes("href"));
-    expect(document.activeElement).toBe(field);
-    expect(field.selectionEnd! - field.selectionStart!).toBe(field.value.length);
+    localStorage.setItem(storageKey, "not a URL");
+    if (mode === "blocked") vi.spyOn(Storage.prototype, "getItem").mockImplementation(denied);
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(denied);
+    const { open, dialog } = await openInstallDialog();
+    expect(dialog.get<HTMLInputElement>("#install-webui-address").element.value).toBe("");
+    const base = "http://localhost:6185/proxy";
+    await typeAddress(dialog, `${base}/`);
+    const anchor = dialog.get<HTMLAnchorElement>('section[aria-label="WebUI"] a[href]');
+    expect(anchor.element.href).toContain(`${base}/#/extension/plugins?`);
+    await clickNativeLink(anchor);
+    expect(dialog.get('[role="status"]').text()).toContain("仍可打开 WebUI");
+    await dialog.get('[aria-label="close"]').trigger("click");
+    expect((await open()).get<HTMLInputElement>("#install-webui-address").element.value).toBe(base);
   });
 });
