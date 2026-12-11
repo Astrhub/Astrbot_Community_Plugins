@@ -1,3 +1,5 @@
+import type { GithubAppInstallation, OAuthProviderKey } from "@/types";
+
 /**
  * GitHub raw URL acceleration for users in China.
  *
@@ -177,7 +179,17 @@ export function setDefaultPluginLogo(event: Event): void {
   image.src = DEFAULT_PLUGIN_LOGO_URL;
 }
 
-import type { OAuthProviderKey } from "@/types";
+/** 构造 GitHub 官方安装仓库范围管理地址。 */
+export function githubAppInstallationSettingsUrl(
+  installation: Pick<GithubAppInstallation, "account_type" | "account_login" | "installation_id">,
+): string {
+  const installationId = encodeURIComponent(installation.installation_id);
+  if (installation.account_type === "Organization") {
+    const login = encodeURIComponent(installation.account_login);
+    return `https://github.com/organizations/${login}/settings/installations/${installationId}`;
+  }
+  return `https://github.com/settings/installations/${installationId}`;
+}
 
 export const GIT_PROVIDER_LABELS: Record<OAuthProviderKey, string> = {
   github: "GitHub",

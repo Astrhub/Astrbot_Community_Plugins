@@ -13,12 +13,13 @@ from fastapi import HTTPException
 
 from ..cdn import _same_cdn_repo, cdn_enabled, cdn_error, cdn_generation
 from ..git_sources.models import RepositoryRef, parse_repository_ref
+from ..github_app_recheck import lock_installation_grant, matches_binding, uses_installation
 from .author_rereview_mail import suppress_review_email
 from .author_rereview_observation import accept_observation
 from .manual_review import REVIEW_JOB_TYPES
 from .models import new_domain_id
 from .repository import PgArtifactRepository
-from .whitelist import matches_whitelist_repository, precheck_job
+from .whitelist import matches_authorized_repository, precheck_job
 
 WINDOW_LIMIT = 5
 FETCH_SECONDS = 240
@@ -49,7 +50,7 @@ class Consent:
         ) != ref.normalized_repo:
             raise cdn_error("repository_changed", "登记的仓库平台或地址与仓库标识不符")
         proof = subscription["authorization"]
-        if not matches_whitelist_repository(
+        if not matches_authorized_repository(
             proof, ref.repo_url, user_id, plugin.get("repo_external_id")
         ):
             raise cdn_error("cdn_authorization_required", "CDN 授权与登记的仓库或所有者不符", 403)
@@ -85,19 +86,31 @@ async def _locked_target(
     ref = consent.ref
     if parse_repository_ref(row["source_repo"]).normalized_repo != ref.normalized_repo:
         raise cdn_error("repository_changed", "旧审查记录不属于当前登记仓库")
-    identity = await db.fetchval(
-        """SELECT i.id FROM market_oauth_identities i JOIN market_users u ON u.id=i.user_id
-            WHERE i.user_id=$1 AND i.provider=$2 AND i.instance_url=$3 AND i.provider_user_id=$4
-              AND ($2 <> 'github' OR COALESCE(NULLIF(u.github_id,''),u.id)=$4)
-              AND i.revoked_at IS NULL AND (u.muted_until IS NULL OR u.muted_until <= now())
-            FOR SHARE OF i,u""",
-        consent.actor_id,
-        ref.provider,
-        ref.instance_url,
-        consent.provider_user_id,
-    )
-    if not identity:
-        raise cdn_error("oauth_binding_required", "账号不可提交或对应平台的 OAuth 绑定已失效", 403)
+    if uses_installation(consent.authorization):
+        user_id = await db.fetchval(
+            "SELECT id FROM market_users WHERE id=$1 AND (muted_until IS NULL OR muted_until<=now()) FOR SHARE",
+            consent.actor_id,
+        )
+        if not user_id:
+            raise cdn_error("user_muted", "账号不可提交插件版本", 403)
+    else:
+        identity = await db.fetchval(
+            """SELECT i.id FROM market_oauth_identities i JOIN market_users u ON u.id=i.user_id
+                WHERE i.user_id=$1 AND i.provider=$2 AND i.instance_url=$3 AND i.provider_user_id=$4
+                  AND ($2 <> 'github' OR COALESCE(NULLIF(u.github_id,''),u.id)=$4)
+                  AND i.revoked_at IS NULL AND (u.muted_until IS NULL OR u.muted_until <= now())
+                FOR SHARE OF i,u""",
+            consent.actor_id,
+            ref.provider,
+            ref.instance_url,
+            consent.provider_user_id,
+        )
+        if not identity:
+            raise cdn_error(
+                "oauth_binding_required", "账号不可提交或对应平台的 OAuth 绑定已失效", 403
+            )
+    if uses_installation(consent.authorization):
+        await lock_installation_grant(db, consent.authorization, ref.normalized_repo)
     await db.execute(
         "SELECT pg_advisory_xact_lock_shared(hashtextextended($1,0))",
         f"git_binding:{ref.normalized_repo}",
@@ -107,20 +120,8 @@ async def _locked_target(
             ORDER BY binding_generation DESC LIMIT 1 FOR SHARE""",
         ref.normalized_repo,
     )
-    generation = consent.authorization.get("binding_generation")
-    if binding is None and generation is None and ref.provider == "github":
-        return row
-    if (
-        not binding
-        or binding["revoked_at"]
-        or binding["user_id"] != consent.actor_id
-        or binding["provider"] != ref.provider
-        or not _same_cdn_repo(binding["repo_url"], ref.repo_url)
-        or str(consent.authorization["id"]) != binding["repo_external_id"]
-        or str(consent.authorization["owner_id"]) != binding["owner_id"]
-        or (generation is None and ref.provider != "github")
-        or (generation is not None and type(generation) is not int)
-        or binding["binding_generation"] != (1 if generation is None else generation)
+    if not matches_binding(consent.authorization, binding) or (
+        binding and not _same_cdn_repo(binding["repo_url"], ref.repo_url)
     ):
         raise cdn_error("git_binding_changed", "仓库绑定已撤销或变更，请重新授权", 403)
     return row
@@ -401,6 +402,8 @@ def _same_review_target(
                 "user_id",
                 "plugin_owner_user_id",
                 "binding_generation",
+                "verification_method",
+                "installation_id",
                 "github_user_id",
                 "provider_user_id",
             )

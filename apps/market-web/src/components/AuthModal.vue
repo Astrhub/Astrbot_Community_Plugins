@@ -121,6 +121,16 @@ const enabledOAuthProviders = computed<PublicOAuthProviderInfo[]>(() => {
           : `/v1/auth/oauth/${item.provider}/login`,
     }));
 });
+const githubAppAvailable = computed(() =>
+  Boolean(authConfig.value.github_app_enabled && authConfig.value.github_app_configured),
+);
+const showGithubAppHint = computed(
+  () =>
+    githubAppAvailable.value &&
+    (githubLoginEnabled.value ||
+      emailRegisterEnabled.value ||
+      enabledOAuthProviders.value.some((item) => item.provider === "github")),
+);
 const hasAnyAuthMethod = computed(
   () =>
     passwordLoginEnabled.value ||
@@ -577,6 +587,10 @@ async function handleVerifyPasswordReset(): Promise<void> {
         <div class="agreement-text">{{ agreementText }}</div>
         <n-checkbox v-model:checked="agreementAccepted">我已阅读并同意以上条款</n-checkbox>
       </n-alert>
+
+      <p v-if="showGithubAppHint" class="github-app-hint">
+        团队或组织发布插件：可先注册或登录账号，再在提交页或个人设置中通过 GitHub App 授权组织仓库。
+      </p>
     </div>
   </n-modal>
 </template>
@@ -647,6 +661,13 @@ async function handleVerifyPasswordReset(): Promise<void> {
 .oauth-login-list {
   display: grid;
   gap: 10px;
+}
+
+.github-app-hint {
+  margin: 0;
+  color: var(--text-color-3);
+  font-size: 12px;
+  line-height: 1.5;
 }
 
 .agreement-text {

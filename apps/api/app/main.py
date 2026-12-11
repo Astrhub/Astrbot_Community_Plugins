@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from email.utils import formataddr
+from functools import partial
 from pathlib import Path
 from typing import Any
 from dataclasses import replace
@@ -120,6 +121,8 @@ from .git_sources.registry import (
     public_oauth_providers_config,
 )
 from .git_sources.routes import build_git_provider_router, normalize_oauth_return_path
+from .github_app_routes import build_github_app_router
+from .github_read_access import optional_installation_token
 from .github_authorization import (
     access_for_request,
     require_repository_access,
@@ -144,6 +147,7 @@ from .oauth_identities import (
     GITHUB_INSTANCE_URL,
     GITHUB_PROVIDER,
     author_oauth_profiles,
+    has_submission_authorization,
     has_bound_oauth_identity,
     is_developer_tier,
     list_active_oauth_identities,
@@ -200,6 +204,7 @@ from .schemas import (
     AnnouncementUpdate,
     ApiKeyCreate,
     CommentCreate,
+    GithubAppSetupConfig,
     GithubTokenVerifyPayload,
     InternalLoginPayload,
     InternalUserCreate,
@@ -314,6 +319,13 @@ PLUGIN_CREDIT_FUNDING_KEYS = (
 )
 ASTRBOT_MARKET_SCHEMA_VERSION = 1
 ASTRBOT_MARKET_SPEC_VERSION = "2026-11-25"
+GITHUB_APP_OPTION_KEYS = {
+    "GITHUB_APP_ENABLED",
+    "GITHUB_APP_ID",
+    "GITHUB_APP_SLUG",
+    "GITHUB_APP_CLIENT_ID",
+    "GITHUB_APP_CALLBACK_URL",
+}
 SYSTEM_OPTION_KEYS = {
     "CLOUDFLARE_EMAIL_ACCOUNT_ID",
     "CLOUDFLARE_EMAIL_API_TOKEN",
@@ -325,6 +337,7 @@ SYSTEM_OPTION_KEYS = {
     "EMAIL_VERIFICATION_DAILY_LIMIT_PER_USER",
     "EMAIL_VERIFICATION_REQUIRED",
     "GITHUB_ADMIN_ORG",
+    *GITHUB_APP_OPTION_KEYS,
     "GITHUB_API_TOKEN",
     "GITHUB_API_TOKEN_STATUS",
     "GITHUB_CALLBACK_URL",
@@ -500,6 +513,7 @@ def create_app(
     )
     app.state.email_daily_counter = {"date": "", "count": 0}
     app.state.github_api_token_index = 0
+    app.state.artifact_runtime.github_token_loader = partial(github_repository_read_token, app)
     app.state.rate_limit_counters = {}
     app.state._seo_sitemap_cache_generation = 0
     app.state.plugin_search_cache = None
@@ -533,8 +547,16 @@ def create_app(
     app.add_exception_handler(PluginIdentityConflict, plugin_identity_conflict_handler)
     app.add_exception_handler(GithubIdentityConflict, github_identity_conflict_handler)
     app.add_exception_handler(UserIdentityConflict, user_identity_conflict_handler)
+
+    async def github_list_repositories(
+        request: Request, user: dict[str, Any], page: int
+    ) -> dict[str, Any]:
+        access = await access_for_request(request, user)
+        return await access.list_repositories(page)
+
     register_routes(app)
     app.include_router(build_artifact_router())
+    app.include_router(build_github_app_router(runtime_settings_for_app=runtime_settings_for_app))
     app.include_router(
         build_email_account_router(
             runtime_settings_for_app=runtime_settings_for_app,
@@ -555,9 +577,7 @@ def create_app(
             set_cookie=set_cookie,
             delete_cookie=delete_cookie,
             enforce_user_rpm_limit=enforce_user_rpm_limit,
-            github_list_repositories=lambda request, user, page: access_for_request(
-                request, user
-            ).list_repositories(page),
+            github_list_repositories=github_list_repositories,
         )
     )
     app.include_router(
@@ -644,6 +664,9 @@ def create_store(
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await maybe_call_store_lifecycle(app, "connect")
+    github_app_updates = github_app_settings_updates(await load_system_options(app.state.store))
+    if github_app_updates:
+        app.state.settings = app.state.settings.with_updates(**github_app_updates)
     await app.state.storage_manager.initialize()
     await app.state.artifact_runtime.start(app.state.store)
     await bootstrap_internal_core_admin(app)
@@ -938,6 +961,7 @@ def register_routes(app: FastAPI) -> None:
         settings = get_settings(request)
         if not settings.is_setup_required():
             raise error(404, "Setup is unavailable after initial setup; update .env instead")
+        github_app_options = github_app_option_values(payload.github_app)
         if settings.is_local_storage():
             validate_setup_payload(payload, local_storage=True)
             core_admin_password_hash = hash_password(payload.admin.password)
@@ -948,6 +972,7 @@ def register_routes(app: FastAPI) -> None:
             await save_system_options_to_store(
                 store,
                 {
+                    **github_app_options,
                     "SITE_ICON_URL": payload.site.icon_url,
                     "SITE_NAME": payload.site.name,
                     "WEB_URL": payload.site.web_url,
@@ -958,6 +983,7 @@ def register_routes(app: FastAPI) -> None:
                 local_setup_env_values(settings, payload, core_admin_password_hash),
             )
             request.app.state.settings = settings.with_updates(
+                **github_app_settings_updates(github_app_options),
                 core_admin_password_hash=core_admin_password_hash,
                 core_admin_username=payload.admin.username,
                 site_icon_url=payload.site.icon_url,
@@ -970,6 +996,7 @@ def register_routes(app: FastAPI) -> None:
                 "saved": True,
                 "restart_required": False,
                 "activated": True,
+                "github_app": build_github_app_settings(request.app.state.settings, {}),
                 "message": "Configuration saved and local file storage is active.",
             }
         validate_setup_payload(payload, local_storage=False)
@@ -989,6 +1016,7 @@ def register_routes(app: FastAPI) -> None:
             await save_system_options_to_store(
                 new_store,
                 {
+                    **github_app_options,
                     "SITE_ICON_URL": payload.site.icon_url,
                     "SITE_NAME": payload.site.name,
                     "WEB_URL": payload.site.web_url,
@@ -1007,6 +1035,7 @@ def register_routes(app: FastAPI) -> None:
             await close_setup_store(new_store)
             raise
         request.app.state.settings = settings.with_updates(
+            **github_app_settings_updates(github_app_options),
             core_admin_password_hash=core_admin_password_hash,
             core_admin_username=payload.admin.username,
             database_url=database_url,
@@ -1020,6 +1049,7 @@ def register_routes(app: FastAPI) -> None:
             "saved": True,
             "restart_required": False,
             "activated": True,
+            "github_app": build_github_app_settings(request.app.state.settings, {}),
             "message": "Configuration saved and PostgreSQL/Redis storage is active.",
         }
 
@@ -1451,7 +1481,8 @@ def register_routes(app: FastAPI) -> None:
     ) -> dict[str, Any]:
         user = await require_user(request)
         await enforce_user_rpm_limit(request, "github_repositories", user, 60)
-        return await access_for_request(request, user).list_repositories(page)
+        access = await access_for_request(request, user)
+        return await access.list_repositories(page)
 
     @app.post("/v1/internal/artifacts/{artifact_id}/authorize-publication", include_in_schema=False)
     async def authorize_artifact_publication(request: Request, artifact_id: str) -> dict[str, str]:
@@ -1462,7 +1493,7 @@ def register_routes(app: FastAPI) -> None:
         return await verify_publication_access(
             request,
             artifact_id,
-            site_repository_loader=lambda repo: fetch_publication_repository(request.app, repo),
+            oauth_repository_loader=lambda repo: fetch_publication_repository(request.app, repo),
         )
 
     @app.post(
@@ -1651,7 +1682,9 @@ def register_routes(app: FastAPI) -> None:
             "account_tier": tier_ctx["account_tier"],
             "is_developer": tier_ctx["is_developer"],
             "has_oauth_binding": tier_ctx["has_oauth_binding"],
+            "has_github_app_installation": tier_ctx["has_github_app_installation"],
             "can_submit_plugin": tier_ctx["has_oauth_binding"]
+            or tier_ctx["has_github_app_installation"]
             or allow_local_admin_repo_override(settings, user),
             "can_create_write_api_key": can_issue_write_api_key(
                 tier_ctx["account_tier"], tier_ctx["has_oauth_binding"]
@@ -1890,7 +1923,7 @@ def register_routes(app: FastAPI) -> None:
         responses={
             201: {"description": "提交成功"},
             401: {"description": "未登录"},
-            403: {"description": "插件提交已关闭或未绑定 OAuth"},
+            403: {"description": "插件提交已关闭或缺少仓库授权"},
             400: {"description": "参数校验失败"},
         },
     )
@@ -3469,6 +3502,7 @@ def settings_with_runtime_config(settings: Settings, runtime_config: dict[str, s
             settings.site_contact_email,
         ),
         site_docs_url=runtime_config.get("SITE_DOCS_URL", settings.site_docs_url),
+        **github_app_settings_updates(runtime_config),
         github_client_id=runtime_config.get("GITHUB_CLIENT_ID", settings.github_client_id),
         github_client_secret=settings.github_client_secret,
         github_callback_url=runtime_config.get(
@@ -3750,7 +3784,12 @@ def private_user(user: dict[str, Any]) -> dict[str, Any]:
 
 async def enrich_private_user(request: Request, user: dict[str, Any]) -> dict[str, Any]:
     tier_ctx = await user_tier_context(get_store(request), user)
-    return {**private_user(user), **tier_ctx}
+    can_submit = (
+        tier_ctx["has_oauth_binding"]
+        or tier_ctx["has_github_app_installation"]
+        or allow_local_admin_repo_override(get_settings(request), user)
+    )
+    return {**private_user(user), **tier_ctx, "can_submit_plugin": can_submit}
 
 
 async def enrich_admin_user(request: Request, user: dict[str, Any]) -> dict[str, Any]:
@@ -3762,6 +3801,7 @@ async def enrich_admin_user(request: Request, user: dict[str, Any]) -> dict[str,
         "account_tier": tier_ctx["account_tier"],
         "is_developer": tier_ctx["is_developer"],
         "has_oauth_binding": tier_ctx["has_oauth_binding"],
+        "has_github_app_installation": tier_ctx["has_github_app_installation"],
         "has_active_plugins": tier_ctx["has_active_plugins"],
         "oauth_providers": tier_ctx["oauth_providers"],
     }
@@ -3775,13 +3815,13 @@ async def require_submission_oauth_gate(
 ) -> None:
     if allow_override:
         return
-    if await has_bound_oauth_identity(get_store(request), user):
+    if await has_submission_authorization(get_store(request), user):
         return
     raise HTTPException(
         403,
         {
             "code": "oauth_binding_required",
-            "error": "请先绑定至少一个 OAuth 账号成为开发者后再提交或上架插件",
+            "error": "请先绑定 OAuth 账号或 GitHub App 安装后再提交或上架插件",
         },
     )
 
@@ -5170,8 +5210,22 @@ async def _optional_provider_access_token(
         return ""
 
 
+async def github_repository_read_token(
+    app: FastAPI, repo: str, allow_site_token: bool = True
+) -> str:
+    options = await load_system_options(app.state.store)
+    settings = settings_with_runtime_config(app.state.settings, options)
+    installation_token = await optional_installation_token(
+        app.state.store, settings, repo, transport=getattr(app.state, "github_app_transport", None)
+    )
+    if installation_token or not allow_site_token:
+        return installation_token
+    statuses = parse_github_api_token_statuses(options.get("GITHUB_API_TOKEN_STATUS", ""))
+    return next_system_github_api_token(app, settings, statuses)
+
+
 async def fetch_publication_repository(app: FastAPI, repo: str) -> dict[str, Any]:
-    """Recheck public repository identity using an active site token, without OAuth fallback."""
+    """Load public repository data for an OAuth-backed publication check."""
     return await _fetch_cdn_github_json(app, repo)
 
 
@@ -5310,10 +5364,7 @@ async def _fetch_cdn_github_json_optional(
 async def _fetch_cdn_github_json_request(
     app: FastAPI, repo: str, *, suffix: str = "", allow_not_found: bool = False
 ) -> dict[str, Any] | None:
-    settings = await runtime_settings_for_app(app)
-    options = await load_system_options(app.state.store)
-    statuses = parse_github_api_token_statuses(options.get("GITHUB_API_TOKEN_STATUS", ""))
-    token = next_system_github_api_token(app, settings, statuses)
+    token = await github_repository_read_token(app, repo)
     if not token:
         raise HTTPException(
             503,
@@ -5706,9 +5757,17 @@ async def fetch_plugin_submission_metadata_preview(
         token_statuses = parse_github_api_token_statuses(
             runtime_config.get("GITHUB_API_TOKEN_STATUS", "")
         )
-        headers = github_api_headers(user, settings, token_statuses=token_statuses)
-        uses_system_token = bool(headers.get("authorization")) and not user.get("github_token")
-        status_store = store if uses_system_token else None
+        installation_token = await optional_installation_token(
+            store,
+            settings,
+            ref.repo_url,
+            transport=getattr(app.state, "github_app_transport", None) if app else None,
+        )
+        headers = github_api_headers(user, settings, installation_token, token_statuses)
+        uses_site_token = github_token_from_headers(headers) in parse_github_api_tokens(
+            settings.github_api_token
+        )
+        status_store = store if uses_site_token else None
         try:
             async with httpx.AsyncClient(timeout=10, follow_redirects=True) as client:
                 metadata = await fetch_github_plugin_metadata_files(
@@ -5848,14 +5907,20 @@ async def fetch_plugin_github_metadata(
     token_statuses = parse_github_api_token_statuses(
         runtime_config.get("GITHUB_API_TOKEN_STATUS", "")
     )
-    headers = github_api_headers(user, settings, token, token_statuses)
+    installation_token = await optional_installation_token(
+        store,
+        settings,
+        ref.repo_url,
+        transport=getattr(app.state, "github_app_transport", None) if app else None,
+    )
+    headers = github_api_headers(user, settings, installation_token or token, token_statuses)
     uses_site_token = github_token_from_headers(headers) in parse_github_api_tokens(
         settings.github_api_token
     )
     status_store = store if uses_site_token else None
     source_headers = (
         headers
-        if uses_site_token
+        if installation_token or uses_site_token
         else github_api_headers(settings=settings, token_statuses=token_statuses)
     )
     try:
@@ -5867,7 +5932,11 @@ async def fetch_plugin_github_metadata(
                 headers,
                 store=status_store,
             )
-            if not repository:
+            if (
+                not repository
+                or repository.get("private")
+                or (installation_token and repository.get("private") is not False)
+            ):
                 return {}
             default_branch = str(repository.get("default_branch") or "main").strip() or "main"
             branch = ReviewSource(
@@ -6996,6 +7065,7 @@ def get_public_auth_config(
         }
     )
     auth.pop("oauth_credential_key_configured", None)
+    github_app = build_github_app_settings(settings, runtime_config or {})
     effective_email_provider = normalize_email_provider(
         runtime_config.get("EMAIL_PROVIDER", settings.email_provider)
         if runtime_config is not None
@@ -7009,6 +7079,9 @@ def get_public_auth_config(
     )
     return {
         **auth,
+        "github_app_enabled": github_app["enabled"],
+        "github_app_configured": github_app["configured"],
+        "github_app_slug": github_app["slug"],
         "oauth_providers": public_oauth_providers_config(settings, runtime_config),
         "email_service_enabled": effective_email_provider != "disabled",
         "terms_revision": digest_terms(effective_settings),
@@ -7064,6 +7137,11 @@ def settings_config_values(settings: Settings) -> dict[str, str]:
         ),
         "EMAIL_VERIFICATION_REQUIRED": serialize_bool(settings.email_verification_required),
         "GITHUB_ADMIN_ORG": settings.github_admin_org,
+        "GITHUB_APP_ENABLED": serialize_bool(settings.github_app_enabled),
+        "GITHUB_APP_ID": settings.github_app_id,
+        "GITHUB_APP_SLUG": settings.github_app_slug,
+        "GITHUB_APP_CLIENT_ID": settings.github_app_client_id,
+        "GITHUB_APP_CALLBACK_URL": settings.github_app_callback_url,
         "GITHUB_API_TOKEN": settings.github_api_token,
         "GITHUB_CALLBACK_URL": settings.github_callback_url,
         "GITHUB_CLIENT_ID": settings.github_client_id,
@@ -7234,6 +7312,7 @@ def redact_setup_infrastructure(config: dict[str, Any]) -> dict[str, Any]:
         "site": {**config["site"]},
         "auth": {**config["auth"]},
         "github": redact_github_settings(config.get("github", {})),
+        "github_app": config["github_app"],
         "gitlab": redact_github_settings(config.get("gitlab", {})),
         "gitee": redact_github_settings(config.get("gitee", {})),
         "atomgit": redact_github_settings(config.get("atomgit", {})),
@@ -7254,6 +7333,7 @@ def build_system_settings(
         "site": build_site_settings(settings, runtime_config),
         "auth": build_auth_settings(settings, runtime_config),
         "github": build_github_settings(settings, runtime_config),
+        "github_app": build_github_app_settings(settings, runtime_config),
         "gitlab": build_oauth_provider_settings(settings, runtime_config, "gitlab"),
         "gitee": build_oauth_provider_settings(settings, runtime_config, "gitee"),
         "atomgit": build_oauth_provider_settings(settings, runtime_config, "atomgit"),
@@ -7354,6 +7434,41 @@ def build_oauth_provider_settings(
             getattr(settings, "atomgit_api_base_url", ATOMGIT_DEFAULT_API_BASE),
         )
     return result
+
+
+def github_app_option_values(config: GithubAppSetupConfig | None) -> dict[str, str]:
+    if config is None:
+        return {}
+    return {
+        "GITHUB_APP_ENABLED": serialize_bool(config.enabled),
+        "GITHUB_APP_ID": config.app_id,
+        "GITHUB_APP_SLUG": config.slug,
+        "GITHUB_APP_CLIENT_ID": config.client_id,
+        "GITHUB_APP_CALLBACK_URL": config.callback_url,
+    }
+
+
+def github_app_settings_updates(options: dict[str, str]) -> dict[str, str | bool]:
+    return {
+        key.lower(): parse_bool(value) if key == "GITHUB_APP_ENABLED" else value
+        for key, value in options.items()
+        if key in GITHUB_APP_OPTION_KEYS
+    }
+
+
+def build_github_app_settings(settings: Settings, runtime_config: dict[str, str]) -> dict[str, Any]:
+    effective = settings.with_updates(**github_app_settings_updates(runtime_config))
+    return {
+        "enabled": effective.github_app_enabled,
+        "app_id": effective.github_app_id,
+        "slug": effective.github_app_slug,
+        "client_id": effective.github_app_client_id,
+        "callback_url": effective.github_app_callback_url,
+        "configured": effective.github_app_configured,
+        "client_secret_configured": bool(effective.github_app_client_secret),
+        "private_key_configured": bool(effective.github_app_private_key.strip()),
+        "webhook_secret_configured": bool(effective.github_app_webhook_secret),
+    }
 
 
 def build_github_settings(settings: Settings, runtime_config: dict[str, str]) -> dict[str, Any]:
@@ -7613,6 +7728,7 @@ def runtime_values_from_system_settings(
         "PUBLIC_LOGIN_ENABLED": serialize_bool(payload.auth.public_login_enabled),
         "SERVICE_TERMS_ENABLED": serialize_bool(payload.auth.service_terms_enabled),
         "SERVICE_TERMS_TEXT": payload.auth.service_terms_text,
+        **github_app_option_values(payload.github_app),
         "GITHUB_ADMIN_ORG": payload.github.admin_org,
         "GITHUB_CALLBACK_URL": payload.github.callback_url,
         "GITHUB_CLIENT_ID": payload.github.client_id,
@@ -7775,6 +7891,9 @@ def settings_from_system_settings(
         login_agreement_text=payload.auth.login_agreement_text,
         service_terms_enabled=payload.auth.service_terms_enabled,
         service_terms_text=payload.auth.service_terms_text,
+        **github_app_settings_updates(
+            {**runtime_config, **github_app_option_values(payload.github_app)}
+        ),
         github_client_id=payload.github.client_id,
         github_client_secret=current.github_client_secret,
         github_callback_url=payload.github.callback_url,

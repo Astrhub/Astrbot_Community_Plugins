@@ -27,7 +27,7 @@
 
 - **非破坏性绑定**：已登录的邮箱用户或本地管理员绑定 GitHub OAuth 时，系统将身份写入 `market_oauth_identities` 并同步兼容字段，不会覆盖原有 `auth_source`、`public_username` 以及已自定义的头像和显示名。若该 GitHub 账号此前仅以无密码、无邮箱的普通 OAuth 身份登录过，且当前操作者为管理员，则将其名下记录合并到当前管理员账号。
 - **防锁死解绑**：用户解绑 `market_oauth_identities` 中的身份时，必须已设置本地密码或至少保留另一条有效 OAuth 绑定，禁止解绑唯一登录方式。
-- **存量插件与权限回落**：解绑 OAuth 不会删除或自动下架已上架/审核中的插件或已发布 CDN 包；作者仍可直接自下架插件或关闭 CDN，但在重新绑定 OAuth 前不能提交新插件、重新申请上架、修改仓库地址或开启 CDN。
+- **存量插件与权限回落**：解绑 OAuth 不会删除或下架插件及已发布包。作者仍可自下架或关闭 CDN；提交、重新上架、修改仓库和开启 CDN 均需对应仓库的有效 OAuth 或 GitHub App 授权。
 - **按身份清理**：解绑多个 GitHub 身份之一时保留其他身份的兼容字段和仓库授权，仅删除被解绑身份对应的会话凭据；最后一个 GitHub 身份解绑后，旧凭据不能继续访问仓库。
 
 ## 会话与 Cookie
@@ -59,8 +59,8 @@ Cookie 安全属性如下：
 | 分层 | 推导条件 | 能力范围 |
 | --- | --- | --- |
 | 游客（`guest` / `public`） | 未登录 | 浏览插件、详情、作者页、公告与 AstrBot 插件源 |
-| 注册用户（`user`） | 已登录、`role = user`、无有效 OAuth 绑定且无上架/待审插件 | 评论、点赞、回复、站内信、个人资料与只读（`market:read`）个人 API Key；绑定 OAuth 后升级为开发者 |
-| 开发者（`developer`） | `role = user` 且存在至少一条有效 OAuth 绑定，或名下仍有上架/待审插件 | 包含注册用户全部能力；有有效 OAuth 绑定时可提交与上架插件、管理仓库/CDN、上传制品并创建写入（`market:write`）个人 API Key |
+| 注册用户（`user`） | 已登录、`role = user`，无有效 OAuth 绑定、GitHub App 安装或上架/待审插件 | 评论、点赞、回复、站内信、个人资料与只读（`market:read`）个人 API Key |
+| 开发者（`developer`） | `role = user` 且有有效 OAuth 绑定、GitHub App 安装或上架/待审插件 | 凭目标仓库授权提交与上架插件、管理仓库/CDN、上传制品；创建 `market:write` 个人 API Key 仍需有效 OAuth |
 | 管理员（`admin`） | `role = admin` | 审核上架/下架插件、处理包审查、删除评论、禁言用户、刷新任意插件元数据、颁发全局 API Key（`/v1/admin/*`） |
 | 核心管理员（`core_admin`） | `role = core_admin` | 管理系统设置、认证/验证开关、邮件、审查策略、管理员队伍、本地用户与全站公告（`/v1/core/*`、`/v1/admin/settings`）；可管理任意插件 CDN |
 
@@ -101,6 +101,8 @@ API Key 面向自动化工具与客户端接入，通过 `Authorization: Bearer 
 
 系统设置中的各平台 OAuth Client Secret（`GITHUB_CLIENT_SECRET`、`GITLAB_CLIENT_SECRET`、`GITEE_CLIENT_SECRET`、`ATOMGIT_CLIENT_SECRET`、`GITEA_CLIENT_SECRET`）与独立主加密密钥 `OAUTH_CREDENTIAL_KEY` 仅由部署环境变量注入，**不会**写入持久化配置表 `market_options`，也不通过管理接口明文回显。启用任何 OAuth 平台（含 GitHub）都必须配置至少 16 字符的 `OAUTH_CREDENTIAL_KEY`；缺失或过短时登录、回调与凭据写入直接返回 `503 oauth_credential_key_unconfigured`，不回退至 `GITHUB_CLIENT_SECRET`。SMTP 密码、Cloudflare Email API Token 以及用户的 `github_token` 在接口中统一遮蔽为 `********`，提交遮蔽值时保留原密钥。
 
+GitHub App 的 Client Secret、RSA 私钥和 Webhook Secret 只从部署环境读取，管理接口只返回配置状态。操作者的 GitHub App 用户令牌仅用于绑定回调；安装令牌仅缓存在 API 进程内。
+
 ### GitHub API Token 轮转
 
 `GITHUB_API_TOKEN` 支持使用逗号、分号或换行配置多个 Token，后端通过 `app.state.github_api_token_index` 轮转调用 GitHub API 以缓解速率限制。遇到上游限流时显式向调用方报告错误，不静默吞错。核心管理员可在 `/admin/settings` 中测试并轮换站点 Token。
@@ -137,7 +139,7 @@ API Key 面向自动化工具与客户端接入，通过 `Authorization: Bearer 
 所有外部输入（插件元数据、README、仓库文件预览、评论）均视为不可信数据：
 
 - **插件名校验**：必须符合 `astrbot_plugin_*` 命名格式。
-- **仓库地址校验**：必须为受支持 OAuth Git 平台（`github.com`、`gitlab.com`、`gitee.com`、`atomgit.com` / `gitcode.com`、`gitea.com`）的公开 HTTPS 仓库地址；社区模式下提交者必须通过对应平台 OAuth 证明仓库维护权限并写入 `market_git_repository_bindings`，本地单进程模式下仅管理员在不启用 CDN 时可直填白名单内的公开仓库地址。
+- **仓库地址校验**：必须为受支持 OAuth Git 平台（`github.com`、`gitlab.com`、`gitee.com`、`atomgit.com` / `gitcode.com`、`gitea.com`）的公开 HTTPS 仓库地址；社区模式下提交者必须通过对应平台 OAuth 或 GitHub App 安装证明仓库维护权限并写入 `market_git_repository_bindings`，本地单进程模式下仅管理员在不启用 CDN 时可直填白名单内的公开仓库地址。
 - **分类与标签限制**：插件分类必须在官方白名单内，标签数量受 `MAX_PLUGIN_TAGS`（默认 8）限制。
 - **Markdown 与预览清洗**：前端先通过 `marked` 渲染 Markdown，再由 `DOMPurify` 清洗输出，并在写入 `v-html` 前再次执行最终 `DOMPurify` 门禁；图片预览强制校验 `http(s)://` 协议。
 - **海外媒体与头像受限代理**：服务端仅对已登记的海外平台（`GitLab.com`、`Gitea`）插件 Logo（`/v1/plugins/{id}/logo`）、README 仓库内图片（`/v1/plugins/{id}/readme-asset`）与白名单海外头像域名（`/v1/authors/{username}/avatar`、`/v1/me/avatar`）提供代理；国内平台（Gitee / AtomGit）保持浏览器直连并设置 `referrerpolicy="no-referrer"`，GitHub 沿用既有 jsDelivr / raw 规则。代理接口不接受任意 URL，强制校验仓库内相对路径、文件大小上限与栅格图片魔数（仅放行 PNG/JPEG/GIF/WebP/AVIF，拒绝 SVG/HTML），并输出 `X-Content-Type-Options: nosniff`。

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote, urlparse
@@ -14,6 +14,8 @@ GITHUB_API_BASE = "https://api.github.com"
 GITHUB_ARCHIVE_BASE = "https://codeload.github.com"
 GITHUB_DOWNLOAD_HOSTS = frozenset({"github.com", "www.github.com"})
 COMMIT_PATTERN = re.compile(r"^[a-f0-9]{40}$")
+
+RepositoryTokenLoader = Callable[[str, bool], Awaitable[str]]
 
 
 class GithubSourceError(RuntimeError):
@@ -138,7 +140,14 @@ def _is_valid_release_asset_url(url: str, *, owner: str, repo_name: str) -> bool
 
 
 class GithubSourceClient:
-    def __init__(self, token: str = "", client: httpx.AsyncClient | None = None) -> None:
+    def __init__(
+        self,
+        token: str = "",
+        client: httpx.AsyncClient | None = None,
+        *,
+        token_loader: RepositoryTokenLoader | None = None,
+    ) -> None:
+        self.token_loader = token_loader
         headers = {
             "accept": "application/vnd.github+json",
             "user-agent": "AstrBot-Community-Plugins/ArtifactWorker",
@@ -275,6 +284,8 @@ class GithubSourceClient:
     ) -> AsyncIterator[bytes]:
         try:
             headers = {"accept": "application/octet-stream"} if source.release_asset_id else {}
+            if source.release_asset_id and self.token_loader:
+                headers.update(await self._release_asset_credentials(source))
             async with self.archive_client.stream(
                 "GET", source.archive_url, headers=headers
             ) as response:
@@ -291,6 +302,29 @@ class GithubSourceClient:
                 "github_archive_unavailable", "GitHub 插件包下载失败", retryable=True
             ) from exc
 
+    async def _release_asset_credentials(self, source: ResolvedGithubSource) -> dict[str, str]:
+        canonical = normalize_github_repo(source.repo_url)
+        if f"https://github.com/{source.owner}/{source.repo_name}".lower() != canonical:
+            raise GithubSourceError("github_repository_changed", "附件来源与登记的仓库不符")
+        headers = await self._api_credentials(canonical, allow_site_token=False)
+        if headers:
+            path = "/repos/" + canonical.removeprefix("https://github.com/")
+            repository = await self._request_json(path, allow_not_found=False, headers=headers)
+            if (
+                not repository
+                or repository.get("private") is not False
+                or repository.get("archived") is not False
+                or repository.get("disabled", False) is not False
+                or str(repository.get("id") or "") != source.repo_external_id
+                or str(repository.get("full_name") or "").lower() != path.removeprefix("/repos/")
+            ):
+                raise GithubSourceError("github_repository_changed", "附件所属仓库已变化")
+        return headers
+
+    async def _api_credentials(self, repo: str, *, allow_site_token: bool = True) -> dict[str, str]:
+        token = await self.token_loader(repo, allow_site_token) if self.token_loader else ""
+        return {"authorization": f"Bearer {token}"} if token else {}
+
     async def _get_json(self, path: str) -> dict[str, Any]:
         payload = await self._request_json(path, allow_not_found=False)
         assert payload is not None
@@ -299,9 +333,14 @@ class GithubSourceClient:
     async def _get_optional_json(self, path: str) -> dict[str, Any] | None:
         return await self._request_json(path, allow_not_found=True)
 
-    async def _request_json(self, path: str, *, allow_not_found: bool) -> dict[str, Any] | None:
+    async def _request_json(
+        self, path: str, *, allow_not_found: bool, headers: dict[str, str] | None = None
+    ) -> dict[str, Any] | None:
         try:
-            response = await self.client.get(f"{GITHUB_API_BASE}{path}")
+            if headers is None:
+                owner, name = path.removeprefix("/repos/").split("/")[:2]
+                headers = await self._api_credentials(f"https://github.com/{owner}/{name}")
+            response = await self.client.get(f"{GITHUB_API_BASE}{path}", headers=headers)
         except httpx.TimeoutException as exc:
             raise GithubSourceError(
                 "github_api_timeout", "GitHub API 请求超时", retryable=True

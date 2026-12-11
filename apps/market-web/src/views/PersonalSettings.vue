@@ -82,7 +82,11 @@ const isAdminUser = computed(() =>
 );
 const isDeveloper = computed(() => {
   if (typeof currentUser.value?.is_developer === "boolean") return currentUser.value.is_developer;
-  return Boolean(currentUser.value?.github_login || isAdminUser.value);
+  return Boolean(
+    currentUser.value?.github_login ||
+    currentUser.value?.has_github_app_installation ||
+    isAdminUser.value,
+  );
 });
 const fallbackNotificationEmail = computed(() => {
   if (currentUser.value?.email_verified && currentUser.value?.email) {

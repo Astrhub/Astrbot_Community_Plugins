@@ -319,6 +319,69 @@ export interface GithubPluginRepository {
   description: string;
   fork?: boolean;
   submitted?: boolean;
+  auth_source?: "oauth" | "github_app";
+  installation_id?: string | null;
+}
+
+/** Git 平台仓库列表响应；`restricted_organizations` 仅 GitHub 在存在受限组织时返回。 */
+export interface PluginRepositoriesResponse {
+  items: GithubPluginRepository[];
+  next_page: number | null;
+  restricted_organizations?: string[];
+}
+
+export type GithubAppInstallationStatus = "active" | "suspended" | "deleted" | "revoked";
+
+export type GithubAppAccountType = "Organization" | "User";
+
+/** 当前账号关联的 GitHub App 安装记录。 */
+export interface GithubAppInstallation {
+  installation_id: string;
+  app_id: string;
+  account_id: string;
+  account_login: string;
+  account_type: GithubAppAccountType;
+  linked_user_id?: string;
+  installed_by_github_id?: string;
+  installed_by_github_login?: string;
+  repository_selection: "all" | "selected";
+  permissions?: Record<string, string>;
+  status: GithubAppInstallationStatus;
+  revoke_reason?: string;
+  synced_at?: string | null;
+  revoked_at?: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+/** GitHub App 安装授权下的公开插件仓库摘要。 */
+export interface GithubAppInstallationRepo {
+  installation_id: string;
+  repo_external_id: string;
+  normalized_repo: string;
+  repo_url: string;
+  full_name: string;
+  owner_id: string;
+  owner_login: string;
+}
+
+/** `GET /v1/me/github-app/installations` 响应。 */
+export interface GithubAppInstallationsResponse {
+  items: GithubAppInstallation[];
+  repositories: GithubAppInstallationRepo[];
+}
+
+/** 管理员设置中的 GitHub App 非敏感配置与环境密钥状态。 */
+export interface GithubAppConfig {
+  enabled: boolean;
+  app_id: string;
+  slug: string;
+  client_id: string;
+  callback_url: string;
+  configured: boolean;
+  client_secret_configured: boolean;
+  private_key_configured: boolean;
+  webhook_secret_configured: boolean;
 }
 
 export interface Announcement {
@@ -361,6 +424,8 @@ export interface User {
   account_tier?: AccountTier;
   is_developer?: boolean;
   has_oauth_binding?: boolean;
+  has_github_app_installation?: boolean;
+  can_submit_plugin?: boolean;
   has_active_plugins?: boolean;
   has_password?: boolean;
   oauth_identities?: OAuthIdentity[];
@@ -456,6 +521,9 @@ export interface AuthConfig {
   gitee_login_enabled?: boolean;
   atomgit_login_enabled?: boolean;
   gitea_login_enabled?: boolean;
+  github_app_enabled?: boolean;
+  github_app_configured?: boolean;
+  github_app_slug?: string;
   oauth_providers?: PublicOAuthProviderInfo[];
   oauth_credential_key_configured?: boolean;
   public_login_enabled: boolean;
@@ -499,6 +567,7 @@ export interface SetupSubmitPayload {
   admin: { username: string; password: string };
   postgres?: Partial<DbHostConfig>;
   redis?: Partial<DbHostConfig>;
+  github_app?: Partial<GithubAppConfig>;
 }
 
 /** 初始化向导配置。 */
@@ -514,6 +583,7 @@ export interface SetupConfig {
     scope: string;
     admin_org: string;
   };
+  github_app: GithubAppConfig;
   gitlab?: OAuthProviderConfig;
   gitee?: OAuthProviderConfig;
   atomgit?: OAuthProviderConfig;

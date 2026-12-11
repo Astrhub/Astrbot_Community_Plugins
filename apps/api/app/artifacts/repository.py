@@ -783,6 +783,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                 "user_id",
                 "plugin_owner_user_id",
                 "binding_generation",
+                "installation_id",
                 "github_user_id",
                 "provider_user_id",
             ],

@@ -201,7 +201,9 @@ create_app(settings, store)
 | `POST` | `/v1/me/email/change/request` · `verify` | 修改或绑定登录邮箱（随 `EMAIL_VERIFICATION_REQUIRED` 开关决定是否需验证码） |
 | `GET` / `DELETE` | `/v1/me/oauth-identities[/{id}]` | 查看或解绑已绑定的 OAuth 身份（保留防锁死保护） |
 | `GET` | `/v1/me/plugins` | 我的插件列表（开发者及以上在 OpenAPI/llms 中可见） |
-| `GET` | `/v1/me/github/repositories` · `/v1/me/git/{provider}/repositories` | 列出当前 OAuth 授权下 GitHub 或第三方平台可管理的公开 `astrbot_plugin_*` 仓库 |
+| `GET` | `/v1/me/github/repositories` · `/v1/me/git/{provider}/repositories` | 列出个人 OAuth 或所绑定的 GitHub App 安装授权的公开插件仓库 |
+| `GET` | `/v1/auth/github-app/install` | 为当前账号发起 GitHub App 安装授权（跳转 GitHub） |
+| `GET` / `POST` / `DELETE` | `/v1/me/github-app/installations[/{id}[/sync]]` | 查看本账号 GitHub App 安装与公开插件仓库、同步快照或解除本站绑定 |
 | `GET` / `POST` / `DELETE` | `/v1/me/api-keys[/{id}]` | 个人 API Key 管理（注册用户仅只读，开发者及以上可创建写入 Key） |
 | `GET` / `POST` / `DELETE` | `/v1/me/notifications[/{id}]` | 通知分页查询、未读计数、标记已读与单条/批量/清空删除 |
 
@@ -255,7 +257,7 @@ create_app(settings, store)
 
 ### 五级身份与能力矩阵
 
-数据库 `market_users.role` 仅保存管理层级（`user` / `admin` / `core_admin`），`developer` 按有效 OAuth 绑定或存量上架/待审插件实时推导：
+数据库 `market_users.role` 仅保存管理层级（`user` / `admin` / `core_admin`），`developer` 按有效 OAuth 绑定、有效 GitHub App 安装或存量上架/待审插件实时推导：
 
 | 能力 | `core_admin` | `admin` | `developer` | `user` | `guest` |
 | --- | :---: | :---: | :---: | :---: | :---: |
@@ -263,7 +265,8 @@ create_app(settings, store)
 | 管理管理员队伍、创建/删除本地用户、发布公告 | 支持 | — | — | — | — |
 | 审核上架/下架、审查插件包、删除任意评论、禁言用户 | 支持 | 支持 | — | — | — |
 | 管理任意插件 CDN | 支持 | 仅自有插件 | 仅自有插件 | — | — |
-| 提交插件、修改仓库、上传制品、创建 `market:write` API Key | 支持 | 支持 | 需有效 OAuth（存量自下架/关 CDN 除外） | — | — |
+| 提交插件、修改仓库、上传制品 | 支持 | 支持 | 需有效 OAuth 或对应仓库的 GitHub App 安装授权 | — | — |
+| 创建 `market:write` API Key | 支持 | 支持 | 需有效 OAuth | — | — |
 | 评论、点赞、回复、站内信、创建 `market:read` API Key | 支持 | 支持 | 支持 | 支持 | — |
 | 浏览插件、详情、作者页与插件源 | 支持 | 支持 | 支持 | 支持 | 支持 |
 

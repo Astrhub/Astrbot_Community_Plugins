@@ -329,11 +329,13 @@ EMAIL_PROVIDER=disabled
 | --- | --- | --- |
 | **核心管理员（`core_admin`）** | 首次向导或环境引导创建 | 管理系统设置、认证/验证开关、管理员队伍、本地用户、公告与任意插件 CDN |
 | **普通管理员（`admin`）** | 核心管理员任命或命中 `GITHUB_ADMIN_ORG` | 审核上架/下架插件、处理包审查、删除评论、禁言用户、刷新任意插件元数据 |
-| **开发者（`developer`）** | 绑定至少一个 OAuth 账号或名下存在上架/待审插件 | 包含注册用户全部能力；有有效 OAuth 绑定时可提交与上架插件、配置 CDN、上传制品及创建写入权限（`market:write`）个人 API Key |
-| **注册用户（`user`）** | 通过邮箱注册或本地创建且无有效 OAuth 绑定与存量插件 | 浏览、评论、点赞、站内信通知、管理个人资料与只读（`market:read`）个人 API Key |
+| **开发者（`developer`）** | 有效 OAuth 绑定、有效 GitHub App 安装或名下有上架/待审插件 | 可凭目标仓库授权提交、配置 CDN 和上传制品；创建 `market:write` 个人 API Key 仍需绑定 OAuth |
+| **注册用户（`user`）** | 已登录，无上述绑定、安装或存量插件 | 浏览、评论、点赞、站内信通知、管理个人资料与只读（`market:read`）个人 API Key |
 | **游客（`guest`）** | 未登录 | 浏览公开插件、详情、作者页、公告与 AstrBot 插件源 |
 
 邮箱注册账号与 GitHub OAuth 身份解耦，OAuth 绑定记录保存在通用 `market_oauth_identities` 表中。OAuth 用户不会自动成为核心管理员；受信任组织成员（`GITHUB_ADMIN_ORG`）登录后可自动提权为 `admin`。权限实现位于 [apps/api/app/auth.py](apps/api/app/auth.py) 与 [apps/api/app/oauth_identities.py](apps/api/app/oauth_identities.py)，完整安全模型见 [docs/security.md](docs/security.md)。
+
+团队可通过 [GitHub App 安装授权](docs/github-repository-selection.md#团队-github-app-授权) 管理组织插件仓库，无需绑定员工个人 OAuth。
 
 ## AstrBot 集成
 

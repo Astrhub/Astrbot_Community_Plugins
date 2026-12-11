@@ -3,12 +3,13 @@ import { defineStore } from "pinia";
 import type {
   Announcement,
   AnnouncementImageUpload,
-  GithubPluginRepository,
   AdminUser,
   ApiKey,
   AppNotification,
   Comment,
   CommentImageUpload,
+  GithubAppInstallation,
+  GithubAppInstallationsResponse,
   HelpSection,
   MarketConfig,
   OAuthProviderKey,
@@ -19,6 +20,7 @@ import type {
   PluginChangelogDocument,
   PluginDetail,
   PluginReadmeDocument,
+  PluginRepositoriesResponse,
   PluginSortBy,
   PluginSubmissionMetadataPreview,
   PluginVersionsResponse,
@@ -147,6 +149,9 @@ const DEFAULT_SITE_CONFIG: SiteConfig = Object.freeze({
     gitee_login_enabled: false,
     atomgit_login_enabled: false,
     gitea_login_enabled: false,
+    github_app_enabled: false,
+    github_app_configured: false,
+    github_app_slug: "",
     oauth_providers: [],
     public_login_enabled: true,
     email_registration_enabled: false,
@@ -204,6 +209,17 @@ const createDefaultSetupConfig = (): SetupConfig => ({
     callback_url: `${BASE_URL}/v1/auth/github/callback`,
     scope: "read:user user:email read:org",
     admin_org: "",
+  },
+  github_app: {
+    enabled: false,
+    app_id: "",
+    slug: "",
+    client_id: "",
+    callback_url: `${BASE_URL}/v1/auth/github-app/callback`,
+    configured: false,
+    client_secret_configured: false,
+    private_key_configured: false,
+    webhook_secret_configured: false,
   },
   gitlab: {
     client_id: "",
@@ -795,6 +811,7 @@ export const usePluginStore = defineStore("plugins", () => {
       admin: { ...defaults.admin, ...value.admin },
       auth: { ...defaults.auth, ...value.auth },
       github: { ...defaults.github, ...value.github },
+      github_app: { ...defaults.github_app, ...value.github_app },
       gitlab: { ...defaults.gitlab!, ...value.gitlab },
       gitee: { ...defaults.gitee!, ...value.gitee },
       atomgit: { ...defaults.atomgit!, ...value.atomgit },
@@ -1576,6 +1593,56 @@ export const usePluginStore = defineStore("plugins", () => {
     loginWithOAuth("github", destination, options);
   }
 
+  function installGithubApp(returnTo?: string): void {
+    const params = new URLSearchParams();
+    if (typeof returnTo === "string" && returnTo.trim()) {
+      params.set("return_to", returnTo.trim());
+    }
+    const query = params.toString() ? `?${params.toString()}` : "";
+    window.location.href = `${apiBaseUrl}/v1/auth/github-app/install${query}`;
+  }
+
+  async function loadGithubAppInstallations(): Promise<GithubAppInstallationsResponse> {
+    const response = await fetch(`${apiBaseUrl}/v1/me/github-app/installations`, {
+      credentials: "include",
+      cache: "no-store",
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(apiErrorMessage(data, "加载 GitHub App 授权失败"));
+    return {
+      items: Array.isArray(data.items) ? data.items : [],
+      repositories: Array.isArray(data.repositories) ? data.repositories : [],
+    };
+  }
+
+  async function syncGithubAppInstallation(installationId: string): Promise<GithubAppInstallation> {
+    const response = await fetch(
+      `${apiBaseUrl}/v1/me/github-app/installations/${encodeURIComponent(installationId)}/sync`,
+      {
+        method: "POST",
+        credentials: "include",
+      },
+    );
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(apiErrorMessage(data, "同步 GitHub App 安装失败"));
+    return data.installation as GithubAppInstallation;
+  }
+
+  async function unlinkGithubAppInstallation(
+    installationId: string,
+  ): Promise<GithubAppInstallation> {
+    const response = await fetch(
+      `${apiBaseUrl}/v1/me/github-app/installations/${encodeURIComponent(installationId)}`,
+      {
+        method: "DELETE",
+        credentials: "include",
+      },
+    );
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(apiErrorMessage(data, "解除 GitHub App 绑定失败"));
+    return data.installation as GithubAppInstallation;
+  }
+
   async function loginWithPassword(payload: {
     username: string;
     password: string;
@@ -1894,9 +1961,7 @@ export const usePluginStore = defineStore("plugins", () => {
     return data as PluginSubmissionMetadataPreview;
   }
 
-  async function loadGithubRepositories(
-    page = 1,
-  ): Promise<{ items: GithubPluginRepository[]; next_page: number | null }> {
+  async function loadGithubRepositories(page = 1): Promise<PluginRepositoriesResponse> {
     const response = await fetch(`${apiBaseUrl}/v1/me/github/repositories?page=${page}`, {
       credentials: "include",
       cache: "no-store",
@@ -1906,13 +1971,19 @@ export const usePluginStore = defineStore("plugins", () => {
       throw Object.assign(new Error(apiErrorMessage(data, "仓库列表加载失败")), {
         code: data.code,
       });
-    return data;
+    return {
+      items: Array.isArray(data.items) ? data.items : [],
+      next_page: typeof data.next_page === "number" ? data.next_page : null,
+      restricted_organizations: Array.isArray(data.restricted_organizations)
+        ? data.restricted_organizations.map(String)
+        : [],
+    };
   }
 
   async function loadProviderRepositories(
     provider: OAuthProviderKey,
     page = 1,
-  ): Promise<{ items: GithubPluginRepository[]; next_page: number | null }> {
+  ): Promise<PluginRepositoriesResponse> {
     if (provider === "github") {
       return loadGithubRepositories(page);
     }
@@ -1928,7 +1999,10 @@ export const usePluginStore = defineStore("plugins", () => {
       throw Object.assign(new Error(apiErrorMessage(data, "仓库列表加载失败")), {
         code: data.code,
       });
-    return data;
+    return {
+      items: Array.isArray(data.items) ? data.items : [],
+      next_page: typeof data.next_page === "number" ? data.next_page : null,
+    };
   }
 
   function setSearchQuery(query: string): void {
@@ -2024,6 +2098,10 @@ export const usePluginStore = defineStore("plugins", () => {
     loadCurrentUser,
     loginWithGithub,
     loginWithOAuth,
+    installGithubApp,
+    loadGithubAppInstallations,
+    syncGithubAppInstallation,
+    unlinkGithubAppInstallation,
     loginWithPassword,
     registerWithEmailDirect,
     requestEmailRegisterCode,

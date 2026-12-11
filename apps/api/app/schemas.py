@@ -1,7 +1,18 @@
 from __future__ import annotations
 
 from datetime import datetime
-from pydantic import BaseModel, Field, field_validator, model_validator
+from typing import Self
+
+from fastapi.exceptions import RequestValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ModelWrapValidatorHandler,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from .config import DEFAULT_EMAIL_FROM_NAME, normalize_smtp_auth_method, normalize_smtp_encryption
 
@@ -428,6 +439,29 @@ class GithubSetupConfig(BaseModel):
         return value.strip()
 
 
+class GithubAppSetupConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    enabled: bool = False
+    app_id: str = ""
+    slug: str = ""
+    client_id: str = ""
+    callback_url: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def drop_readonly_status(cls, value: object) -> object:
+        if not isinstance(value, dict):
+            return value
+        readonly = {
+            "configured",
+            "client_secret_configured",
+            "private_key_configured",
+            "webhook_secret_configured",
+        }
+        return {key: item for key, item in value.items() if key not in readonly}
+
+
 class PluginGithubRefreshPayload(BaseModel):
     github_token: str = ""
     save_token: bool = False
@@ -524,7 +558,28 @@ class EmailSetupConfig(BaseModel):
         return provider
 
 
-class SystemSettingsPayload(BaseModel):
+class _SettingsRequest(BaseModel):
+    github_app: GithubAppSetupConfig | None = None
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def validate_without_echoing_input(
+        cls, value: object, handler: ModelWrapValidatorHandler[Self]
+    ) -> Self:
+        try:
+            return handler(value)
+        except ValidationError as exc:
+            # Missing fields can expose the entire settings request in validation errors.
+            issues = exc.errors(include_input=False, include_context=False, include_url=False)
+            for issue in issues:
+                loc = issue["loc"]
+                if issue["type"] == "extra_forbidden":
+                    loc = loc[:-1]
+                issue["loc"] = ("body", *loc)
+            raise RequestValidationError(issues) from None
+
+
+class SystemSettingsPayload(_SettingsRequest):
     site: SiteSetupConfig = Field(default_factory=SiteSetupConfig)
     auth: AuthSetupConfig = Field(default_factory=AuthSetupConfig)
     github: GithubSetupConfig = Field(default_factory=GithubSetupConfig)
@@ -564,7 +619,7 @@ class TestEmailPayload(BaseModel):
         return value.strip()
 
 
-class SetupConfig(BaseModel):
+class SetupConfig(_SettingsRequest):
     postgres: PostgresSetupConfig | None = None
     redis: RedisSetupConfig | None = None
     site: SiteSetupConfig = Field(default_factory=SiteSetupConfig)

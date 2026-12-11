@@ -12,7 +12,7 @@ from pydantic import ValidationError
 
 from ..auth import can_edit_plugin, is_admin, is_core_admin
 from ..github_authorization import require_repository_access
-from ..oauth_identities import has_bound_oauth_identity, is_developer_tier, resolve_account_tier
+from ..oauth_identities import has_submission_authorization, is_developer_tier, resolve_account_tier
 from .archive import PLUGIN_NAME_PATTERN, PrecheckError, normalize_supported_git_repo
 from .author_rereview import request_author_rereview
 from .comments import ReviewCommentError
@@ -195,11 +195,12 @@ def build_artifact_router() -> APIRouter:
         _require_service(request)
         user = await _require_user(request)
         _ensure_submission_allowed(user)
-        if not is_admin(user) and not await has_bound_oauth_identity(request.app.state.store, user):
+        store = request.app.state.store
+        if not is_admin(user) and not await has_submission_authorization(store, user):
             raise _http_error(
                 403,
                 "oauth_binding_required",
-                "请先绑定至少一个 OAuth 账号成为开发者后再登记插件",
+                "请先绑定 OAuth 账号或 GitHub App 安装后再登记插件",
             )
         data = payload.model_dump()
         data["category_explicit"] = "category" in payload.model_fields_set

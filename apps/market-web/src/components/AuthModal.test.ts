@@ -23,12 +23,14 @@ vi.mock("naive-ui", async (importOriginal) => {
   };
 });
 
-function mountAuthModal() {
+function mountAuthModal(configure?: (store: ReturnType<typeof usePluginStore>) => void) {
   const pinia = createPinia();
   setActivePinia(pinia);
   const store = usePluginStore();
   store.siteConfig.auth.public_login_enabled = true;
   store.siteConfig.auth.github_login_enabled = true;
+  store.siteConfig.auth.github_app_enabled = true;
+  store.siteConfig.auth.github_app_configured = true;
   store.siteConfig.auth.oauth_providers = [
     {
       provider: "github",
@@ -40,6 +42,7 @@ function mountAuthModal() {
       login_path: "/v1/auth/github/login",
     },
   ];
+  configure?.(store);
   const loginWithPasswordSpy = vi
     .spyOn(store, "loginWithPassword")
     .mockResolvedValue({ id: "u1", role: "user" });
@@ -102,5 +105,39 @@ describe("AuthModal trust device option", () => {
     expect(loginWithGithubSpy).toHaveBeenLastCalledWith(undefined, { trustDevice: true });
 
     wrapper.unmount();
+  });
+
+  it("shows the GitHub App hint only when the App is enabled and configured with a login method", () => {
+    const githubEnabled = mountAuthModal();
+    expect(githubEnabled.wrapper.text()).toContain("通过 GitHub App 授权组织仓库");
+    githubEnabled.wrapper.unmount();
+
+    const emailOnly = mountAuthModal((store) => {
+      store.siteConfig.auth.github_login_enabled = false;
+      store.siteConfig.auth.oauth_providers = [];
+      store.siteConfig.auth.email_registration_enabled = true;
+    });
+    expect(emailOnly.wrapper.text()).toContain("通过 GitHub App 授权组织仓库");
+    emailOnly.wrapper.unmount();
+
+    const notConfigured = mountAuthModal((store) => {
+      store.siteConfig.auth.github_app_configured = false;
+    });
+    expect(notConfigured.wrapper.text()).not.toContain("通过 GitHub App 授权组织仓库");
+    notConfigured.wrapper.unmount();
+
+    const appDisabled = mountAuthModal((store) => {
+      store.siteConfig.auth.github_app_enabled = false;
+    });
+    expect(appDisabled.wrapper.text()).not.toContain("通过 GitHub App 授权组织仓库");
+    appDisabled.wrapper.unmount();
+
+    const allDisabled = mountAuthModal((store) => {
+      store.siteConfig.auth.github_login_enabled = false;
+      store.siteConfig.auth.oauth_providers = [];
+      store.siteConfig.auth.email_registration_enabled = false;
+    });
+    expect(allDisabled.wrapper.text()).not.toContain("通过 GitHub App 授权组织仓库");
+    allDisabled.wrapper.unmount();
   });
 });
