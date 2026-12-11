@@ -9,6 +9,8 @@ from typing import Any
 
 
 from ..archive import ArchivePrechecker, PrecheckError, artifact_release_tag, read_member
+from ..metadata_runtime import ReleaseDirectory, precheck_selection, select_runtime
+from ..policy import parse_review_policy
 from ..models import JobType, ReviewStatus
 from ..storage import build_content_key
 from .base import StageContext, StageOutcome
@@ -19,8 +21,10 @@ LOGGER = logging.getLogger(__name__)
 class PrecheckStage:
     job_type = JobType.PRECHECK.value
 
-    def __init__(self, *, advanced_review_enabled: bool) -> None:
+    def __init__(self, *, advanced_review_enabled: bool, image_digest: str = "") -> None:
         self.advanced_review_enabled = advanced_review_enabled
+        self.image_digest = image_digest
+        self.directory = ReleaseDirectory()
 
     async def execute(self, context: StageContext) -> StageOutcome:
         current_status = str(context.artifact["review_status"])
@@ -69,16 +73,20 @@ class PrecheckStage:
             context = context.with_snapshots(artifact=snapshot, policy=policy)
 
         prechecker = context.require_tool("prechecker", ArchivePrechecker)
-        run = await context.repository.create_review_run(
-            {
-                "artifact_id": context.artifact["id"],
-                "type": "precheck",
-                "status": "running",
-                "attempt": context.attempt,
-                "ruleset_version": "p1.1",
-                "policy_version_id": context.artifact.get("policy_version_id"),
-            }
+        metadata_policy = (
+            parse_review_policy(context.policy["policy"]).metadata_runtime
+            if context.policy and (context.policy.get("policy") or {}).get("metadata_runtime")
+            else None
         )
+        run_fields = {
+            "artifact_id": context.artifact["id"],
+            "type": "precheck",
+            "status": "running",
+            "attempt": context.attempt,
+            "ruleset_version": "p1.1",
+            "policy_version_id": context.artifact.get("policy_version_id"),
+        }
+        run = None if metadata_policy else await context.repository.create_review_run(run_fields)
         with tempfile.TemporaryDirectory(prefix="artifact-precheck-") as directory:
             archive_path = Path(directory) / "source.zip"
             downloaded = await context.storage.download_quarantine(
@@ -97,6 +105,8 @@ class PrecheckStage:
                     expected_release_tag=artifact_release_tag(context.artifact),
                 )
             except PrecheckError as exc:
+                if run is None:
+                    run = await context.repository.create_review_run(run_fields)
                 await context.repository.complete_review_run(
                     run["id"],
                     {
@@ -133,6 +143,27 @@ class PrecheckStage:
                     details={"path": exc.path, "risk_level": risk},
                 )
 
+            selection = None
+            release_index = None
+            if metadata_policy:
+                runs = await context.repository.list_review_runs(str(context.artifact["id"]))
+                selection = precheck_selection(runs, str(context.artifact["policy_version_id"]))
+                if selection.get("error") == "runtime_selection_missing":
+                    release_index = await self.directory.get()
+                    selection = select_runtime(
+                        metadata_policy,
+                        result.metadata,
+                        self.image_digest,
+                        release_index,
+                    )
+                if (
+                    selection["error"] == "pypi_directory_unavailable"
+                    and metadata_policy.mode == "minimum"
+                    and context.attempt < int(context.job.get("max_attempts") or 1)
+                ):
+                    return StageOutcome.retryable_failure(
+                        selection["error"], "PyPI 发布目录暂不可用"
+                    )
             for warning in result.warnings:
                 LOGGER.warning(
                     "plugin metadata warning for artifact %s: %s",
@@ -162,6 +193,8 @@ class PrecheckStage:
                 tree_sha256=result.tree_sha256,
             )
             if not updated:
+                if metadata_policy:
+                    return await _recover_completed_precheck(context)
                 return StageOutcome.terminal_failure(
                     "artifact_state_changed",
                     "Artifact left precheck state",
@@ -169,41 +202,62 @@ class PrecheckStage:
             await context.repository.replace_artifact_files(
                 str(context.artifact["id"]), manifests, result.tree_sha256
             )
-            await context.repository.complete_review_run(
-                run["id"],
-                {
-                    "status": "succeeded",
-                    "summary": "基础校验通过",
-                    "coverage": {
-                        "outcome": "completed",
-                        "stage_name": "precheck",
-                        "file_count": len(result.members),
-                        "tree_sha256": result.tree_sha256,
-                    },
-                    "raw_result": {
-                        "version": result.version,
-                        "normalized_version": result.normalized_version,
-                        "file_count": len(result.members),
-                        "tree_sha256": result.tree_sha256,
-                        "metadata_warnings": list(result.warnings),
-                        "metadata": {
-                            key: result.metadata.get(key)
-                            for key in (
-                                "name",
-                                "display_name",
-                                "desc",
-                                "version",
-                                "author",
-                                "repo",
-                                "astrbot_version",
-                                "tags",
-                                "category",
-                            )
-                            if key in result.metadata
-                        },
+            report = {
+                "status": "succeeded",
+                "summary": "基础校验通过",
+                "coverage": {
+                    "outcome": "completed",
+                    "stage_name": "precheck",
+                    "file_count": len(result.members),
+                    "tree_sha256": result.tree_sha256,
+                },
+                "raw_result": {
+                    "version": result.version,
+                    "normalized_version": result.normalized_version,
+                    "file_count": len(result.members),
+                    "tree_sha256": result.tree_sha256,
+                    "metadata_warnings": list(result.warnings),
+                    "metadata": {
+                        key: result.metadata.get(key)
+                        for key in (
+                            "name",
+                            "display_name",
+                            "desc",
+                            "version",
+                            "author",
+                            "repo",
+                            "astrbot_version",
+                            "tags",
+                            "category",
+                        )
+                        if key in result.metadata
                     },
                 },
-            )
+            }
+            if selection is not None:
+                if selection["declared"]:
+                    report["raw_result"]["metadata"]["astrbot_version"] = selection["constraint"]
+                    if (
+                        selection["mode"] == "minimum"
+                        and selection["diagnostic"] == "non_string_ignored"
+                    ):
+                        report["raw_result"]["metadata"]["astrbot_version"] = None
+                report["raw_result"]["runtime_selection"] = selection
+                if release_index is not None:
+                    report["raw_result"]["pypi_stable_releases"] = [
+                        str(version) for version in release_index.versions
+                    ]
+                # Insert the completed snapshot atomically; concurrent prechecks keep the first.
+                await context.repository.create_review_run(
+                    {
+                        **run_fields,
+                        **report,
+                        "idempotency_key": f"precheck-runtime:{context.artifact['id']}:{run_fields['policy_version_id']}",
+                    }
+                )
+            else:
+                assert run is not None
+                await context.repository.complete_review_run(run["id"], report)
         await context.repository.transition_review_status(
             str(context.artifact["id"]), ReviewStatus.SCANNING.value
         )

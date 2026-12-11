@@ -11,6 +11,7 @@ from app.runtime_runner.probe.smoke import (
     AstrBotLifecycleSession,
     AstrBotPluginObservation,
     AstrBotSmokeProbe,
+    SubmittedHookError,
     _verify_astrbot_contract,
     _verify_plugin_manager_contract,
     build_astrbot_lifecycle_session,
@@ -38,12 +39,12 @@ class FakeSession:
     async def startup(self) -> None:
         self.calls.append("startup")
         if self.startup_error:
-            raise RuntimeError("startup failed with secret")
+            raise SubmittedHookError("RuntimeError: startup failed with secret")
 
     async def terminate_plugin(self) -> None:
         self.calls.append("terminate")
         if self.termination_error:
-            raise RuntimeError("termination failed")
+            raise SubmittedHookError("RuntimeError: termination failed")
 
     async def close(self) -> None:
         self.calls.append("close")

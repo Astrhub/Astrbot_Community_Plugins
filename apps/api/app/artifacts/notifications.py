@@ -76,11 +76,11 @@ STATUS_COPY: dict[str, NotificationCopy] = {
         "[发布结果] 插件 CDN 包已发布",
         "该版本的 CDN 插件包已发布，可在插件版本页下载。",
         "已发布",
-        "已发布过审的不可变 CDN 插件包",
+        "该版本的不可变 CDN 插件包已发布",
     ),
     "artifact_publish_failed": NotificationCopy(
         "[发布结果] 插件 CDN 包发布失败",
-        "该版本已通过审查，但 CDN 发布失败；当前稳定 CDN 包不会被覆盖。",
+        "该版本未能发布 CDN 插件包，当前稳定 CDN 包不会被覆盖。",
         "发布失败",
         "CDN 发布未完成，旧稳定包保持不变",
     ),

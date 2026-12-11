@@ -1158,7 +1158,12 @@ class PgAdvancedReviewRepositoryMixin:
             """
             WITH candidate AS (
                 SELECT id FROM plugin_artifacts
-                 WHERE id=$2 AND review_status NOT IN ('approved', 'withdrawn') FOR SHARE
+                 WHERE id=$2 AND review_status <> 'withdrawn' AND (
+                     review_status <> 'approved' OR EXISTS (
+                         SELECT 1 FROM review_runs r WHERE r.id=$3 AND r.artifact_id=$2
+                            AND r.tool_name='runtime-shadow' AND r.status='running'
+                     )
+                 ) FOR SHARE
             )
             INSERT INTO runtime_dispatches (
                 id, artifact_id, run_id, status, request, request_sha256,
@@ -3238,9 +3243,15 @@ class InMemoryAdvancedReviewRepositoryMixin:
     async def create_runtime_dispatch(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         async with self._lock:
             artifact = self.artifacts.get(str(payload["artifact_id"]))
-            if artifact and artifact["review_status"] == "approved":
-                raise ValueError("review_already_approved")
             run = self.runs.get(str(payload["run_id"]))
+            if (
+                artifact
+                and artifact["review_status"] == "approved"
+                and not (
+                    run and run.get("tool_name") == "runtime-shadow" and run["status"] == "running"
+                )
+            ):
+                raise ValueError("review_already_approved")
             if not run or run["artifact_id"] != payload["artifact_id"] or run["type"] != "runtime":
                 raise ValueError(ArtifactErrorCode.RUNTIME_RESULT_INVALID.value)
             for dispatch in self.dispatches.values():

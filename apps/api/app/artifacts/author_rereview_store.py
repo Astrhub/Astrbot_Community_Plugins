@@ -415,8 +415,10 @@ async def _review_in_progress(db, row) -> bool:
         return False
     return await db.fetchval(
         """SELECT EXISTS(SELECT 1 FROM artifact_jobs WHERE artifact_id=$1 AND type=ANY($2::text[])
-                    AND status IN ('queued','running') AND superseded_at IS NULL)
-               OR EXISTS(SELECT 1 FROM runtime_dispatches WHERE artifact_id=$1 AND status IN ('queued','running'))""",
+                    AND status IN ('queued','running') AND superseded_at IS NULL
+                    AND stage_name IS DISTINCT FROM 'runtime:shadow')
+               OR EXISTS(SELECT 1 FROM runtime_dispatches d JOIN review_runs r ON r.id=d.run_id
+                         WHERE d.artifact_id=$1 AND d.status IN ('queued','running') AND r.tool_name <> 'runtime-shadow')""",
         row["id"],
         list(REVIEW_JOB_TYPES),
     )

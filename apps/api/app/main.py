@@ -1902,8 +1902,10 @@ def register_routes(app: FastAPI) -> None:
         settings = await runtime_settings_for_app(request.app)
         if not settings.market_submissions_enabled:
             raise error(403, "Plugin submissions are closed")
-        data = payload.model_dump()
-        cdn_whitelist_flag = bool(data.pop("cdn_whitelist", False))
+        data = payload.model_dump(exclude={"cdn_whitelist"})
+        cdn_whitelist_flag = (
+            payload.cdn_whitelist if "cdn_whitelist" in payload.model_fields_set else None
+        )
         if cdn_whitelist_flag and not is_admin(user):
             raise HTTPException(
                 403,

@@ -12,6 +12,7 @@ from packaging.version import InvalidVersion, Version
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 RUNTIME_CONTRACT_SCHEMA_VERSION = "1"
+ASTRBOT_4266_SOURCE_COMMIT = "5d10e0d428b41308cc63215db00359c61ee17195"
 MAX_RUNTIME_REQUEST_BYTES = 64 * 1024
 MAX_RUNTIME_RESULT_BYTES = 1024 * 1024
 
@@ -20,7 +21,7 @@ _PROFILE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _ERROR_CODE = re.compile(r"^[a-z][a-z0-9_]{0,95}$")
 _SHA256 = re.compile(r"^[a-f0-9]{64}$")
 _COMMIT_SHA = re.compile(r"^[a-f0-9]{7,40}$")
-_ASTRBOT_VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
+_ASTRBOT_VERSION = re.compile(r"^(?:[0-9]+!)?[0-9]+(?:\.[0-9]+)*(?:\.post[0-9]+)?$")
 _PYTHON_VERSION = re.compile(r"^[0-9]+\.[0-9]+(?:\.[0-9]+)?$")
 _PACKAGE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _PLUGIN_NAME = re.compile(r"^astrbot_plugin_[a-z0-9][a-z0-9_]{0,95}$")
@@ -63,7 +64,7 @@ class AttestationStatus(StrEnum):
 
 
 class RuntimeTarget(ContractModel):
-    astrbot_version: str = Field(min_length=5, max_length=32)
+    astrbot_version: str = Field(min_length=1, max_length=32)
     python_version: str = Field(min_length=3, max_length=16)
     image_digest: str = Field(min_length=71, max_length=71)
     platform: Literal["linux/amd64", "linux/arm64"] = "linux/amd64"
@@ -73,7 +74,7 @@ class RuntimeTarget(ContractModel):
     @classmethod
     def validate_astrbot_version(cls, value: str) -> str:
         if not _ASTRBOT_VERSION.fullmatch(value):
-            raise ValueError("AstrBot target must be an exact major.minor.patch version")
+            raise ValueError("AstrBot target must be an exact stable public release")
         return value
 
     @field_validator("python_version")
@@ -175,6 +176,7 @@ class RuntimeDispatchRequest(ContractModel):
     policy_version_id: str = Field(min_length=1, max_length=128)
     expected_plugin: ExpectedPluginMetadata
     target: RuntimeTarget
+    metadata_probe: bool = Field(default=False, exclude_if=lambda value: not value)
     limits: RuntimeLimits
     install_network_profile: str = Field(min_length=1, max_length=64)
     smoke_network_profile: Literal["none"]
@@ -394,6 +396,9 @@ class InstallResult(ProbeResult):
     requirements_sha256: str = Field(default="", max_length=64)
     pip_check: ProbeResult
     packages: tuple[InstalledPackage, ...] = Field(default=(), max_length=2000)
+    plugin_packages: tuple[str, ...] | None = Field(
+        default=None, max_length=2000, exclude_if=lambda value: value is None
+    )
     conflicts: tuple[DependencyConflict, ...] = Field(default=(), max_length=500)
     core_before_sha256: str = Field(default="", max_length=64)
     core_after_sha256: str = Field(default="", max_length=64)
@@ -702,6 +707,20 @@ def validate_runtime_result_identity(
         or result.network_attestation.smoke_profile != request.smoke_network_profile
     ):
         raise ValueError("runtime result identity does not match its request")
+    if request.metadata_probe and result.install.status == ProbeStatus.PASSED:
+        install = result.install
+        graph = {canonicalize_name(pkg.name): pkg.version for pkg in install.packages}
+        if (
+            install.plugin_packages is None
+            or set(install.plugin_packages) - graph.keys()
+            or bool(install.plugin_packages)
+            != (install.core_before_sha256 != install.core_after_sha256)
+            or graph.get("astrbot") != target.astrbot_version
+            or install.astrbot_version != target.astrbot_version
+            or target.resolved_python_version.split(".")[: len(target.python_version.split("."))]
+            != target.python_version.split(".")
+        ):
+            raise ValueError("minimum probe lacks a verified installation snapshot")
     if result.smoke.metadata.status == ProbeStatus.PASSED and (
         result.smoke.metadata.name != request.expected_plugin.name
         or result.smoke.metadata.version != request.expected_plugin.version

@@ -469,6 +469,55 @@ describe("AuthorPage visitor vs owner views and external link aggregation", () =
     wrapper.unmount();
   });
 
+  it("keeps the confirmed whitelist through stale refreshes, double clicks and failed saves", async () => {
+    const { wrapper, fetchMock } = await mountAuthorPage({
+      currentUser: { id: "u1", public_username: "Alice", role: "admin", is_developer: true },
+      myPlugins: [listedPlugin],
+    });
+    await wrapper
+      .findAll("button")
+      .find((b) => b.text() === "编辑")!
+      .trigger("click");
+    await vi.dynamicImportSettled();
+    await flushPromises();
+    const control = wrapper.get('[aria-labelledby="modal-cdn-wl-label-p1"]');
+    const state = wrapper.get("#modal-cdn-wl-state-p1");
+    expect(control.attributes("aria-checked")).toBe("false");
+
+    const refresh = Promise.withResolvers<Response>();
+    const patch = Promise.withResolvers<Response>();
+    fetchMock.mockReturnValueOnce(refresh.promise).mockReturnValueOnce(patch.promise);
+    await wrapper.get('button[aria-label="刷新插件列表"]').trigger("click");
+    await control.trigger("click");
+    await control.trigger("click");
+    const patches = () => fetchMock.mock.calls.filter(([, init]) => init?.method === "PATCH");
+    const patchBody = (index: number): unknown => {
+      const body = patches()[index]?.[1]?.body;
+      if (typeof body !== "string") throw new TypeError("Expected a JSON string in the PATCH body");
+      return JSON.parse(body);
+    };
+    expect(patches()).toHaveLength(1);
+    expect(patchBody(0)).toEqual({ enabled: true, whitelist: true });
+    expect(state.text()).toBe("保存中…");
+    expect(control.attributes("aria-checked")).toBe("false");
+
+    patch.resolve(Response.json({ ...listedPlugin, cdn_whitelist: true }));
+    await flushPromises();
+    refresh.resolve(Response.json({ items: [listedPlugin] }));
+    await flushPromises();
+    expect(control.attributes("aria-checked")).toBe("true");
+    expect(state.text()).toBe("已开启");
+
+    fetchMock.mockResolvedValueOnce(Response.json({ error: "保存失败" }, { status: 409 }));
+    await control.trigger("click");
+    await flushPromises();
+    expect(patchBody(1)).toEqual({ enabled: true, whitelist: false });
+    expect(control.attributes("aria-checked")).toBe("true");
+    expect(state.text()).toBe("已开启");
+    expect(wrapper.get(".owner-card-meta").text()).toContain("白名单直发已开启");
+    wrapper.unmount();
+  });
+
   it("ignores stale refresh results that started before a plugin mutation", async () => {
     let resolveDelayedRefresh: (value: Response) => void = () => undefined;
     let myPluginsCall = 0;

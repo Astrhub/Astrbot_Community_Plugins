@@ -112,7 +112,7 @@ export interface ArtifactReviewRun {
   status: "queued" | "running" | "succeeded" | "failed" | "timed_out" | "cancelled";
   attempt: number;
   advisory: boolean;
-  label: "自动审查建议" | "确定性检查";
+  label: "自动审查建议" | "确定性检查" | "影子检查（不参与审核）";
   summary?: string;
   error_code?: string;
   model?: string;
@@ -462,6 +462,7 @@ export interface ReviewPolicyDocument {
   schema_version: "1";
   required_stages: ReviewPolicyStage[];
   runtime_targets: Array<{ astrbot: string; python: string }>;
+  metadata_runtime?: { mode: "shadow" | "minimum"; astrbot: string; python: string };
   limits: {
     cpu: number;
     memory_mb: number;

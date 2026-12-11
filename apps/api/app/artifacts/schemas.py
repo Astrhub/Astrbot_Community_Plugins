@@ -146,7 +146,7 @@ class PublicReviewRun(PublicResponseModel):
     status: ReviewRunStatus
     attempt: int = Field(default=1, ge=1)
     advisory: bool
-    label: Literal["自动审查建议", "确定性检查"]
+    label: Literal["自动审查建议", "确定性检查", "影子检查（不参与审核）"]
     summary: str = ""
     error_code: str = ""
     model: str = ""

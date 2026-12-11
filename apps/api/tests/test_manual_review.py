@@ -140,6 +140,17 @@ def test_retry_preserves_history_and_cannot_race_running_jobs():
             confirmed=True,
             idempotency_key="retry-1",
         )
+        shadow = await repo.create_review_run(
+            {
+                "artifact_id": aid,
+                "type": "runtime",
+                "tool_name": "runtime-shadow",
+                "status": "running",
+            }
+        )
+        dispatch = await repo.create_runtime_dispatch(
+            {"artifact_id": aid, "run_id": shadow["id"], "request": {}, "request_sha256": "c" * 64}
+        )
         repo.jobs[job["id"]]["status"] = "running"
         with pytest.raises(ValueError, match="review_still_running"):
             await repo.review_action(aid, **args)
@@ -149,6 +160,9 @@ def test_retry_preserves_history_and_cannot_race_running_jobs():
         assert repo.runs[run["id"]]["status"] == "failed"
         assert repo.runs[run["id"]]["superseded_at"]
         assert await repo.list_review_runs(aid) == []
+        assert (await repo.get_runtime_dispatch(dispatch["id"]))["status"] == "queued"
+        visible = await repo.list_review_runs(aid, include_shadow=True)
+        assert [r["id"] for r in visible] == [shadow["id"]]
         jobs = await repo.list_artifact_jobs(aid)
         assert len(jobs) == 1 and jobs[0]["type"] == "static_scan"
         assert repo.artifacts[aid]["review_status"] == "scanning"
@@ -249,12 +263,44 @@ def test_postgres_first_release_null_and_manual_actions():
                 archive_sha256=actual["archive_sha256"],
                 confirmed=True,
             )
+            shadow = await repo.create_review_run(
+                {
+                    "artifact_id": aid,
+                    "type": "runtime",
+                    "status": "running",
+                    "tool_name": "runtime-shadow",
+                }
+            )
+            await repo.create_runtime_dispatch(
+                {
+                    "id": "dispatch-shadow",
+                    "artifact_id": aid,
+                    "run_id": shadow["id"],
+                    "request": {},
+                    "request_sha256": "c" * 64,
+                }
+            )
+            await repo.enqueue_job(
+                {
+                    "artifact_id": aid,
+                    "type": "runtime_collect",
+                    "stage_name": "runtime:shadow",
+                    "idempotency_key": "collect-shadow",
+                }
+            )
             await repo.review_action(aid, action="retry_review", idempotency_key="retry-pg", **args)
             assert await repo.list_review_runs(aid) == []
             approved = await repo.review_action(
                 aid, action="manual_approve", idempotency_key="approve-pg", **args
             )
             assert approved["review_status"] == "approved"
+            assert [r["id"] for r in await repo.list_review_runs(aid, include_shadow=True)] == [
+                shadow["id"]
+            ]
+            assert (await repo.get_runtime_dispatch("dispatch-shadow"))["status"] == "queued"
+            assert (await repo.claim_runtime_dispatches("runner", 1, 60))[0][
+                "id"
+            ] == "dispatch-shadow"
             event = await connection.fetchrow(
                 "SELECT * FROM outbox_events WHERE aggregate_id=$1 AND event_type='artifact_approved'",
                 aid,

@@ -161,7 +161,7 @@ docker compose logs -f artifact-worker
 > [!CAUTION]
 > API 进程和 `artifact-worker` 严禁挂载 Docker socket 或直接执行插件源码。运行时烟雾测试必须通过独立的 `runtime-runner` profile 和一次性隔离容器运行，隔离边界与事故处置详见 [docs/runtime-runner.md](docs/runtime-runner.md) 与 [docs/plugin-review-operations.md](docs/plugin-review-operations.md)。
 
-运行时探针的 source-backed 适配器当前固定对应 AstrBot `4.26.6`（提交 `5d10e0d428b41308cc63215db00359c61ee17195`）。
+运行时审核默认使用策略中的固定目标，也可先影子试跑，再启用按 ZIP 声明选择最低匹配稳定版。探针在同一基础镜像的独立卷中安装精确版本；AstrBot `4.26.6` 的源码对照仍固定为 `5d10e0d428b41308cc63215db00359c61ee17195`。
 
 > [!WARNING]
 > 升级 AstrBot 源码前必须先完成插件生命周期与工具注册路径的审计和验证，不要仅修改版本号。

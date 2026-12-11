@@ -18,7 +18,13 @@
 > [!IMPORTANT]
 > Docker Compose 的 `runtime-runner` profile 默认挂载独立服务用户的 `/run/user/10001/docker.sock`，并将 `RUNTIME_RUNNER_ALLOW_ROOTFUL_DEVELOPMENT` 设为 `false`。如果目标主机 rootless 用户的 UID 不同，需同时调整 `RUNTIME_RUNNER_UID_GID` 与 `RUNTIME_RUNNER_DOCKER_SOCKET`。显式改用 root socket 仅限本地非生产排障，即使其他网络检查全部通过，其生成的隔离证明（attestation）也不会被生产自动审批采信。
 
-当前生命周期适配器固定对应 AstrBot `4.26.6`（源码提交 `5d10e0d428b41308cc63215db00359c61ee17195`）。升级 AstrBot 源码版本时，必须先完成源码审计与生命周期差异比对，再更新适配器与 runtime target catalog。
+## 按 ZIP 声明选择运行版本
+
+在审查策略中启用 Runtime 阶段。默认仍使用固定目标；要试跑，在新策略中配置 `metadata_runtime: {mode: shadow, astrbot: 4.30.3, python: '3.12'}`。影子结果可在版本详情和运行列表查看，不参与审批。人工批准后，已排队的影子任务仍可运行并回收结果。核对结果后，用另一份策略显式切换为 `minimum`；回退时重新启用固定策略。在途包继续使用原策略。
+
+Worker 从[官方 PyPI 目录](https://docs.pypi.org/api/index-api/)读取未撤回的稳定版，每个进程缓存 15 分钟。比如 `>=4.16,!=4.16.0,<5` 选择首个满足条件的正式发布；缺省、非字符串和只有上限或排除的声明仅检查满足约束的站点基线。裸版本不是合法范围。预检记录保存原值、选择依据、当时未撤回的稳定版本清单、目录序列号与摘要、版本、Python 和镜像摘要，同包同策略重试不重新选版。
+
+更新探针代码时构建一次镜像并配置其 digest。每包只在独立卷安装 `AstrBot==选定版本`；4.26.6 的源码对照固定为 `5d10e0d428b41308cc63215db00359c61ee17195`。目录、解释器、基础安装或探针不可用时转人工，不改测更高版本。依赖报告保留框架自带漏洞供复核，插件新增或改变的依赖按原阈值处理。
 
 ## Docker Compose 部署
 

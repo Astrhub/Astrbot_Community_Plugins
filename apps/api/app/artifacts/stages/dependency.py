@@ -19,6 +19,7 @@ from ..advisory import (
     DependencyAdvisoryProvider,
     DependencyPackage,
 )
+from ..metadata_runtime import MINIMUM_STAGE, precheck_selection, runtime_units
 from ..models import JobType, ReviewStatus
 from ..policy import ToolFailureAction, parse_review_policy
 from ..requirements_parser import (
@@ -108,7 +109,10 @@ class DependencyStage:
 
         try:
             declared = await _declared_requirements(context)
-            evidence = await _runtime_evidence(context, policy.runtime_targets, self.result_storage)
+            runs = await context.repository.list_review_runs(str(context.artifact["id"]))
+            selection = precheck_selection(runs, str(context.artifact["policy_version_id"]))
+            targets = runtime_units(policy, selection)
+            evidence = await _runtime_evidence(context, targets, self.result_storage, runs)
         except (
             ArtifactStorageError,
             RuntimeResultStorageError,
@@ -186,6 +190,24 @@ class DependencyStage:
             *_advisory_findings(advisory),
             *_package_policy_findings(advisory, policy.dependency.denied_licenses),
         ]
+        if policy.metadata_runtime and policy.metadata_runtime.mode == "minimum":
+            changed = set(evidence[0].result.install.plugin_packages or ())
+            for finding in findings:
+                name = finding["metadata"].get("package")
+                if (
+                    name
+                    and name not in changed
+                    and finding["rule_id"]
+                    in {
+                        "dependency_known_vulnerability",
+                        "dependency_release_withdrawn",
+                        "dependency_license_denied",
+                        "dependency_installed_source_untrusted",
+                    }
+                ):
+                    finding["metadata"]["origin"] = "framework"
+                    finding["message"] = "运行框架自带依赖：" + finding["message"]
+                    finding["deterministic"] = False
         await context.repository.replace_findings(
             str(context.artifact["id"]),
             str(run["id"]),
@@ -256,8 +278,8 @@ async def _runtime_evidence(
     context: StageContext,
     targets: Sequence[Any],
     result_storage: Any,
+    runs: Sequence[Mapping[str, Any]],
 ) -> tuple[_RuntimeEvidence, ...]:
-    runs = await context.repository.list_review_runs(str(context.artifact["id"]))
     sboms = await context.repository.list_artifact_sboms(str(context.artifact["id"]))
     collected: list[_RuntimeEvidence] = []
     for target in targets:
@@ -282,6 +304,14 @@ async def _runtime_evidence(
             request.dispatch_id != dispatch_id
             or request.artifact_id != context.artifact["id"]
             or request.canonical_sha256() != dispatch.get("request_sha256")
+            or dispatch.get("run_id") != run["id"]
+            or request.policy_version_id != context.artifact.get("policy_version_id")
+            or (request.target.astrbot_version, request.target.python_version)
+            != (target.astrbot, target.python)
+            or (
+                target.name == MINIMUM_STAGE
+                and (not request.metadata_probe or request.target.image_digest != target.digest)
+            )
         ):
             raise ValueError("dependency_runtime_request_invalid")
         result_key = runtime_result_object_key(
@@ -548,7 +578,7 @@ def _finding(
         "source": "dependency",
         "deterministic": deterministic,
         "correlation": correlation,
-        "metadata": dict(metadata),
+        "metadata": {"package": name, **metadata},
     }
 
 

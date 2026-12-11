@@ -138,6 +138,21 @@ function loadEditor(policy: ReviewPolicyRecord | null): void {
   }
 }
 
+function setRuntimeMode(mode: "fixed" | "shadow" | "minimum"): void {
+  if (mode === "fixed") {
+    delete editor.value.metadata_runtime;
+    return;
+  }
+  editor.value.metadata_runtime = {
+    ...(editor.value.metadata_runtime ??
+      editor.value.runtime_targets[0] ?? {
+        astrbot: "4.26.6",
+        python: "3.12",
+      }),
+    mode,
+  };
+}
+
 function addRuntimeTarget(): void {
   editor.value.runtime_targets.push({ astrbot: "4.26.6", python: "3.12" });
 }
@@ -412,8 +427,34 @@ function formatDuration(milliseconds: number): string {
         </div>
 
         <div class="editor-band">
+          <NFormItem label="运行版本选择">
+            <NSelect
+              :value="editor.metadata_runtime?.mode ?? 'fixed'"
+              :disabled="!isCoreAdmin || busy"
+              :options="[
+                { value: 'fixed', label: '固定目标' },
+                { value: 'shadow', label: '影子检查（仍按固定目标审核）' },
+                { value: 'minimum', label: '按声明的最低匹配版本审核' },
+              ]"
+              @update:value="setRuntimeMode"
+            />
+          </NFormItem>
+          <div v-if="editor.metadata_runtime" class="form-grid">
+            <NFormItem label="无下限时的 AstrBot 基线">
+              <NInput
+                v-model:value="editor.metadata_runtime.astrbot"
+                :disabled="!isCoreAdmin || busy"
+              />
+            </NFormItem>
+            <NFormItem label="探针 Python 版本">
+              <NInput
+                v-model:value="editor.metadata_runtime.python"
+                :disabled="!isCoreAdmin || busy"
+              />
+            </NFormItem>
+          </div>
           <div class="section-heading-row">
-            <h4>Runtime targets</h4>
+            <h4>固定目标（最低版模式下不执行）</h4>
             <NButton
               v-if="isCoreAdmin"
               quaternary

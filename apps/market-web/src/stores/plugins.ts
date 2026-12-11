@@ -646,6 +646,7 @@ export const usePluginStore = defineStore("plugins", () => {
     const displayName = normalizePluginText(plugin.display_name);
     return {
       ...plugin,
+      cdn_whitelist: plugin.cdn_whitelist === true,
       id,
       name,
       display_name: displayName,
@@ -1049,6 +1050,9 @@ export const usePluginStore = defineStore("plugins", () => {
     );
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "更新 CDN 设置失败");
+    if (data.id == null || String(data.id) !== String(pluginId)) {
+      throw new Error("服务器未返回该插件的 CDN 设置，请刷新后核对");
+    }
     if (data.cdn_enabled === false) data.download_url = "";
     updatePluginInList(data);
     return normalizePluginItem(data, 0);
@@ -1867,6 +1871,7 @@ export const usePluginStore = defineStore("plugins", () => {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw Object.assign(new Error(data.error || "提交失败"), { code: data.code });
+    if (data.id == null) throw new Error("服务器未返回提交结果，请刷新插件列表核对");
     return data;
   }
 

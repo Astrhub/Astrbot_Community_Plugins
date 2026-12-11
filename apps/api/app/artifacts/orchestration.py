@@ -8,6 +8,13 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Any
 
+from .metadata_runtime import (
+    MINIMUM_STAGE,
+    SHADOW_STAGE,
+    SHADOW_TOOL,
+    precheck_selection,
+    runtime_units,
+)
 from .models import JobStatus, JobType, ReviewRunStatus, ReviewStatus
 from .policy import ReviewPolicyStage, ReviewPolicyV1, parse_review_policy
 from .repository import ArtifactRepository
@@ -141,9 +148,10 @@ class ReviewOrchestrator:
         if policy_record is None:
             raise ValueError("review_policy_unavailable")
         policy = parse_review_policy(policy_record.get("policy") or {})
-        runs = await self.repository.list_review_runs(artifact_id)
+        runs = await self.repository.list_review_runs(artifact_id, include_shadow=True)
         jobs = await self.repository.list_artifact_jobs(artifact_id)
-        units = _stage_units(policy)
+        selection = precheck_selection(runs, policy_version_id)
+        units = _stage_units(policy, selection)
         unit_states = {
             unit.name: self._unit_state(
                 artifact_id,
@@ -188,7 +196,7 @@ class ReviewOrchestrator:
                     for unit in [item for item in units if item.stage == stage]:
                         if unit_states[unit.name] != StageState.PENDING:
                             continue
-                        tool = self._tool_snapshot(stage)
+                        tool = self._unit_tool(unit)
                         if blocking_dependencies:
                             reason = _upstream_reason(blocking_dependencies)
                             run = await self._record_synthetic_outcome(
@@ -199,6 +207,7 @@ class ReviewOrchestrator:
                                 state=StageState.SKIPPED,
                                 reason=reason,
                                 upstream=blocking_dependencies,
+                                selection=selection,
                             )
                             unit_states[unit.name] = StageState.SKIPPED
                             recorded_run_ids.append(str(run["id"]))
@@ -213,6 +222,7 @@ class ReviewOrchestrator:
                                 state=StageState.DEGRADED,
                                 reason="stage_tool_unavailable",
                                 upstream={},
+                                selection=selection,
                             )
                             unit_states[unit.name] = StageState.DEGRADED
                             recorded_run_ids.append(str(run["id"]))
@@ -234,12 +244,13 @@ class ReviewOrchestrator:
             for stage in policy.required_stages
         }
         route_job = _find_route_job(jobs, artifact_id, policy_version_id)
-        all_terminal = all(state in TERMINAL_STAGE_STATES for state in unit_states.values())
+        gates = {name: state for name, state in unit_states.items() if name != SHADOW_STAGE}
+        all_terminal = all(state in TERMINAL_STAGE_STATES for state in gates.values())
         if (
             str(artifact.get("review_status") or "") not in _ARTIFACT_TERMINAL_STATUSES
             and all_terminal
         ):
-            route_job = await self._enqueue_route_job(artifact, policy_version_id, unit_states)
+            route_job = await self._enqueue_route_job(artifact, policy_version_id, gates)
             if str(route_job["id"]) not in {str(item["id"]) for item in jobs}:
                 enqueued_job_ids.append(str(route_job["id"]))
                 jobs.append(route_job)
@@ -266,7 +277,7 @@ class ReviewOrchestrator:
         runs: Sequence[Mapping[str, Any]],
         jobs: Sequence[Mapping[str, Any]],
     ) -> StageState:
-        tool = self._tool_snapshot(unit.stage)
+        tool = self._unit_tool(unit)
         latest_run = _latest_unit_run(unit, policy_version_id, tool.version, runs)
         job_key = _stage_key(
             "job",
@@ -313,6 +324,14 @@ class ReviewOrchestrator:
         if latest_run is not None:
             return StageState.FAILED
         return StageState.PENDING
+
+    def _unit_tool(self, unit: _StageUnit) -> StageToolSnapshot:
+        tool = self._tool_snapshot(unit.stage)
+        if unit.name in {MINIMUM_STAGE, SHADOW_STAGE}:
+            return StageToolSnapshot(
+                "metadata-runtime-v1", tool.ready, tool.reason, tool.max_attempts
+            )
+        return tool
 
     def _tool_snapshot(self, stage: ReviewPolicyStage) -> StageToolSnapshot:
         if stage == ReviewPolicyStage.STATIC:
@@ -367,6 +386,7 @@ class ReviewOrchestrator:
         state: StageState,
         reason: str,
         upstream: Mapping[str, StageState],
+        selection: Mapping[str, Any],
     ) -> dict[str, Any]:
         input_sha256 = _stage_input_sha256(artifact, policy_version_id, unit, tool.version)
         coverage = {
@@ -378,6 +398,8 @@ class ReviewOrchestrator:
             "stage_name": unit.name,
             "upstream": {name: value.value for name, value in sorted(upstream.items())},
         }
+        if unit.name in {MINIMUM_STAGE, SHADOW_STAGE}:
+            coverage["runtime_selection"] = selection
         if not tool.ready:
             coverage["tool_reason"] = tool.reason
         return await self.repository.create_review_run(
@@ -386,7 +408,7 @@ class ReviewOrchestrator:
                 "type": unit.run_type,
                 "status": ReviewRunStatus.CANCELLED.value,
                 "attempt": 1,
-                "tool_name": unit.stage.value,
+                "tool_name": SHADOW_TOOL if unit.name == SHADOW_STAGE else unit.stage.value,
                 "tool_version": tool.version,
                 "policy_version_id": policy_version_id,
                 "input_sha256": input_sha256,
@@ -463,18 +485,18 @@ def review_run_type_for_job(job: Mapping[str, Any]) -> str | None:
     }.get(job_type)
 
 
-def _stage_units(policy: ReviewPolicyV1) -> tuple[_StageUnit, ...]:
+def _stage_units(policy: ReviewPolicyV1, selection: Mapping[str, Any]) -> tuple[_StageUnit, ...]:
     units: list[_StageUnit] = []
     for phase in _STAGE_PHASES:
         for stage in phase:
             if stage not in policy.required_stages:
                 continue
             if stage == ReviewPolicyStage.RUNTIME:
-                for target in policy.runtime_targets:
+                for target in runtime_units(policy, selection, shadow=True):
                     units.append(
                         _StageUnit(
                             stage=stage,
-                            name=f"runtime:{target.astrbot}:python-{target.python}",
+                            name=target.name,
                             job_type=_STAGE_JOB_TYPES[stage],
                             run_type=stage.value,
                             target=MappingProxyType(
@@ -510,6 +532,10 @@ def _latest_unit_run(
         coverage = run.get("coverage") if isinstance(run.get("coverage"), Mapping) else {}
         run_stage_name = str(coverage.get("stage_name") or run.get("type") or "")
         if unit.stage == ReviewPolicyStage.RUNTIME:
+            if (unit.name == SHADOW_STAGE) != (run.get("tool_name") == SHADOW_TOOL):
+                continue
+            if unit.name == MINIMUM_STAGE and run_stage_name != MINIMUM_STAGE:
+                continue
             if str(run.get("astrbot_version") or "") != unit.target.get("astrbot") or str(
                 run.get("python_version") or ""
             ) != unit.target.get("python"):
@@ -576,7 +602,7 @@ def _aggregate_stage_state(
     units: Sequence[_StageUnit],
     unit_states: Mapping[str, StageState],
 ) -> StageState:
-    states = [unit_states[unit.name] for unit in units if unit.stage == stage]
+    states = [unit_states[u.name] for u in units if u.stage == stage and u.name != SHADOW_STAGE]
     if not states:
         return StageState.PENDING
     if any(state == StageState.PENDING for state in states):

@@ -10,7 +10,7 @@
           </n-button>
           <div>
             <h1>提交插件</h1>
-            <p>提交到社区市场，可选择需要逐版本审查的 CDN 加速服务。</p>
+            <p>提交到社区市场，可选择社区源 CDN 加速服务。</p>
           </div>
         </div>
         <div class="header-right">
@@ -376,13 +376,16 @@
               </n-grid-item>
               <n-grid-item v-if="!isLocalMode" span="2">
                 <n-form-item label="社区源 CDN">
-                  <div>
+                  <div class="cdn-options">
                     <n-checkbox v-model:checked="formData.cdn_enabled" :disabled="submitting">
-                      使用社区源 CDN（需审查）
+                      使用社区源 CDN：{{ formData.cdn_enabled ? "已开启" : "已关闭" }}
                     </n-checkbox>
-                    <p class="repository-hint">
-                      开启后自动跟踪新版本，每次版本更新都需要审查。通过前不提供该版本的 CDN
-                      资源链接，仍可通过原 Git 仓库安装。可在个人界面关闭 CDN。
+                    <p
+                      v-if="!(isAdminUser && formData.cdn_enabled && formData.cdn_whitelist)"
+                      class="repository-hint"
+                    >
+                      开启 CDN 后自动跟踪新版本，每次版本更新都需要审查。通过前仍可通过原 Git
+                      仓库安装。
                     </p>
                     <div v-if="isAdminUser && formData.cdn_enabled" class="cdn-whitelist-box">
                       <n-checkbox
@@ -390,11 +393,10 @@
                         :disabled="submitting"
                         class="cdn-whitelist-checkbox"
                       >
-                        管理员白名单直发（发布时验证插件包）
+                        管理员白名单直发：{{ formData.cdn_whitelist ? "已开启" : "已关闭" }}
                       </n-checkbox>
                       <p class="repository-hint">
-                        仅限管理员本人名下的插件。发布服务会校验包内容、版本和仓库权限，通过后才提供
-                        CDN 下载。
+                        仅限管理员自有插件。符合条件的新包直接排队发布，发布时验证插件包、版本和仓库权限。
                       </p>
                     </div>
                     <p v-if="!formData.cdn_enabled" class="repository-hint">
@@ -564,17 +566,24 @@
         </div>
         <p v-else class="repository-hint">当前已加载的 GitHub 源仓库均已提交。</p>
 
-        <div v-if="!isLocalMode" class="batch-import-options">
+        <div v-if="!isLocalMode" class="batch-import-options cdn-options">
           <n-checkbox v-model:checked="batchCdnEnabled" :disabled="batchRunning">
-            为本次导入的插件开启社区源 CDN（需审查）
+            本次导入使用社区源 CDN：{{ batchCdnEnabled ? "已开启" : "已关闭" }}
           </n-checkbox>
           <n-checkbox
             v-if="isAdminUser && batchCdnEnabled"
             v-model:checked="batchCdnWhitelist"
             :disabled="batchRunning"
           >
-            管理员白名单直发（发布时验证插件包）
+            管理员白名单直发：{{ batchCdnWhitelist ? "已开启" : "已关闭" }}
           </n-checkbox>
+          <p v-if="batchCdnEnabled" class="repository-hint">
+            {{
+              isAdminUser && batchCdnWhitelist
+                ? "符合白名单条件的新包在发布时验证。"
+                : "新版本通过审查后提供 CDN 下载。"
+            }}
+          </p>
         </div>
       </div>
 
@@ -642,6 +651,7 @@ import {
   NSpace,
   NTag,
   useMessage,
+  type FormInst,
 } from "naive-ui";
 import { ArrowBack, ChevronDownOutline } from "@vicons/ionicons5";
 import { PLUGIN_CATEGORY_OPTIONS, usePluginStore } from "@/stores/plugins";
@@ -747,7 +757,7 @@ function connectProvider(provider: OAuthProviderKey): void {
 }
 const connectSelectedProvider = () => connectProvider(selectedProvider.value);
 
-const formRef = ref(null);
+const formRef = ref<FormInst | null>(null);
 const submitting = shallowRef(false);
 const metadataLoading = shallowRef(false);
 const lastPreviewRepo = shallowRef("");
@@ -1026,6 +1036,7 @@ function resetFormForRepository(repo: GithubPluginRepository): void {
     currentUser.value?.public_username || currentUser.value?.github_login || repo.owner;
   const defaultAuthorPage = `${window.location.origin}/author/${encodeURIComponent(ownerHandle)}`;
   Object.assign(formData, {
+    cdn_whitelist: false,
     repository_id: repo.id,
     repo: repo.repo,
     name: "",
@@ -1068,7 +1079,7 @@ function openBatchImportModal(): void {
     batchSelectedIds.value = [...availableIds];
   }
   batchCdnEnabled.value = formData.cdn_enabled;
-  batchCdnWhitelist.value = isAdminUser.value && formData.cdn_enabled && formData.cdn_whitelist;
+  batchCdnWhitelist.value = false;
   showBatchImportModal.value = true;
 }
 
@@ -1136,6 +1147,7 @@ async function previewSelectedBatchRepos(): Promise<void> {
 }
 
 async function submitSelectedBatchRepos(): Promise<void> {
+  if (batchRunning.value) return;
   if (!siteConfig.value.market?.submissions_enabled) {
     message.warning("当前站点已暂停插件提交");
     return;
@@ -1198,20 +1210,13 @@ async function submitSelectedBatchRepos(): Promise<void> {
         tags: cleanTags(preview.tags),
         social_link: cleanText(preview.social_link) || defaultAuthorPage,
       };
-      if (isAdminUser.value && batchCdnEnabled.value && batchCdnWhitelist.value) {
-        payload.cdn_whitelist = true;
+      if (isAdminUser.value && batchCdnEnabled.value) {
+        payload.cdn_whitelist = batchCdnWhitelist.value;
       }
       batchStates[repo.id] = { status: "loading", preview };
       try {
         const result = await store.submitPlugin(payload);
-        const outcomeLabel = result.cdn_enabled
-          ? result.cdn_whitelist
-            ? "已启用 CDN 白名单直发"
-            : "已加入 CDN 队列"
-          : result.status === "listed"
-            ? "已上架"
-            : "已提交审核";
-        batchStates[repo.id] = { status: "submitted", preview, message: outcomeLabel };
+        batchStates[repo.id] = { status: "submitted", preview, message: submissionMessage(result) };
         batchSelectedIds.value = batchSelectedIds.value.filter((id) => id !== repo.id);
         succeeded += 1;
       } catch (error) {
@@ -1417,43 +1422,37 @@ async function fetchMetadataFromRepo(strict = false) {
   }
 }
 
-const handleSubmit = () => {
+function submissionMessage(result: Record<string, unknown>): string {
+  if (result.cdn_enabled === true) {
+    return result.cdn_whitelist === true
+      ? "已开启 CDN 白名单直发，符合条件的新包将在发布时验证"
+      : "已开启 CDN，新版本通过审查后提供资源链接";
+  }
+  return result.status === "listed" ? "插件已上架" : "已提交上架审核";
+}
+
+const handleSubmit = async () => {
+  if (!formRef.value || submitting.value) return;
   if (!siteConfig.value.market?.submissions_enabled) {
     message.warning("当前站点已暂停插件提交");
     return;
   }
-  formRef.value?.validate(async (errors) => {
-    if (errors) {
-      message.error("请完善必填信息");
-      return;
-    }
-
-    submitting.value = true;
-    try {
-      const payload: Record<string, unknown> = { ...formData };
-      if (!isAdminUser.value || !formData.cdn_enabled) {
-        delete payload.cdn_whitelist;
-      }
-      const result = await store.submitPlugin(payload);
-      message.success(
-        result.cdn_enabled
-          ? result.cdn_whitelist
-            ? "已启用 CDN 白名单直发，发布时将验证插件包和权限"
-            : "已加入 CDN 审查队列，通过后提供资源链接"
-          : result.status === "listed"
-            ? "插件已上架"
-            : "已提交上架审核",
-      );
-      router.push("/");
-    } catch (error) {
-      const code = (error as { code?: string }).code;
-      if (code === "oauth_binding_required") oauthBindingBlocked.value = true;
-      if (isProviderAuthErrorCode(code)) needsProviderConnection.value = true;
-      message.error(errorMessage(error, "提交失败"));
-    } finally {
-      submitting.value = false;
-    }
-  });
+  submitting.value = true;
+  try {
+    await formRef.value.validate();
+    const payload: Record<string, unknown> = { ...formData };
+    if (!isAdminUser.value || !formData.cdn_enabled) delete payload.cdn_whitelist;
+    const result = await store.submitPlugin(payload);
+    message.success(submissionMessage(result));
+    router.push("/");
+  } catch (error) {
+    const code = (error as { code?: string } | undefined)?.code;
+    if (code === "oauth_binding_required") oauthBindingBlocked.value = true;
+    if (isProviderAuthErrorCode(code)) needsProviderConnection.value = true;
+    message.error(Array.isArray(error) ? "请完善必填信息" : errorMessage(error, "提交失败"));
+  } finally {
+    submitting.value = false;
+  }
 };
 </script>
 
@@ -1483,6 +1482,12 @@ const handleSubmit = () => {
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
+}
+
+.cdn-options :deep(.n-checkbox .n-checkbox-box),
+.cdn-options :deep(.n-checkbox .n-checkbox-box__border),
+.cdn-options :deep(.n-checkbox .n-checkbox-icon .check-icon) {
+  transition: none;
 }
 
 .cdn-whitelist-box {

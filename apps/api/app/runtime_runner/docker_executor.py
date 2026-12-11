@@ -486,8 +486,8 @@ class DockerContainerExecutor(ContainerExecutor):
         _require_success(result, "runtime_python_probe_failed")
         version = result.stdout.strip()
         target = work.request.target.python_version
-        if not re.fullmatch(r"^[0-9]+\.[0-9]+\.[0-9]+$", version) or not version.startswith(
-            f"{target}." if target.count(".") == 1 else target
+        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) or (
+            version.split(".")[: len(target.split("."))] != target.split(".")
         ):
             raise RuntimeExecutionError(
                 "runtime_python_version_mismatch",
