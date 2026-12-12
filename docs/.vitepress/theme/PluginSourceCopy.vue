@@ -5,11 +5,9 @@ import HandbookIcon from './HandbookIcon.vue'
 const {
   url = 'https://plugins.eloina.cn/plugins.json',
   heading = '官方社区插件源',
-  badge = 'JSON 源',
 } = defineProps<{
   url?: string
   heading?: string
-  badge?: string
 }>()
 
 const status = shallowRef<'idle' | 'copied' | 'failed'>('idle')
@@ -110,7 +108,6 @@ onBeforeUnmount(() => {
         </span>
         <h2 id="source-card-heading" class="source-card-title">{{ heading }}</h2>
       </div>
-      <span class="source-card-badge">{{ badge }}</span>
     </div>
 
     <div class="source-url-box">
@@ -127,12 +124,14 @@ onBeforeUnmount(() => {
     </div>
 
     <ol class="source-steps">
-      <li><span class="step-num" aria-hidden="true">1</span><span>复制上方地址</span></li>
       <li>
-        <span class="step-num" aria-hidden="true">2</span>
+        <span class="step-num" aria-hidden="true">1</span>
         <span>在 AstrBot 面板进入「插件 → 插件市场 → 插件源管理」</span>
       </li>
-      <li><span class="step-num" aria-hidden="true">3</span><span>添加并切换该源即可搜索安装</span></li>
+      <li>
+        <span class="step-num" aria-hidden="true">2</span>
+        <span>粘贴地址并切换该源，即可搜索安装社区插件</span>
+      </li>
     </ol>
 
     <div class="source-card-footer">
@@ -186,18 +185,6 @@ onBeforeUnmount(() => {
   color: var(--text-primary);
   font-size: 14px;
   font-weight: 600;
-  line-height: 1.35;
-}
-
-.source-card-badge {
-  flex-shrink: 0;
-  padding: 2px 8px;
-  border: 1px solid color-mix(in srgb, var(--primary-color) 22%, transparent);
-  border-radius: 999px;
-  background: var(--primary-light);
-  color: var(--text-tag);
-  font-size: 11.5px;
-  font-weight: 550;
   line-height: 1.35;
 }
 

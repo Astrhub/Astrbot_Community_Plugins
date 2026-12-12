@@ -230,30 +230,8 @@
   min-width: 0;
 }
 
-.handbook-kicker {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  margin: 0;
-  padding: 3px 10px;
-  border: 1px solid var(--border-base);
-  border-radius: 999px;
-  background: var(--bg-card);
-  color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 550;
-  line-height: 1.4;
-}
-
-.handbook-kicker-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
-  background: var(--primary-color);
-}
-
 .handbook-hero-copy h1 {
-  margin: 12px 0 10px;
+  margin: 0 0 10px;
   color: var(--text-primary);
   font-size: clamp(24px, 2.5vw, 31px);
   font-weight: 700;
@@ -363,13 +341,6 @@
   font-weight: 650;
   line-height: 1.35;
   letter-spacing: -0.01em;
-}
-
-.handbook-section-head p {
-  margin: 0;
-  color: var(--text-tertiary);
-  font-size: 13px;
-  line-height: 1.5;
 }
 
 /* 2x2 场景卡片网格 */

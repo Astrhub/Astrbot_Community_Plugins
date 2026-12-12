@@ -11,13 +11,9 @@ description: 在 AstrBot 中添加社区插件源并安装插件，了解多平�
   <section class="handbook-hero" aria-labelledby="handbook-hero-title">
     <div class="handbook-hero-inner">
       <div class="handbook-hero-copy">
-        <p class="handbook-kicker">
-          <span class="handbook-kicker-dot" aria-hidden="true"></span>
-          <span>Astrhub 插件市场 · 使用与运维文档</span>
-        </p>
-        <h1 id="handbook-hero-title">Astrhub 插件市场文档</h1>
+        <h1 id="handbook-hero-title">插件安装、发布与运维指南</h1>
         <p class="handbook-lead">
-          在 AstrBot 中添加社区插件源并安装插件，了解多平台提交、GitHub App 组织授权与多人协同管理、metadata.yaml 规范与社区源 CDN 审查流程，或自建私有插件市场。
+          面向 AstrBot 生态的官方文档，对应公开市场实例 plugins.eloina.cn 与开源自建版本。
         </p>
         <div class="handbook-hero-actions">
           <a class="handbook-btn-primary" href="./guide/install.html">
@@ -40,8 +36,7 @@ description: 在 AstrBot 中添加社区插件源并安装插件，了解多平�
   </section>
   <section class="handbook-section" aria-labelledby="role-guides-heading">
     <div class="handbook-section-head">
-      <h2 id="role-guides-heading">按使用场景查阅</h2>
-      <p>按角色与目标直接进入对应章节</p>
+      <h2 id="role-guides-heading">按场景查阅</h2>
     </div>
     <div class="handbook-grid">
       <article class="handbook-card">
@@ -49,13 +44,13 @@ description: 在 AstrBot 中添加社区插件源并安装插件，了解多平�
           <span class="handbook-card-icon" aria-hidden="true">
             <HandbookIcon name="download" :size="15" />
           </span>
-          <span class="handbook-card-tag">插件用户</span>
+          <span class="handbook-card-tag">用户</span>
         </div>
         <h3 class="handbook-card-title">
           <a href="./guide/install.html">使用社区插件</a>
         </h3>
         <p class="handbook-card-desc">
-          在 AstrBot 添加社区插件源、从详情页一键跳转 WebUI 安装，或通过单仓库链接直接安装并排查常见问题。
+          支持面板配置插件源、详情页一键跳转 WebUI 或粘贴单仓库链接直接安装。
         </p>
         <div class="handbook-card-links">
           <a href="./guide/install.html">
@@ -63,7 +58,7 @@ description: 在 AstrBot 中添加社区插件源并安装插件，了解多平�
             <HandbookIcon name="arrow-right" :size="13" class="handbook-inline-arrow" />
           </a>
           <a href="./guide/faq.html">
-            <span>常见问题排查</span>
+            <span>常见问题</span>
             <HandbookIcon name="arrow-right" :size="13" class="handbook-inline-arrow" />
           </a>
         </div>
@@ -73,13 +68,13 @@ description: 在 AstrBot 中添加社区插件源并安装插件，了解多平�
           <span class="handbook-card-icon handbook-card-icon--indigo" aria-hidden="true">
             <HandbookIcon name="code" :size="15" />
           </span>
-          <span class="handbook-card-tag">插件开发者</span>
+          <span class="handbook-card-tag">开发者</span>
         </div>
         <h3 class="handbook-card-title">
           <a href="./guide/publish.html">发布与协作维护</a>
         </h3>
         <p class="handbook-card-desc">
-          支持五大代码托管平台 OAuth 与 GitHub App 组织仓库授权，支持主号显式邀请协作者共同维护，以及可选社区源 CDN 与版本审查。
+          覆盖五大 Git 平台 OAuth、GitHub App 组织仓库授权与主号显式邀请协作。
         </p>
         <div class="handbook-card-links">
           <a href="./guide/publish.html">
@@ -101,13 +96,13 @@ description: 在 AstrBot 中添加社区插件源并安装插件，了解多平�
           <span class="handbook-card-icon handbook-card-icon--teal" aria-hidden="true">
             <HandbookIcon name="server" :size="15" />
           </span>
-          <span class="handbook-card-tag">自建运维</span>
+          <span class="handbook-card-tag">运维</span>
         </div>
         <h3 class="handbook-card-title">
           <a href="./guide/self-host.html">自建插件市场</a>
         </h3>
         <p class="handbook-card-desc">
-          按需选择本地单进程版或完整社区版部署自己的市场实例，了解首次向导、环境变量与隔离审查沙箱边界。
+          提供本地单进程与完整社区两种 Docker Compose 模式，以及隔离审查沙箱说明。
         </p>
         <div class="handbook-card-links">
           <a href="./guide/self-host.html">
@@ -121,13 +116,13 @@ description: 在 AstrBot 中添加社区插件源并安装插件，了解多平�
           <span class="handbook-card-icon handbook-card-icon--amber" aria-hidden="true">
             <HandbookIcon name="terminal" :size="15" />
           </span>
-          <span class="handbook-card-tag">接口集成</span>
+          <span class="handbook-card-tag">集成</span>
         </div>
         <h3 class="handbook-card-title">
           <a href="./guide/api.html">API 与机器可读接入</a>
         </h3>
         <p class="handbook-card-desc">
-          调用公开只读接口获取插件目录，管理个人 API Key 与权限边界，并按当前身份浏览动态裁剪的 OpenAPI 契约。
+          提供公开只读接口、作用域隔离的 API Key，以及按身份动态裁剪的 OpenAPI 契约。
         </p>
         <div class="handbook-card-links">
           <a href="./guide/api.html">
@@ -144,8 +139,7 @@ description: 在 AstrBot 中添加社区插件源并安装插件，了解多平�
   </section>
   <section class="handbook-section" aria-labelledby="quick-links-heading">
     <div class="handbook-section-head">
-      <h2 id="quick-links-heading">常用入口速查</h2>
-      <p>官方插件市场实例上的核心页面与接口地址</p>
+      <h2 id="quick-links-heading">常用入口</h2>
     </div>
     <div class="handbook-quick-grid">
       <div class="handbook-quick-card">
@@ -187,7 +181,7 @@ description: 在 AstrBot 中添加社区插件源并安装插件，了解多平�
       <div class="handbook-quick-card">
         <h3 class="handbook-quick-head">
           <HandbookIcon name="layers" :size="14" class="handbook-quick-head-icon" />
-          <span>开发者与协作页面</span>
+          <span>开发者与协作</span>
         </h3>
         <ul class="handbook-quick-list">
           <li>
@@ -226,7 +220,7 @@ description: 在 AstrBot 中添加社区插件源并安装插件，了解多平�
               rel="noopener noreferrer"
             >
               <span class="handbook-quick-label">
-                <span>协同管理授权</span>
+                <span>协同管理</span>
                 <HandbookIcon name="external-link" :size="11" class="handbook-quick-ext" />
               </span>
               <code class="handbook-path-pill">?section=collaboration</code>

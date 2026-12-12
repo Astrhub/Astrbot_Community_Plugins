@@ -42,13 +42,11 @@ description: 解答插件安装、插件源同步延迟、跨平台仓库兼容�
 
 ### 团队或公司 GitHub 组织账号如何提交插件？
 
-GitHub 组织账号无法直接发起个人 OAuth 登录。团队可以先用公共邮箱注册一个市场账号，再在[个人设置](https://plugins.eloina.cn/settings/personal)或[提交插件](https://plugins.eloina.cn/submit)页面点击「安装 GitHub App」，由组织所有者确认授权目标组织下的公开 `astrbot_plugin_*` 仓库，即可直接提交与维护组织插件，无需绑定员工个人 OAuth。
+GitHub 组织账号无法直接发起个人 OAuth 登录。先用团队公共邮箱注册市场账号，再在[个人设置](https://plugins.eloina.cn/settings/personal)或[提交插件](https://plugins.eloina.cn/submit)页安装 **GitHub App** 并由组织所有者确认授权公开 `astrbot_plugin_*` 仓库，无需绑定员工个人 OAuth。完整步骤见[提交与协同管理](./publish.md)。
 
 ### 团队多名成员如何共同维护同一批插件，而不用共享主号密码？
 
-主号可以前往[个人设置 → 协同管理](https://plugins.eloina.cn/settings/personal?section=collaboration)，按用户名显式邀请团队成员协助管理指定插件或全部插件（含未来新增）。受邀人点击「接受邀请」后生效，可在本人作者主页的「协助管理的插件」区块与审查工作台中维护插件；若授予「全部插件（含未来新增）」权限，协作者还能在提交页切换发布归属代主号提交新插件。
-
-主号可随时调整授权范围或撤销授权，协作者也可随时退出协作，权限立即失效。如果此前开启的 CDN 复用的是主号 GitHub App 安装，协作者退出不会影响主号后续 CDN 自动审核；如果回退使用了协作者个人 OAuth，撤销或退出后会立即暂停自动送审并通知主号重新确认 CDN。
+主号在[个人设置 → 协同管理](https://plugins.eloina.cn/settings/personal?section=collaboration)按用户名发起邀请，选择授权指定插件或全部插件（含未来新增与代主号提交），受邀人接受后生效。主号可随时修改范围或撤销，协作者也可随时退出。详细权限边界与 CDN 授权影响见[提交与协同管理](./publish.md)与[社区源 CDN 与版本审查](./cdn-review.md)。
 
 ### 在提交页面看不到自己的仓库？
 

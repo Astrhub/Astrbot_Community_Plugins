@@ -16,15 +16,13 @@ description: 对比本地单进程版与完整社区版部署方案，通过 Doc
 
 ## 方式一：启动本地单进程版
 
-本地版面向轻量自建与内网使用，免去 PostgreSQL、Redis 与浏览器预渲染环境配置。
-
-在市场仓库根目录执行以下命令：
+在市场仓库根目录启动：
 
 ```sh
 docker compose -f docker-compose-local.yml up -d --build
 ```
 
-启动完成后按以下步骤初始化：
+初始化步骤：
 
 1. 在浏览器打开 `http://127.0.0.1:8787/setup`。
 2. 按照三步向导填写 **站点信息 → 核心管理员账号 → 确认保存**。
@@ -43,8 +41,6 @@ cp .env.example .env
 
 ## 方式二：部署完整社区版
 
-完整社区版适合面向公网用户提供登录、自助提交与可选包审查。
-
 ### 1. 准备配置与文件权限
 
 ```sh
@@ -59,7 +55,7 @@ sudo chown 10001:10001 apps/api/.env
 
 ### 2. 公网部署关键配置
 
-面向公网提供服务前，请务必在 `.env` 或后续后台设置中核对以下变量：
+在 `.env` 或后台设置中核对以下变量：
 
 | 变量 | 说明 |
 | --- | --- |
@@ -95,8 +91,6 @@ ARTIFACT_WORKER_ENV_FILE=/etc/astrbot-community-plugins/artifact-worker.env \
 API 与 `artifact-worker` 严禁挂载宿主机 Docker Socket。关于裸机 systemd 三用户隔离部署与探针网络代理配置，请查阅仓库文档 `README.md`、`docs/plugin-review-operations.md` 与 `docs/runtime-runner.md`。
 
 ## 服务入口速查
-
-服务就绪后，同一实例对外提供以下主要入口：
 
 | 路径 | 用途 |
 | --- | --- |
