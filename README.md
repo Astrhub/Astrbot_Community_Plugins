@@ -242,6 +242,8 @@ docker compose build
 - 纯文档改动（如 `README.md`、`SECURITY.md`、`docs/**`、`LICENSE`）：不触发 `Code Quality Checks` 工作流。
 - 修改 `.github/workflows/ci.yml` 本身、进入 `merge_group` 或手动触发（`workflow_dispatch`）：同时运行 `Python API` 与 `Vue market` 全部检查。
 
+[.github/workflows/sync-cnb.yml](.github/workflows/sync-cnb.yml) 负责将主仓库自动备份同步到 CNB（`https://cnb.cool/Astrhub/Astrbot_Community_Plugins`）。在推送或删除分支与标签、变更 Release、每日定时任务或手动触发时，工作流先通过裸库镜像同步全部分支和标签，再运行 [scripts/sync_cnb.py](scripts/sync_cnb.py) 调用 CNB Open API 同步仓库描述、主页、主题标签、开源协议以及 Release 与附件；需要在仓库 Actions Secrets 中配置具备仓库读写与 Release 权限的 `CNB_TOKEN`。
+
 ## 配置参考
 
 ### 后端环境变量

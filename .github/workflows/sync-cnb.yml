@@ -1,0 +1,63 @@
+name: Sync to CNB
+
+on:
+  push:
+  delete:
+  release:
+    types: [published, unpublished, created, edited, deleted, prereleased, released]
+  schedule:
+    - cron: "30 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-cnb
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync repository and metadata to CNB
+    if: github.repository == 'Astrhub/Astrbot_Community_Plugins'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout sync scripts
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'push' && github.sha || 'main' }}
+
+      - name: Check CNB token
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+        run: |
+          if [ -z "$CNB_TOKEN" ]; then
+            echo "缺少 GitHub Actions Secret：CNB_TOKEN" >&2
+            exit 1
+          fi
+
+      - name: Mirror Git branches and tags to CNB
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CNB_USERNAME: cnb
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          CNB_REPO: Astrhub/Astrbot_Community_Plugins
+        run: |
+          set -euo pipefail
+          mirror_dir="$(mktemp -d "$RUNNER_TEMP/cnb-mirror.XXXXXX")"
+          GIT_TERMINAL_PROMPT=0 git \
+            -c credential.helper= \
+            -c 'credential.helper=!f() { test "$1" = get && printf "username=x-access-token\npassword=%s\n" "$GITHUB_TOKEN"; }; f' \
+            clone --bare "https://github.com/${GITHUB_REPOSITORY}.git" "$mirror_dir"
+          GIT_TERMINAL_PROMPT=0 git -C "$mirror_dir" \
+            -c credential.helper= \
+            -c 'credential.helper=!f() { test "$1" = get && printf "username=%s\npassword=%s\n" "$CNB_USERNAME" "$CNB_TOKEN"; }; f' \
+            push --mirror "https://cnb.cool/${CNB_REPO}.git"
+
+      - name: Sync repository metadata and releases via CNB Open API
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          CNB_REPO: Astrhub/Astrbot_Community_Plugins
+        run: python3 scripts/sync_cnb.py
