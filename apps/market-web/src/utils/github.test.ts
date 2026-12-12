@@ -73,7 +73,7 @@ describe("resolvePluginLogoUrl", () => {
 
   it("upgrades legacy default-logo paths to the cache-busted brand asset", () => {
     expect(resolvePluginLogoUrl({ logo: "/plugin_default.png" })).toBe(
-      "/plugin_default.png?v=20260725",
+      "/plugin_default.png?v=20261212",
     );
   });
 

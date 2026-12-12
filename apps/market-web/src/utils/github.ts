@@ -50,7 +50,7 @@ export function buildGithubRawUrl(
   return githubRawUrl(raw);
 }
 
-export const DEFAULT_PLUGIN_LOGO_URL = "/plugin_default.png?v=20260725";
+export const DEFAULT_PLUGIN_LOGO_URL = "/plugin_default.png?v=20261212";
 
 export interface PluginLogoSource {
   id?: unknown;

@@ -38,7 +38,7 @@ const headerUser = computed(() => currentUser.value || currentUserPreview.value)
 const siteName = computed(() => siteConfig.value.name || "Astrhub 插件市场");
 const siteIconUrl = computed(() => {
   const configuredUrl = String(siteConfig.value.icon_url || "").trim();
-  return !configuredUrl || configuredUrl === "/logo.webp" ? "/logo.webp?v=20260725" : configuredUrl;
+  return !configuredUrl || configuredUrl === "/logo.webp" ? "/logo.webp?v=20261212" : configuredUrl;
 });
 const isCoreAdmin = computed(() => currentUser.value?.role === "core_admin");
 const isAdminUser = computed(() =>
@@ -263,8 +263,8 @@ onBeforeUnmount(() => {
           :src="siteIconUrl"
           :alt="`${siteName} 标志`"
           class="brand-logo"
-          width="22"
-          height="22"
+          width="26"
+          height="26"
         />
         <span class="brand-name">{{ siteName }}</span>
       </router-link>

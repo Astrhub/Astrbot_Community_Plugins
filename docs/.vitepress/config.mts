@@ -34,7 +34,7 @@ export default defineConfig({
     hostname: docsOrigin,
   },
   head: [
-    ['link', { rel: 'icon', type: 'image/webp', href: '/logo.webp' }],
+    ['link', { rel: 'icon', type: 'image/webp', href: '/logo.webp?v=20261212' }],
     ['meta', { property: 'og:type', content: 'website' }],
     ['meta', { property: 'og:site_name', content: 'Astrhub 插件市场文档' }],
     ['meta', { property: 'og:image', content: `${docsOrigin}/og-cover.png` }],
@@ -77,7 +77,7 @@ export default defineConfig({
   },
   themeConfig: {
     siteTitle: 'Astrhub 插件市场',
-    logo: { src: '/logo.webp', alt: 'Astrhub 插件市场' },
+    logo: { src: '/logo.webp?v=20261212', alt: 'Astrhub 插件市场' },
     nav: [
       { text: '使用指南', link: '/guide/install', activeMatch: '^/guide/(install|faq)' },
       {
