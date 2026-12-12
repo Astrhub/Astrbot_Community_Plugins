@@ -1,14 +1,13 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, shallowRef, useTemplateRef } from 'vue'
+import HandbookIcon from './HandbookIcon.vue'
 
 const {
   url = 'https://plugins.eloina.cn/plugins.json',
   heading = '官方社区插件源',
-  badge = 'AstrBot 插件源',
 } = defineProps<{
   url?: string
   heading?: string
-  badge?: string
 }>()
 
 const status = shallowRef<'idle' | 'copied' | 'failed'>('idle')
@@ -17,8 +16,8 @@ let resetTimer: ReturnType<typeof setTimeout> | null = null
 
 const buttonLabel = computed(() => {
   if (status.value === 'copied') return '已复制'
-  if (status.value === 'failed') return '请手动复制'
-  return '复制地址'
+  if (status.value === 'failed') return '手动复制'
+  return '复制'
 })
 
 const buttonClasses = computed(() => ({
@@ -103,8 +102,12 @@ onBeforeUnmount(() => {
 <template>
   <aside class="source-card" aria-labelledby="source-card-heading">
     <div class="source-card-header">
-      <h2 id="source-card-heading" class="source-card-title">{{ heading }}</h2>
-      <span class="source-card-badge">{{ badge }}</span>
+      <div class="source-card-title-group">
+        <span class="source-card-icon" aria-hidden="true">
+          <HandbookIcon name="link" :size="14" />
+        </span>
+        <h2 id="source-card-heading" class="source-card-title">{{ heading }}</h2>
+      </div>
     </div>
 
     <div class="source-url-box">
@@ -115,58 +118,26 @@ onBeforeUnmount(() => {
         :aria-label="`复制插件源地址 ${url}`"
         @click="handleCopy"
       >
-        <svg
-          v-if="status === 'copied'"
-          class="source-copy-icon"
-          viewBox="0 0 16 16"
-          fill="none"
-          aria-hidden="true"
-        >
-          <path
-            d="M3.5 8.5L6.5 11.5L12.5 4.5"
-            stroke="currentColor"
-            stroke-width="1.6"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          />
-        </svg>
-        <svg
-          v-else
-          class="source-copy-icon"
-          viewBox="0 0 16 16"
-          fill="none"
-          aria-hidden="true"
-        >
-          <rect
-            x="5.5"
-            y="5.5"
-            width="8"
-            height="8"
-            rx="1.5"
-            stroke="currentColor"
-            stroke-width="1.5"
-          />
-          <path
-            d="M10.5 5.5V4C10.5 3.17157 9.82843 2.5 9 2.5H4C3.17157 2.5 2.5 3.17157 2.5 4V9C2.5 9.82843 3.17157 10.5 4 10.5H5.5"
-            stroke="currentColor"
-            stroke-width="1.5"
-            stroke-linecap="round"
-          />
-        </svg>
+        <HandbookIcon :name="status === 'copied' ? 'check' : 'copy'" :size="13" />
         <span>{{ buttonLabel }}</span>
       </button>
     </div>
 
     <ol class="source-steps">
-      <li>点击「复制地址」按钮复制插件源地址</li>
-      <li>打开 AstrBot 面板，进入「插件 → 插件市场 → 插件源管理」</li>
-      <li>添加并切换到该源，即可搜索并安装社区插件</li>
+      <li>
+        <span class="step-num" aria-hidden="true">1</span>
+        <span>在 AstrBot 面板进入「插件 → 插件市场 → 插件源管理」</span>
+      </li>
+      <li>
+        <span class="step-num" aria-hidden="true">2</span>
+        <span>粘贴地址并切换该源，即可搜索安装社区插件</span>
+      </li>
     </ol>
 
     <div class="source-card-footer">
       <a class="source-card-link" href="./guide/install.html">
         <span>查看详细配置步骤</span>
-        <span aria-hidden="true">→</span>
+        <HandbookIcon name="arrow-right" :size="13" class="source-link-arrow" />
       </a>
     </div>
   </aside>
@@ -175,9 +146,9 @@ onBeforeUnmount(() => {
 <style scoped>
 .source-card {
   min-width: 0;
-  padding: 22px;
+  padding: 16px 18px;
   border: 1px solid var(--border-base);
-  border-radius: var(--card-radius);
+  border-radius: 10px;
   background: var(--bg-card);
   box-shadow: var(--shadow-sm);
 }
@@ -186,38 +157,51 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 14px;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.source-card-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.source-card-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  background: var(--primary-light);
+  color: var(--primary-color);
+  flex-shrink: 0;
 }
 
 .source-card-title {
   margin: 0;
   color: var(--text-primary);
-  font-size: 16px;
-  font-weight: 650;
-  line-height: 1.4;
-}
-
-.source-card-badge {
-  flex-shrink: 0;
-  padding: 3px 9px;
-  border-radius: 999px;
-  background: var(--primary-light);
-  color: var(--text-tag);
-  font-size: 12px;
+  font-size: 14px;
   font-weight: 600;
-  line-height: 1.4;
+  line-height: 1.35;
 }
 
 .source-url-box {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 8px 8px 8px 12px;
+  gap: 8px;
+  padding: 5px 5px 5px 11px;
   border: 1px solid var(--border-base);
-  border-radius: var(--card-inner-radius);
+  border-radius: 8px;
   background: var(--bg-hover);
+  transition: border-color 0.15s ease;
+}
+
+.source-url-box:focus-within {
+  border-color: var(--primary-color);
 }
 
 .source-url-text {
@@ -225,7 +209,7 @@ onBeforeUnmount(() => {
   flex: 1;
   color: var(--text-primary);
   font-family: var(--font-family-mono);
-  font-size: 12.5px;
+  font-size: 12px;
   line-height: 1.5;
   white-space: nowrap;
   overflow-x: auto;
@@ -239,27 +223,26 @@ onBeforeUnmount(() => {
 }
 
 .source-url-text:focus-visible {
-  outline: 2px solid var(--primary-color);
-  outline-offset: 2px;
-  border-radius: 4px;
+  outline: none;
 }
 
 .source-copy-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 5px;
   flex-shrink: 0;
-  min-height: 34px;
-  padding: 6px 12px;
+  height: 28px;
+  padding: 0 10px;
   border: 1px solid var(--border-base);
   border-radius: 6px;
   background: var(--bg-card);
   color: var(--text-primary);
-  font-size: 13px;
-  font-weight: 600;
+  font-size: 12px;
+  font-weight: 550;
   line-height: 1;
   cursor: pointer;
+  box-shadow: 0 1px 1px rgba(15, 23, 42, 0.04);
   transition:
     border-color 0.15s ease,
     background-color 0.15s ease,
@@ -270,75 +253,100 @@ onBeforeUnmount(() => {
 .source-copy-btn:focus-visible {
   border-color: var(--primary-color);
   color: var(--primary-color);
+  background: var(--bg-card);
   outline: none;
 }
 
 .source-copy-btn.is-copied {
-  border-color: var(--success-color);
+  border-color: color-mix(in srgb, var(--success-color) 45%, transparent);
+  background: color-mix(in srgb, var(--success-color) 10%, var(--bg-card));
   color: var(--success-color);
 }
 
 .source-copy-btn.is-failed {
-  border-color: var(--error-color);
+  border-color: color-mix(in srgb, var(--error-color) 45%, transparent);
+  background: color-mix(in srgb, var(--error-color) 10%, var(--bg-card));
   color: var(--error-color);
 }
 
-.source-copy-icon {
-  width: 14px;
-  height: 14px;
+.source-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin: 13px 0 0;
+  padding: 0;
+  list-style: none;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.source-steps li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.step-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 17px;
+  border-radius: 999px;
+  background: var(--bg-hover);
+  border: 1px solid var(--border-base);
+  color: var(--text-tertiary);
+  font-size: 10.5px;
+  font-weight: 600;
   flex-shrink: 0;
 }
 
-.source-steps {
-  margin: 16px 0 0;
-  padding-left: 18px;
-  list-style: decimal;
-  color: var(--text-secondary);
-  font-size: 13.5px;
-  line-height: 1.7;
-}
-
-.source-steps li + li {
-  margin-top: 4px;
-}
-
 .source-card-footer {
-  margin-top: 16px;
-  padding-top: 12px;
+  margin-top: 13px;
+  padding-top: 10px;
   border-top: 1px solid var(--border-base);
 }
 
 .source-card-link {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   color: var(--primary-color);
-  font-size: 13.5px;
-  font-weight: 600;
+  font-size: 12.5px;
+  font-weight: 550;
   text-decoration: none;
+}
+
+.source-link-arrow {
+  transition: transform 0.15s ease;
 }
 
 .source-card-link:hover,
 .source-card-link:focus-visible {
   color: var(--primary-hover);
-  text-decoration: underline;
   outline: none;
+}
+
+.source-card-link:hover .source-link-arrow,
+.source-card-link:focus-visible .source-link-arrow {
+  transform: translateX(2px);
 }
 
 @media (max-width: 540px) {
   .source-card {
-    padding: 16px;
+    padding: 14px;
   }
 
   .source-url-box {
     flex-direction: column;
     align-items: stretch;
-    padding: 10px;
+    padding: 8px;
   }
 
   .source-copy-btn {
     width: 100%;
-    min-height: 38px;
+    height: 32px;
   }
 }
 </style>

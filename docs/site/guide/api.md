@@ -5,8 +5,6 @@ description: 了解市场公开只读接口、API Key 创建与作用域限制�
 
 # REST API 与机器可读接入
 
-市场提供统一的 HTTP 接口与机器可读入口，方便脚本、第三方客户端与 AI 工具查询或集成插件数据。
-
 ## 各类接口入口分工
 
 | 入口 | 用途 | 适用对象 |
@@ -23,7 +21,7 @@ description: 了解市场公开只读接口、API Key 创建与作用域限制�
 
 ## 公开只读接口示例
 
-无需登录或传递密钥即可查询公开的插件列表与详情：
+以下命令无需登录或传递 API Key：
 
 ```sh
 # 获取公开已上架插件列表（返回 JSON 对象，列表位于 items 字段）
@@ -45,7 +43,7 @@ Authorization: Bearer sk-ah-xxxxxxxx
 
 ### 个人 API Key 的创建与约束
 
-登录市场后，你可以在[个人设置](https://plugins.eloina.cn/settings/personal)中自助创建和管理个人 API Key：
+登录后在[个人设置](https://plugins.eloina.cn/settings/personal)中创建和管理：
 
 - **明文仅显示一次**：新建成功后请立即复制保存，后续列表仅展示名称、作用域与创建时间；删除后会立即失效。
 - **作用域隔离**：系统支持 `market:read` 与 `market:write` 权限位。当前个人 API Key 仅接入了只读接口，涉及评论、编辑等浏览器会话写操作不接受个人 Key 代替登录。
@@ -55,13 +53,13 @@ Authorization: Bearer sk-ah-xxxxxxxx
 
 ## 五级身份与接口动态裁剪
 
-访问[在线 REST API 文档](https://plugins.eloina.cn/docs/rest)、`/openapi.json` 与 `/llms.txt` 时，市场不会向所有人展示同一份静态文档，而是根据当前登录身份实时过滤可见端点与数据模型：
+访问[在线 REST API 文档](https://plugins.eloina.cn/docs/rest)、`/openapi.json` 与 `/llms.txt` 时，系统会按当前登录身份实时过滤可见端点与数据模型：
 
 | 身份层级 | 判定条件 | 可见与操作范围 |
 | --- | --- | --- |
 | 游客（`guest`） | 未登录 | 公开插件、作者信息、公告与插件源相关只读接口 |
-| 注册用户（`user`） | 邮箱登录且未绑定 OAuth、无有效 GitHub App 安装且名下无插件 | 增加评论、点赞、通知、个人资料与只读 API Key 接口 |
-| 开发者（`developer`） | 绑定了有效 OAuth 账号、有效 GitHub App 安装或名下有已提交插件 | 增加插件提交、仓库管理（含 `/v1/me/github-app/installations`）、CDN 配置与版本工作台相关接口；创建 `market:write` 个人 API Key 仍需绑定 OAuth |
+| 注册用户（`user`） | 邮箱登录且未绑定 OAuth、无有效 GitHub App 安装且名下无插件 | 增加评论、点赞、通知、个人资料、只读 API Key 及协作授权接口（`/v1/me/plugin-grants*`）；接受协作者授权后还可访问 `/v1/me/plugins` 的 `delegated_items` 及已授权插件的管理与审查接口 |
+| 开发者（`developer`） | 绑定了有效 OAuth 账号、有效 GitHub App 安装或名下有已提交插件 | 增加插件提交、仓库管理（含 `/v1/me/github-app/installations`）、CDN 配置、版本工作台与发起插件协作授权相关接口；创建 `market:write` 个人 API Key 仍需绑定 OAuth |
 | 管理员（`admin`） | 由核心管理员任命或命中受信任组织 | 增加审核队列、包审查处理、禁言与刷新任意插件元数据接口 |
 | 核心管理员（`core_admin`） | 首次向导或环境变量引导创建 | 全部接口，包括系统设置、基础设施存储、邮件与管理员管理 |
 

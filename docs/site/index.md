@@ -4,25 +4,21 @@ sidebar: false
 aside: false
 title: Astrhub 插件市场文档
 titleTemplate: false
-description: 在 AstrBot 中添加社区插件源并安装插件，了解多平台提交、metadata.yaml 规范与社区源 CDN 审查流程，或搭建属于自己的插件市场。
+description: 在 AstrBot 中添加社区插件源并安装插件，了解多平台提交、团队协同管理、metadata.yaml 规范与社区源 CDN 审查流程，或搭建属于自己的插件市场。
 ---
 
 <div class="handbook-home">
   <section class="handbook-hero" aria-labelledby="handbook-hero-title">
     <div class="handbook-hero-inner">
       <div class="handbook-hero-copy">
-        <p class="handbook-kicker">
-          <span class="handbook-kicker-dot" aria-hidden="true"></span>
-          <span>Astrhub 插件市场 · 官方文档</span>
-        </p>
-        <h1 id="handbook-hero-title">Astrhub 插件市场文档</h1>
+        <h1 id="handbook-hero-title">插件安装、发布与运维指南</h1>
         <p class="handbook-lead">
-          在 AstrBot 中添加社区插件源并安装插件，了解多平台提交、metadata.yaml 规范与社区源 CDN 审查流程，或搭建属于自己的插件市场。
+          面向 AstrBot 生态的官方文档，对应公开市场实例 plugins.eloina.cn 与开源自建版本。
         </p>
         <div class="handbook-hero-actions">
           <a class="handbook-btn-primary" href="./guide/install.html">
             <span>开始安装插件</span>
-            <span aria-hidden="true">→</span>
+            <HandbookIcon name="arrow-right" :size="14" class="handbook-btn-icon" />
           </a>
           <a
             class="handbook-btn-secondary"
@@ -31,7 +27,7 @@ description: 在 AstrBot 中添加社区插件源并安装插件，了解多平�
             rel="noopener noreferrer"
           >
             <span>访问插件市场</span>
-            <span aria-hidden="true">↗</span>
+            <HandbookIcon name="external-link" :size="13" class="handbook-btn-icon" />
           </a>
         </div>
       </div>
@@ -40,218 +36,272 @@ description: 在 AstrBot 中添加社区插件源并安装插件，了解多平�
   </section>
   <section class="handbook-section" aria-labelledby="role-guides-heading">
     <div class="handbook-section-head">
-      <h2 id="role-guides-heading">按使用场景查阅</h2>
-      <p>根据你当前的角色与目标，直接进入对应文档</p>
+      <h2 id="role-guides-heading">按场景查阅</h2>
     </div>
     <div class="handbook-grid">
       <article class="handbook-card">
         <div class="handbook-card-top">
           <span class="handbook-card-icon" aria-hidden="true">
-            <svg viewBox="0 0 20 20" fill="none">
-              <path
-                d="M10 3V12M10 12L6.5 8.5M10 12L13.5 8.5M4 14.5V15.5C4 16.0523 4.44772 16.5 5 16.5H15C15.5523 16.5 16 16.0523 16 15.5V14.5"
-                stroke="currentColor"
-                stroke-width="1.6"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              />
-            </svg>
+            <HandbookIcon name="download" :size="15" />
           </span>
-          <span class="handbook-card-tag">插件用户</span>
+          <span class="handbook-card-tag">用户</span>
         </div>
         <h3 class="handbook-card-title">
           <a href="./guide/install.html">使用社区插件</a>
         </h3>
         <p class="handbook-card-desc">
-          在 AstrBot 中添加社区插件源、从插件详情页一键跳转到 WebUI 安装，或复制仓库链接直接安装并确认加载状态。
+          支持面板配置插件源、详情页一键跳转 WebUI 或粘贴单仓库链接直接安装。
         </p>
         <div class="handbook-card-links">
-          <a href="./guide/install.html">安装与配置插件源</a>
-          <a href="./guide/faq.html">常见问题排查</a>
+          <a href="./guide/install.html">
+            <span>安装与配置插件源</span>
+            <HandbookIcon name="arrow-right" :size="13" class="handbook-inline-arrow" />
+          </a>
+          <a href="./guide/faq.html">
+            <span>常见问题</span>
+            <HandbookIcon name="arrow-right" :size="13" class="handbook-inline-arrow" />
+          </a>
         </div>
       </article>
       <article class="handbook-card">
         <div class="handbook-card-top">
-          <span class="handbook-card-icon" aria-hidden="true">
-            <svg viewBox="0 0 20 20" fill="none">
-              <path
-                d="M7 6L3.5 10L7 14M13 6L16.5 10L13 14M11 4.5L9 15.5"
-                stroke="currentColor"
-                stroke-width="1.6"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              />
-            </svg>
+          <span class="handbook-card-icon handbook-card-icon--indigo" aria-hidden="true">
+            <HandbookIcon name="code" :size="15" />
           </span>
-          <span class="handbook-card-tag">插件开发者</span>
+          <span class="handbook-card-tag">开发者</span>
         </div>
         <h3 class="handbook-card-title">
-          <a href="./guide/publish.html">发布与维护插件</a>
+          <a href="./guide/publish.html">发布与协作维护</a>
         </h3>
         <p class="handbook-card-desc">
-          通过五大代码托管平台 OAuth 或 GitHub App 组织授权提交插件，按规范维护 metadata.yaml，并了解可选社区源 CDN 与版本审查流程。
+          覆盖五大 Git 平台 OAuth、GitHub App 组织仓库授权与主号显式邀请协作。
         </p>
         <div class="handbook-card-links">
-          <a href="./guide/publish.html">提交与管理插件</a>
-          <a href="./guide/metadata.html">metadata.yaml 规范</a>
-          <a href="./guide/cdn-review.html">CDN 与版本审查</a>
+          <a href="./guide/publish.html">
+            <span>提交与协同管理</span>
+            <HandbookIcon name="arrow-right" :size="13" class="handbook-inline-arrow" />
+          </a>
+          <a href="./guide/metadata.html">
+            <span>metadata.yaml 规范</span>
+            <HandbookIcon name="arrow-right" :size="13" class="handbook-inline-arrow" />
+          </a>
+          <a href="./guide/cdn-review.html">
+            <span>CDN 与版本审查</span>
+            <HandbookIcon name="arrow-right" :size="13" class="handbook-inline-arrow" />
+          </a>
         </div>
       </article>
       <article class="handbook-card">
         <div class="handbook-card-top">
-          <span class="handbook-card-icon" aria-hidden="true">
-            <svg viewBox="0 0 20 20" fill="none">
-              <rect
-                x="3.5"
-                y="4"
-                width="13"
-                height="5"
-                rx="1.5"
-                stroke="currentColor"
-                stroke-width="1.6"
-              />
-              <rect
-                x="3.5"
-                y="11"
-                width="13"
-                height="5"
-                rx="1.5"
-                stroke="currentColor"
-                stroke-width="1.6"
-              />
-              <circle cx="6.5" cy="6.5" r="0.9" fill="currentColor" />
-              <circle cx="6.5" cy="13.5" r="0.9" fill="currentColor" />
-            </svg>
+          <span class="handbook-card-icon handbook-card-icon--teal" aria-hidden="true">
+            <HandbookIcon name="server" :size="15" />
           </span>
-          <span class="handbook-card-tag">自建运维</span>
+          <span class="handbook-card-tag">运维</span>
         </div>
         <h3 class="handbook-card-title">
           <a href="./guide/self-host.html">自建插件市场</a>
         </h3>
         <p class="handbook-card-desc">
-          选择本地单进程版或完整社区版启动自己的市场实例，了解首次初始化向导、环境变量以及审查沙箱边界。
+          提供本地单进程与完整社区两种 Docker Compose 模式，以及隔离审查沙箱说明。
         </p>
         <div class="handbook-card-links">
-          <a href="./guide/self-host.html">选择与部署模式</a>
+          <a href="./guide/self-host.html">
+            <span>部署模式与配置</span>
+            <HandbookIcon name="arrow-right" :size="13" class="handbook-inline-arrow" />
+          </a>
         </div>
       </article>
       <article class="handbook-card">
         <div class="handbook-card-top">
-          <span class="handbook-card-icon" aria-hidden="true">
-            <svg viewBox="0 0 20 20" fill="none">
-              <path
-                d="M4.5 6.5H15.5M4.5 10H11.5M4.5 13.5H9.5M14 11.5L16 13.5L14 15.5"
-                stroke="currentColor"
-                stroke-width="1.6"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              />
-            </svg>
+          <span class="handbook-card-icon handbook-card-icon--amber" aria-hidden="true">
+            <HandbookIcon name="terminal" :size="15" />
           </span>
-          <span class="handbook-card-tag">接口集成</span>
+          <span class="handbook-card-tag">集成</span>
         </div>
         <h3 class="handbook-card-title">
           <a href="./guide/api.html">API 与机器可读接入</a>
         </h3>
         <p class="handbook-card-desc">
-          调用公开只读接口获取插件数据，了解 API Key 创建与权限边界，并按当前身份浏览动态裁剪的接口契约。
+          提供公开只读接口、作用域隔离的 API Key，以及按身份动态裁剪的 OpenAPI 契约。
         </p>
         <div class="handbook-card-links">
-          <a href="./guide/api.html">接入说明与权限</a>
-          <a href="https://plugins.eloina.cn/docs/rest" target="_blank" rel="noopener noreferrer"
-            >在线 REST API 调试 ↗</a
-          >
+          <a href="./guide/api.html">
+            <span>接入说明与权限</span>
+            <HandbookIcon name="arrow-right" :size="13" class="handbook-inline-arrow" />
+          </a>
+          <a href="https://plugins.eloina.cn/docs/rest" target="_blank" rel="noopener noreferrer">
+            <span>在线 REST API 调试</span>
+            <HandbookIcon name="external-link" :size="12" />
+          </a>
         </div>
       </article>
     </div>
   </section>
   <section class="handbook-section" aria-labelledby="quick-links-heading">
     <div class="handbook-section-head">
-      <h2 id="quick-links-heading">常用入口速查</h2>
-      <p>官方插件市场实例上的核心页面与接口地址</p>
+      <h2 id="quick-links-heading">常用入口</h2>
     </div>
     <div class="handbook-quick-grid">
       <div class="handbook-quick-card">
-        <h3>插件源与浏览</h3>
+        <h3 class="handbook-quick-head">
+          <HandbookIcon name="compass" :size="14" class="handbook-quick-head-icon" />
+          <span>插件源与浏览</span>
+        </h3>
         <ul class="handbook-quick-list">
           <li>
-            <a href="https://plugins.eloina.cn" target="_blank" rel="noopener noreferrer"
-              >插件市场首页 ↗</a
+            <a
+              class="handbook-quick-link"
+              href="https://plugins.eloina.cn"
+              target="_blank"
+              rel="noopener noreferrer"
             >
-            <code class="handbook-path-pill">/</code>
+              <span class="handbook-quick-label">
+                <span>插件市场首页</span>
+                <HandbookIcon name="external-link" :size="11" class="handbook-quick-ext" />
+              </span>
+              <code class="handbook-path-pill">/</code>
+            </a>
           </li>
           <li>
             <a
+              class="handbook-quick-link"
               href="https://plugins.eloina.cn/plugins.json"
               target="_blank"
               rel="noopener noreferrer"
-              >AstrBot 插件源 ↗</a
             >
-            <code class="handbook-path-pill">/plugins.json</code>
+              <span class="handbook-quick-label">
+                <span>AstrBot 插件源</span>
+                <HandbookIcon name="external-link" :size="11" class="handbook-quick-ext" />
+              </span>
+              <code class="handbook-path-pill">/plugins.json</code>
+            </a>
           </li>
         </ul>
       </div>
       <div class="handbook-quick-card">
-        <h3>开发者常用页面</h3>
+        <h3 class="handbook-quick-head">
+          <HandbookIcon name="layers" :size="14" class="handbook-quick-head-icon" />
+          <span>开发者与协作</span>
+        </h3>
         <ul class="handbook-quick-list">
           <li>
-            <a href="https://plugins.eloina.cn/submit" target="_blank" rel="noopener noreferrer"
-              >提交插件 ↗</a
+            <a
+              class="handbook-quick-link"
+              href="https://plugins.eloina.cn/submit"
+              target="_blank"
+              rel="noopener noreferrer"
             >
-            <code class="handbook-path-pill">/submit</code>
+              <span class="handbook-quick-label">
+                <span>提交插件</span>
+                <HandbookIcon name="external-link" :size="11" class="handbook-quick-ext" />
+              </span>
+              <code class="handbook-path-pill">/submit</code>
+            </a>
           </li>
           <li>
             <a
+              class="handbook-quick-link"
               href="https://plugins.eloina.cn/plugin-workbench"
               target="_blank"
               rel="noopener noreferrer"
-              >版本审查工作台 ↗</a
             >
-            <code class="handbook-path-pill">/plugin-workbench</code>
+              <span class="handbook-quick-label">
+                <span>版本审查工作台</span>
+                <HandbookIcon name="external-link" :size="11" class="handbook-quick-ext" />
+              </span>
+              <code class="handbook-path-pill">/plugin-workbench</code>
+            </a>
           </li>
           <li>
             <a
+              class="handbook-quick-link"
+              href="https://plugins.eloina.cn/settings/personal?section=collaboration"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              <span class="handbook-quick-label">
+                <span>协同管理</span>
+                <HandbookIcon name="external-link" :size="11" class="handbook-quick-ext" />
+              </span>
+              <code class="handbook-path-pill">?section=collaboration</code>
+            </a>
+          </li>
+          <li>
+            <a
+              class="handbook-quick-link"
               href="https://plugins.eloina.cn/settings/personal"
               target="_blank"
               rel="noopener noreferrer"
-              >个人设置与密钥 ↗</a
             >
-            <code class="handbook-path-pill">/settings/personal</code>
+              <span class="handbook-quick-label">
+                <span>个人设置与密钥</span>
+                <HandbookIcon name="external-link" :size="11" class="handbook-quick-ext" />
+              </span>
+              <code class="handbook-path-pill">/settings/personal</code>
+            </a>
           </li>
         </ul>
       </div>
       <div class="handbook-quick-card">
-        <h3>接口与延伸阅读</h3>
+        <h3 class="handbook-quick-head">
+          <HandbookIcon name="book-open" :size="14" class="handbook-quick-head-icon" />
+          <span>接口与延伸阅读</span>
+        </h3>
         <ul class="handbook-quick-list">
           <li>
-            <a href="https://plugins.eloina.cn/docs/rest" target="_blank" rel="noopener noreferrer"
-              >REST API 文档 ↗</a
+            <a
+              class="handbook-quick-link"
+              href="https://plugins.eloina.cn/docs/rest"
+              target="_blank"
+              rel="noopener noreferrer"
             >
-            <code class="handbook-path-pill">/docs/rest</code>
+              <span class="handbook-quick-label">
+                <span>REST API 文档</span>
+                <HandbookIcon name="external-link" :size="11" class="handbook-quick-ext" />
+              </span>
+              <code class="handbook-path-pill">/docs/rest</code>
+            </a>
           </li>
           <li>
             <a
+              class="handbook-quick-link"
               href="https://plugins.eloina.cn/openapi.json"
               target="_blank"
               rel="noopener noreferrer"
-              >OpenAPI 契约 ↗</a
             >
-            <code class="handbook-path-pill">/openapi.json</code>
-          </li>
-          <li>
-            <a href="https://plugins.eloina.cn/llms.txt" target="_blank" rel="noopener noreferrer"
-              >LLM 接入索引 ↗</a
-            >
-            <code class="handbook-path-pill">/llms.txt</code>
+              <span class="handbook-quick-label">
+                <span>OpenAPI 契约</span>
+                <HandbookIcon name="external-link" :size="11" class="handbook-quick-ext" />
+              </span>
+              <code class="handbook-path-pill">/openapi.json</code>
+            </a>
           </li>
           <li>
             <a
+              class="handbook-quick-link"
+              href="https://plugins.eloina.cn/llms.txt"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              <span class="handbook-quick-label">
+                <span>LLM 接入索引</span>
+                <HandbookIcon name="external-link" :size="11" class="handbook-quick-ext" />
+              </span>
+              <code class="handbook-path-pill">/llms.txt</code>
+            </a>
+          </li>
+          <li>
+            <a
+              class="handbook-quick-link"
               href="https://docs.astrbot.app/dev/star/plugin-new.html"
               target="_blank"
               rel="noopener noreferrer"
-              >AstrBot 插件开发指南 ↗</a
             >
-            <code class="handbook-path-pill">外部文档</code>
+              <span class="handbook-quick-label">
+                <span>AstrBot 插件开发指南</span>
+                <HandbookIcon name="external-link" :size="11" class="handbook-quick-ext" />
+              </span>
+            </a>
           </li>
         </ul>
       </div>

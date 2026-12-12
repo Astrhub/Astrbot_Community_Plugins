@@ -42,7 +42,11 @@ description: 解答插件安装、插件源同步延迟、跨平台仓库兼容�
 
 ### 团队或公司 GitHub 组织账号如何提交插件？
 
-GitHub 组织账号无法直接发起个人 OAuth 登录。团队可以先用公共邮箱注册一个市场账号，再在[个人设置](https://plugins.eloina.cn/settings/personal)或[提交插件](https://plugins.eloina.cn/submit)页面点击「安装 GitHub App」，由组织所有者确认授权目标组织下的公开 `astrbot_plugin_*` 仓库，即可直接提交与维护组织插件，无需绑定员工个人 OAuth。
+GitHub 组织账号无法直接发起个人 OAuth 登录。先用团队公共邮箱注册市场账号，再在[个人设置](https://plugins.eloina.cn/settings/personal)或[提交插件](https://plugins.eloina.cn/submit)页安装 **GitHub App** 并由组织所有者确认授权公开 `astrbot_plugin_*` 仓库，无需绑定员工个人 OAuth。完整步骤见[提交与协同管理](./publish.md)。
+
+### 团队多名成员如何共同维护同一批插件，而不用共享主号密码？
+
+主号在[个人设置 → 协同管理](https://plugins.eloina.cn/settings/personal?section=collaboration)按用户名发起邀请，选择授权指定插件或全部插件（含未来新增与代主号提交），受邀人接受后生效。主号可随时修改范围或撤销，协作者也可随时退出。详细权限边界与 CDN 授权影响见[提交与协同管理](./publish.md)与[社区源 CDN 与版本审查](./cdn-review.md)。
 
 ### 在提交页面看不到自己的仓库？
 

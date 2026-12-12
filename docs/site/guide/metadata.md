@@ -9,8 +9,6 @@ description: 了解插件根目录 metadata.yaml 的必填字段、可选字段�
 
 ## 完整示例
 
-在插件仓库根目录创建 `metadata.yaml`，按实际信息替换示例内容：
-
 ```yaml
 name: astrbot_plugin_hello
 display_name: 问候助手
@@ -27,7 +25,7 @@ tags:
 
 ## 必填字段
 
-以下字段必须在 `metadata.yaml` 顶层存在且为非空字符串：
+均须位于顶层且为非空字符串：
 
 | 字段 | 规范与约束 |
 | --- | --- |
@@ -55,7 +53,7 @@ tags:
 
 ## 官方分类 ID 对照表
 
-`category` 字段请使用官方推荐的 10 个分类 ID（英文 ID 区分写法，建议直接复制下表左列）：
+`category` 仅接受下表左列的英文 ID（区分写法）：
 
 | 分类 ID | 中文名称 | 适用插件范围 |
 | --- | --- | --- |
