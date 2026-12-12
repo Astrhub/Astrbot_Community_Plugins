@@ -148,6 +148,39 @@ describe("PluginEditModal", () => {
     wrapper.unmount();
   });
 
+  it("hides whitelist switch and shows collaborator notice without exposing repo in save payload", async () => {
+    const collaboratorPlugin: Plugin = {
+      ...plugin,
+      management_role: "collaborator",
+      delegated_owner_username: "alice",
+      cdn_whitelist: true,
+    };
+    const wrapper = mountModal({ plugin: collaboratorPlugin, isAdminUser: true });
+
+    expect(wrapper.find('[aria-labelledby="modal-cdn-wl-label-demo"]').exists()).toBe(false);
+    expect(wrapper.find('[aria-labelledby="modal-cdn-label-demo"]').exists()).toBe(true);
+    expect(wrapper.get(".collaborator-note").text()).toContain(
+      "当前以协作者身份管理（由 @alice 授权）；仓库地址修改与协作者管理仅限主号操作",
+    );
+
+    await wrapper.get("input#edit-display-name-demo").setValue("协作者修改");
+    const saveButton = wrapper.findAll("button").find((btn) => btn.text().includes("保存修改"))!;
+    await saveButton.trigger("click");
+
+    const saved = wrapper.emitted("save")?.[0]?.[0] as {
+      changes: Record<string, unknown>;
+    };
+    expect(saved.changes).toEqual({
+      display_name: "协作者修改",
+      desc: "Initial desc",
+      tags: ["demo"],
+      category: "utility",
+      social_link: "https://example.com/alice",
+    });
+    expect(saved.changes).not.toHaveProperty("repo");
+    wrapper.unmount();
+  });
+
   it("renders detail link only when plugin is listed and has a canonical owner path", () => {
     const withoutOwner = mountModal();
     expect(withoutOwner.find(".modal-detail-link").exists()).toBe(false);

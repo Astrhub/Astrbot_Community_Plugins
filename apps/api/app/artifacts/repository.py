@@ -11,6 +11,7 @@ from typing import Any, Protocol
 
 import asyncpg
 
+from ..auth import is_admin
 from ..cdn import (
     CdnPublicationError,
     CdnSubscriptions,
@@ -20,6 +21,7 @@ from ..cdn import (
     check_publication_cdn,
     publication_payload,
 )
+from ..github_app_recheck import store_call
 from .archive import PrecheckError, PrecheckResult, normalize_supported_git_repo
 from .review_source import check_review_reuse
 from .whitelist import (
@@ -31,7 +33,12 @@ from .whitelist import (
     should_approve_whitelist,
     whitelist_identity,
 )
-from .manual_review import InMemoryManualReviewMixin, PgManualReviewMixin, REVIEW_JOB_TYPES
+from .manual_review import (
+    InMemoryManualReviewMixin,
+    PgManualReviewMixin,
+    REVIEW_JOB_TYPES,
+    _pg_has_collaborator_grant,
+)
 from .metadata_runtime import is_shadow_collect
 from .publication import (
     approved_publish_payload,
@@ -733,7 +740,9 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
         if not row or row["artifact_id"] is not None:
             raise CdnPublicationError()
         repo = payload["source_repo"]
-        await CdnSubscriptions.lock_binding(connection, claim["authorization"], repo)
+        await CdnSubscriptions.lock_binding(
+            connection, claim["authorization"], repo, plugin_id=str(claim["plugin_id"])
+        )
         conflict = await connection.fetchval(
             """SELECT EXISTS(SELECT 1 FROM plugin_artifacts WHERE plugin_id=$1 AND source_repo=$2
                AND archive_sha256<>$3 AND (normalized_version=$4 OR
@@ -1079,7 +1088,17 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
               FROM plugin_artifacts a
               JOIN market_plugins p ON p.id = a.plugin_id
          LEFT JOIN plugin_artifacts current ON current.id = p.current_artifact_id
-             WHERE p.owner_user_id = $1 OR a.submitted_by = $1
+             WHERE p.owner_user_id = $1
+                OR (COALESCE(p.owner_user_id, '') = '' AND a.submitted_by = $1)
+                OR EXISTS (
+                    SELECT 1 FROM plugin_management_grants g
+                     WHERE g.grantee_user_id = $1 AND g.status = 'active'
+                       AND g.owner_user_id = p.owner_user_id
+                       AND (g.scope = 'all_future' OR EXISTS (
+                           SELECT 1 FROM plugin_management_grant_plugins gp
+                            WHERE gp.grant_id = g.id AND gp.plugin_id = p.id
+                       ))
+                )
           ORDER BY a.created_at DESC
              LIMIT $2 OFFSET $3
             """,
@@ -2132,6 +2151,14 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                         str(current["review_status"]),
                         ReviewStatus.APPROVED.value,
                     )
+                if is_admin(reviewer) and await _pg_has_collaborator_grant(
+                    connection, current, reviewer
+                ):
+                    raise ArtifactStateError(
+                        "self_approval_forbidden",
+                        str(current["review_status"]),
+                        ReviewStatus.APPROVED.value,
+                    )
                 if (current["version"], current["archive_sha256"]) != (
                     expected_version,
                     expected_archive_sha256,
@@ -3147,7 +3174,9 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
                 ):
                     raise CdnPublicationError()
                 subscriptions.check_memory_binding(
-                    review_claim["authorization"], payload["source_repo"]
+                    review_claim["authorization"],
+                    payload["source_repo"],
+                    plugin_id=str(review_claim["plugin_id"]),
                 )
                 for previous in self.artifacts.values():
                     evidence = (previous.get("submitted_by_snapshot") or {}).get(
@@ -3278,12 +3307,20 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
     async def list_user_artifacts(
         self, user_id: str, limit: int, offset: int
     ) -> list[dict[str, Any]]:
-        items = [
-            self._with_plugin(artifact)
-            for artifact in self.artifacts.values()
-            if artifact.get("submitted_by") == user_id
-            or self._plugin_owner(artifact["plugin_id"]) == user_id
-        ]
+        delegated_ids = (
+            {str(plugin["id"]) for plugin in self.store.list_delegated_plugins_for_user(user_id)}
+            if self.store is not None and hasattr(self.store, "list_delegated_plugins_for_user")
+            else set()
+        )
+        items = []
+        for artifact in self.artifacts.values():
+            owner_id = self._plugin_owner(artifact["plugin_id"])
+            if (
+                owner_id == user_id
+                or (not owner_id and artifact.get("submitted_by") == user_id)
+                or artifact["plugin_id"] in delegated_ids
+            ):
+                items.append(self._with_plugin(artifact))
         items.sort(key=lambda item: item["created_at"], reverse=True)
         return deepcopy(items[offset : offset + limit])
 
@@ -4088,6 +4125,22 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
                     ReviewStatus.APPROVED.value,
                 )
             if str(plugin.get("owner_user_id") or "") == str(reviewer.get("id") or ""):
+                raise ArtifactStateError(
+                    "self_approval_forbidden",
+                    artifact["review_status"],
+                    ReviewStatus.APPROVED.value,
+                )
+            if (
+                is_admin(reviewer)
+                and self.store is not None
+                and await store_call(
+                    self.store,
+                    "find_active_plugin_management_grant",
+                    str(reviewer.get("id") or ""),
+                    owner_user_id=str(plugin.get("owner_user_id") or ""),
+                    plugin_id=str(artifact["plugin_id"]),
+                )
+            ):
                 raise ArtifactStateError(
                     "self_approval_forbidden",
                     artifact["review_status"],

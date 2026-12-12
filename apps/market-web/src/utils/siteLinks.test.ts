@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import { extractNotificationActions } from "./siteLinks";
+import { canonicalActionPath, describeSitePath, extractNotificationActions } from "./siteLinks";
 
 const ORIGIN = "https://plugins.eloina.cn";
 
@@ -62,5 +62,33 @@ describe("extractNotificationActions", () => {
     expect(extracted.actions[0]?.path).toBe("/plugin-workbench?artifact=artifact-1");
     expect(extracted.body).toContain("还有别的内容");
     expect(extracted.body).not.toContain("%E8%BF%98");
+  });
+
+  it("maps collaboration settings deep link to a 协同管理 button and strips dangling label", () => {
+    const fromUrl = extractNotificationActions(
+      "授权范围已更新。\n协同管理：https://plugins.eloina.cn/settings/personal?section=collaboration",
+      ORIGIN,
+    );
+    expect(fromUrl.body).toBe("授权范围已更新。");
+    expect(fromUrl.actions).toEqual([
+      {
+        path: "/settings/personal?section=collaboration",
+        url: `${ORIGIN}/settings/personal?section=collaboration`,
+        label: "协同管理",
+        presentation: "button",
+      },
+    ]);
+
+    const fromMetadata = extractNotificationActions("邀请待处理", ORIGIN, {
+      action_path: "/settings/personal?section=collaboration&extra=1",
+      action_label: "协同管理",
+    });
+    expect(fromMetadata.actions[0]?.path).toBe("/settings/personal?section=collaboration");
+    expect(fromMetadata.actions[0]?.presentation).toBe("button");
+    expect(describeSitePath("/settings/personal?section=profile")).toEqual({
+      label: "账号设置",
+      presentation: "text",
+    });
+    expect(canonicalActionPath("/settings/personal?section=profile")).toBe("/settings/personal");
   });
 });

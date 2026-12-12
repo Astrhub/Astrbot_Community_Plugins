@@ -5,7 +5,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from ..auth import is_admin
+from ..auth import is_admin, resolve_plugin_management_access
+from ..github_app_recheck import store_call
 from .content import ArtifactContentError, ArtifactContentService
 from .diff import ArtifactManifestFile
 from .models import (
@@ -173,7 +174,8 @@ class ReviewCommentService:
             raise self._forbidden() from exc
         if action is ReviewCommentEventType.CREATE:
             raise self._forbidden()
-        actor_role = self._authorize(current, thread, actor, action)
+        collaborator = await self._is_collaborator(current, actor)
+        actor_role = self._authorize(current, thread, actor, action, collaborator=collaborator)
         normalized_body = self._event_body(action, body)
         key = self._idempotency_key(idempotency_key)
         if not isinstance(expected_version, int) or isinstance(expected_version, bool):
@@ -305,15 +307,28 @@ class ReviewCommentService:
             raise self._source_invalid()
         return source
 
+    async def _is_collaborator(self, artifact: Mapping[str, Any], actor: Mapping[str, Any]) -> bool:
+        store = getattr(self.repository, "store", None)
+        if store is None or is_admin(actor) or not actor.get("id"):
+            return False
+        plugin_id = str(artifact.get("plugin_id") or "")
+        if not plugin_id:
+            return False
+        plugin = await store_call(store, "get_plugin", plugin_id)
+        access = await resolve_plugin_management_access(store, actor, plugin)
+        return access.role == "collaborator"
+
     def _authorize(
         self,
         artifact: Mapping[str, Any],
         thread: Mapping[str, Any],
         actor: Mapping[str, Any],
         action: ReviewCommentEventType,
+        *,
+        collaborator: bool = False,
     ) -> str:
         admin = is_admin(actor)
-        author = _is_author(actor, artifact)
+        author = _is_author(actor, artifact) or collaborator
         if action is ReviewCommentEventType.EDIT:
             if not admin or str(thread.get("reviewer_user_id") or "") != str(actor.get("id") or ""):
                 raise self._forbidden()
@@ -508,10 +523,12 @@ def public_review_comment_event(event: Mapping[str, Any]) -> dict[str, Any]:
 
 def _is_author(actor: Mapping[str, Any], artifact: Mapping[str, Any]) -> bool:
     actor_id = str(actor.get("id") or "")
-    return bool(actor_id) and actor_id in {
-        str(artifact.get("submitted_by") or ""),
-        str(artifact.get("owner_user_id") or ""),
-    }
+    if not actor_id:
+        return False
+    owner_id = str(artifact.get("owner_user_id") or "")
+    if owner_id:
+        return actor_id == owner_id
+    return actor_id == str(artifact.get("submitted_by") or "")
 
 
 def _admin_role(actor: Mapping[str, Any]) -> str:

@@ -136,6 +136,8 @@ create_app(settings, store)
 
 `plugin_cdn_review_requests` 按插件、CDN 授权代次和版本记录送审目标。`author_rereview_requests` 按账号统计重审次数，同一插件同时只允许一个作者重审请求取包。
 
+插件协作管理由迁移 `20261211_024_plugin_management_grants.sql` 建立：`plugin_management_grants` 记录主号（`owner_user_id`）向协作者（`grantee_user_id`）发出的授权，`scope` 为 `selected`（指定插件，关联表 `plugin_management_grant_plugins`）或 `all_future`（含未来新增插件），`status` 在 `pending`、`active`、`declined`、`revoked`、`left`、`expired` 间流转；邀请默认 7 天有效（`expires_at`），读取与变更时会将过期 `pending` 归一化为 `expired`。部分唯一索引 `uq_plugin_management_grants_live (owner_user_id, grantee_user_id) WHERE status IN ('pending', 'active')` 保证同一对主号与协作者最多只有一条有效授权；两张表均对用户与插件外键设置 `ON DELETE CASCADE`。
+
 同一插件的相同 ZIP 只存一份；新的审查批次可以引用原包，但不继承旧结论。已发布的 `(plugin_id, normalized_version)`、发布对象 key 和决策或任务的 `idempotency_key` 保持唯一。发布事务锁定插件和工件，复核包与授权；只有候选版本仍与仓库最新版本匹配时才更新 `current_artifact_id`。
 
 ### Redis
@@ -148,7 +150,7 @@ create_app(settings, store)
 
 ### 本地单文件与内存存储
 
-`InMemoryMarketStore` 使用内存字典维护 `users`、`plugins`、`submissions`、`comments`、`pluginLikes`、`commentLikes`、`announcements`、`notifications`、`apiKeys`、`options`、`sessions` 与 `nextNumericId`。`LocalFileMarketStore` 在其基础上增加线程锁、会话过期清理与原子 JSON 文件持久化。
+`InMemoryMarketStore` 使用内存字典维护 `users`、`plugins`、`submissions`、`comments`、`pluginLikes`、`commentLikes`、`announcements`、`notifications`、`apiKeys`、`options`、`pluginManagementGrants`、`pluginManagementGrantPlugins`、`sessions` 与 `nextNumericId`。`LocalFileMarketStore` 在其基础上增加线程锁、会话过期清理与原子 JSON 文件持久化；协作授权的写入通过 `_plugin_grant_write` 在落盘失败时回滚内存状态。
 
 ## API 端点概览
 
@@ -200,7 +202,11 @@ create_app(settings, store)
 | `POST` | `/v1/me/password` | 修改本地密码或 OAuth 用户首次设置本地密码 |
 | `POST` | `/v1/me/email/change/request` · `verify` | 修改或绑定登录邮箱（随 `EMAIL_VERIFICATION_REQUIRED` 开关决定是否需验证码） |
 | `GET` / `DELETE` | `/v1/me/oauth-identities[/{id}]` | 查看或解绑已绑定的 OAuth 身份（保留防锁死保护） |
-| `GET` | `/v1/me/plugins` | 我的插件列表（开发者及以上在 OpenAPI/llms 中可见） |
+| `GET` | `/v1/me/plugins` | 我的插件（`items`）与协助管理插件（`delegated_items`，附 `management_role=collaborator`）；持有有效被授权记录的非开发者也可访问 |
+| `GET` / `POST` | `/v1/me/plugin-grants` | 列出我发起/收到的协作授权；主号按用户名邀请协作者（`selected` 或 `all_future`，7 天有效，`private, no-store`） |
+| `PATCH` / `DELETE` | `/v1/me/plugin-grants/{grant_id}` | 主号直接调整 `pending` / `active` 授权范围（`selected` 至少保留一个插件），或立即撤销授权（管理员可紧急撤销） |
+| `POST` | `/v1/me/plugin-grants/{grant_id}/accept` · `decline` · `leave` | 受邀人接受或拒绝未过期邀请；协作者随时退出 `active` 授权 |
+| `GET` | `/v1/me/plugin-grants/{grant_id}/repositories` | 受邀人凭 `active` 且 `all_future` 授权查询主号 GitHub App 授权的公开非归档插件仓库，用于代主号提交 |
 | `GET` | `/v1/me/github/repositories` · `/v1/me/git/{provider}/repositories` | 列出个人 OAuth 或所绑定的 GitHub App 安装授权的公开插件仓库 |
 | `GET` | `/v1/auth/github-app/install` | 为当前账号发起 GitHub App 安装授权（跳转 GitHub） |
 | `GET` / `POST` / `DELETE` | `/v1/me/github-app/installations[/{id}[/sync]]` | 查看本账号 GitHub App 安装与公开插件仓库、同步快照或解除本站绑定 |
@@ -211,11 +217,11 @@ create_app(settings, store)
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| `POST` | `/v1/plugins/submissions/metadata-preview` | 核验仓库权限后从 GitHub 预取 `metadata.yaml` |
-| `POST` | `/v1/plugins/submissions` | 提交新插件或更新已有插件 |
-| `PATCH` | `/v1/plugins/{id}` | 编辑插件元数据（所有者或管理员） |
-| `PATCH` | `/v1/plugins/{id}/cdn` | 开启或关闭插件社区源 CDN（核心管理员或所有者；管理员自有插件可切换白名单直发） |
-| `POST` | `/v1/plugins/{id}/request-list` · `unlist` | 申请上架 / 自主下架（所有者） |
+| `POST` | `/v1/plugins/submissions/metadata-preview` | 核验仓库权限后从 GitHub 预取 `metadata.yaml`（支持 `all_future` 协作者传 `owner_user_id` 代主号预取） |
+| `POST` | `/v1/plugins/submissions` | 提交新插件或更新已有插件；`all_future` 协作者可传 `owner_user_id` 以主号名义代提交，插件归属主号 |
+| `PATCH` | `/v1/plugins/{id}` | 编辑插件元数据（所有者、管理员或生效协作者；协作者禁止修改 `repo`） |
+| `PATCH` | `/v1/plugins/{id}/cdn` | 开启或关闭插件社区源 CDN（核心管理员、所有者或生效协作者；管理员自有插件可切换白名单直发） |
+| `POST` | `/v1/plugins/{id}/request-list` · `unlist` | 申请上架 / 自主下架（所有者或生效协作者） |
 | `POST` | `/v1/plugins/{id}/refresh-github` · `readme/refresh` | 手动刷新仓库元数据或 README 缓存 |
 | `POST` | `/v1/plugins/{id}/like` · `unlike` | 插件点赞 / 取消点赞 |
 | `POST` | `/v1/plugins/{id}/comments` | 发表或回复评论 |
@@ -271,6 +277,8 @@ create_app(settings, store)
 | 浏览插件、详情、作者页与插件源 | 支持 | 支持 | 支持 | 支持 | 支持 |
 
 核心权限函数定义在 `apps/api/app/auth.py` 与 `apps/api/app/oauth_identities.py`。
+
+插件级管理权限由 `resolve_plugin_management_access(store, user, plugin)` 统一解析为 `admin`、`owner`、`collaborator` 或 `none`：管理员短路为 `admin`，主号为 `owner`，其余用户只有在持有覆盖该插件且 `grant.owner_user_id == plugin.owner_user_id` 的 `active` 授权时才是 `collaborator`（插件转让后立即失效）。协作者可编辑展示元数据、刷新仓库信息、申请上架/下架、上传与重新提交版本、以作者身份回复审查评论、开关 CDN；但不能修改插件 `repo`、开启 CDN 白名单直发、管理其他协作者或替主号审批（管理员若同时是协作者，`manual_approve` 与 `approve_artifact` 均返回 403 `self_approval_forbidden`）。只有 `all_future` 协作者可代主号提交新插件。协作通知统一使用 `/settings/personal?section=collaboration` 深链，不受点赞/评论偏好开关影响。
 
 ### 登录与注册方式
 

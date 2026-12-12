@@ -87,17 +87,12 @@ def test_upload_and_github_resubmission_create_new_artifacts_and_full_precheck(
         assert duplicate.status_code == 409
         assert duplicate.json()["code"] == "resubmission_content_unchanged"
 
+        revised_zip = plugin_zip(main_source="VALUE = 2\n")
         upload = client.post(
             f"/v1/plugins/{plugin['id']}/artifacts/upload",
             headers=owner_headers,
             data={"supersedes_artifact_id": original["id"]},
-            files={
-                "file": (
-                    "plugin.zip",
-                    plugin_zip(main_source="VALUE = 2\n"),
-                    "application/zip",
-                )
-            },
+            files={"file": ("plugin.zip", revised_zip, "application/zip")},
         )
         assert upload.status_code == 202
         upload_artifact = upload.json()["artifact"]
@@ -108,13 +103,7 @@ def test_upload_and_github_resubmission_create_new_artifacts_and_full_precheck(
             f"/v1/plugins/{plugin['id']}/artifacts/upload",
             headers=owner_headers,
             data={"supersedes_artifact_id": original["id"]},
-            files={
-                "file": (
-                    "plugin.zip",
-                    plugin_zip(main_source="VALUE = 2\n"),
-                    "application/zip",
-                )
-            },
+            files={"file": ("plugin.zip", revised_zip, "application/zip")},
         )
         assert repeated_upload.status_code == 202
         assert repeated_upload.json()["artifact"]["id"] == upload_artifact["id"]

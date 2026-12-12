@@ -106,7 +106,7 @@ paths:
     get:
       tags: [Plugins]
       summary: 插件详情
-      description: 含评论树、点赞状态。
+      description: 含评论树、点赞状态，以及当前登录用户的 can_manage 与 management_role（admin / owner / collaborator / none）。
       parameters:
         - $ref: "#/components/parameters/PluginId"
       responses:
@@ -117,7 +117,7 @@ paths:
     patch:
       tags: [Plugins]
       summary: 编辑插件元数据
-      description: 插件所有者或 admin 可编辑。
+      description: 插件所有者、admin 或生效协作者可编辑；协作者禁止修改 repo 字段（403 collaborator_repo_change_forbidden）。
       security:
         - cookieAuth: []
       parameters:
@@ -126,9 +126,23 @@ paths:
         "200":
           description: 元数据已更新
         "403":
-          description: 无编辑权限
+          description: 无编辑权限或协作者试图修改仓库地址
         "404":
           description: 未找到
+  /v1/plugins/{id}/cdn:
+    patch:
+      tags: [Plugins]
+      summary: 开启或关闭插件社区源 CDN
+      description: 核心管理员、插件所有者或生效协作者可操作；优先复用主号 GitHub App 安装，否则回退协作者个人 OAuth（记录 management_grant_id，授权失效后阻断自动送审与发布）。whitelist=true 仅限管理员本人名下插件。
+      security:
+        - cookieAuth: []
+      parameters:
+        - $ref: "#/components/parameters/PluginId"
+      responses:
+        "200":
+          description: CDN 设置已更新
+        "403":
+          description: 无权操作或协作者试图开启白名单直发
   /v1/plugins/submissions:
     get:
       tags: [Admin]
@@ -143,21 +157,65 @@ paths:
     post:
       tags: [Plugins]
       summary: 提交新插件
-      description: 进入审核队列；PLUGIN_AUTO_APPROVE_ENABLED 时直接上架。
+      description: 进入审核队列；PLUGIN_AUTO_APPROVE_ENABLED 时直接上架。传入他人 owner_user_id 时需持有该主号 active 且 scope=all_future 的协作授权，插件归属主号。
       security:
         - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, desc, author, repo]
+              properties:
+                owner_user_id: { type: string, description: 可选，代主号提交时的目标主号用户 ID }
+                name: { type: string }
+                display_name: { type: string }
+                desc: { type: string }
+                author: { type: string }
+                repo: { type: string }
+                social_link: { type: string }
+                category: { type: string }
+                tags: { type: array, items: { type: string } }
+                repository_id: { type: string }
+                cdn_enabled: { type: boolean, default: false }
+                cdn_whitelist: { type: boolean, default: false }
       responses:
         "201":
           description: 提交已创建
         "400":
           description: 校验失败（插件名/仓库 URL/分类/标签上限）
         "403":
-          description: 市场提交已关闭或未登录
+          description: 市场提交已关闭、缺少仓库授权或无代主号提交权限（plugin_delegated_submission_forbidden）
+  /v1/plugins/submissions/metadata-preview:
+    post:
+      tags: [Plugins]
+      summary: 预取插件提交元数据
+      description: 核验仓库权限后预取 metadata.yaml；支持传入 owner_user_id 按 all_future 协作授权代主号预取。
+      security:
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [repo]
+              properties:
+                repo: { type: string }
+                repository_id: { type: string }
+                strict: { type: boolean, default: false }
+                owner_user_id: { type: string }
+      responses:
+        "200":
+          description: 预取成功
+        "403":
+          description: 缺少仓库授权或无代主号提交权限
   /v1/plugins/{id}/request-list:
     post:
       tags: [Plugins]
       summary: 申请上架
-      description: 插件所有者将 pending 插件提交审核。
+      description: 插件所有者或生效协作者将 pending 插件提交审核。
       security:
         - cookieAuth: []
       parameters:
@@ -166,12 +224,12 @@ paths:
         "200":
           description: 已加入审核
         "403":
-          description: 非所有者
+          description: 非所有者或生效协作者
   /v1/plugins/{id}/unlist:
     post:
       tags: [Plugins]
       summary: 自主下架
-      description: 插件所有者下架自己的插件。
+      description: 插件所有者或生效协作者下架插件（协作者默认原因为“协作者主动下架”）。
       security:
         - cookieAuth: []
       parameters:
@@ -180,12 +238,12 @@ paths:
         "200":
           description: 已下架
         "403":
-          description: 非所有者
+          description: 非所有者或生效协作者
   /v1/plugins/{id}/refresh-github:
     post:
       tags: [Plugins]
       summary: 手动刷新 GitHub 元数据
-      description: 插件所有者可带临时 token 触发刷新。
+      description: 插件所有者、admin 或生效协作者可触发刷新，优先复用主号 GitHub App 安装授权。
       security:
         - cookieAuth: []
       parameters:
@@ -387,6 +445,7 @@ paths:
     get:
       tags: [Me]
       summary: 当前用户信息
+      description: 含五级身份信息、has_delegated_plugins（是否有生效的收到协作授权）与 can_submit_plugin（含 all_future 协作授权）。
       security:
         - cookieAuth: []
       responses:
@@ -434,16 +493,125 @@ paths:
   /v1/me/plugins:
     get:
       tags: [Me]
-      summary: 我的插件
+      summary: 我的插件与协助管理插件
+      description: 返回 items（自己名下插件）与 delegated_items（通过 active 协作授权协助管理的插件，附 management_role=collaborator）。纯邮箱用户持有有效被授权记录时也可访问。
       security:
         - cookieAuth: []
       responses:
         "200":
-          description: 当前用户拥有的插件
+          description: 当前用户拥有的插件与协助管理的插件
         "401":
           description: 未认证
         "403":
-          description: 需要开发者权限
+          description: 非开发者且无有效被授权记录（developer_required）
+  /v1/me/plugin-grants:
+    get:
+      tags: [Me]
+      summary: 列出我发起和收到的插件协作授权
+      description: "返回 outgoing 与 incoming 列表，包含双方用户摘要、scope、status、plugin_ids 与插件摘要；自动将过期 pending 归一化为 expired。Cache-Control: private, no-store。"
+      security: [{ cookieAuth: [] }]
+      responses:
+        "200": { description: 我发起与收到的协作授权 }
+        "401": { description: 未认证 }
+    post:
+      tags: [Me]
+      summary: 邀请协作者管理插件
+      description: 按 public_username / github_login / internal_username 忽略大小写解析受邀人，创建 7 天有效的 pending 邀请并发送站内通知。
+      security: [{ cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [grantee_username, scope]
+              properties:
+                grantee_username: { type: string, minLength: 1, maxLength: 100 }
+                scope: { type: string, enum: [selected, all_future] }
+                plugin_ids: { type: array, items: { type: string }, default: [] }
+                note: { type: string, maxLength: 300, default: "" }
+      responses:
+        "201": { description: 邀请已创建（pending） }
+        "400": { description: 禁止自邀、指定插件为空或不属于主号、备注超长 }
+        "404": { description: 受邀用户不存在（user_not_found） }
+        "409": { description: 已存在未过期的 pending 或 active 授权（plugin_grant_conflict） }
+  /v1/me/plugin-grants/{grant_id}:
+    parameters:
+      - $ref: "#/components/parameters/PluginGrantId"
+    patch:
+      tags: [Me]
+      summary: 修改插件协作授权范围
+      description: 仅主号可修改 pending / active 授权的 scope 与 plugin_ids，立即生效且无需重新接受；selected 至少保留一个插件。
+      security: [{ cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [scope]
+              properties:
+                scope: { type: string, enum: [selected, all_future] }
+                plugin_ids: { type: array, items: { type: string }, default: [] }
+      responses:
+        "200": { description: 授权范围已更新 }
+        "400": { description: selected 未保留插件或插件不属于主号 }
+        "403": { description: 非主号操作 }
+        "409": { description: 邀请已过期或当前状态不可修改 }
+    delete:
+      tags: [Me]
+      summary: 撤销插件协作授权
+      description: 主号（或站点管理员紧急撤销）立即撤销 pending / active 授权；若影响协作者个人 OAuth CDN 订阅，通知主号重新确认。
+      security: [{ cookieAuth: [] }]
+      responses:
+        "200": { description: 授权已撤销（revoked） }
+        "403": { description: 无权撤销 }
+        "404": { description: 授权不存在 }
+        "409": { description: 当前状态不可撤销 }
+  /v1/me/plugin-grants/{grant_id}/accept:
+    parameters:
+      - $ref: "#/components/parameters/PluginGrantId"
+    post:
+      tags: [Me]
+      summary: 接受插件协作管理邀请
+      security: [{ cookieAuth: [] }]
+      responses:
+        "200": { description: 授权已生效（active） }
+        "403": { description: 非受邀人 }
+        "409": { description: 邀请已过期（plugin_grant_expired）或已处理 }
+  /v1/me/plugin-grants/{grant_id}/decline:
+    parameters:
+      - $ref: "#/components/parameters/PluginGrantId"
+    post:
+      tags: [Me]
+      summary: 拒绝插件协作管理邀请
+      security: [{ cookieAuth: [] }]
+      responses:
+        "200": { description: 邀请已拒绝（declined） }
+        "403": { description: 非受邀人 }
+        "409": { description: 邀请已过期或已处理 }
+  /v1/me/plugin-grants/{grant_id}/leave:
+    parameters:
+      - $ref: "#/components/parameters/PluginGrantId"
+    post:
+      tags: [Me]
+      summary: 退出插件协作管理
+      security: [{ cookieAuth: [] }]
+      responses:
+        "200": { description: 已退出协作（left） }
+        "403": { description: 非受邀协作者 }
+        "409": { description: 授权未处于 active 状态 }
+  /v1/me/plugin-grants/{grant_id}/repositories:
+    parameters:
+      - $ref: "#/components/parameters/PluginGrantId"
+    get:
+      tags: [Me]
+      summary: 列出全部插件授权下主号可代提交的 GitHub 仓库
+      description: 仅受邀协作者在授权 active 且 scope=all_future 时可调用，返回主号有效 GitHub App 授权的公开非归档 astrbot_plugin_* 仓库。
+      security: [{ cookieAuth: [] }]
+      responses:
+        "200": { description: 主号 GitHub App 仓库列表与 has_github_app_installations }
+        "403": { description: 非受邀人、授权未生效或不是 all_future 范围 }
   /v1/me/api-keys:
     get:
       tags: [API Keys]
@@ -933,10 +1101,12 @@ paths:
   /v1/me/artifacts:
     get:
       tags: [Artifacts]
-      summary: 当前作者的 artifact 版本历史
+      summary: 当前作者与协管插件的 artifact 版本历史
+      description: 包含本人提交、本人名下插件及 active 协作授权覆盖插件的 artifact；持有有效被授权记录的非开发者用户也可访问。
       security: [{ cookieAuth: [] }]
       responses:
         "200": { description: Artifact 分页列表 }
+        "403": { description: 非开发者且无有效被授权记录（developer_required） }
   /v1/artifacts/{artifact_id}:
     get:
       tags: [Artifacts]
@@ -945,7 +1115,7 @@ paths:
       parameters: [{ $ref: "#/components/parameters/ArtifactId" }]
       responses:
         "200": { description: 结构化审查详情（不含完整源码） }
-        "403": { description: 非作者且非管理员 }
+        "403": { description: 非主号、非管理员且无覆盖该插件的有效协作授权 }
   /v1/artifacts/{artifact_id}/runs:
     get:
       tags: [Artifacts]
@@ -1287,6 +1457,13 @@ components:
       schema:
         type: string
       description: 插件 ID
+    PluginGrantId:
+      in: path
+      name: grant_id
+      required: true
+      schema:
+        type: string
+      description: 插件协作授权 ID
     CommentId:
       in: path
       name: id

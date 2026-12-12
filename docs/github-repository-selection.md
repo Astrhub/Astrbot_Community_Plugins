@@ -33,6 +33,15 @@
 
 Webhook 漏投后，绑定主号可以主动同步 GitHub 当前的安装状态和仓库列表。将管理设置中的 `github_app.enabled` 设为 `false` 可以停用 App 授权，不影响个人 OAuth。
 
+## 协作管理下的仓库授权复用
+
+主号通过 `/v1/me/plugin-grants` 邀请协作者后，服务端通过 `require_plugin_repository_access` 统一核验协作者对插件仓库的操作权限：
+
+- **优先复用主号 GitHub App 安装**：编辑、刷新、申请上架、上传版本、开启 CDN 或 `all_future` 协作者代主号提交新插件时，先查询主号名下的 `find_active_github_app_repo_for_user` 并实时调用 `verify_installation_repository`。生成的授权快照中 `user_id` 与 `plugin_owner_user_id` 均为主号，`acting_user_id` 为实际操作的协作者，仓库绑定（`market_git_repository_bindings`）也写在主号名下。纯邮箱注册的协作者无需绑定个人 GitHub OAuth 即可协助管理；协作者退出或被撤销后，主号已有的 CDN 自动送审与发布不受影响。
+- **回退协作者个人 OAuth**：主号没有覆盖该仓库的有效 GitHub App 安装时，回退校验协作者本人的 GitHub OAuth 或第三方 Git 平台（GitLab / Gitee / AtomGit / Gitea）写权限，并在快照中记录 `management_grant_id` 与主号 `plugin_owner_user_id`。
+- **代主号提交与仓库选择**：仅 `active` 且 `scope=all_future` 的协作者可在 `POST /v1/plugins/submissions` 与 `/metadata-preview` 中传入 `owner_user_id` 代主号提交，插件的 `owner_user_id`、`owner_github_login` 与 `owner_username` 均归属主号；`GET /v1/me/plugin-grants/{grant_id}/repositories` 返回主号 GitHub App 授权的公开、未归档 `astrbot_plugin_*` 仓库列表。协作者在任何情况下都不能修改已登记插件的 `repo`，也不能开启 CDN 白名单直发。
+- **撤销后的实时阻断**：若 CDN 订阅基于协作者个人 OAuth（带有 `management_grant_id`），主号撤销授权、协作者退出或主号在 `selected` 范围中移除该插件后，`verify_subscription()`、`lock_binding()` / `check_memory_binding()` 与 `verify_publication_access()` 会立即返回 403 `plugin_management_grant_revoked`，自动送审请求被标记为 `blocked`，同时向主号发送重新确认 CDN 的站内通知。
+
 ## 服务端部署配置
 
 1. 在 API 与 `artifact-worker` 的独立环境文件中配置相同的随机 `ARTIFACT_AUTHORIZATION_TOKEN`（建议使用服务端生成的 48 字节随机字符串）。该令牌仅用于内部发布权限复核，并非用户 Token。

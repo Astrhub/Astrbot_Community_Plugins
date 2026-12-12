@@ -7,6 +7,7 @@ from copy import deepcopy
 from datetime import UTC, datetime
 from typing import Any
 
+from ..github_app_recheck import store_call
 from .models import new_domain_id
 from .publication import approved_publish_payload
 
@@ -35,6 +36,49 @@ def request_digest(action: str, actor: Mapping[str, Any], reason: str, sha256: s
     return hashlib.sha256(json.dumps(value, ensure_ascii=True).encode()).hexdigest()
 
 
+async def _pg_has_collaborator_grant(
+    connection: Any, artifact: Mapping[str, Any], actor: Mapping[str, Any]
+) -> bool:
+    if not actor.get("id"):
+        return False
+    owner_id = str(artifact.get("owner_user_id") or "")
+    plugin_id = str(artifact.get("plugin_id") or "")
+    if not owner_id or not plugin_id:
+        return False
+    return bool(
+        await connection.fetchval(
+            """SELECT true FROM plugin_management_grants g
+                WHERE g.grantee_user_id=$1 AND g.owner_user_id=$2 AND g.status='active'
+                  AND (g.scope='all_future' OR EXISTS (
+                      SELECT 1 FROM plugin_management_grant_plugins gp
+                       WHERE gp.grant_id=g.id AND gp.plugin_id=$3))
+                LIMIT 1""",
+            str(actor["id"]),
+            owner_id,
+            plugin_id,
+        )
+    )
+
+
+async def _has_collaborator_grant(
+    store: Any, artifact: Mapping[str, Any], actor: Mapping[str, Any]
+) -> bool:
+    if store is None or actor.get("role") == "core_admin" or not actor.get("id"):
+        return False
+    owner_id = str(artifact.get("owner_user_id") or "")
+    plugin_id = str(artifact.get("plugin_id") or "")
+    if not owner_id or not plugin_id:
+        return False
+    grant = await store_call(
+        store,
+        "find_active_plugin_management_grant",
+        str(actor["id"]),
+        owner_user_id=owner_id,
+        plugin_id=plugin_id,
+    )
+    return grant is not None
+
+
 def validate_action(
     artifact: Mapping[str, Any],
     action: str,
@@ -42,6 +86,8 @@ def validate_action(
     reason: str,
     sha256: str,
     confirmed: bool,
+    *,
+    collaborator_grant: bool = False,
 ) -> None:
     if actor.get("role") not in {"admin", "core_admin"}:
         raise ValueError("review_admin_required")
@@ -60,9 +106,10 @@ def validate_action(
         raise ValueError("artifact_not_reviewable")
     if not confirmed:
         raise ValueError("review_confirmation_required")
-    if action == "manual_approve":
-        if actor.get("role") != "core_admin" and str(artifact.get("owner_user_id") or "") == str(
-            actor.get("id") or ""
+    if action == "manual_approve" and actor.get("role") != "core_admin":
+        if (
+            str(artifact.get("owner_user_id") or "") == str(actor.get("id") or "")
+            or collaborator_grant
         ):
             raise ValueError("self_approval_forbidden")
 
@@ -132,7 +179,20 @@ class PgManualReviewMixin:
                     ):
                         raise ValueError("idempotency_key_conflict")
                     return dict(row)
-                validate_action(row, action, actor, reason, archive_sha256, confirmed)
+                collaborator_grant = (
+                    action == "manual_approve"
+                    and actor.get("role") != "core_admin"
+                    and await _pg_has_collaborator_grant(connection, row, actor)
+                )
+                validate_action(
+                    row,
+                    action,
+                    actor,
+                    reason,
+                    archive_sha256,
+                    confirmed,
+                    collaborator_grant=collaborator_grant,
+                )
                 payload = approved_publish_payload(row) if action == "manual_approve" else {}
                 if action == "manual_approve":
                     await self._check_version_slot(connection, row)
@@ -303,7 +363,18 @@ class InMemoryManualReviewMixin:
                         raise ValueError("idempotency_key_conflict")
                     return deepcopy(artifact)
             row = self._with_plugin(artifact)
-            validate_action(row, action, actor, reason, archive_sha256, confirmed)
+            collaborator_grant = action == "manual_approve" and await _has_collaborator_grant(
+                self.store, row, actor
+            )
+            validate_action(
+                row,
+                action,
+                actor,
+                reason,
+                archive_sha256,
+                confirmed,
+                collaborator_grant=collaborator_grant,
+            )
             payload = approved_publish_payload(row) if action == "manual_approve" else {}
             if action == "manual_approve":
                 self._check_version_slot(row)

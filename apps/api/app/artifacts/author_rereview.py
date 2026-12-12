@@ -14,10 +14,12 @@ from uuid import UUID
 import asyncpg
 from fastapi import HTTPException, Request
 
+from ..auth import PluginManagementAccess, resolve_plugin_management_access
 from ..cdn import CdnSubscriptions, _same_cdn_repo, cdn_error, store_call, verify_subscription
-from ..github_authorization import access_for_request
+from ..github_authorization import _adapter_for_app, require_repository_access
 from ..github_app_recheck import runtime_github_app_settings, uses_installation
 from ..oauth_identities import is_developer_tier, list_active_oauth_identities, resolve_account_tier
+from ..plugin_grant_store import require_active_delegated_grant
 from .archive import ArchivePrechecker, PrecheckError
 from .author_rereview_store import FETCH_SECONDS, AuthorRereviewStore, Consent
 from .models import new_domain_id
@@ -27,7 +29,12 @@ from .storage import build_quarantine_key
 
 
 async def _authorize(
-    request: Request, user: dict, plugin: dict, subscription: dict, consent: Consent
+    request: Request,
+    user: dict,
+    plugin: dict,
+    subscription: dict,
+    consent: Consent,
+    access: PluginManagementAccess,
 ):
     store = request.app.state.store
     settings = await runtime_github_app_settings(request.app)
@@ -40,44 +47,50 @@ async def _authorize(
             settings=settings,
             github_app_transport=getattr(request.app.state, "github_app_transport", None),
         )
-        return dict(consent.authorization), None
-    identities = await list_active_oauth_identities(store, consent.actor_id)
+        return {**consent.authorization, "acting_user_id": str(user["id"])}, None
+    proof = await require_repository_access(
+        request,
+        user,
+        consent.ref.repo_url,
+        expected_repository_id=str(consent.authorization["id"]),
+        allow_github_app=False,
+    )
+    provider_user_id = str(proof.get("github_user_id") or proof.get("provider_user_id") or "")
+    identities = await list_active_oauth_identities(store, user["id"])
     if not any(
         identity["provider"] == consent.ref.provider
         and identity["instance_url"] == consent.ref.instance_url
-        and identity["provider_user_id"] == consent.provider_user_id
+        and identity["provider_user_id"] == provider_user_id
         for identity in identities
     ):
         raise cdn_error("oauth_binding_required", "请先绑定 CDN 授权对应的平台账号", 403)
-    provider_context = None
-    if consent.ref.provider == "github":
-        access = await access_for_request(request, user)
-        proof = await access.verify(consent.ref.repo_url, str(consent.authorization["id"]))
-        provider_user_id = proof.get("github_user_id")
-    else:
-        _, provider_context = await verify_subscription(
-            store,
-            plugin,
-            subscription,
-            None,
-            settings=settings,
-            adapter_factory=getattr(request.app.state, "git_provider_adapter_factory", None),
-        )
-        proof = provider_context["proof"].to_dict()
-        provider_user_id = proof.get("provider_user_id")
     if (
         str(proof.get("id") or "") != str(consent.authorization["id"])
         or str(proof.get("owner_id") or "") != str(consent.authorization["owner_id"])
         or not _same_cdn_repo(proof.get("repo"), consent.ref.repo_url)
-        or str(proof.get("user_id") or "") != consent.actor_id
+        or str(proof.get("user_id") or "") != str(user["id"])
         or not provider_user_id
-        or str(provider_user_id) != consent.provider_user_id
     ):
         raise cdn_error("cdn_repository_changed", "当前 OAuth 身份或仓库归属与 CDN 授权不符", 403)
-    snapshot = {**proof, "provider": consent.ref.provider, "plugin_owner_user_id": consent.actor_id}
-    if consent.authorization.get("binding_generation") is not None:
+    snapshot = {
+        **proof,
+        "provider": consent.ref.provider,
+        "plugin_owner_user_id": str(plugin["owner_user_id"]),
+        "acting_user_id": str(user["id"]),
+    }
+    if access.role == "collaborator" and access.grant:
+        snapshot["management_grant_id"] = access.grant["id"]
+    if (
+        "binding_generation" not in snapshot
+        and consent.authorization.get("binding_generation") is not None
+    ):
         snapshot["binding_generation"] = consent.authorization["binding_generation"]
-    return snapshot, provider_context["adapter"] if provider_context else None
+    adapter = (
+        _adapter_for_app(request.app, settings, consent.ref.provider)
+        if consent.ref.provider != "github"
+        else None
+    )
+    return snapshot, adapter
 
 
 async def _head_archive(service: ArtifactService, consent: Consent, adapter):
@@ -136,20 +149,28 @@ async def request_author_rereview(
     target = await service.repository.get_artifact(target_id)
     if not target:
         raise cdn_error("artifact_not_found", "审查记录不存在", 404)
-    if not user.get("id") or target["owner_user_id"] != user["id"]:
-        raise cdn_error("plugin_owner_required", "只能重新审查自己名下的插件", 403)
-    if not is_developer_tier(await resolve_account_tier(store, user)):
-        raise cdn_error("developer_required", "仅开发者及以上身份可重新拉取源码", 403)
     plugin = await store_call(store, "get_plugin", target["plugin_id"])
     if not plugin:
         raise cdn_error("plugin_not_found", "插件不存在", 404)
+    access = await resolve_plugin_management_access(store, user, plugin)
+    if access.role == "none":
+        raise cdn_error("plugin_owner_required", "只能重新审查自己名下或协管的插件", 403)
+    if access.role == "owner" and not is_developer_tier(await resolve_account_tier(store, user)):
+        raise cdn_error("developer_required", "仅开发者及以上身份可重新拉取源码", 403)
     subscription = await CdnSubscriptions(store).get(plugin["id"])
-    consent = Consent.from_plugin(plugin, user["id"], subscription)
+    consent = Consent.from_plugin(
+        plugin,
+        user["id"],
+        subscription,
+        owner_user_id=str(plugin["owner_user_id"]),
+        grant_id=str(access.grant["id"]) if access.role == "collaborator" and access.grant else "",
+    )
+    await require_active_delegated_grant(store, plugin, subscription["authorization"])
     if not isinstance(service.repository, PgArtifactRepository):
         raise cdn_error("rereview_store_required", "作者重审需要 PostgreSQL 审查存储", 503)
-    proof, adapter = await _authorize(request, user, plugin, subscription, consent)
+    proof, adapter = await _authorize(request, user, plugin, subscription, consent, access)
     ledger = AuthorRereviewStore(service.repository)
-    request_id, replay = await ledger.reserve(consent, target_id, key)
+    request_id, replay = await ledger.reserve(consent, target_id, key, actor_proof=proof)
     if replay is not None:
         return replay
 
@@ -229,7 +250,13 @@ async def request_author_rereview(
                     },
                 }
                 result = await ledger.finish(
-                    consent, target_id, request_id, candidate, checked.tree_sha256, reuse
+                    consent,
+                    target_id,
+                    request_id,
+                    candidate,
+                    checked.tree_sha256,
+                    reuse,
+                    actor_proof=proof,
                 )
     except (Exception, asyncio.CancelledError) as exc:
         code = getattr(exc, "code", "rereview_failed")

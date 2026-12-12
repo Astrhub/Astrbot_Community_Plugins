@@ -89,6 +89,59 @@ export interface AuthorOAuthProfile {
 /** 插件状态。 */
 export type PluginStatus = "pending" | "listed" | "unlisted";
 
+/** 当前用户对插件的管理身份。 */
+export type PluginManagementRole = "admin" | "owner" | "collaborator" | "none";
+
+/** 插件协作授权范围。 */
+export type PluginGrantScope = "selected" | "all_future";
+
+/** 插件协作授权状态。 */
+export type PluginGrantStatus = "pending" | "active" | "declined" | "revoked" | "left" | "expired";
+
+/** 协作授权覆盖的插件摘要。 */
+export interface PluginGrantPluginSummary {
+  id: string;
+  name: string;
+  display_name: string;
+  status: PluginStatus;
+  cdn_enabled: boolean;
+}
+
+/** 主号与协作者之间的插件管理授权记录。 */
+export interface PluginManagementGrant {
+  id: string;
+  owner_user_id: string;
+  owner_username: string;
+  owner_display_name: string;
+  owner_avatar_url: string;
+  grantee_user_id: string;
+  grantee_username: string;
+  grantee_display_name: string;
+  grantee_avatar_url: string;
+  scope: PluginGrantScope;
+  status: PluginGrantStatus;
+  note: string;
+  plugin_ids: string[];
+  plugins: PluginGrantPluginSummary[];
+  invited_at: string;
+  expires_at: string;
+  accepted_at?: string | null;
+  ended_at?: string | null;
+  updated_at: string;
+}
+
+/** `GET /v1/me/plugin-grants` 响应。 */
+export interface PluginManagementGrantsResponse {
+  outgoing: PluginManagementGrant[];
+  incoming: PluginManagementGrant[];
+}
+
+/** `GET /v1/me/plugin-grants/{grant_id}/repositories` 响应。 */
+export interface DelegatedGrantRepositoriesResponse {
+  items: GithubPluginRepository[];
+  has_github_app_installations: boolean;
+}
+
 /** metadata.yaml 同步后的贡献者联系方式。 */
 export interface PluginContributorContact {
   email?: string;
@@ -149,6 +202,12 @@ export interface Plugin {
   owner_username?: string;
   owner_github_login?: string;
   can_manage?: boolean;
+  management_role?: PluginManagementRole;
+  delegated_grant_id?: string;
+  delegated_scope?: PluginGrantScope;
+  delegated_owner_user_id?: string;
+  delegated_owner_username?: string;
+  delegated_owner_display_name?: string;
   canonical_path?: string;
   status?: PluginStatus;
   submission_id?: number | string;
@@ -426,6 +485,7 @@ export interface User {
   has_oauth_binding?: boolean;
   has_github_app_installation?: boolean;
   can_submit_plugin?: boolean;
+  has_delegated_plugins?: boolean;
   has_active_plugins?: boolean;
   has_password?: boolean;
   oauth_identities?: OAuthIdentity[];

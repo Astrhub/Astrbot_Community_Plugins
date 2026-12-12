@@ -8,8 +8,10 @@ import type {
   AppNotification,
   Comment,
   CommentImageUpload,
+  DelegatedGrantRepositoriesResponse,
   GithubAppInstallation,
   GithubAppInstallationsResponse,
+  GithubPluginRepository,
   HelpSection,
   MarketConfig,
   OAuthProviderKey,
@@ -19,6 +21,9 @@ import type {
   PluginCategory,
   PluginChangelogDocument,
   PluginDetail,
+  PluginGrantScope,
+  PluginManagementGrant,
+  PluginManagementGrantsResponse,
   PluginReadmeDocument,
   PluginRepositoriesResponse,
   PluginSortBy,
@@ -307,6 +312,7 @@ const createDefaultSetupConfig = (): SetupConfig => ({
 
 export const usePluginStore = defineStore("plugins", () => {
   const plugins = ref<Plugin[]>([]);
+  const myDelegatedPlugins = shallowRef<Plugin[]>([]);
   const announcements = ref<Announcement[]>([]);
   const currentUser = ref<User | null>(null);
   const currentUserPreview = shallowRef(readCachedUserPreview());
@@ -950,15 +956,154 @@ export const usePluginStore = defineStore("plugins", () => {
     return data;
   }
 
-  async function loadMyPlugins(): Promise<Plugin[]> {
+  async function loadMyPluginPortfolio(): Promise<{
+    items: Plugin[];
+    delegated_items: Plugin[];
+  }> {
     const response = await fetch(`${apiBaseUrl}/v1/me/plugins`, {
       credentials: "include",
       cache: "no-store",
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "加载我的插件失败");
-    const items: unknown[] = data.items || [];
-    return items.map((plugin, index) => normalizePluginItem(plugin as RawPlugin, index));
+    const items: unknown[] = Array.isArray(data.items) ? data.items : [];
+    const delegated: unknown[] = Array.isArray(data.delegated_items) ? data.delegated_items : [];
+    const normalizedItems = items.map((plugin, index) =>
+      normalizePluginItem(plugin as RawPlugin, index),
+    );
+    myDelegatedPlugins.value = delegated.map((plugin, index) =>
+      normalizePluginItem(plugin as RawPlugin, index),
+    );
+    return { items: normalizedItems, delegated_items: myDelegatedPlugins.value };
+  }
+
+  async function loadMyPlugins(): Promise<Plugin[]> {
+    const portfolio = await loadMyPluginPortfolio();
+    return portfolio.items;
+  }
+
+  async function loadMyPluginGrants(): Promise<PluginManagementGrantsResponse> {
+    const response = await fetch(`${apiBaseUrl}/v1/me/plugin-grants`, {
+      credentials: "include",
+      cache: "no-store",
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(apiErrorMessage(data, "加载协作授权失败"));
+    return {
+      outgoing: Array.isArray(data.outgoing) ? data.outgoing : [],
+      incoming: Array.isArray(data.incoming) ? data.incoming : [],
+    };
+  }
+
+  async function createPluginGrant(payload: {
+    grantee_username: string;
+    scope: PluginGrantScope;
+    plugin_ids: string[];
+    note?: string;
+  }): Promise<PluginManagementGrant> {
+    const response = await fetch(`${apiBaseUrl}/v1/me/plugin-grants`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(apiErrorMessage(data, "发起协作邀请失败"));
+    return data as PluginManagementGrant;
+  }
+
+  async function updatePluginGrant(
+    grantId: string,
+    payload: { scope: PluginGrantScope; plugin_ids: string[] },
+  ): Promise<PluginManagementGrant> {
+    const response = await fetch(
+      `${apiBaseUrl}/v1/me/plugin-grants/${encodeURIComponent(grantId)}`,
+      {
+        method: "PATCH",
+        credentials: "include",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+    );
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(apiErrorMessage(data, "更新协作授权失败"));
+    return data as PluginManagementGrant;
+  }
+
+  async function revokePluginGrant(grantId: string): Promise<PluginManagementGrant> {
+    const response = await fetch(
+      `${apiBaseUrl}/v1/me/plugin-grants/${encodeURIComponent(grantId)}`,
+      {
+        method: "DELETE",
+        credentials: "include",
+      },
+    );
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(apiErrorMessage(data, "撤销协作授权失败"));
+    return data as PluginManagementGrant;
+  }
+
+  async function mutatePluginGrant(
+    grantId: string,
+    action: "accept" | "decline" | "leave",
+    fallback: string,
+  ): Promise<PluginManagementGrant> {
+    const response = await fetch(
+      `${apiBaseUrl}/v1/me/plugin-grants/${encodeURIComponent(grantId)}/${action}`,
+      {
+        method: "POST",
+        credentials: "include",
+      },
+    );
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(apiErrorMessage(data, fallback));
+    return data as PluginManagementGrant;
+  }
+
+  async function acceptPluginGrant(grantId: string): Promise<PluginManagementGrant> {
+    return mutatePluginGrant(grantId, "accept", "接受协作邀请失败");
+  }
+
+  async function declinePluginGrant(grantId: string): Promise<PluginManagementGrant> {
+    return mutatePluginGrant(grantId, "decline", "拒绝协作邀请失败");
+  }
+
+  async function leavePluginGrant(grantId: string): Promise<PluginManagementGrant> {
+    return mutatePluginGrant(grantId, "leave", "退出协作失败");
+  }
+
+  async function loadDelegatedGrantRepositories(
+    grantId: string,
+  ): Promise<DelegatedGrantRepositoriesResponse> {
+    const response = await fetch(
+      `${apiBaseUrl}/v1/me/plugin-grants/${encodeURIComponent(grantId)}/repositories`,
+      {
+        credentials: "include",
+        cache: "no-store",
+      },
+    );
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(apiErrorMessage(data, "加载主号授权仓库失败"));
+    const items: unknown[] = Array.isArray(data.items) ? data.items : [];
+    return {
+      items: items.map((item) => {
+        const repo = item as Partial<GithubPluginRepository> & { repo_url?: string };
+        return {
+          id: String(repo.id ?? ""),
+          name: String(repo.name ?? ""),
+          full_name: String(repo.full_name ?? ""),
+          repo: String(repo.repo || repo.repo_url || ""),
+          owner: String(repo.owner ?? ""),
+          owner_type: String(repo.owner_type || "User"),
+          description: String(repo.description ?? ""),
+          fork: repo.fork === true,
+          submitted: repo.submitted === true,
+          auth_source: "github_app" as const,
+          installation_id: repo.installation_id ? String(repo.installation_id) : null,
+        };
+      }),
+      has_github_app_installations: data.has_github_app_installations === true,
+    };
   }
 
   async function loadMyApiKeys(): Promise<ApiKey[]> {
@@ -1946,12 +2091,18 @@ export const usePluginStore = defineStore("plugins", () => {
     repo: string,
     repositoryId = "",
     strict = false,
+    ownerUserId = "",
   ): Promise<PluginSubmissionMetadataPreview> {
     const response = await fetch(`${apiBaseUrl}/v1/plugins/submissions/metadata-preview`, {
       method: "POST",
       credentials: "include",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ repo, repository_id: repositoryId, strict }),
+      body: JSON.stringify({
+        repo,
+        repository_id: repositoryId,
+        strict,
+        ...(ownerUserId ? { owner_user_id: ownerUserId } : {}),
+      }),
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok)
@@ -2062,6 +2213,7 @@ export const usePluginStore = defineStore("plugins", () => {
 
   return {
     plugins,
+    myDelegatedPlugins,
     announcements,
     currentUser,
     currentUserPreview,
@@ -2128,6 +2280,15 @@ export const usePluginStore = defineStore("plugins", () => {
     unmuteAdminUser,
     deleteAdminUser,
     loadMyPlugins,
+    loadMyPluginPortfolio,
+    loadMyPluginGrants,
+    createPluginGrant,
+    updatePluginGrant,
+    revokePluginGrant,
+    acceptPluginGrant,
+    declinePluginGrant,
+    leavePluginGrant,
+    loadDelegatedGrantRepositories,
     loadMyApiKeys,
     createMyApiKey,
     deleteMyApiKey,

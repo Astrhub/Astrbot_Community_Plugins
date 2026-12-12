@@ -126,6 +126,26 @@
 
           <n-form ref="formRef" :model="formData" :rules="rules" label-placement="top">
             <n-grid :x-gap="16" :y-gap="10" :cols="2" responsive="screen">
+              <n-grid-item
+                v-if="!isLocalAdminDirectSubmit && delegatedSubmissionGrants.length"
+                span="2"
+              >
+                <n-form-item label="发布归属">
+                  <div class="owner-scope-field">
+                    <n-select
+                      :value="selectedOwnerKey"
+                      :options="ownerScopeOptions"
+                      :disabled="submitting"
+                      data-testid="submission-owner-select"
+                      @update:value="handleOwnerScopeChange"
+                    />
+                    <p v-if="selectedDelegatedGrant" class="repository-hint delegated-submit-hint">
+                      提交后的插件将归属 @{{ selectedDelegatedGrant.owner_username }}
+                      主号名下，并优先复用主号的 GitHub App 授权。
+                    </p>
+                  </div>
+                </n-form-item>
+              </n-grid-item>
               <n-grid-item span="2">
                 <n-form-item
                   :label="
@@ -445,7 +465,10 @@
                           {{ formData.cdn_enabled ? "已开启" : "已关闭" }}
                         </span>
                       </div>
-                      <div v-if="isAdminUser && formData.cdn_enabled" class="cdn-switch-item">
+                      <div
+                        v-if="isAdminUser && !selectedDelegatedGrant && formData.cdn_enabled"
+                        class="cdn-switch-item"
+                      >
                         <span id="submit-cdn-wl-label" class="cdn-label">管理员白名单直发</span>
                         <n-switch
                           v-model:value="formData.cdn_whitelist"
@@ -467,7 +490,12 @@
                     </div>
                     <p class="cdn-note">
                       <template
-                        v-if="isAdminUser && formData.cdn_enabled && formData.cdn_whitelist"
+                        v-if="
+                          isAdminUser &&
+                          !selectedDelegatedGrant &&
+                          formData.cdn_enabled &&
+                          formData.cdn_whitelist
+                        "
                       >
                         仅限管理员自有插件。符合条件的新包直接排队发布，发布时验证插件包、版本和仓库权限。
                       </template>
@@ -509,7 +537,7 @@
               >
                 {{
                   formData.cdn_enabled
-                    ? isAdminUser && formData.cdn_whitelist
+                    ? isAdminUser && !selectedDelegatedGrant && formData.cdn_whitelist
                       ? "白名单直发 CDN"
                       : "提交 CDN 审查"
                     : siteConfig.market.plugin_auto_approve_enabled
@@ -779,6 +807,7 @@ import { getGitProviderLabel, isGithubRepoUrl, isSupportedGitRepoUrl } from "@/u
 import type {
   GithubPluginRepository,
   OAuthProviderKey,
+  PluginManagementGrant,
   PluginSubmissionMetadataPreview,
 } from "@/types";
 
@@ -804,6 +833,28 @@ const isAdminUser = computed(
 );
 const isLocalMode = computed(() => siteConfig.value.storage_mode === "local");
 const isLocalAdminDirectSubmit = computed(() => isLocalMode.value && isAdminUser.value);
+const delegatedSubmissionGrants = shallowRef<PluginManagementGrant[]>([]);
+const selectedOwnerKey = shallowRef("self");
+const delegatedHasAppInstallations = shallowRef(false);
+const delegatedReposLoaded = shallowRef(false);
+const hasOwnPersonalAuth = computed(() =>
+  Boolean(currentUser.value?.has_oauth_binding || currentUser.value?.has_github_app_installation),
+);
+const hasOwnSubmissionPermission = computed(
+  () => isLocalAdminDirectSubmit.value || hasOwnPersonalAuth.value,
+);
+const ownerScopeOptions = computed(() => [
+  ...(hasOwnSubmissionPermission.value ? [{ label: "我自己", value: "self" }] : []),
+  ...delegatedSubmissionGrants.value.map((grant) => ({
+    label: `代主号提交：@${grant.owner_username}（全部插件授权）`,
+    value: `grant:${grant.id}`,
+  })),
+]);
+const selectedDelegatedGrant = computed<PluginManagementGrant | null>(() => {
+  if (!selectedOwnerKey.value.startsWith("grant:")) return null;
+  const grantId = selectedOwnerKey.value.slice(6);
+  return delegatedSubmissionGrants.value.find((grant) => grant.id === grantId) ?? null;
+});
 const enabledOAuthProviders = computed(() => {
   const configured = siteConfig.value.auth.oauth_providers;
   if (Array.isArray(configured) && configured.length > 0) {
@@ -966,14 +1017,22 @@ const repositoryMenuOpen = shallowRef(false);
 const repositoriesError = shallowRef("");
 const needsProviderConnection = shallowRef(false);
 const oauthBindingBlocked = shallowRef(false);
-const needsOAuthBinding = computed(
-  () =>
-    Boolean(currentUser.value) &&
-    !isLocalAdminDirectSubmit.value &&
-    ((currentUser.value?.has_oauth_binding === false &&
-      !currentUser.value?.has_github_app_installation) ||
-      oauthBindingBlocked.value),
-);
+const needsOAuthBinding = computed(() => {
+  if (!currentUser.value || isLocalAdminDirectSubmit.value) return false;
+  if (selectedDelegatedGrant.value) {
+    return (
+      (delegatedReposLoaded.value &&
+        !delegatedHasAppInstallations.value &&
+        !currentUser.value.has_oauth_binding) ||
+      oauthBindingBlocked.value
+    );
+  }
+  return (
+    (currentUser.value.has_oauth_binding === false &&
+      !currentUser.value.has_github_app_installation) ||
+    oauthBindingBlocked.value
+  );
+});
 const restrictedOrganizations = shallowRef<string[]>([]);
 const nextRepositoryPage = shallowRef<number | null>(null);
 const selectedRepositoryId = shallowRef<string | null>(null);
@@ -986,6 +1045,7 @@ const showGithubOneClickImport = computed(
   () =>
     Boolean(currentUser.value) &&
     !isLocalAdminDirectSubmit.value &&
+    !selectedDelegatedGrant.value &&
     selectedProvider.value === "github" &&
     !needsOAuthBinding.value &&
     !needsProviderConnection.value &&
@@ -993,7 +1053,7 @@ const showGithubOneClickImport = computed(
 );
 const repositoryOptions = computed(() =>
   repositories.value.map((repo) => ({
-    label: `${repo.full_name}${repo.auth_source === "github_app" ? " · [GitHub App]" : ""}${repo.owner_type === "Organization" ? " · 组织" : ""}${repo.fork ? " · Fork" : ""}${repo.submitted ? " · 已提交" : ""}`,
+    label: `${repo.full_name}${repo.auth_source === "github_app" ? (selectedDelegatedGrant.value ? " · [主号 GitHub App]" : " · [GitHub App]") : ""}${repo.owner_type === "Organization" ? " · 组织" : ""}${repo.fork ? " · Fork" : ""}${repo.submitted ? " · 已提交" : ""}`,
     value: repo.id,
     disabled: !!repo.submitted,
   })),
@@ -1025,12 +1085,18 @@ let repositoryRequestId = 0;
 let lastRepositoryRefreshAt = 0;
 let repositoryRefreshTimer: number | undefined;
 onMounted(() => {
-  void store.loadCurrentUser().then(() =>
-    handleGithubAppCallback(async () => {
-      await store.loadCurrentUser({ force: true });
+  void store.loadCurrentUser().then(async () => {
+    const previousOwnerKey = selectedOwnerKey.value;
+    await loadDelegatedSubmissionGrants();
+    if (selectedOwnerKey.value !== previousOwnerKey || selectedDelegatedGrant.value) {
       await loadRepositories(false);
-    }),
-  );
+    }
+    await handleGithubAppCallback(async () => {
+      await store.loadCurrentUser({ force: true });
+      await loadDelegatedSubmissionGrants();
+      await loadRepositories(false);
+    });
+  });
   window.addEventListener("focus", refreshRepositoriesAutomatically);
   window.addEventListener("online", refreshRepositoriesAutomatically);
   document.addEventListener("visibilitychange", refreshRepositoriesAutomatically);
@@ -1045,9 +1111,7 @@ onUnmounted(() => {
   window.clearInterval(repositoryRefreshTimer);
 });
 
-function switchProvider(provider: OAuthProviderKey): void {
-  if (selectedProvider.value === provider) return;
-  selectedProvider.value = provider;
+function resetRepositorySelection(): void {
   selectedRepositoryId.value = null;
   repositories.value = [];
   nextRepositoryPage.value = null;
@@ -1055,10 +1119,61 @@ function switchProvider(provider: OAuthProviderKey): void {
   batchSelectedIds.value = [];
   formData.repo = "";
   formData.repository_id = "";
+  formData.name = "";
+  formData.display_name = "";
+  formData.desc = "";
+  formData.social_link = "";
+  formData.cdn_whitelist = false;
   restrictedOrganizations.value = [];
   metadataRequestId++;
   metadataLoading.value = false;
   clearMetadataStatus();
+}
+
+async function loadDelegatedSubmissionGrants(): Promise<void> {
+  if (!currentUser.value) {
+    delegatedSubmissionGrants.value = [];
+    selectedOwnerKey.value = "self";
+    return;
+  }
+  try {
+    const result = await store.loadMyPluginGrants();
+    delegatedSubmissionGrants.value = (result?.incoming || []).filter(
+      (grant) => grant.status === "active" && grant.scope === "all_future",
+    );
+  } catch {
+    delegatedSubmissionGrants.value = [];
+  }
+  const previousKey = selectedOwnerKey.value;
+  if (!hasOwnSubmissionPermission.value && delegatedSubmissionGrants.value.length > 0) {
+    selectedOwnerKey.value = `grant:${delegatedSubmissionGrants.value[0]!.id}`;
+  } else if (
+    selectedOwnerKey.value !== "self" &&
+    !delegatedSubmissionGrants.value.some((grant) => `grant:${grant.id}` === selectedOwnerKey.value)
+  ) {
+    selectedOwnerKey.value = "self";
+  }
+  if (selectedOwnerKey.value !== previousKey) {
+    delegatedReposLoaded.value = false;
+    delegatedHasAppInstallations.value = false;
+  }
+}
+
+function handleOwnerScopeChange(value: string): void {
+  if (selectedOwnerKey.value === value) return;
+  selectedOwnerKey.value = value;
+  delegatedReposLoaded.value = false;
+  delegatedHasAppInstallations.value = false;
+  oauthBindingBlocked.value = false;
+  if (selectedDelegatedGrant.value) selectedProvider.value = "github";
+  resetRepositorySelection();
+  void loadRepositories(false);
+}
+
+function switchProvider(provider: OAuthProviderKey): void {
+  if (selectedProvider.value === provider) return;
+  selectedProvider.value = provider;
+  resetRepositorySelection();
   void loadRepositories(false);
 }
 
@@ -1126,7 +1241,11 @@ watch(
 
 async function loadRepositories(append: boolean, silent = false): Promise<void> {
   const requestId = ++repositoryRequestId;
-  if (!currentUser.value || isLocalAdminDirectSubmit.value || needsOAuthBinding.value) {
+  if (
+    !currentUser.value ||
+    isLocalAdminDirectSubmit.value ||
+    (needsOAuthBinding.value && !selectedDelegatedGrant.value)
+  ) {
     repositories.value = [];
     repositoriesLoading.value = false;
     repositoriesRefreshing.value = false;
@@ -1147,18 +1266,37 @@ async function loadRepositories(append: boolean, silent = false): Promise<void> 
   const restricted = new Set<string>(append ? restrictedOrganizations.value : []);
   const provider = selectedProvider.value;
   try {
-    // Keep each interaction bounded while retaining an explicit continuation for large accounts.
-    for (let count = 0; page && count < 10; count++) {
-      const result =
-        provider === "github"
-          ? await store.loadGithubRepositories(page)
-          : await store.loadProviderRepositories(provider, page);
+    if (selectedDelegatedGrant.value && provider === "github") {
+      const grantId = selectedDelegatedGrant.value.id;
+      const delegatedResult = await store.loadDelegatedGrantRepositories(grantId);
       if (requestId !== repositoryRequestId) return;
-      result.items.forEach((repo) => found.set(repo.id, repo));
-      if (provider === "github") {
-        (result.restricted_organizations || []).forEach((org) => restricted.add(org));
+      delegatedHasAppInstallations.value = delegatedResult.has_github_app_installations;
+      delegatedReposLoaded.value = true;
+      for (const repo of delegatedResult.items) {
+        found.set(repo.id, repo);
       }
-      page = result.next_page;
+      if (hasOwnPersonalAuth.value) {
+        const ownResult = await store.loadGithubRepositories(1).catch(() => null);
+        if (requestId !== repositoryRequestId) return;
+        for (const repo of ownResult?.items || []) {
+          if (!found.has(repo.id)) found.set(repo.id, repo);
+        }
+      }
+      page = null;
+    } else {
+      // Keep each interaction bounded while retaining an explicit continuation for large accounts.
+      for (let count = 0; page && count < 10; count++) {
+        const result =
+          provider === "github"
+            ? await store.loadGithubRepositories(page)
+            : await store.loadProviderRepositories(provider, page);
+        if (requestId !== repositoryRequestId) return;
+        result.items.forEach((repo) => found.set(repo.id, repo));
+        if (provider === "github") {
+          (result.restricted_organizations || []).forEach((org) => restricted.add(org));
+        }
+        page = result.next_page;
+      }
     }
     // Passive updates and partial pages must not replace the current selection or draft.
     // Submission and publication still verify current access on the server.
@@ -1181,6 +1319,9 @@ async function loadRepositories(append: boolean, silent = false): Promise<void> 
     }
   } catch (error) {
     if (requestId !== repositoryRequestId) return;
+    if (selectedDelegatedGrant.value && provider === "github") {
+      delegatedReposLoaded.value = true;
+    }
     const code = (error as { code?: string }).code;
     if (code === "oauth_binding_required") oauthBindingBlocked.value = true;
     needsProviderConnection.value = isProviderAuthErrorCode(code);
@@ -1198,7 +1339,10 @@ function resetFormForRepository(repo: GithubPluginRepository): void {
   metadataRequestId++;
   selectedRepositoryId.value = repo.id;
   const ownerHandle =
-    currentUser.value?.public_username || currentUser.value?.github_login || repo.owner;
+    selectedDelegatedGrant.value?.owner_username ||
+    currentUser.value?.public_username ||
+    currentUser.value?.github_login ||
+    repo.owner;
   const defaultAuthorPage = `${window.location.origin}/author/${encodeURIComponent(ownerHandle)}`;
   Object.assign(formData, {
     cdn_whitelist: false,
@@ -1563,7 +1707,14 @@ async function fetchMetadataFromRepo(strict = false) {
   metadataStatus.type = "";
   metadataStatus.text = "";
   try {
-    const preview = await store.fetchPluginSubmissionMetadata(repo, formData.repository_id, strict);
+    const preview = selectedDelegatedGrant.value
+      ? await store.fetchPluginSubmissionMetadata(
+          repo,
+          formData.repository_id,
+          strict,
+          selectedDelegatedGrant.value.owner_user_id,
+        )
+      : await store.fetchPluginSubmissionMetadata(repo, formData.repository_id, strict);
     if (requestId !== metadataRequestId || repo !== formData.repo.trim()) return;
     const applied = applyMetadataPreview(preview);
     lastPreviewRepo.value = repo;
@@ -1606,7 +1757,12 @@ const handleSubmit = async () => {
   try {
     await formRef.value.validate();
     const payload: Record<string, unknown> = { ...formData };
-    if (!isAdminUser.value || !formData.cdn_enabled) delete payload.cdn_whitelist;
+    if (selectedDelegatedGrant.value) {
+      payload.owner_user_id = selectedDelegatedGrant.value.owner_user_id;
+      delete payload.cdn_whitelist;
+    } else if (!isAdminUser.value || !formData.cdn_enabled) {
+      delete payload.cdn_whitelist;
+    }
     const result = await store.submitPlugin(payload);
     message.success(submissionMessage(result));
     router.push("/");
@@ -1625,6 +1781,17 @@ const handleSubmit = async () => {
 .repository-section {
   width: 100%;
   min-width: 0;
+}
+
+.owner-scope-field {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.delegated-submit-hint {
+  margin: 0;
 }
 
 .repository-picker {

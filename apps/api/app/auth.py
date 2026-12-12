@@ -1,11 +1,30 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import secrets
+from collections.abc import Mapping
+from dataclasses import dataclass
 from enum import StrEnum
-from typing import Mapping
+from typing import Any, Literal
 
 from .config import ApiKey
+
+PluginManagementRole = Literal["admin", "owner", "collaborator", "none"]
+
+
+@dataclass(frozen=True, slots=True)
+class PluginManagementAccess:
+    role: PluginManagementRole
+    grant: dict[str, Any] | None = None
+
+
+async def _call_store(store: Any, method: str, *args: Any, **kwargs: Any) -> Any:
+    fn = getattr(store, method, None)
+    if fn is None:
+        return None
+    result = fn(*args, **kwargs)
+    return await result if inspect.isawaitable(result) else result
 
 
 class Role(StrEnum):
@@ -64,6 +83,83 @@ def can_manage_plugin_submission(user: Mapping | None, plugin: Mapping | None) -
     if not user or not plugin:
         return False
     return is_admin(user) or plugin.get("owner_user_id") == user.get("id")
+
+
+async def resolve_plugin_management_access(
+    store: Any,
+    user: Mapping[str, Any] | None,
+    plugin: Mapping[str, Any] | None,
+) -> PluginManagementAccess:
+    if not user or not plugin or not user.get("id"):
+        return PluginManagementAccess("none")
+    if is_admin(user):
+        return PluginManagementAccess("admin")
+    if plugin.get("owner_user_id") == user.get("id"):
+        return PluginManagementAccess("owner")
+    owner_id = str(plugin.get("owner_user_id") or "")
+    plugin_id = str(plugin.get("id") or "")
+    if not owner_id or not plugin_id:
+        return PluginManagementAccess("none")
+    grant = await _call_store(
+        store,
+        "find_active_plugin_management_grant",
+        str(user["id"]),
+        owner_user_id=owner_id,
+        plugin_id=plugin_id,
+    )
+    if grant:
+        return PluginManagementAccess("collaborator", grant)
+    return PluginManagementAccess("none")
+
+
+async def has_active_plugin_management_grant(
+    store: Any,
+    user: Mapping[str, Any] | None,
+    plugin: Mapping[str, Any] | None,
+) -> bool:
+    if not user or not plugin or not user.get("id"):
+        return False
+    owner_id = str(plugin.get("owner_user_id") or "")
+    plugin_id = str(plugin.get("id") or "")
+    if not owner_id or not plugin_id:
+        return False
+    grant = await _call_store(
+        store,
+        "find_active_plugin_management_grant",
+        str(user["id"]),
+        owner_user_id=owner_id,
+        plugin_id=plugin_id,
+    )
+    return grant is not None
+
+
+async def can_edit_plugin_async(
+    store: Any,
+    user: Mapping[str, Any] | None,
+    plugin: Mapping[str, Any] | None,
+) -> bool:
+    access = await resolve_plugin_management_access(store, user, plugin)
+    return access.role != "none"
+
+
+async def can_configure_plugin_cdn_async(
+    store: Any,
+    user: Mapping[str, Any] | None,
+    plugin: Mapping[str, Any] | None,
+) -> bool:
+    if not user or not plugin or not user.get("id"):
+        return False
+    if is_core_admin(user) or plugin.get("owner_user_id") == user.get("id"):
+        return True
+    return await has_active_plugin_management_grant(store, user, plugin)
+
+
+async def can_manage_plugin_submission_async(
+    store: Any,
+    user: Mapping[str, Any] | None,
+    plugin: Mapping[str, Any] | None,
+) -> bool:
+    return await can_edit_plugin_async(store, user, plugin)
 
 
 def can_issue_write_api_key(account_tier: str | None, has_oauth_binding: bool = False) -> bool:

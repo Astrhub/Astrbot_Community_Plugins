@@ -22,7 +22,7 @@ from .artifacts.archive import (
 from .artifacts.github_source import GithubSourceError
 from .artifacts.review_source import ReviewSource, pinned_review_version, matches_review_source
 from .artifacts.storage import ArtifactStorageError
-from .auth import can_configure_plugin_cdn, is_admin
+from .auth import can_configure_plugin_cdn_async, is_admin
 from .git_sources.models import (
     THIRD_PARTY_PROVIDERS,
     GitSourceError,
@@ -42,6 +42,7 @@ from .github_app_recheck import (
     store_call,
     uses_installation,
 )
+from .plugin_grant_store import require_active_delegated_grant
 
 PERMANENT_CDN_HTTP_STATUSES = {400, 403, 404, 409, 413, 422}
 
@@ -193,7 +194,7 @@ class CdnSubscriptions:
                         "SELECT * FROM market_plugins WHERE id=$1 FOR UPDATE", plugin_id
                     )
                     plugin = self.store._plugin_from_record(row) if row else None
-                    self._check_actor(plugin, actor)
+                    await self._check_actor(plugin, actor)
                     if source_target and version_key(observed_version) != version_key(
                         plugin.get("repo_version") or plugin.get("version")
                     ):
@@ -265,7 +266,7 @@ class CdnSubscriptions:
             return await store_call(self.store, "get_plugin", plugin_id)
         async with self.lock:
             plugin = await store_call(self.store, "get_plugin", plugin_id)
-            self._check_actor(plugin, actor)
+            await self._check_actor(plugin, actor)
             if source_target and version_key(observed_version) != version_key(
                 plugin.get("repo_version") or plugin.get("version")
             ):
@@ -340,11 +341,12 @@ class CdnSubscriptions:
             return False
         return True
 
-    @staticmethod
-    def _check_actor(plugin: Mapping[str, Any] | None, actor: Mapping[str, Any]) -> None:
+    async def _check_actor(
+        self, plugin: Mapping[str, Any] | None, actor: Mapping[str, Any]
+    ) -> None:
         if not plugin:
             raise cdn_error("plugin_not_found", "插件不存在", 404)
-        if not can_configure_plugin_cdn(actor, plugin):
+        if not await can_configure_plugin_cdn_async(self.store, actor, plugin):
             raise cdn_error("plugin_owner_changed", "无权管理此插件的 CDN", 403)
 
     async def _configuration(
@@ -376,13 +378,29 @@ class CdnSubscriptions:
                 raise cdn_error("cdn_authorization_required", "开启 CDN 前需要验证仓库权限", 403)
             proof["plugin_owner_user_id"] = str(plugin["owner_user_id"])
             if uses_installation(proof):
-                if actor["id"] != proof.get("user_id"):
+                actor_id = str(actor["id"])
+                owner_install = (
+                    actor_id == str(proof.get("user_id")) == str(plugin["owner_user_id"])
+                )
+                delegated_install = str(proof.get("acting_user_id") or "") == actor_id and str(
+                    proof.get("user_id") or ""
+                ) == str(plugin["owner_user_id"])
+                if not (owner_install or delegated_install):
                     raise cdn_error("github_app_owner_mismatch", "只能使用当前主号的安装授权", 403)
                 repo = normalize_git_repo_key(plugin_repo)
                 if connection is None:
                     await require_linked_installation(self.store, proof, repo)
                 else:
                     await lock_installation_grant(connection, proof, repo)
+            elif connection is None:
+                await require_active_delegated_grant(self.store, plugin, proof)
+            else:
+                await _lock_delegated_grant(
+                    connection,
+                    proof,
+                    normalize_git_repo_key(plugin_repo),
+                    plugin_id=str(plugin["id"]),
+                )
         target = version_key(plugin.get("repo_version") or plugin.get("version"))
         same_scope = old and same_subscription_scope(proof, old["authorization"])
         if (
@@ -576,9 +594,17 @@ class CdnSubscriptions:
             return result
 
     @staticmethod
-    async def lock_binding(connection: Any, proof: Mapping[str, Any], repo: str) -> None:
+    async def lock_binding(
+        connection: Any,
+        proof: Mapping[str, Any],
+        repo: str,
+        *,
+        plugin_id: str | None = None,
+    ) -> None:
         if uses_installation(proof):
             await lock_installation_grant(connection, proof, repo)
+        else:
+            await _lock_delegated_grant(connection, proof, repo, plugin_id=plugin_id)
         await connection.execute(
             "SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))", f"git_binding:{repo}"
         )
@@ -590,7 +616,9 @@ class CdnSubscriptions:
         )
         _check_review_binding(proof, binding)
 
-    def check_memory_binding(self, proof: Mapping[str, Any], repo: str) -> None:
+    def check_memory_binding(
+        self, proof: Mapping[str, Any], repo: str, *, plugin_id: str | None = None
+    ) -> None:
         history = self.store.list_git_repository_bindings(include_revoked=True)
         binding = max(
             (item for item in history if item["normalized_repo"] == repo),
@@ -604,6 +632,8 @@ class CdnSubscriptions:
             )
             if not same_grant(row, proof):
                 raise PrecheckError("github_app_authorization_changed", "GitHub App 安装授权已变化")
+        else:
+            _check_memory_delegated_grant(self.store, proof, repo, plugin_id=plugin_id)
 
     def active_request(self, claim: Mapping[str, Any]) -> dict[str, Any]:
         row = self.requests.get(self.key(claim))
@@ -645,6 +675,7 @@ class CdnSubscriptions:
                         connection,
                         sub["authorization"],
                         normalize_git_repo_key(sub["authorization"]["repo"]),
+                        plugin_id=str(claim["plugin_id"]),
                     )
                 updated = await connection.fetchval(
                     """UPDATE plugin_cdn_review_requests SET state=$5, artifact_id=COALESCE(artifact_id,$6),
@@ -679,7 +710,9 @@ class CdnSubscriptions:
                 if not artifact_id or sub["authorization"] != claim["authorization"]:
                     return
                 self.check_memory_binding(
-                    sub["authorization"], normalize_git_repo_key(sub["authorization"]["repo"])
+                    sub["authorization"],
+                    normalize_git_repo_key(sub["authorization"]["repo"]),
+                    plugin_id=str(claim["plugin_id"]),
                 )
                 if row["artifact_id"] != artifact_id:
                     plugin = await store_call(self.store, "get_plugin", claim["plugin_id"])
@@ -705,6 +738,95 @@ class CdnSubscriptions:
 def _check_review_binding(proof: Mapping[str, Any], binding: Mapping[str, Any] | None) -> None:
     if not matches_binding(proof, binding):
         raise PrecheckError("git_binding_changed", "仓库归属绑定已撤销或变更")
+
+
+def _check_memory_delegated_grant(
+    store: Any, proof: Mapping[str, Any], repo: str, *, plugin_id: str | None = None
+) -> None:
+    grant_id = str(proof.get("management_grant_id") or "")
+    if not grant_id or proof.get("mode") == "site_admin":
+        return
+    grant = store.find_active_plugin_management_grant(
+        str(proof.get("user_id") or ""),
+        owner_user_id=str(proof.get("plugin_owner_user_id") or ""),
+        plugin_id=plugin_id,
+        grant_id=grant_id,
+    )
+    allowed = bool(grant)
+    if grant and plugin_id:
+        plugin = store.get_plugin(plugin_id)
+        allowed = bool(
+            plugin
+            and plugin.get("owner_user_id") == grant["owner_user_id"]
+            and _same_repo_key(plugin.get("repo"), repo)
+            and (grant["scope"] == "all_future" or plugin_id in grant["plugin_ids"])
+        )
+    elif grant and grant["scope"] == "selected":
+        allowed = any(
+            plugin.get("owner_user_id") == grant["owner_user_id"]
+            and _same_repo_key(plugin.get("repo"), repo)
+            for plugin in store.list_plugins()
+            if plugin["id"] in grant["plugin_ids"]
+        )
+    if not allowed:
+        raise cdn_error(
+            "plugin_management_grant_revoked", "协作者管理授权已撤销、退出或不再覆盖该插件", 403
+        )
+
+
+async def _lock_delegated_grant(
+    connection: Any,
+    proof: Mapping[str, Any],
+    repo: str,
+    *,
+    plugin_id: str | None = None,
+) -> None:
+    grant_id = str(proof.get("management_grant_id") or "")
+    if not grant_id or proof.get("mode") == "site_admin":
+        return
+    row = await connection.fetchrow(
+        """SELECT g.id FROM plugin_management_grants g
+             JOIN market_plugins p ON p.owner_user_id = g.owner_user_id
+            WHERE g.id=$1 AND g.grantee_user_id=$2 AND g.status='active'
+              AND lower(p.normalized_repo)=lower($3)
+              AND ($4::text IS NULL OR p.id=$4)
+              AND (g.scope='all_future' OR EXISTS (
+                  SELECT 1 FROM plugin_management_grant_plugins gp
+                   WHERE gp.grant_id=g.id AND gp.plugin_id=p.id))
+            FOR SHARE OF g""",
+        grant_id,
+        str(proof.get("user_id") or ""),
+        repo,
+        plugin_id,
+    )
+    if not row:
+        raise cdn_error(
+            "plugin_management_grant_revoked", "协作者管理授权已撤销、退出或不再覆盖该插件", 403
+        )
+
+
+async def list_grant_oauth_cdn_subscriptions(
+    store: Any, grant_id: str, plugin_ids: list[str] | None = None
+) -> list[dict[str, Any]]:
+    selected = set(plugin_ids) if plugin_ids is not None else None
+    if hasattr(store, "_pool"):
+        rows = await store._pool().fetch(
+            """SELECT plugin_id, generation, "authorization", state
+                 FROM plugin_cdn_subscriptions
+                WHERE "authorization"->>'management_grant_id'=$1 AND state<>'disabled'""",
+            grant_id,
+        )
+        result = [dict(row) for row in rows]
+    else:
+        result = [
+            deepcopy(row)
+            for row in getattr(store, "_cdn_subscriptions", {}).values()
+            if (row.get("authorization") or {}).get("management_grant_id") == grant_id
+            and row.get("state") != "disabled"
+        ]
+    if selected is not None:
+        result = [row for row in result if row["plugin_id"] in selected]
+    return result
 
 
 def _same_repo_key(raw_repo: Any, expected_normalized: str) -> bool:
@@ -738,6 +860,7 @@ async def verify_subscription(
     user = await store_call(store, "get_user_by_id", proof.get("user_id"))
     if not user or str(plugin.get("owner_user_id")) != proof.get("plugin_owner_user_id"):
         raise cdn_error("cdn_owner_changed", "CDN 授权的维护者已变化", 403)
+    await require_active_delegated_grant(store, plugin, proof)
     try:
         ref = parse_repository_ref(str(plugin["repo"]))
     except GitSourceError as exc:
@@ -942,14 +1065,13 @@ async def process_cdn_reviews(
                         raise cdn_error("cdn_repository_changed", "已发布版本的仓库授权不一致", 403)
                     await subscriptions.finish(claim, artifact_id=published["id"])
                     return
-                actor = {
-                    **user,
-                    "_repository_authorization": {
-                        **claim["authorization"],
-                        "mode": "cdn_subscription",
-                        "origin": "automatic_cdn_update",
-                    },
+                automatic_proof = {
+                    **claim["authorization"],
+                    "mode": "cdn_subscription",
+                    "origin": "automatic_cdn_update",
                 }
+                automatic_proof.pop("acting_user_id", None)
+                actor = {**user, "_repository_authorization": automatic_proof}
                 if (
                     target.kind.startswith("release_")
                     and version_key(target.ref) != claim["requested_version"]

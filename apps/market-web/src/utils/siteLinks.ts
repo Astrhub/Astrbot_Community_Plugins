@@ -6,7 +6,8 @@ export type SiteAction = {
 };
 
 const URL_PATTERN = /https?:\/\/[^\s<>"']+/gi;
-const DANGLING_LABEL = /^(?:查看详情|工作台|插件详情|插件审查工作台|审查策略|账号设置)[：:]\s*$/gm;
+const DANGLING_LABEL =
+  /^(?:查看详情|工作台|插件详情|插件审查工作台|审查策略|账号设置|协同管理)[：:]\s*$/gm;
 
 export function siteOrigin(webUrl: string): string {
   return String(webUrl || "")
@@ -55,6 +56,9 @@ export function describeSitePath(
     return { label: "插件详情", presentation: "button" };
   }
   if (pathname === "/settings/personal") {
+    if (params.get("section") === "collaboration") {
+      return { label: "协同管理", presentation: "button" };
+    }
     return { label: "账号设置", presentation: "text" };
   }
   return null;
@@ -73,6 +77,8 @@ export function canonicalActionPath(pathAndQuery: string): string {
     const artifact = params.get("artifact");
     if (view) kept.set("view", view);
     if (artifact) kept.set("artifact", artifact);
+  } else if (pathname === "/settings/personal" && params.get("section") === "collaboration") {
+    kept.set("section", "collaboration");
   }
   const query = kept.toString();
   return query ? `${pathname}?${query}` : pathname;

@@ -1,4 +1,6 @@
 from app.site_links import (
+    canonical_action_path,
+    describe_site_path,
     extract_site_actions,
     render_email_html,
     site_action,
@@ -22,6 +24,35 @@ def test_site_action_labels_known_modules() -> None:
     assert plugin is not None and plugin.label == "插件详情"
     assert settings is not None and settings.presentation == "text"
     assert unknown is None
+
+
+def test_collaboration_settings_deep_link_keeps_section_and_button_label() -> None:
+    collaboration = site_action(ORIGIN, "/settings/personal?section=collaboration&ignored=1")
+
+    assert collaboration is not None
+    assert collaboration.label == "协同管理"
+    assert collaboration.presentation == "button"
+    assert collaboration.path == "/settings/personal?section=collaboration"
+    assert collaboration.url == f"{ORIGIN}/settings/personal?section=collaboration"
+    assert describe_site_path("/settings/personal?section=collaboration") == (
+        "协同管理",
+        "button",
+    )
+    assert canonical_action_path("/settings/personal?section=profile") == "/settings/personal"
+    assert describe_site_path("/settings/personal?section=profile") == ("账号设置", "text")
+
+    remainder, actions = extract_site_actions(
+        "邀请已更新。\n协同管理：https://plugins.eloina.cn/settings/personal?section=collaboration",
+        ORIGIN,
+    )
+    assert remainder == "邀请已更新。"
+    assert [item.label for item in actions] == ["协同管理"]
+    rendered = render_email_html(
+        "协同管理：https://plugins.eloina.cn/settings/personal?section=collaboration",
+        ORIGIN,
+    )
+    assert ">协同管理</a>" in rendered
+    assert 'bgcolor="#0e74e4"' in rendered
 
 
 def test_extract_site_actions_strips_same_origin_urls() -> None:

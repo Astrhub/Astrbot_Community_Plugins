@@ -114,6 +114,10 @@ watch(
 );
 
 const isBusy = computed(() => Boolean(props.busyAction));
+const isCollaborator = computed(() => props.plugin?.management_role === "collaborator");
+const collaboratorOwnerLabel = computed(
+  () => props.plugin?.delegated_owner_username || props.plugin?.owner_username || "",
+);
 const cdnEnabled = computed(() => props.plugin?.cdn_enabled === true);
 const whitelistEnabled = computed(() => cdnEnabled.value && props.plugin?.cdn_whitelist === true);
 const pluginKey = computed(() => (props.plugin ? String(props.plugin.id) : ""));
@@ -238,6 +242,11 @@ function handleToggleCdn(enabled: boolean, whitelist?: boolean): void {
     </template>
 
     <div v-if="plugin" class="modal-body">
+      <p v-if="isCollaborator" class="collaborator-note" role="note">
+        当前以协作者身份管理<template v-if="collaboratorOwnerLabel"
+          >（由 @{{ collaboratorOwnerLabel }} 授权）</template
+        >；仓库地址修改与协作者管理仅限主号操作。
+      </p>
       <form id="plugin-edit-form" class="edit-form" @submit.prevent="submitForm">
         <div class="field">
           <div class="field-label">
@@ -349,7 +358,7 @@ function handleToggleCdn(enabled: boolean, whitelist?: boolean): void {
               {{ busyAction === "cdn" ? "保存中…" : cdnEnabled ? "已开启" : "已关闭" }}
             </span>
           </div>
-          <div v-if="isAdminUser && cdnEnabled" class="cdn-switch-item">
+          <div v-if="isAdminUser && cdnEnabled && !isCollaborator" class="cdn-switch-item">
             <span :id="`modal-cdn-wl-label-${pluginKey}`" class="cdn-label">白名单直发</span>
             <n-switch
               :value="whitelistEnabled"
@@ -557,6 +566,17 @@ function handleToggleCdn(enabled: boolean, whitelist?: boolean): void {
   display: flex;
   flex-direction: column;
   gap: 16px;
+}
+
+.collaborator-note {
+  margin: 0;
+  padding: 10px 12px;
+  color: var(--text-secondary);
+  background: var(--primary-light);
+  border: 1px solid color-mix(in srgb, var(--primary-color) 24%, transparent);
+  border-radius: 6px;
+  font-size: 12.5px;
+  line-height: 1.55;
 }
 
 .edit-form {

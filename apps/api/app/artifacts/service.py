@@ -8,7 +8,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from ..auth import is_admin
+from ..auth import has_active_plugin_management_grant, is_admin
 from ..cdn import (
     CdnPublicationError,
     CdnSubscriptions,
@@ -771,11 +771,16 @@ class ArtifactService:
                 status_code=409,
             )
         user_id = str(user.get("id") or "")
-        allowed = is_admin(user) or user_id in {
-            str(plugin.get("owner_user_id") or ""),
-            str(target.get("submitted_by") or ""),
-            str(target.get("owner_user_id") or ""),
-        }
+        owner_id = str(plugin.get("owner_user_id") or "") or str(target.get("owner_user_id") or "")
+        if owner_id:
+            allowed = is_admin(user) or user_id == owner_id
+        else:
+            allowed = (
+                is_admin(user) or bool(user_id) and user_id == str(target.get("submitted_by") or "")
+            )
+        if not allowed and user_id:
+            store = getattr(self.repository, "store", None)
+            allowed = await has_active_plugin_management_grant(store, user, plugin)
         if not user_id or not allowed:
             raise ArtifactServiceError(
                 ArtifactErrorCode.SUPERSEDED_ARTIFACT_FORBIDDEN.value,

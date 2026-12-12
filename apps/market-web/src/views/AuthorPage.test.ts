@@ -127,6 +127,7 @@ async function mountAuthorPage(options: {
   currentUser?: User | null;
   authorPayload?: Record<string, unknown>;
   myPlugins?: Plugin[];
+  delegatedPlugins?: Plugin[];
   patchResponse?: { ok: boolean; body: Record<string, unknown> };
 }) {
   confirmExternalOpenMock.mockReset();
@@ -151,7 +152,13 @@ async function mountAuthorPage(options: {
       return new Response(JSON.stringify(authorPayload), { status: 200 });
     }
     if (url.endsWith("/v1/me/plugins")) {
-      return new Response(JSON.stringify({ items: options.myPlugins || [] }), { status: 200 });
+      return new Response(
+        JSON.stringify({
+          items: options.myPlugins || [],
+          delegated_items: options.delegatedPlugins || [],
+        }),
+        { status: 200 },
+      );
     }
     if (url.includes("/v1/plugins/") && init?.method === "PATCH") {
       const res = options.patchResponse || {
@@ -808,6 +815,91 @@ describe("AuthorPage visitor vs owner views and external link aggregation", () =
     expect(typeof rawBody).toBe("string");
     expect(JSON.parse(rawBody as string)).toEqual({ category: "media" });
     expect(categorySelect.props("value")).toBe("media");
+    wrapper.unmount();
+  });
+
+  it("loads delegated plugins for pure email collaborator with owner badge and no whitelist chip", async () => {
+    const delegatedPlugin: Plugin = {
+      ...listedPlugin,
+      id: "p9",
+      name: "astrbot_plugin_delegated",
+      display_name: "Delegated Plugin",
+      owner_username: "Bob",
+      management_role: "collaborator",
+      delegated_grant_id: "grant_9",
+      delegated_scope: "selected",
+      delegated_owner_user_id: "u-bob",
+      delegated_owner_username: "Bob",
+      delegated_owner_display_name: "Bob Dev",
+      cdn_enabled: true,
+      cdn_whitelist: true,
+    };
+    const { wrapper, fetchMock } = await mountAuthorPage({
+      currentUser: {
+        id: "u2",
+        public_username: "Alice",
+        role: "user",
+        is_developer: false,
+        has_delegated_plugins: true,
+        can_submit_plugin: false,
+      },
+      authorPayload: {
+        username: "Alice",
+        display_name: "Alice",
+        oauth_profiles: [],
+        items: [],
+      },
+      delegatedPlugins: [delegatedPlugin],
+    });
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining("/v1/me/plugins"),
+      expect.anything(),
+    );
+    expect(wrapper.text()).toContain("协助管理的插件");
+    expect(wrapper.text()).toContain("Delegated Plugin");
+    expect(wrapper.get(".delegated-owner-badge").text()).toBe("由 @Bob 授权");
+    expect(wrapper.get('a[href="/settings/personal?section=collaboration"]').text()).toContain(
+      "管理协作授权",
+    );
+    expect(wrapper.find(".cdn-chip--whitelist").exists()).toBe(false);
+    expect(wrapper.text()).not.toContain("白名单直发");
+    expect(wrapper.find('button[aria-label="刷新插件列表"]').exists()).toBe(true);
+
+    const editButton = wrapper
+      .findAll(".delegated-plugins button")
+      .find((btn) => btn.text().trim() === "编辑")!;
+    await editButton.trigger("click");
+    await vi.dynamicImportSettled();
+    await flushPromises();
+    expect(wrapper.get(".collaborator-note").text()).toContain("由 @Bob 授权");
+    expect(wrapper.find('[aria-labelledby="modal-cdn-wl-label-p9"]').exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  it("still skips /v1/me/plugins for non-developer without delegated plugins", async () => {
+    const { wrapper, fetchMock } = await mountAuthorPage({
+      currentUser: {
+        id: "u3",
+        public_username: "Alice",
+        role: "user",
+        is_developer: false,
+        has_delegated_plugins: false,
+      },
+      authorPayload: {
+        username: "Alice",
+        display_name: "Alice",
+        oauth_profiles: [],
+        items: [],
+      },
+    });
+
+    expect(fetchMock).not.toHaveBeenCalledWith(
+      expect.stringContaining("/v1/me/plugins"),
+      expect.anything(),
+    );
+    expect(wrapper.find(".delegated-plugins").exists()).toBe(false);
+    expect(wrapper.find('button[aria-label="刷新插件列表"]').exists()).toBe(false);
     wrapper.unmount();
   });
 });

@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, shallowRef } from "vue";
-import { useRouter } from "vue-router";
+import { computed, onMounted, reactive, shallowRef, watch } from "vue";
+import { useRoute, useRouter } from "vue-router";
 import { storeToRefs } from "pinia";
 import {
   NButton,
@@ -17,32 +17,54 @@ import AccessKeyManager from "@/components/settings/AccessKeyManager.vue";
 import NotificationPreferencesSection from "@/components/settings/NotificationPreferencesSection.vue";
 import ProfileAccountSection from "@/components/settings/ProfileAccountSection.vue";
 import SessionDeviceManager from "@/components/settings/SessionDeviceManager.vue";
+import PluginCollaborationSection, {
+  type InviteGrantPayload,
+  type UpdateGrantPayload,
+} from "@/components/settings/PluginCollaborationSection.vue";
 import { usePluginStore } from "@/stores/plugins";
-import type { ApiKey, OAuthIdentity, OAuthProviderKey, UserSession } from "@/types";
+import type {
+  ApiKey,
+  OAuthIdentity,
+  OAuthProviderKey,
+  Plugin,
+  PluginManagementGrant,
+  PluginManagementGrantsResponse,
+  UserSession,
+} from "@/types";
 
+const route = useRoute();
 const router = useRouter();
 const message = useMessage();
 const dialog = useDialog();
 const store = usePluginStore();
 const { currentUser, siteConfig } = storeToRefs(store);
 const {
+  acceptPluginGrant,
   createMyApiKey,
+  createPluginGrant,
+  declinePluginGrant,
   deleteMyApiKey,
   uploadMyAvatar,
   deleteMyAvatar,
+  leavePluginGrant,
   loadCurrentUser,
   loadMyApiKeys,
+  loadMyPluginGrants,
+  loadMyPluginPortfolio,
   loadMySessions,
   loginWithOAuth,
   requestEmailChange,
   revokeMySession,
   revokeOtherSessions,
+  revokePluginGrant,
   unbindMyOAuthIdentity,
   updateMyPassword,
+  updatePluginGrant,
   updateProfile,
   verifyEmailChange,
 } = store;
 
+const activeTab = shallowRef("account");
 const loading = shallowRef(true);
 const savingProfile = shallowRef(false);
 const savingPassword = shallowRef(false);
@@ -59,6 +81,14 @@ const newAccessKey = shallowRef("");
 const accessKeyBusyIds = reactive<Record<string, string>>({});
 const sessions = shallowRef<UserSession[]>([]);
 const sessionBusyIds = reactive<Record<string, string>>({});
+const collaborationGrants = shallowRef<PluginManagementGrantsResponse>({
+  outgoing: [],
+  incoming: [],
+});
+const ownedPlugins = shallowRef<Plugin[]>([]);
+const loadingCollaboration = shallowRef(false);
+const invitingCollaboration = shallowRef(false);
+const collaborationBusyIds = reactive<Record<string, string>>({});
 const formData = reactive({
   github_name: "",
   github_token: "",
@@ -387,6 +417,141 @@ function goBack() {
   router.back();
 }
 
+async function refreshCollaboration() {
+  loadingCollaboration.value = true;
+  try {
+    const [grants, portfolio] = await Promise.all([
+      loadMyPluginGrants(),
+      isDeveloper.value ? loadMyPluginPortfolio() : Promise.resolve(null),
+    ]);
+    collaborationGrants.value = grants;
+    if (portfolio) ownedPlugins.value = portfolio.items;
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : "协作授权加载失败");
+  } finally {
+    loadingCollaboration.value = false;
+  }
+}
+
+async function handleInviteGrant(payload: InviteGrantPayload) {
+  invitingCollaboration.value = true;
+  try {
+    await createPluginGrant({
+      grantee_username: payload.grantee_username,
+      scope: payload.scope,
+      plugin_ids: payload.plugin_ids,
+      ...(payload.note ? { note: payload.note } : {}),
+    });
+    payload.onCompleted?.();
+    await refreshCollaboration();
+    message.success("协作邀请已发送");
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : "发起协作邀请失败");
+  } finally {
+    invitingCollaboration.value = false;
+  }
+}
+
+async function handleUpdateGrant(payload: UpdateGrantPayload) {
+  collaborationBusyIds[payload.grantId] = "update";
+  try {
+    await updatePluginGrant(payload.grantId, {
+      scope: payload.scope,
+      plugin_ids: payload.plugin_ids,
+    });
+    payload.onCompleted?.();
+    await refreshCollaboration();
+    message.success("协作授权范围已更新并立即生效");
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : "更新协作授权失败");
+  } finally {
+    delete collaborationBusyIds[payload.grantId];
+  }
+}
+
+function confirmRevokeGrant(grant: PluginManagementGrant) {
+  dialog.warning({
+    title: "撤销协作授权",
+    content: `撤销后，@${grant.grantee_username} 将立即失去相关插件的管理权限。`,
+    positiveText: "撤销授权",
+    negativeText: "取消",
+    onPositiveClick: async () => {
+      collaborationBusyIds[grant.id] = "revoke";
+      try {
+        await revokePluginGrant(grant.id);
+        await Promise.all([refreshCollaboration(), loadCurrentUser({ force: true })]);
+        message.success("已撤销协作授权");
+      } catch (error) {
+        message.error(error instanceof Error ? error.message : "撤销协作授权失败");
+      } finally {
+        delete collaborationBusyIds[grant.id];
+      }
+    },
+  });
+}
+
+async function handleAcceptGrant(grant: PluginManagementGrant) {
+  collaborationBusyIds[grant.id] = "accept";
+  try {
+    await acceptPluginGrant(grant.id);
+    await Promise.all([refreshCollaboration(), loadCurrentUser({ force: true })]);
+    message.success("已接受协作邀请，现在可以协助管理该插件");
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : "接受协作邀请失败");
+  } finally {
+    delete collaborationBusyIds[grant.id];
+  }
+}
+
+async function handleDeclineGrant(grant: PluginManagementGrant) {
+  collaborationBusyIds[grant.id] = "decline";
+  try {
+    await declinePluginGrant(grant.id);
+    await refreshCollaboration();
+    message.success("已拒绝协作邀请");
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : "拒绝协作邀请失败");
+  } finally {
+    delete collaborationBusyIds[grant.id];
+  }
+}
+
+function confirmLeaveGrant(grant: PluginManagementGrant) {
+  dialog.warning({
+    title: "退出插件协作",
+    content: `退出后，你将立即失去 @${grant.owner_username} 授权插件的管理权限。`,
+    positiveText: "退出协作",
+    negativeText: "取消",
+    onPositiveClick: async () => {
+      collaborationBusyIds[grant.id] = "leave";
+      try {
+        await leavePluginGrant(grant.id);
+        await Promise.all([refreshCollaboration(), loadCurrentUser({ force: true })]);
+        message.success("已退出协作");
+      } catch (error) {
+        message.error(error instanceof Error ? error.message : "退出协作失败");
+      } finally {
+        delete collaborationBusyIds[grant.id];
+      }
+    },
+  });
+}
+
+watch(
+  () => route.query.section,
+  (section) => {
+    if (section === "collaboration") {
+      activeTab.value = "collaboration";
+      if (currentUser.value) void refreshCollaboration();
+    }
+  },
+  { immediate: true },
+);
+
+watch(activeTab, (tab) => {
+  if (tab === "collaboration" && currentUser.value) void refreshCollaboration();
+});
+
 onMounted(async () => {
   await loadCurrentUser();
   if (!currentUser.value) {
@@ -395,7 +560,9 @@ onMounted(async () => {
     return;
   }
   applyCurrentUser();
-  await Promise.allSettled([refreshAccessKeys(), refreshSessions()]);
+  const tasks: Promise<unknown>[] = [refreshAccessKeys(), refreshSessions()];
+  if (activeTab.value === "collaboration") tasks.push(refreshCollaboration());
+  await Promise.allSettled(tasks);
   loading.value = false;
 });
 </script>
@@ -420,7 +587,7 @@ onMounted(async () => {
 
     <main class="profile-content">
       <NSpin :show="loading">
-        <NTabs type="line" animated class="profile-tabs">
+        <NTabs v-model:value="activeTab" type="line" animated class="profile-tabs">
           <NTabPane name="account" tab="账号资料" display-directive="show">
             <div class="profile-tab-content">
               <ProfileAccountSection
@@ -465,6 +632,26 @@ onMounted(async () => {
                 :show-pending-review-email="isAdminUser"
                 :saving="savingNotifications"
                 @save="saveNotificationPreferences"
+              />
+            </div>
+          </NTabPane>
+
+          <NTabPane name="collaboration" tab="协同管理" display-directive="show">
+            <div class="profile-tab-content">
+              <PluginCollaborationSection
+                :grants="collaborationGrants"
+                :owned-plugins="ownedPlugins"
+                :loading="loadingCollaboration"
+                :inviting="invitingCollaboration"
+                :busy-ids="collaborationBusyIds"
+                :is-developer="isDeveloper"
+                @refresh="refreshCollaboration"
+                @invite="handleInviteGrant"
+                @update="handleUpdateGrant"
+                @revoke="confirmRevokeGrant"
+                @accept="handleAcceptGrant"
+                @decline="handleDeclineGrant"
+                @leave="confirmLeaveGrant"
               />
             </div>
           </NTabPane>
