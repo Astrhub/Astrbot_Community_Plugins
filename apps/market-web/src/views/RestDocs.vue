@@ -55,6 +55,10 @@ const METHOD_TAG_TYPES = {
 const message = useMessage();
 const store = usePluginStore();
 const { siteConfig } = storeToRefs(store);
+const siteIconUrl = computed(() => {
+  const configuredUrl = String(siteConfig.value.icon_url || "").trim();
+  return !configuredUrl || configuredUrl === "/logo.webp" ? "/logo.webp?v=20261212" : configuredUrl;
+});
 
 const API_KEY_STORAGE_KEY = "astrbot_docs_apikey";
 const ENDPOINT_ALERT_STORAGE_KEY = "astrbot_docs_endpoint_alert_collapsed";
@@ -352,7 +356,7 @@ async function copyEndpointGuide() {
           </template>
         </n-button>
         <div class="docs-brand">
-          <img :src="siteConfig.icon_url" :alt="siteConfig.name" class="docs-logo" />
+          <img :src="siteIconUrl" :alt="siteConfig.name" class="docs-logo" />
           <div class="docs-brand-copy">
             <h1>REST API 文档</h1>
             <span
@@ -809,9 +813,8 @@ async function copyEndpointGuide() {
 .docs-logo {
   width: 30px;
   height: 30px;
-  border-radius: 8px;
-  object-fit: cover;
-  box-shadow: var(--shadow-sm);
+  border-radius: 6px;
+  object-fit: contain;
 }
 
 .docs-brand-copy {

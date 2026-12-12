@@ -173,7 +173,7 @@ test("authors keep plugin editing while admins have one review entry", async ({ 
   await expect(page.getByText("我的测试插件", { exact: true })).toBeVisible();
   await expect(page.locator(".plugin-logo")).toHaveAttribute(
     "src",
-    "/plugin_default.png?v=20260725",
+    "/plugin_default.png?v=20261212",
   );
   expect(synthesizedLogoRequests).toBe(0);
 

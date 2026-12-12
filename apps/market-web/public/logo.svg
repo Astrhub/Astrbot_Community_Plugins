@@ -1,6 +1,70 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="Astrhub Plugins Market">
-  <path
-    d="M256 24 297 157 420 92 355 215 488 256 355 297 420 420 297 355 256 488 215 355 92 420 157 297 24 256 157 215 92 92 215 157Z"
-    fill="#60a5fa"
-  />
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="Astrhub 插件市场">
+  <defs>
+    <linearGradient id="astrhub-left" x1="72" y1="448" x2="262" y2="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22d3ee" />
+      <stop offset="48%" stop-color="#38bdf8" />
+      <stop offset="100%" stop-color="#a5f3fc" />
+    </linearGradient>
+    <linearGradient id="astrhub-right" x1="244" y1="54" x2="430" y2="448" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60a5fa" />
+      <stop offset="52%" stop-color="#6366f1" />
+      <stop offset="100%" stop-color="#8b5cf6" />
+    </linearGradient>
+    <linearGradient id="astrhub-ring" x1="42" y1="380" x2="424" y2="176" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.22" />
+      <stop offset="42%" stop-color="#67e8f9" stop-opacity="0.64" />
+      <stop offset="78%" stop-color="#a5b4fc" stop-opacity="0.58" />
+      <stop offset="100%" stop-color="#c4b5fd" stop-opacity="0.22" />
+    </linearGradient>
+    <linearGradient id="astrhub-comet-left" x1="42" y1="388" x2="344" y2="172" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#67e8f9" />
+      <stop offset="48%" stop-color="#38bdf8" />
+      <stop offset="100%" stop-color="#e0f2fe" />
+    </linearGradient>
+    <linearGradient id="astrhub-comet-right" x1="344" y1="172" x2="458" y2="400" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#818cf8" />
+      <stop offset="55%" stop-color="#60a5fa" />
+      <stop offset="100%" stop-color="#38bdf8" />
+    </linearGradient>
+    <linearGradient id="astrhub-apex-sheen" x1="226" y1="54" x2="310" y2="210" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.38" />
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0" />
+    </linearGradient>
+    <radialGradient id="astrhub-aura" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.42" />
+      <stop offset="48%" stop-color="#818cf8" stop-opacity="0.18" />
+      <stop offset="100%" stop-color="#818cf8" stop-opacity="0" />
+    </radialGradient>
+    <clipPath id="astrhub-comet-clip">
+      <path d="M 42 388 C 138 308, 250 264, 318.0 264.0 C 338.0 250.0, 341.0 218.0, 344.0 172.0 C 348.0 242.0, 366.0 276.0, 458.0 286.0 C 366.0 296.0, 348.0 330.0, 344.0 400.0 C 341.0 344.0, 336.0 314.0, 316.0 302.0 C 242 296, 144 334, 42 388 Z" />
+    </clipPath>
+    <clipPath id="astrhub-right-clip">
+      <path d="M 232.38 73.63 A 15.00 15.00 0 0 1 246.64 54.00 L 272.92 54.00 A 16.00 16.00 0 0 1 287.90 64.37 L 424.38 427.73 A 15.00 15.00 0 0 1 410.34 448.00 L 364.90 448.00 A 15.00 15.00 0 0 1 350.63 437.63 Z" />
+    </clipPath>
+    <mask id="astrhub-comet-mask">
+      <rect x="0" y="0" width="512" height="512" fill="#ffffff" />
+      <path d="M 42 388 C 138 308, 250 264, 318.0 264.0 C 338.0 250.0, 341.0 218.0, 344.0 172.0 C 348.0 242.0, 366.0 276.0, 458.0 286.0 C 366.0 296.0, 348.0 330.0, 344.0 400.0 C 341.0 344.0, 336.0 314.0, 316.0 302.0 C 242 296, 144 334, 42 388 Z" fill="#000000" stroke="#000000" stroke-width="18" stroke-linejoin="round" />
+    </mask>
+  </defs>
+
+  <g>
+    <circle cx="344.0" cy="286.0" r="118" fill="url(#astrhub-aura)" />
+    <path d="M 42 388 C 44 274, 174 172, 326 160 C 394 155, 434 190, 412 246 C 424 202, 386 174, 322 178 C 182 188, 66 280, 42 388 Z" fill="url(#astrhub-ring)" />
+    <g mask="url(#astrhub-comet-mask)">
+      <path d="M 93.66 448.00 A 15.00 15.00 0 0 1 79.62 427.73 L 216.10 64.37 A 16.00 16.00 0 0 1 231.08 54.00 L 257.25 54.00 A 8.00 8.00 0 0 1 264.92 64.30 L 153.20 437.30 A 15.00 15.00 0 0 1 138.83 448.00 Z" fill="url(#astrhub-left)" />
+      <path d="M 232.38 73.63 A 15.00 15.00 0 0 1 246.64 54.00 L 272.92 54.00 A 16.00 16.00 0 0 1 287.90 64.37 L 424.38 427.73 A 15.00 15.00 0 0 1 410.34 448.00 L 364.90 448.00 A 15.00 15.00 0 0 1 350.63 437.63 Z" fill="url(#astrhub-right)" />
+      <g clip-path="url(#astrhub-right-clip)">
+        <path d="M 226 54 L 266 54 L 350 264 L 298 264 Z" fill="url(#astrhub-apex-sheen)" />
+      </g>
+    </g>
+    <path d="M 84 344 C 162 280, 240 246, 306 248 C 244 260, 170 292, 84 344 Z" fill="#a5f3fc" fill-opacity="0.72" />
+    <g clip-path="url(#astrhub-comet-clip)">
+      <rect x="0" y="140" width="344" height="300" fill="url(#astrhub-comet-left)" />
+      <rect x="344" y="140" width="168" height="300" fill="url(#astrhub-comet-right)" />
+    </g>
+    <path d="M 96 360 C 178 306, 260 282, 344.0 286.0 C 264 294, 186 318, 96 360 Z" fill="#ffffff" fill-opacity="0.68" />
+    <path d="M 344.00 248.00 C 345.52 276.88 353.12 284.48 382.00 286.00 C 353.12 287.52 345.52 295.12 344.00 324.00 C 342.48 295.12 334.88 287.52 306.00 286.00 C 334.88 284.48 342.48 276.88 344.00 248.00 Z" fill="#ffffff" fill-opacity="0.96" />
+    <path d="M 390.00 112.00 C 390.88 128.72 395.28 133.12 412.00 134.00 C 395.28 134.88 390.88 139.28 390.00 156.00 C 389.12 139.28 384.72 134.88 368.00 134.00 C 384.72 133.12 389.12 128.72 390.00 112.00 Z" fill="#818cf8" />
+    <path d="M 188.00 376.00 C 188.64 387.84 192.16 391.36 204.00 392.00 C 192.16 392.64 188.64 396.16 188.00 408.00 C 187.36 396.16 183.84 392.64 172.00 392.00 C 183.84 391.36 187.36 387.84 188.00 376.00 Z" fill="#38bdf8" />
+  </g>
 </svg>
