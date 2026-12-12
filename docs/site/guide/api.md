@@ -60,8 +60,8 @@ Authorization: Bearer sk-ah-xxxxxxxx
 | 身份层级 | 判定条件 | 可见与操作范围 |
 | --- | --- | --- |
 | 游客（`guest`） | 未登录 | 公开插件、作者信息、公告与插件源相关只读接口 |
-| 注册用户（`user`） | 邮箱登录且未绑定 OAuth、无有效 GitHub App 安装且名下无插件 | 增加评论、点赞、通知、个人资料与只读 API Key 接口 |
-| 开发者（`developer`） | 绑定了有效 OAuth 账号、有效 GitHub App 安装或名下有已提交插件 | 增加插件提交、仓库管理（含 `/v1/me/github-app/installations`）、CDN 配置与版本工作台相关接口；创建 `market:write` 个人 API Key 仍需绑定 OAuth |
+| 注册用户（`user`） | 邮箱登录且未绑定 OAuth、无有效 GitHub App 安装且名下无插件 | 增加评论、点赞、通知、个人资料、只读 API Key 及协作授权接口（`/v1/me/plugin-grants*`）；接受协作者授权后还可访问 `/v1/me/plugins` 的 `delegated_items` 及已授权插件的管理与审查接口 |
+| 开发者（`developer`） | 绑定了有效 OAuth 账号、有效 GitHub App 安装或名下有已提交插件 | 增加插件提交、仓库管理（含 `/v1/me/github-app/installations`）、CDN 配置、版本工作台与发起插件协作授权相关接口；创建 `market:write` 个人 API Key 仍需绑定 OAuth |
 | 管理员（`admin`） | 由核心管理员任命或命中受信任组织 | 增加审核队列、包审查处理、禁言与刷新任意插件元数据接口 |
 | 核心管理员（`core_admin`） | 首次向导或环境变量引导创建 | 全部接口，包括系统设置、基础设施存储、邮件与管理员管理 |
 

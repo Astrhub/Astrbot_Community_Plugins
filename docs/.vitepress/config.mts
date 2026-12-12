@@ -115,7 +115,7 @@ export default defineConfig({
         {
           text: '开发者发布',
           items: [
-            { text: '提交与管理插件', link: '/guide/publish' },
+            { text: '提交与协同管理', link: '/guide/publish' },
             { text: 'metadata.yaml 元数据规范', link: '/guide/metadata' },
             { text: '社区源 CDN 与版本审查', link: '/guide/cdn-review' },
           ],
