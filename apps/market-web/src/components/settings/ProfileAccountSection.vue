@@ -14,11 +14,13 @@ import {
   useMessage,
 } from "naive-ui";
 import {
+  CameraOutline,
+  CreateOutline,
+  EyeOutline,
   KeyOutline,
   LinkOutline,
   LockClosedOutline,
   MailOutline,
-  CameraOutline,
   PersonCircleOutline,
   SaveOutline,
   TrashOutline,
@@ -27,11 +29,14 @@ import {
 import AvatarCropperModal from "@/components/settings/AvatarCropperModal.vue";
 import GithubAppInstallations from "@/components/settings/GithubAppInstallations.vue";
 import GitProviderIcon from "@/components/GitProviderIcon.vue";
+import UserBioMarkdown from "@/components/UserBioMarkdown.vue";
 import { usePluginStore } from "@/stores/plugins";
 import { avatarVariantUrl, getGitProviderLabel, resolveMyAvatarUrl } from "@/utils/github";
+import { renderSafeUserBioMarkdown, USER_BIO_MAX_LENGTH } from "@/utils/userBioMarkdown";
 import type { AuthConfig, OAuthIdentity, OAuthProviderKey, User } from "@/types";
 
 const githubName = defineModel("githubName", { type: String, default: "" });
+const bio = defineModel("bio", { type: String, default: "" });
 const githubToken = defineModel("githubToken", { type: String, default: "" });
 const refreshInterval = defineModel("refreshInterval", { type: Number, default: 3600 });
 
@@ -120,6 +125,10 @@ const oauthProviderRows = computed(() =>
 const avatarInputRef = shallowRef<HTMLInputElement | null>(null);
 const cropperOpen = shallowRef(false);
 const cropperFile = shallowRef<File | null>(null);
+const bioPreviewMode = shallowRef(false);
+const hasBioPreviewContent = computed(
+  () => bioPreviewMode.value && Boolean(renderSafeUserBioMarkdown(bio.value)),
+);
 
 function pickAvatar() {
   avatarInputRef.value?.click();
@@ -402,6 +411,57 @@ function confirmUnbind(identity: OAuthIdentity): void {
       <NForm label-placement="top" class="settings-form">
         <NFormItem label="显示名称">
           <NInput v-model:value="githubName" placeholder="你的显示名称" />
+        </NFormItem>
+
+        <NFormItem id="profile-bio" label="个人简介">
+          <div class="bio-editor">
+            <div class="bio-editor__toolbar">
+              <span class="bio-editor__hint">
+                支持加粗、斜体、删除线、行内代码、列表、引用和链接，不支持嵌入图片或标题
+              </span>
+              <div class="bio-editor__tabs" role="group" aria-label="简介视图切换">
+                <NButton
+                  size="tiny"
+                  :type="!bioPreviewMode ? 'primary' : 'default'"
+                  :secondary="!bioPreviewMode"
+                  :quaternary="bioPreviewMode"
+                  @click="bioPreviewMode = false"
+                >
+                  <template #icon>
+                    <NIcon><CreateOutline /></NIcon>
+                  </template>
+                  编辑
+                </NButton>
+                <NButton
+                  size="tiny"
+                  :type="bioPreviewMode ? 'primary' : 'default'"
+                  :secondary="bioPreviewMode"
+                  :quaternary="!bioPreviewMode"
+                  @click="bioPreviewMode = true"
+                >
+                  <template #icon>
+                    <NIcon><EyeOutline /></NIcon>
+                  </template>
+                  预览
+                </NButton>
+              </div>
+            </div>
+
+            <NInput
+              v-if="!bioPreviewMode"
+              v-model:value="bio"
+              type="textarea"
+              :maxlength="USER_BIO_MAX_LENGTH"
+              show-count
+              :autosize="{ minRows: 3, maxRows: 7 }"
+              placeholder="介绍一下你自己、关注方向或维护的插件，支持基础 Markdown 和链接"
+            />
+
+            <div v-else class="bio-preview-box">
+              <UserBioMarkdown v-if="hasBioPreviewContent" :bio="bio" />
+              <p v-else class="bio-preview-empty">暂无个人简介内容</p>
+            </div>
+          </div>
         </NFormItem>
 
         <div class="token-row">
@@ -851,6 +911,47 @@ function confirmUnbind(identity: OAuthIdentity): void {
 .settings-form {
   display: grid;
   gap: 4px;
+}
+
+.bio-editor {
+  display: grid;
+  gap: 8px;
+  width: 100%;
+}
+
+.bio-editor__toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.bio-editor__hint {
+  color: var(--text-color-3);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.bio-editor__tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.bio-preview-box {
+  min-height: 84px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  background: var(--body-color);
+}
+
+.bio-preview-empty {
+  margin: 0;
+  color: var(--text-color-3);
+  font-size: 13px;
 }
 
 .token-row {

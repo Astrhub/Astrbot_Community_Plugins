@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from "pinia";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 const dialogWarning = vi.fn();
+const dialogInfo = vi.fn();
 const messageError = vi.fn();
 
 vi.mock("naive-ui", async (importOriginal) => {
@@ -11,7 +12,7 @@ vi.mock("naive-ui", async (importOriginal) => {
   const { defineComponent, h } = await import("vue");
   return {
     ...original,
-    useDialog: () => ({ warning: dialogWarning }),
+    useDialog: () => ({ warning: dialogWarning, info: dialogInfo }),
     useMessage: () => ({ error: messageError, success: vi.fn(), warning: vi.fn() }),
     NModal: defineComponent({
       props: { show: Boolean, title: String, uploading: Boolean },
@@ -48,13 +49,17 @@ const baseUser = {
   uploaded_avatar_url: "",
 };
 
-function mountSection(user: Record<string, unknown> = {}) {
+function mountSection(
+  user: Record<string, unknown> = {},
+  extraProps: Record<string, unknown> = {},
+) {
   const pinia = createPinia();
   setActivePinia(pinia);
   return mount(ProfileAccountSection, {
     props: {
       currentUser: { ...baseUser, ...user } as never,
       authConfig: {},
+      ...extraProps,
     },
     global: { plugins: [pinia] },
     attachTo: document.body,
@@ -64,6 +69,7 @@ function mountSection(user: Record<string, unknown> = {}) {
 describe("ProfileAccountSection avatar controls", () => {
   beforeEach(() => {
     dialogWarning.mockClear();
+    dialogInfo.mockClear();
     document.body.innerHTML = "";
   });
 
@@ -153,6 +159,38 @@ describe("ProfileAccountSection avatar controls", () => {
     expect(dialog.exists()).toBe(true);
     expect(dialog.text()).toContain("仅支持 PNG、JPEG 或 WebP 图片");
     expect(messageError).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it("edits personal bio and previews safe Markdown with external link confirmation", async () => {
+    const wrapper = mountSection(
+      {},
+      {
+        bio: "维护 **AstrBot** 插件，见 [博客](https://alice.dev) ![图](https://evil.example/a.png)",
+      },
+    );
+
+    const textarea = wrapper.find("#profile-bio textarea");
+    expect(textarea.exists()).toBe(true);
+    expect(textarea.attributes("maxlength")).toBe("500");
+
+    const previewBtn = wrapper
+      .findAll("#profile-bio button")
+      .find((btn) => btn.text().trim() === "预览");
+    expect(previewBtn).toBeDefined();
+    await previewBtn!.trigger("click");
+    await flushPromises();
+
+    const preview = wrapper.find(".bio-preview-box");
+    expect(preview.exists()).toBe(true);
+    expect(preview.find("strong").text()).toBe("AstrBot");
+    expect(preview.find("img").exists()).toBe(false);
+
+    const link = preview.find('a[href="https://alice.dev/"]');
+    expect(link.exists()).toBe(true);
+    await link.trigger("click");
+    expect(dialogInfo).toHaveBeenCalledTimes(1);
+    expect(dialogInfo.mock.calls[0][0].content).toContain("https://alice.dev/");
     wrapper.unmount();
   });
 });

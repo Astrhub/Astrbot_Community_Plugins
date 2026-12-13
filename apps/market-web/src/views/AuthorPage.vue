@@ -10,110 +10,136 @@
         </router-link>
 
         <div class="author-card" :class="{ 'author-card--owner': isOwnProfile }">
-          <div class="author-card__main">
-            <img
-              v-if="authorAvatarUrl && !avatarLoadFailed"
-              class="author-avatar"
-              :src="authorAvatarUrl"
-              :alt="`${authorDisplayName} 的头像`"
-              width="64"
-              height="64"
-              referrerpolicy="no-referrer"
-              @error="avatarLoadFailed = true"
-            />
-            <span v-else class="author-avatar author-avatar--fallback" aria-hidden="true">
-              <n-icon size="30"><person-outline /></n-icon>
-            </span>
+          <div class="author-card__top">
+            <div class="author-card__main">
+              <img
+                v-if="authorAvatarUrl && !avatarLoadFailed"
+                class="author-avatar"
+                :src="authorAvatarUrl"
+                :alt="`${authorDisplayName} 的头像`"
+                width="64"
+                height="64"
+                referrerpolicy="no-referrer"
+                @error="avatarLoadFailed = true"
+              />
+              <span v-else class="author-avatar author-avatar--fallback" aria-hidden="true">
+                <n-icon size="30"><person-outline /></n-icon>
+              </span>
 
-            <div class="author-info">
-              <div class="author-title-row">
-                <h1 id="author-title">{{ authorDisplayName }}</h1>
-                <span v-if="isOwnProfile" class="owner-badge">本人主页</span>
+              <div class="author-info">
+                <div class="author-title-row">
+                  <h1 id="author-title">{{ authorDisplayName }}</h1>
+                  <span v-if="isOwnProfile" class="owner-badge">本人主页</span>
+                </div>
+
+                <p class="author-subtitle">
+                  <span v-if="authorDisplayName !== canonicalUsername" class="author-handle">
+                    @{{ canonicalUsername }}
+                  </span>
+                  <span>{{ authorRoleLabel }}</span>
+                  <template v-if="isOwnProfile && ownerSummaryText">
+                    <span aria-hidden="true">·</span>
+                    <span class="author-stats">{{ ownerSummaryText }}</span>
+                  </template>
+                </p>
               </div>
+            </div>
 
-              <p class="author-subtitle">
-                <span v-if="authorDisplayName !== canonicalUsername" class="author-handle">
-                  @{{ canonicalUsername }}
-                </span>
-                <span>{{ authorRoleLabel }}</span>
-                <template v-if="isOwnProfile && ownerSummaryText">
-                  <span aria-hidden="true">·</span>
-                  <span class="author-stats">{{ ownerSummaryText }}</span>
-                </template>
-              </p>
+            <div
+              v-if="isOwnProfile || externalProfiles.length || authorSocialLinks.length"
+              class="author-top-actions"
+            >
+              <template v-if="externalProfiles.length === 1 && singleExternalProfile">
+                <a
+                  class="header-action-btn"
+                  :href="singleExternalProfile.url"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  @click.prevent="openExternalLink(singleExternalProfile.url)"
+                >
+                  <git-provider-icon :provider="singleExternalProfile.provider" :size="15" />
+                  {{ `${getGitProviderLabel(singleExternalProfile.provider)} 主页` }}
+                </a>
+              </template>
+
+              <n-dropdown
+                v-else-if="externalProfiles.length > 1"
+                :options="externalProfileDropdownOptions"
+                trigger="click"
+                @select="handleExternalProfileSelect"
+              >
+                <button type="button" class="header-action-btn">
+                  <n-icon size="15"><git-branch-outline /></n-icon>
+                  <span>Git 主页</span>
+                  <n-icon size="13" class="action-chevron"><chevron-down-outline /></n-icon>
+                </button>
+              </n-dropdown>
+
+              <template v-if="authorSocialLinks.length === 1 && singleSocialLink">
+                <a
+                  class="header-action-btn"
+                  :href="singleSocialLink.url"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  @click.prevent="openExternalLink(singleSocialLink.url)"
+                >
+                  <n-icon size="15"><globe-outline /></n-icon>
+                  作者主页
+                </a>
+              </template>
+
+              <n-dropdown
+                v-else-if="authorSocialLinks.length > 1"
+                :options="socialLinkDropdownOptions"
+                trigger="click"
+                @select="handleSocialLinkSelect"
+              >
+                <button type="button" class="header-action-btn">
+                  <n-icon size="15"><globe-outline /></n-icon>
+                  <span>作者主页</span>
+                  <n-icon size="13" class="action-chevron"><chevron-down-outline /></n-icon>
+                </button>
+              </n-dropdown>
+
+              <template v-if="isOwnProfile">
+                <router-link to="/settings/personal" class="header-action-btn">
+                  <n-icon size="15"><settings-outline /></n-icon>
+                  个人设置
+                </router-link>
+                <router-link
+                  v-if="canSubmitPlugin"
+                  to="/submit"
+                  class="header-action-btn header-action-btn--primary"
+                >
+                  <n-icon size="15"><add-outline /></n-icon>
+                  提交插件
+                </router-link>
+              </template>
             </div>
           </div>
 
-          <div
-            v-if="isOwnProfile || externalProfiles.length || authorSocialLinks.length"
-            class="author-top-actions"
-          >
-            <template v-if="externalProfiles.length === 1 && singleExternalProfile">
-              <a
-                class="header-action-btn"
-                :href="singleExternalProfile.url"
-                target="_blank"
-                rel="noopener noreferrer"
-                @click.prevent="openExternalLink(singleExternalProfile.url)"
-              >
-                <git-provider-icon :provider="singleExternalProfile.provider" :size="15" />
-                {{ `${getGitProviderLabel(singleExternalProfile.provider)} 主页` }}
-              </a>
-            </template>
-
-            <n-dropdown
-              v-else-if="externalProfiles.length > 1"
-              :options="externalProfileDropdownOptions"
-              trigger="click"
-              @select="handleExternalProfileSelect"
+          <div v-if="hasRenderableBio || (isOwnProfile && !isLoading)" class="author-bio-panel">
+            <user-bio-markdown
+              v-if="hasRenderableBio"
+              :bio="authorBio"
+              class="author-bio-content"
+            />
+            <router-link
+              v-if="isOwnProfile && hasRenderableBio"
+              to="/settings/personal#profile-bio"
+              class="author-bio-edit-link"
             >
-              <button type="button" class="header-action-btn">
-                <n-icon size="15"><git-branch-outline /></n-icon>
-                <span>Git 主页</span>
-                <n-icon size="13" class="action-chevron"><chevron-down-outline /></n-icon>
-              </button>
-            </n-dropdown>
-
-            <template v-if="authorSocialLinks.length === 1 && singleSocialLink">
-              <a
-                class="header-action-btn"
-                :href="singleSocialLink.url"
-                target="_blank"
-                rel="noopener noreferrer"
-                @click.prevent="openExternalLink(singleSocialLink.url)"
-              >
-                <n-icon size="15"><globe-outline /></n-icon>
-                作者主页
-              </a>
-            </template>
-
-            <n-dropdown
-              v-else-if="authorSocialLinks.length > 1"
-              :options="socialLinkDropdownOptions"
-              trigger="click"
-              @select="handleSocialLinkSelect"
+              <n-icon size="14"><create-outline /></n-icon>
+              编辑简介
+            </router-link>
+            <router-link
+              v-else-if="isOwnProfile"
+              to="/settings/personal#profile-bio"
+              class="author-bio-placeholder"
             >
-              <button type="button" class="header-action-btn">
-                <n-icon size="15"><globe-outline /></n-icon>
-                <span>作者主页</span>
-                <n-icon size="13" class="action-chevron"><chevron-down-outline /></n-icon>
-              </button>
-            </n-dropdown>
-
-            <template v-if="isOwnProfile">
-              <router-link to="/settings/personal" class="header-action-btn">
-                <n-icon size="15"><settings-outline /></n-icon>
-                个人设置
-              </router-link>
-              <router-link
-                v-if="canSubmitPlugin"
-                to="/submit"
-                class="header-action-btn header-action-btn--primary"
-              >
-                <n-icon size="15"><add-outline /></n-icon>
-                提交插件
-              </router-link>
-            </template>
+              <n-icon size="14"><create-outline /></n-icon>
+              添加个人简介，介绍一下你自己和维护的插件
+            </router-link>
           </div>
         </div>
       </section>
@@ -581,6 +607,7 @@ import AppHeader from "@/components/AppHeader.vue";
 import AppFooter from "@/components/AppFooter.vue";
 import GitProviderIcon from "@/components/GitProviderIcon.vue";
 import PluginCard from "@/components/PluginCard.vue";
+import UserBioMarkdown from "@/components/UserBioMarkdown.vue";
 import type { SavePluginPayload } from "@/components/PluginEditModal.vue";
 import { useExternalOpenConfirm } from "@/composables/useExternalOpenConfirm";
 import { useSeo, useSeoContext } from "@/composables/useSeo";
@@ -590,6 +617,11 @@ import {
   resolveAuthorAvatarUrl,
   resolveMyAvatarUrl,
 } from "@/utils/github";
+import {
+  bioMarkdownToPlainText,
+  renderSafeUserBioMarkdown,
+  truncatePlainText,
+} from "@/utils/userBioMarkdown";
 import { PLUGIN_CATEGORY_LABELS, PLUGIN_CATEGORY_OPTIONS, usePluginStore } from "@/stores/plugins";
 import type {
   AuthorOAuthProfile,
@@ -635,6 +667,7 @@ const { brandName, absoluteSiteUrl } = useSeoContext();
 const username = computed(() => String(route.params.username || "").trim());
 const canonicalUsername = shallowRef("");
 const displayName = shallowRef("");
+const bio = shallowRef("");
 const avatarUrl = shallowRef("");
 const githubUrl = shallowRef("");
 const oauthProfiles = shallowRef<AuthorOAuthProfile[]>([]);
@@ -728,6 +761,16 @@ const authorDisplayName = computed(() => {
   }
   return displayName.value || canonicalUsername.value || username.value;
 });
+
+const authorBio = computed(() => {
+  if (isOwnProfile.value && typeof currentUser.value?.bio === "string") {
+    return currentUser.value.bio.trim();
+  }
+  return bio.value.trim();
+});
+
+const hasRenderableBio = computed(() => Boolean(renderSafeUserBioMarkdown(authorBio.value)));
+const authorBioPlainText = computed(() => bioMarkdownToPlainText(authorBio.value));
 
 const authorAvatarUrl = computed(() => {
   if (isOwnProfile.value && currentUser.value) {
@@ -932,11 +975,14 @@ const oauthBindDropdownOptions = computed(() =>
 const authorTitle = computed(() =>
   notFound.value ? "作者不存在" : `${authorDisplayName.value || username.value} 的插件`,
 );
-const authorDescription = computed(() =>
-  notFound.value
-    ? "未找到该作者或公开账号。"
-    : `查看 ${authorDisplayName.value || username.value} 在 ${brandName.value} 发布的所有插件。`,
-);
+const authorDescription = computed(() => {
+  if (notFound.value) return "未找到该作者或公开账号。";
+  const name = authorDisplayName.value || username.value;
+  if (authorBioPlainText.value) {
+    return truncatePlainText(`${name}：${authorBioPlainText.value}`);
+  }
+  return `查看 ${name} 在 ${brandName.value} 发布的所有插件。`;
+});
 const authorPath = computed(
   () => `/author/${encodeURIComponent(canonicalUsername.value || username.value)}`,
 );
@@ -952,6 +998,7 @@ const authorJsonLd = computed(() => {
       "@type": "Person",
       name: authorDisplayName.value || username.value,
       url: externalProfiles.value[0]?.url || authorPageUrl,
+      ...(authorBioPlainText.value ? { description: authorBioPlainText.value } : {}),
       ...(sameAs.length ? { sameAs } : {}),
     },
     url: authorPageUrl,
@@ -1207,6 +1254,7 @@ async function loadAuthorPage(): Promise<void> {
   avatarLoadFailed.value = false;
   canonicalUsername.value = username.value;
   displayName.value = "";
+  bio.value = "";
   avatarUrl.value = "";
   githubUrl.value = "";
   oauthProfiles.value = [];
@@ -1229,6 +1277,7 @@ async function loadAuthorPage(): Promise<void> {
     if (!response.ok) throw new Error(data.detail || data.error || "作者插件加载失败");
     canonicalUsername.value = String(data.username || username.value).trim();
     displayName.value = String(data.display_name || "").trim();
+    bio.value = String(data.bio || "").trim();
     avatarUrl.value = String(data.avatar_url || "").trim();
     githubUrl.value = String(data.github_url || "").trim();
     oauthProfiles.value = Array.isArray(data.oauth_profiles) ? data.oauth_profiles : [];
@@ -1303,13 +1352,57 @@ watch(username, () => {
 
 .author-card {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 20px;
+  flex-direction: column;
+  gap: 16px;
   padding: 24px 28px;
   background: var(--bg-card);
   border: 1px solid var(--border-base);
   border-radius: 10px;
+}
+
+.author-card__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+}
+
+.author-bio-panel {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-base);
+}
+
+.author-bio-content {
+  flex: 1;
+  min-width: 0;
+}
+
+.author-bio-edit-link,
+.author-bio-placeholder {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 13px;
+  text-decoration: none;
+  transition: color 0.2s ease;
+}
+
+.author-bio-edit-link {
+  flex-shrink: 0;
+  color: var(--text-tertiary);
+}
+
+.author-bio-edit-link:hover,
+.author-bio-placeholder:hover {
+  color: var(--primary-color);
+}
+
+.author-bio-placeholder {
+  color: var(--text-tertiary);
 }
 
 .author-card--owner {
@@ -1756,10 +1849,19 @@ watch(username, () => {
   }
 
   .author-card {
+    gap: 14px;
+    padding: 20px;
+  }
+
+  .author-card__top {
     flex-direction: column;
     align-items: stretch;
     gap: 16px;
-    padding: 20px;
+  }
+
+  .author-bio-panel {
+    flex-direction: column;
+    gap: 10px;
   }
 
   .author-card__main {

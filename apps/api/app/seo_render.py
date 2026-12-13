@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import html
+from html.parser import HTMLParser
 import json
 import logging
 import time
@@ -655,11 +656,157 @@ def build_plugin_detail_page(ctx: SiteSeoContext, plugin: Mapping[str, Any]) -> 
     )
 
 
+AUTHOR_META_DESCRIPTION_MAX_LENGTH = 160
+
+
+class _PlainTextHtmlExtractor(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._ignored_depth = 0
+        self._parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() in {"script", "style"}:
+            self._ignored_depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() in {"script", "style"} and self._ignored_depth > 0:
+            self._ignored_depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if self._ignored_depth == 0:
+            self._parts.append(data)
+
+    def text(self) -> str:
+        return "".join(self._parts)
+
+
+def _find_unescaped_char(text: str, start: int, target: str) -> int:
+    index = start
+    length = len(text)
+    while index < length:
+        ch = text[index]
+        if ch == "\n":
+            return -1
+        if ch == "\\":
+            index += 2
+            continue
+        if ch == target:
+            return index
+        index += 1
+    return -1
+
+
+def _find_markdown_destination_end(text: str, open_paren: int) -> int:
+    depth = 0
+    index = open_paren
+    length = len(text)
+    while index < length:
+        ch = text[index]
+        if ch == "\n":
+            return -1
+        if ch == "\\":
+            index += 2
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return index
+        index += 1
+    return -1
+
+
+def _replace_markdown_links(text: str, *, images_only: bool) -> str:
+    output: list[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        is_image = text[index] == "!" and index + 1 < length and text[index + 1] == "["
+        if (images_only and is_image) or (not images_only and text[index] == "[" and not is_image):
+            bracket_start = index + 1 if is_image else index
+            bracket_end = _find_unescaped_char(text, bracket_start + 1, "]")
+            if bracket_end != -1 and bracket_end + 1 < length and text[bracket_end + 1] == "(":
+                paren_end = _find_markdown_destination_end(text, bracket_end + 1)
+                if paren_end != -1:
+                    if not is_image:
+                        output.append(text[bracket_start + 1 : bracket_end])
+                    index = paren_end + 1
+                    continue
+        output.append(text[index])
+        index += 1
+    return "".join(output)
+
+
+def _strip_line_markdown_prefix(line: str) -> str:
+    stripped = line.lstrip()
+    while stripped.startswith(">"):
+        stripped = stripped[1:].lstrip()
+    if stripped.startswith(("```", "~~~")):
+        return ""
+    hash_count = 0
+    while hash_count < len(stripped) and stripped[hash_count] == "#":
+        hash_count += 1
+    if 1 <= hash_count <= 6 and (hash_count == len(stripped) or stripped[hash_count].isspace()):
+        stripped = stripped[hash_count:].lstrip()
+    if len(stripped) >= 2 and stripped[0] in {"-", "*", "+"} and stripped[1].isspace():
+        stripped = stripped[2:].lstrip()
+    else:
+        digit_end = 0
+        while digit_end < len(stripped) and stripped[digit_end].isdigit():
+            digit_end += 1
+        if (
+            digit_end > 0
+            and digit_end + 1 < len(stripped)
+            and stripped[digit_end] in {".", ")"}
+            and stripped[digit_end + 1].isspace()
+        ):
+            stripped = stripped[digit_end + 2 :].lstrip()
+    return stripped
+
+
+def markdown_bio_to_plain_text(raw_bio: Any) -> str:
+    source = str(raw_bio or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not source:
+        return ""
+    without_images = _replace_markdown_links(source, images_only=True)
+    without_links = _replace_markdown_links(without_images, images_only=False)
+    extractor = _PlainTextHtmlExtractor()
+    extractor.feed(without_links)
+    extractor.close()
+    plain_lines: list[str] = []
+    for raw_line in extractor.text().splitlines():
+        line = _strip_line_markdown_prefix(raw_line)
+        if not line:
+            continue
+        tokens: list[str] = []
+        for token in line.split():
+            cleaned = token.replace("**", "").replace("__", "").replace("~~", "").replace("`", "")
+            if cleaned != "*":
+                cleaned = cleaned.replace("*", "")
+            if len(cleaned) >= 2 and cleaned[0] == "_" and cleaned[-1] == "_":
+                cleaned = cleaned.strip("_")
+            if cleaned:
+                tokens.append(cleaned)
+        if tokens:
+            plain_lines.append(" ".join(tokens))
+    return " ".join(plain_lines).strip()
+
+
+def _truncate_plain_text(text: str, max_length: int) -> str:
+    clean = str(text or "").strip()
+    if len(clean) <= max_length:
+        return clean
+    return f"{clean[: max(1, max_length - 1)].rstrip()}…"
+
+
 def build_author_page(
     ctx: SiteSeoContext,
     *,
     canonical_username: str,
     author_display_name: str,
+    author_bio: str = "",
     oauth_profiles: Iterable[Mapping[str, Any]],
     listed_plugins: Iterable[Mapping[str, Any]],
 ) -> PageSpec:
@@ -674,15 +821,19 @@ def build_author_page(
         label = "GitHub 主页" if provider.lower() == "github" else f"{provider or '外部'} 主页"
         safe_profiles.append((label, safe_url))
 
+    bio_plain = markdown_bio_to_plain_text(author_bio)
     same_as = [url for _, url in safe_profiles]
     main_entity: dict[str, Any] = {
         "@type": "Person",
         "name": author_display_name,
         "url": same_as[0] if same_as else author_page_url,
     }
+    if bio_plain:
+        main_entity["description"] = bio_plain
     if same_as:
         main_entity["sameAs"] = same_as
 
+    bio_html = f'<p class="ssr-bio">{escape_html(bio_plain)}</p>' if bio_plain else ""
     links_html = ""
     if safe_profiles:
         anchors = "".join(
@@ -700,13 +851,22 @@ def build_author_page(
         '<nav class="ssr-nav" aria-label="面包屑"><a href="/">返回首页</a></nav>'
         f"<h1>{escape_html(author_display_name)}</h1>"
         f'<p class="ssr-meta">@{escape_html(canonical_username)}</p>'
+        f"{bio_html}"
         f"{links_html}"
         f"{plugin_list_html}"
         "</main>"
     )
+    description = (
+        _truncate_plain_text(
+            f"{author_display_name}：{bio_plain}",
+            AUTHOR_META_DESCRIPTION_MAX_LENGTH,
+        )
+        if bio_plain
+        else f"查看 {author_display_name} 在 {ctx.brand_name} 发布的所有插件。"
+    )
     return PageSpec(
         title=f"{author_display_name} 的插件",
-        description=f"查看 {author_display_name} 在 {ctx.brand_name} 发布的所有插件。",
+        description=description,
         canonical_path=canonical_path,
         body_html=body_html,
         robots="index,follow",

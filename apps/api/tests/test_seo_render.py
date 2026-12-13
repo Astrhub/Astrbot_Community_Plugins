@@ -23,6 +23,7 @@ from app.seo_render import (
     clear_template_cache,
     get_cached_sitemap_xml,
     load_index_template,
+    markdown_bio_to_plain_text,
     resolve_site_origin,
     safe_external_http_url,
 )
@@ -1160,3 +1161,60 @@ def test_plugin_detail_tab_query_keeps_canonical_and_renders_compatibility_facts
     )
     assert "<span>适用 AstrBot：&gt;=4.28.0</span>" in resp.text
     assert "<span>支持平台：aiocqhttp、telegram</span>" in resp.text
+
+
+def test_markdown_bio_to_plain_text_strips_images_html_and_markers() -> None:
+    raw = (
+        "# 标题\n"
+        "![ban](https://evil.example/a.png)\n"
+        "[![badge](https://img.example/b.svg)](https://alice.dev)\n"
+        "维护 **astrbot_plugin_demo** 与 [个人博客](https://alice.dev/blog_(cn))。\n"
+        "> 欢迎 `PR` 与 *交流*<script>alert(1)</script><b>加粗</b>"
+    )
+    plain = markdown_bio_to_plain_text(raw)
+    assert "evil.example" not in plain
+    assert "badge" not in plain
+    assert "alert(1)" not in plain
+    assert "<script>" not in plain
+    assert "<b>" not in plain
+    assert "astrbot_plugin_demo" in plain
+    assert "个人博客" in plain
+    assert "欢迎 PR 与 交流加粗" in plain
+
+
+def test_author_ssr_page_renders_escaped_bio_in_body_meta_and_json_ld(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    store = InMemoryMarketStore()
+    alice = store.upsert_github_user({"id": "303", "login": "BioAuthor", "name": "Bio Author"})
+    store.update_user_profile(
+        alice["id"],
+        {
+            "bio": (
+                "![pic](https://evil.example/x.png)\n"
+                "维护 **AstrBot** 工具插件，详情见 [官网](https://alice.dev)。\n"
+                "<script>alert(1)</script>"
+            )
+        },
+    )
+    client, _ = _setup_client(tmp_path, monkeypatch, store=store)
+
+    resp = client.get("/author/BioAuthor")
+    assert resp.status_code == 200
+    assert _count_h1(resp.text) == 1
+    assert "<img" not in resp.text
+    assert "<script>alert(1)</script>" not in resp.text
+    assert '<p class="ssr-bio">维护 AstrBot 工具插件，详情见 官网。</p>' in resp.text
+    assert (
+        '<meta name="description" content="Bio Author：维护 AstrBot 工具插件，详情见 官网。" />'
+        in resp.text
+    )
+
+    ld_match = re.search(
+        r'<script id="page-jsonld" type="application/ld\+json">(.*?)</script>',
+        resp.text,
+    )
+    assert ld_match is not None
+    ld_data = json.loads(ld_match.group(1))
+    assert ld_data["mainEntity"]["@type"] == "Person"
+    assert ld_data["mainEntity"]["description"] == "维护 AstrBot 工具插件，详情见 官网。"

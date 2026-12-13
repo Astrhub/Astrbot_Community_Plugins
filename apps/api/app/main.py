@@ -214,6 +214,7 @@ from .seo_render import (
 )
 from .site_links import append_action_line, render_email_html, site_action
 from .schemas import (
+    MAX_USER_BIO_LENGTH,
     PluginCdnPayload,
     AnnouncementCreate,
     AnnouncementUpdate,
@@ -1113,7 +1114,7 @@ def register_routes(app: FastAPI) -> None:
         "/v1/me/profile",
         tags=["user"],
         summary="更新个人资料",
-        description="更新当前用户的资料，包括显示名、GitHub Token、通知偏好等。",
+        description="更新当前用户的资料，包括显示名、个人简介、GitHub Token、通知偏好等。",
         responses={
             401: {"description": "未登录"},
             400: {"description": "无更新字段或包含不允许直接修改的字段"},
@@ -1129,6 +1130,12 @@ def register_routes(app: FastAPI) -> None:
             # Uploaded avatars are managed only through POST/DELETE /v1/me/avatar; the OAuth
             # avatar_url column is owned by the login flow and must not be hand-edited.
             raise error(400, "avatar_url cannot be updated directly; use POST /v1/me/avatar")
+        if "bio" in profile:
+            bio_value = str(profile["bio"])
+            if any((ord(ch) < 32 and ch not in {"\n", "\t"}) or ord(ch) == 127 for ch in bio_value):
+                raise error(400, "个人简介包含不支持的控制字符")
+            if len(bio_value) > MAX_USER_BIO_LENGTH:
+                raise error(400, f"个人简介不能超过 {MAX_USER_BIO_LENGTH} 个字符")
         if (
             "notification_email" in profile
             and profile["notification_email"]
@@ -1851,6 +1858,7 @@ def register_routes(app: FastAPI) -> None:
         return {
             "username": canonical_username,
             "display_name": user_display_name(author) if author else username,
+            "bio": str(author.get("bio") or "") if author else "",
             "avatar_url": effective_avatar_url(author) if author else "",
             "github_url": github_url,
             "oauth_profiles": oauth_profiles,
@@ -3543,6 +3551,7 @@ def register_market_web_routes(app: FastAPI) -> None:
                         }
                     ]
             author_display = user_display_name(author) if author else canonical_username
+            author_bio = str(author.get("bio") or "") if author else ""
             return render_market_web_page(
                 request,
                 ctx,
@@ -3550,6 +3559,7 @@ def register_market_web_routes(app: FastAPI) -> None:
                     ctx,
                     canonical_username=canonical_username,
                     author_display_name=author_display,
+                    author_bio=author_bio,
                     oauth_profiles=oauth_profiles,
                     listed_plugins=plugins,
                 ),
@@ -3901,6 +3911,7 @@ def public_user(user: dict[str, Any]) -> dict[str, Any]:
             for key, value in {
                 **user,
                 "public_username": public_username,
+                "bio": str(user.get("bio") or ""),
                 "has_github_token": bool(user.get("github_token")),
                 "email_verified": bool(user.get("email_verified_at")),
                 "has_password": bool(str(user.get("password_hash") or "").strip()),

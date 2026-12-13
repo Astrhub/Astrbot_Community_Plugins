@@ -129,8 +129,12 @@ class MuteUserPayload(BaseModel):
         return value.strip()
 
 
+MAX_USER_BIO_LENGTH = 500
+
+
 class UserProfileUpdate(BaseModel):
     github_name: str | None = None
+    bio: str | None = None
     avatar_url: str | None = None
     github_token: str | None = None
     github_refresh_interval_seconds: int | None = Field(default=None, ge=300, le=86400)
@@ -153,6 +157,13 @@ class UserProfileUpdate(BaseModel):
         if value is None:
             return None
         return str(value).strip()
+
+    @field_validator("bio")
+    @classmethod
+    def normalize_bio(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return str(value).replace("\r\n", "\n").replace("\r", "\n").strip()
 
 
 class NotificationDeletePayload(BaseModel):
