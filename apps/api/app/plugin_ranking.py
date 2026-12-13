@@ -226,9 +226,9 @@ def extract_client_ip(request: Request) -> str:
             else request.headers.get("x-real-ip", "").strip()
         )
         try:
-            client_ip = str(ip_address(candidate))
+            return str(ip_address(candidate))
         except ValueError:
-            pass
+            return client_ip
     return client_ip
 
 
