@@ -49,6 +49,7 @@ def test_openapi_public_excludes_admin_and_core():
     assert "/v1/core-admin/review-policies" not in paths
     assert "/v1/artifacts/{artifact_id}/files" not in paths
     assert "/v1/artifacts/{artifact_id}/files/{file_id}/content" not in paths
+    assert "/v1/plugins/{plugin_id}/view" not in paths
     # public routes MUST appear
     assert "/v1/plugins" in paths
     assert "/v1/plugins/search" in paths

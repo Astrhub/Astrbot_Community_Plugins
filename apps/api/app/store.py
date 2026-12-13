@@ -12,7 +12,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from copy import deepcopy
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from functools import wraps
 from pathlib import Path
@@ -32,6 +32,11 @@ from .git_sources.models import GitSourceError, parse_repository_ref
 from .metadata_version_history import normalize_commit_timestamp
 from .schema_migrations import apply_schema_migrations
 from .plugin_identity import PluginIdentityConflict
+from .plugin_ranking import (
+    RANKING_WINDOW_DAYS,
+    VIEW_VISITOR_RETENTION_DAYS,
+    PluginRankingSignals,
+)
 from .plugin_reports import (
     PluginReportAlreadyResolved,
     PluginReportResolution,
@@ -191,6 +196,8 @@ class InMemoryMarketStore(app_grants.MemoryGithubAppStore, plugin_grants.MemoryP
             "submissions": state.get("submissions", []),
             "comments": state.get("comments", []),
             "pluginLikes": state.get("pluginLikes", []),
+            "pluginDailyViews": deepcopy(state.get("pluginDailyViews", {})),
+            "pluginViewVisitors": deepcopy(state.get("pluginViewVisitors", {})),
             "commentLikes": state.get("commentLikes", []),
             "announcements": state.get("announcements", []),
             "notifications": state.get("notifications", []),
@@ -1727,7 +1734,9 @@ class InMemoryMarketStore(app_grants.MemoryGithubAppStore, plugin_grants.MemoryP
         if not plugin:
             return None
         if not self._has_like("pluginLikes", plugin_id, user_id):
-            self.state["pluginLikes"].append({"plugin_id": plugin_id, "user_id": user_id})
+            self.state["pluginLikes"].append(
+                {"plugin_id": plugin_id, "user_id": user_id, "created_at": utc_now()}
+            )
             plugin["likes"] = int(plugin.get("likes") or 0) + 1
             plugin["updated_at"] = utc_now()
         return deepcopy({**plugin, "liked": True})
@@ -1746,6 +1755,102 @@ class InMemoryMarketStore(app_grants.MemoryGithubAppStore, plugin_grants.MemoryP
             plugin["likes"] = max(0, int(plugin.get("likes") or 0) - 1)
             plugin["updated_at"] = utc_now()
         return deepcopy({**plugin, "liked": False})
+
+    def record_plugin_view(
+        self,
+        plugin_id: str,
+        visitor_hash: str,
+        view_date: date | None = None,
+    ) -> bool:
+        with self._lock:
+            plugin = self.get_plugin(plugin_id)
+            if not plugin or plugin.get("status") != "listed":
+                return False
+            day = (view_date or datetime.now(UTC).date()).isoformat()
+            visitors_by_bucket = self.state.setdefault("pluginViewVisitors", {})
+            bucket_key = f"{day}:{plugin_id}"
+            seen = visitors_by_bucket.setdefault(bucket_key, [])
+            if visitor_hash in seen:
+                return False
+            seen.append(visitor_hash)
+            daily_views = self.state.setdefault("pluginDailyViews", {}).setdefault(plugin_id, {})
+            daily_views[day] = int(daily_views.get(day) or 0) + 1
+            return True
+
+    def prune_plugin_view_visitors(self, retain_days: int = VIEW_VISITOR_RETENTION_DAYS) -> int:
+        cutoff = (datetime.now(UTC).date() - timedelta(days=max(1, int(retain_days)))).isoformat()
+        with self._lock:
+            visitors_by_bucket = self.state.setdefault("pluginViewVisitors", {})
+            expired_keys = [
+                key for key in visitors_by_bucket if ":" in key and key.split(":", 1)[0] < cutoff
+            ]
+            removed = 0
+            for key in expired_keys:
+                entries = visitors_by_bucket.pop(key, [])
+                removed += len(entries) if isinstance(entries, list) else 1
+            return removed
+
+    def list_plugin_ranking_signals(
+        self,
+        days: int = RANKING_WINDOW_DAYS,
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, PluginRankingSignals]:
+        window = max(1, int(days))
+        current_time = now or datetime.now(UTC)
+        if current_time.tzinfo is None:
+            current_time = current_time.replace(tzinfo=UTC)
+        cutoff_dt = current_time - timedelta(days=window)
+        cutoff_day = (current_time.date() - timedelta(days=window - 1)).isoformat()
+
+        with self._lock:
+            listed_ids = {
+                str(plugin["id"])
+                for plugin in self.state["plugins"]
+                if plugin.get("status") == "listed"
+            }
+            recent_likes: dict[str, int] = {}
+            for like in self.state["pluginLikes"]:
+                plugin_id = str(like.get("plugin_id") or "")
+                if plugin_id not in listed_ids:
+                    continue
+                created = _parse_utc_timestamp(like.get("created_at"))
+                if created is not None and created >= cutoff_dt:
+                    recent_likes[plugin_id] = recent_likes.get(plugin_id, 0) + 1
+
+            recent_comments: dict[str, int] = {}
+            for comment in self.state["comments"]:
+                if comment.get("deleted"):
+                    continue
+                plugin_id = str(comment.get("plugin_id") or "")
+                if plugin_id not in listed_ids:
+                    continue
+                created = _parse_utc_timestamp(comment.get("created_at"))
+                if created is not None and created >= cutoff_dt:
+                    recent_comments[plugin_id] = recent_comments.get(plugin_id, 0) + 1
+
+            recent_views: dict[str, int] = {}
+            daily_views_by_plugin = self.state.get("pluginDailyViews") or {}
+            for plugin_id in listed_ids:
+                per_day = daily_views_by_plugin.get(plugin_id)
+                if not isinstance(per_day, dict):
+                    continue
+                total = sum(
+                    max(0, int(count or 0))
+                    for day, count in per_day.items()
+                    if str(day) >= cutoff_day
+                )
+                if total > 0:
+                    recent_views[plugin_id] = total
+
+            return {
+                plugin_id: PluginRankingSignals(
+                    recent_likes=recent_likes.get(plugin_id, 0),
+                    recent_comments=recent_comments.get(plugin_id, 0),
+                    recent_views=recent_views.get(plugin_id, 0),
+                )
+                for plugin_id in listed_ids
+            }
 
     def like_comment(self, comment_id: str, user_id: str) -> dict[str, Any] | None:
         comment = self.get_comment(comment_id)
@@ -2855,6 +2960,8 @@ class LocalFileMarketStore(InMemoryMarketStore):
             "submissions": list(data.get("submissions", [])),
             "comments": list(data.get("comments", [])),
             "pluginLikes": list(data.get("pluginLikes", [])),
+            "pluginDailyViews": deepcopy(data.get("pluginDailyViews", {})),
+            "pluginViewVisitors": deepcopy(data.get("pluginViewVisitors", {})),
             "commentLikes": list(data.get("commentLikes", [])),
             "announcements": list(data.get("announcements", [])),
             "notifications": list(data.get("notifications", [])),
@@ -3319,6 +3426,25 @@ class LocalFileMarketStore(InMemoryMarketStore):
     def unlike_plugin(self, plugin_id: str, user_id: str) -> dict[str, Any] | None:
         with self._persist():
             return super().unlike_plugin(plugin_id, user_id)
+
+    def record_plugin_view(
+        self,
+        plugin_id: str,
+        visitor_hash: str,
+        view_date: date | None = None,
+    ) -> bool:
+        with self._lock:
+            recorded = super().record_plugin_view(plugin_id, visitor_hash, view_date=view_date)
+            if recorded and self._write_depth == 0:
+                self._save_locked()
+            return recorded
+
+    def prune_plugin_view_visitors(self, retain_days: int = VIEW_VISITOR_RETENTION_DAYS) -> int:
+        with self._lock:
+            removed = super().prune_plugin_view_visitors(retain_days=retain_days)
+            if removed and self._write_depth == 0:
+                self._save_locked()
+            return removed
 
     def like_comment(self, comment_id: str, user_id: str) -> dict[str, Any] | None:
         with self._persist():
@@ -7330,6 +7456,120 @@ return 0
                     plugin_id,
                 )
                 return result == "UPDATE 1"
+
+    async def record_plugin_view(
+        self,
+        plugin_id: str,
+        visitor_hash: str,
+        view_date: date | None = None,
+    ) -> bool:
+        target_date = view_date or datetime.now(UTC).date()
+        redis_key = (
+            f"astrbot_market:plugin_view:{target_date.isoformat()}:{plugin_id}:{visitor_hash}"
+        )
+        if self.redis is not None:
+            try:
+                if await self.redis.exists(redis_key):
+                    return False
+            except RedisError:
+                LOGGER.warning("Redis unavailable during plugin view dedupe check", exc_info=True)
+
+        async with self._pool().acquire() as connection:
+            async with connection.transaction():
+                inserted = await connection.fetchval(
+                    """
+                    INSERT INTO market_plugin_view_visitors (plugin_id, view_date, visitor_hash)
+                    SELECT id, $2, $3
+                      FROM market_plugins
+                     WHERE id = $1 AND status = 'listed'
+                    ON CONFLICT (plugin_id, view_date, visitor_hash) DO NOTHING
+                    RETURNING 1
+                    """,
+                    plugin_id,
+                    target_date,
+                    visitor_hash,
+                )
+                if inserted is None:
+                    return False
+                await connection.execute(
+                    """
+                    INSERT INTO market_plugin_daily_views (plugin_id, view_date, unique_views)
+                    VALUES ($1, $2, 1)
+                    ON CONFLICT (plugin_id, view_date) DO UPDATE
+                       SET unique_views = market_plugin_daily_views.unique_views + 1
+                    """,
+                    plugin_id,
+                    target_date,
+                )
+
+        if self.redis is not None:
+            try:
+                await self.redis.set(redis_key, "1", ex=86400)
+            except RedisError:
+                LOGGER.warning("Redis unavailable while caching plugin view dedupe", exc_info=True)
+        return True
+
+    async def prune_plugin_view_visitors(
+        self, retain_days: int = VIEW_VISITOR_RETENTION_DAYS
+    ) -> int:
+        days = max(1, int(retain_days))
+        status = await self._pool().execute(
+            """
+            DELETE FROM market_plugin_view_visitors
+             WHERE view_date < (now() AT TIME ZONE 'UTC')::date - $1::int
+            """,
+            days,
+        )
+        parts = str(status or "").split()
+        return int(parts[-1]) if len(parts) >= 2 and parts[-1].isdigit() else 0
+
+    async def list_plugin_ranking_signals(
+        self, days: int = RANKING_WINDOW_DAYS
+    ) -> dict[str, PluginRankingSignals]:
+        window = max(1, int(days))
+        rows = await self._pool().fetch(
+            """
+            WITH listed AS (
+                SELECT id FROM market_plugins WHERE status = 'listed'
+            ),
+            recent_likes AS (
+                SELECT plugin_id, count(*)::int AS cnt
+                  FROM market_plugin_likes
+                 WHERE created_at >= now() - ($1::int * interval '1 day')
+                 GROUP BY plugin_id
+            ),
+            recent_comments AS (
+                SELECT plugin_id, count(*)::int AS cnt
+                  FROM market_comments
+                 WHERE deleted = false
+                   AND created_at >= now() - ($1::int * interval '1 day')
+                 GROUP BY plugin_id
+            ),
+            recent_views AS (
+                SELECT plugin_id, COALESCE(SUM(unique_views), 0)::int AS cnt
+                  FROM market_plugin_daily_views
+                 WHERE view_date >= (now() AT TIME ZONE 'UTC')::date - ($1::int - 1)
+                 GROUP BY plugin_id
+            )
+            SELECT l.id AS plugin_id,
+                   COALESCE(rl.cnt, 0) AS recent_likes,
+                   COALESCE(rc.cnt, 0) AS recent_comments,
+                   COALESCE(rv.cnt, 0) AS recent_views
+              FROM listed l
+              LEFT JOIN recent_likes rl ON rl.plugin_id = l.id
+              LEFT JOIN recent_comments rc ON rc.plugin_id = l.id
+              LEFT JOIN recent_views rv ON rv.plugin_id = l.id
+            """,
+            window,
+        )
+        return {
+            str(row["plugin_id"]): PluginRankingSignals(
+                recent_likes=int(row["recent_likes"] or 0),
+                recent_comments=int(row["recent_comments"] or 0),
+                recent_views=int(row["recent_views"] or 0),
+            )
+            for row in rows
+        }
 
     def _pool(self) -> asyncpg.Pool:
         if not self.pool:

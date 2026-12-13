@@ -169,6 +169,7 @@ def test_artifact_foundation_migration_declares_required_schema() -> None:
         "20261209_022_plugin_reports",
         "20261211_023_github_app_installations",
         "20261211_024_plugin_management_grants",
+        "20261213_025_plugin_ranking_views",
     ]
     sql = migrations[0].sql
     for table in (
@@ -373,6 +374,8 @@ async def run_artifact_migrations(database_url: str) -> None:
             "artifact_sboms",
             "market_schema_migrations",
             "market_plugin_download_windows",
+            "market_plugin_daily_views",
+            "market_plugin_view_visitors",
         } <= tables
         plugin_columns = await connection.fetch(
             """
@@ -450,7 +453,11 @@ async def run_artifact_migrations(database_url: str) -> None:
 
 
 def test_plugin_management_grants_migration_and_inline_schema_declare_grants() -> None:
-    migration_sql = discover_schema_migrations()[-1].sql
+    migration_sql = next(
+        item.sql
+        for item in discover_schema_migrations()
+        if item.version == "20261211_024_plugin_management_grants"
+    )
 
     for sql in (migration_sql, SCHEMA_SQL):
         for table in ("plugin_management_grants", "plugin_management_grant_plugins"):
@@ -479,3 +486,22 @@ def test_plugin_management_grants_migration_and_inline_schema_declare_grants() -
     assert "REFERENCES market_plugins(id) ON DELETE CASCADE" in migration_sql
     assert "CHECK (owner_user_id <> grantee_user_id)" in migration_sql
     assert "WHERE status IN ('pending', 'active')" in migration_sql
+
+
+def test_plugin_ranking_views_migration_declares_views_and_trend_indexes() -> None:
+    migration_sql = next(
+        item.sql
+        for item in discover_schema_migrations()
+        if item.version == "20261213_025_plugin_ranking_views"
+    )
+
+    for table in ("market_plugin_daily_views", "market_plugin_view_visitors"):
+        assert f"CREATE TABLE IF NOT EXISTS {table}" in migration_sql
+    for index in (
+        "market_plugin_daily_views_date_idx",
+        "market_plugin_view_visitors_date_idx",
+        "market_plugin_likes_recent_idx",
+        "market_comments_recent_idx",
+    ):
+        assert index in migration_sql
+    assert "REFERENCES market_plugins(id) ON DELETE CASCADE" in migration_sql

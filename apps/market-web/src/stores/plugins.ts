@@ -1250,6 +1250,18 @@ export const usePluginStore = defineStore("plugins", () => {
     return normalizePluginItem(data, 0);
   }
 
+  function recordPluginView(pluginId: number | string): void {
+    const id = String(pluginId || "").trim();
+    if (!id) return;
+    void fetch(`${apiBaseUrl}/v1/plugins/${encodeURIComponent(id)}/view`, {
+      method: "POST",
+      credentials: "include",
+      keepalive: true,
+    }).catch(() => {
+      // Ignore view telemetry network failures.
+    });
+  }
+
   async function loadPluginDetail(pluginId: number | string): Promise<PluginDetail> {
     const response = await fetch(`${apiBaseUrl}/v1/plugins/${pluginId}`, {
       credentials: "include",
@@ -2303,6 +2315,7 @@ export const usePluginStore = defineStore("plugins", () => {
     loadPluginReadme,
     loadPluginChangelog,
     loadPluginVersions,
+    recordPluginView,
     likePlugin,
     unlikePlugin,
     addPluginComment,
