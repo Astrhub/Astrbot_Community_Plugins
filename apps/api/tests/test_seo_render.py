@@ -1179,6 +1179,12 @@ def test_markdown_bio_to_plain_text_strips_images_html_and_markers() -> None:
         " 欢迎 PR 与 交流加粗"
     )
     assert markdown_bio_to_plain_text("<https://alice.dev>") == "https://alice.dev"
+    assert markdown_bio_to_plain_text("<https://example.com/a__b>") == "https://example.com/a__b"
+    assert (
+        markdown_bio_to_plain_text("<https://example.com/?x=&copy;>")
+        == "https://example.com/?x=&copy;"
+    )
+    assert markdown_bio_to_plain_text("<script><https://example.com/hidden></script>") == ""
 
 
 def test_author_ssr_page_renders_escaped_bio_in_body_meta_and_json_ld(
@@ -1191,7 +1197,7 @@ def test_author_ssr_page_renders_escaped_bio_in_body_meta_and_json_ld(
         {
             "bio": (
                 "![pic](https://evil.example/x.png)\n"
-                "维护 **AstrBot** 工具插件，详情见 <https://alice.dev>。\n"
+                "维护 **AstrBot** 工具插件，见 <https://example.com/a__b> 与 <https://example.com/?x=&copy;>。\n"
                 "<script>alert(1)</script>"
             )
         },
@@ -1203,11 +1209,20 @@ def test_author_ssr_page_renders_escaped_bio_in_body_meta_and_json_ld(
     assert _count_h1(resp.text) == 1
     assert "<img" not in resp.text
     assert "<script>alert(1)</script>" not in resp.text
-    assert '<p class="ssr-bio">维护 AstrBot 工具插件，详情见 https://alice.dev。</p>' in resp.text
-    assert (
-        '<meta name="description" content="Bio Author：维护 AstrBot 工具插件，详情见 https://alice.dev。" />'
-        in resp.text
+
+    expected_plain = (
+        "维护 AstrBot 工具插件，见 https://example.com/a__b 与 https://example.com/?x=&copy;。"
     )
+    expected_escaped = (
+        "维护 AstrBot 工具插件，见 https://example.com/a__b 与 https://example.com/?x=&amp;copy;。"
+    )
+    bio_match = re.search(r'<p class="ssr-bio">(.*?)</p>', resp.text)
+    assert bio_match is not None
+    assert bio_match.group(1) == expected_escaped
+
+    meta_match = re.search(r'<meta name="description" content="(.*?)" />', resp.text)
+    assert meta_match is not None
+    assert meta_match.group(1) == f"Bio Author：{expected_escaped}"
 
     ld_match = re.search(
         r'<script id="page-jsonld" type="application/ld\+json">(.*?)</script>',
@@ -1216,6 +1231,4 @@ def test_author_ssr_page_renders_escaped_bio_in_body_meta_and_json_ld(
     assert ld_match is not None
     ld_data = json.loads(ld_match.group(1))
     assert ld_data["mainEntity"]["@type"] == "Person"
-    assert (
-        ld_data["mainEntity"]["description"] == "维护 AstrBot 工具插件，详情见 https://alice.dev。"
-    )
+    assert ld_data["mainEntity"]["description"] == expected_plain

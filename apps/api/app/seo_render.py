@@ -759,8 +759,13 @@ def _is_markdown_autolink_inner(inner: str) -> bool:
     )
 
 
-def _replace_markdown_autolinks(text: str) -> str:
+def _extract_markdown_autolinks(text: str) -> tuple[str, list[tuple[str, str]]]:
+    placeholder_prefix = "ASTRHUBAUTOLINK"
+    while placeholder_prefix in text:
+        placeholder_prefix += "X"
+
     output: list[str] = []
+    placeholders: list[tuple[str, str]] = []
     index = 0
     length = len(text)
     while index < length:
@@ -771,12 +776,14 @@ def _replace_markdown_autolinks(text: str) -> str:
             if end < length and text[end] == ">":
                 inner = text[index + 1 : end]
                 if _is_markdown_autolink_inner(inner):
-                    output.append(inner)
+                    token = f"{placeholder_prefix}{len(placeholders)}END"
+                    placeholders.append((token, inner))
+                    output.append(token)
                     index = end + 1
                     continue
         output.append(text[index])
         index += 1
-    return "".join(output)
+    return "".join(output), placeholders
 
 
 def _strip_line_markdown_prefix(line: str) -> str:
@@ -812,7 +819,7 @@ def markdown_bio_to_plain_text(raw_bio: Any) -> str:
         return ""
     without_images = _replace_markdown_links(source, images_only=True)
     without_links = _replace_markdown_links(without_images, images_only=False)
-    without_autolinks = _replace_markdown_autolinks(without_links)
+    without_autolinks, autolinks = _extract_markdown_autolinks(without_links)
     extractor = _PlainTextHtmlExtractor()
     extractor.feed(without_autolinks)
     extractor.close()
@@ -832,7 +839,10 @@ def markdown_bio_to_plain_text(raw_bio: Any) -> str:
                 tokens.append(cleaned)
         if tokens:
             plain_lines.append(" ".join(tokens))
-    return " ".join(plain_lines).strip()
+    plain_text = " ".join(plain_lines).strip()
+    for placeholder, literal in autolinks:
+        plain_text = plain_text.replace(placeholder, literal)
+    return plain_text
 
 
 def _truncate_plain_text(text: str, max_length: int) -> str:
