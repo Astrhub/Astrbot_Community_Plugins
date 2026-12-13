@@ -41,6 +41,7 @@ from .webdav_driver import (
 )
 
 DEFAULT_IMGBED_TIMEOUT_SECONDS = 30.0
+DEFAULT_IMGBED_UPLOAD_TIMEOUT_SECONDS = 90.0
 STREAM_CHUNK_SIZE = 256 * 1024
 ALLOWED_IMGBED_SCOPES = frozenset({"upload", "list", "delete"})
 AVATAR_VARIANT_SIZES = frozenset({64, 128, 256})
@@ -241,6 +242,7 @@ class ImgBedObjectStorageDriver:
         allow_private_network: bool = False,
         verify_tls: bool = True,
         timeout_seconds: float = DEFAULT_IMGBED_TIMEOUT_SECONDS,
+        upload_timeout_seconds: float | None = None,
         list_page_size: int = 1000,
         client: httpx.AsyncClient | None = None,
     ) -> None:
@@ -261,6 +263,12 @@ class ImgBedObjectStorageDriver:
         self.plugin_zip_verified = bool(plugin_zip_verified)
         self.verify_tls = bool(verify_tls)
         self.timeout_seconds = max(1.0, float(timeout_seconds))
+        self.upload_timeout_seconds = max(
+            self.timeout_seconds,
+            float(upload_timeout_seconds)
+            if upload_timeout_seconds is not None
+            else DEFAULT_IMGBED_UPLOAD_TIMEOUT_SECONDS,
+        )
         self.list_page_size = max(1, min(1000, int(list_page_size)))
         self._external_client = client is not None
         self._client = client
@@ -325,6 +333,12 @@ class ImgBedObjectStorageDriver:
                 params=params,
                 headers=self._auth_headers(),
                 files={"file": (filename, raw_bytes, resolved_type)},
+                timeout=httpx.Timeout(
+                    connect=self.timeout_seconds,
+                    read=self.upload_timeout_seconds,
+                    write=self.upload_timeout_seconds,
+                    pool=self.timeout_seconds,
+                ),
             )
             if response.status_code not in {200, 201}:
                 raise _imgbed_status_error("imgbed_upload_failed", response)
@@ -534,7 +548,9 @@ class ImgBedObjectStorageDriver:
             raise
         except httpx.HTTPError as exc:
             temporary.unlink(missing_ok=True)
-            raise ObjectStorageError("imgbed_network_error", f"ImgBed GET failed: {exc}") from exc
+            raise ObjectStorageError(
+                "imgbed_network_error", f"ImgBed GET failed: {exc}", retryable=True
+            ) from exc
         except Exception:
             temporary.unlink(missing_ok=True)
             raise
@@ -1005,7 +1021,9 @@ class ImgBedObjectStorageDriver:
         except ObjectStorageError:
             raise
         except httpx.HTTPError as exc:
-            raise ObjectStorageError("imgbed_network_error", f"ImgBed GET failed: {exc}") from exc
+            raise ObjectStorageError(
+                "imgbed_network_error", f"ImgBed GET failed: {exc}", retryable=True
+            ) from exc
         content = b"".join(chunks)
         validate_expected_sha256(expected_sha256, digest.hexdigest())
         return content
@@ -1035,22 +1053,25 @@ class ImgBedObjectStorageDriver:
         headers: Mapping[str, str],
         params: Mapping[str, Any] | None = None,
         files: Any | None = None,
+        timeout: httpx.Timeout | float | None = None,
     ) -> httpx.Response:
         await self._guard_runtime_dns()
         client = await self._ensure_client()
+        request_kwargs: dict[str, Any] = {
+            "headers": headers,
+            "params": params,
+            "files": files,
+            "follow_redirects": False,
+        }
+        if timeout is not None:
+            request_kwargs["timeout"] = timeout
         try:
-            return await client.request(
-                method,
-                url,
-                headers=headers,
-                params=params,
-                files=files,
-                follow_redirects=False,
-            )
+            return await client.request(method, url, **request_kwargs)
         except httpx.HTTPError as exc:
             raise ObjectStorageError(
                 "imgbed_network_error",
                 f"ImgBed {method} request failed: {exc.__class__.__name__}",
+                retryable=True,
             ) from exc
 
     def _auth_headers(self) -> dict[str, str]:
@@ -1165,7 +1186,11 @@ def _imgbed_status_error(code: str, response: httpx.Response) -> ObjectStorageEr
         return ObjectStorageError(
             "imgbed_media_type_rejected", "ImgBed rejected uploaded file type"
         )
-    return ObjectStorageError(code, f"ImgBed request returned HTTP {status}")
+    return ObjectStorageError(
+        code,
+        f"ImgBed request returned HTTP {status}",
+        retryable=status == 429 or status >= 500,
+    )
 
 
 async def _file_chunk_stream(path: Path) -> AsyncIterable[bytes]:

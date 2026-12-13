@@ -28,8 +28,8 @@ COPY_CHUNK_SIZE = 1024 * 1024
 
 
 class ArtifactStorageError(ObjectStorageError):
-    def __init__(self, code: str, message: str) -> None:
-        super().__init__(code, message)
+    def __init__(self, code: str, message: str, *, retryable: bool = False) -> None:
+        super().__init__(code, message, retryable=retryable)
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,7 +149,7 @@ def validate_path_segment(value: str, label: str) -> None:
     try:
         _validate_object_path_segment(value, label)
     except ObjectStorageError as exc:
-        raise ArtifactStorageError(exc.code, str(exc)) from exc
+        raise ArtifactStorageError(exc.code, str(exc), retryable=exc.retryable) from exc
 
 
 class ObjectArtifactStorage:
@@ -356,7 +356,7 @@ class ObjectArtifactStorage:
                 key=key,
             )
         except ObjectStorageError as exc:
-            raise ArtifactStorageError(exc.code, str(exc)) from exc
+            raise ArtifactStorageError(exc.code, str(exc), retryable=exc.retryable) from exc
         if stored is None:
             return None
         return StoredObject(key=stored.key, size_bytes=stored.size_bytes, sha256=stored.sha256)
@@ -369,7 +369,7 @@ class ObjectArtifactStorage:
                 key=key,
             )
         except ObjectStorageError as exc:
-            raise ArtifactStorageError(exc.code, str(exc)) from exc
+            raise ArtifactStorageError(exc.code, str(exc), retryable=exc.retryable) from exc
 
     async def revoke_published(self, key: str) -> None:
         try:
@@ -379,7 +379,7 @@ class ObjectArtifactStorage:
                 key=key,
             )
         except ObjectStorageError as exc:
-            raise ArtifactStorageError(exc.code, str(exc)) from exc
+            raise ArtifactStorageError(exc.code, str(exc), retryable=exc.retryable) from exc
 
     def public_url(self, key: str) -> str:
         try:
@@ -393,7 +393,7 @@ class ObjectArtifactStorage:
                 raise ArtifactStorageError(
                     "cdn_base_url_missing", "CDN base URL is not configured"
                 ) from exc
-            raise ArtifactStorageError(exc.code, str(exc)) from exc
+            raise ArtifactStorageError(exc.code, str(exc), retryable=exc.retryable) from exc
 
 
 class LocalArtifactStorage(ObjectArtifactStorage):
@@ -493,7 +493,7 @@ def _map_quarantine_error(exc: ObjectStorageError) -> ArtifactStorageError:
         return ArtifactStorageError("quarantine_object_missing", "Artifact object not found")
     if exc.code == "sha256_mismatch":
         return ArtifactStorageError("sha256_mismatch", "Artifact SHA-256 does not match")
-    return ArtifactStorageError(exc.code, str(exc))
+    return ArtifactStorageError(exc.code, str(exc), retryable=exc.retryable)
 
 
 def _map_content_error(exc: ObjectStorageError) -> ArtifactStorageError:
@@ -507,7 +507,7 @@ def _map_content_error(exc: ObjectStorageError) -> ArtifactStorageError:
         return ArtifactStorageError("content_size_mismatch", "Private content size does not match")
     if exc.code == "sha256_mismatch":
         return ArtifactStorageError("sha256_mismatch", "Artifact SHA-256 does not match")
-    return ArtifactStorageError(exc.code, str(exc))
+    return ArtifactStorageError(exc.code, str(exc), retryable=exc.retryable)
 
 
 def _map_publish_error(exc: ObjectStorageError) -> ArtifactStorageError:
@@ -519,7 +519,7 @@ def _map_publish_error(exc: ObjectStorageError) -> ArtifactStorageError:
         )
     if exc.code == "sha256_mismatch":
         return ArtifactStorageError("sha256_mismatch", "Artifact SHA-256 does not match")
-    return ArtifactStorageError(exc.code, str(exc))
+    return ArtifactStorageError(exc.code, str(exc), retryable=exc.retryable)
 
 
 __all__ = [
