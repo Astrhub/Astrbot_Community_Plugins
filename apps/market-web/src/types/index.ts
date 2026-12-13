@@ -478,6 +478,7 @@ export interface User {
   internal_username?: string;
   github_login?: string;
   github_name?: string;
+  bio?: string;
   auth_source?: string;
   role?: UserRole;
   account_tier?: AccountTier;

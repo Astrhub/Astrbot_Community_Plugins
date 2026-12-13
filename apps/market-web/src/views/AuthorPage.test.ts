@@ -902,4 +902,86 @@ describe("AuthorPage visitor vs owner views and external link aggregation", () =
     expect(wrapper.find('button[aria-label="刷新插件列表"]').exists()).toBe(false);
     wrapper.unmount();
   });
+
+  it("renders author Markdown bio, intercepts external links, and allows mailto/modifier clicks", async () => {
+    const { wrapper } = await mountAuthorPage({
+      currentUser: null,
+      authorPayload: {
+        username: "Alice",
+        display_name: "Alice Dev",
+        bio: "维护 **AstrBot** 插件，查看 [我的站点](https://alice.dev) 或 [发邮件](mailto:alice@example.com) ![图](https://evil.example/x.png)",
+        oauth_profiles: [],
+        items: [listedPlugin],
+      },
+    });
+
+    const bioRoot = wrapper.find(".author-bio-content");
+    expect(bioRoot.exists()).toBe(true);
+    expect(bioRoot.find("strong").text()).toBe("AstrBot");
+    expect(bioRoot.find("img").exists()).toBe(false);
+    expect(wrapper.findAll("h1")).toHaveLength(1);
+    expect(wrapper.find(".author-bio-edit-link").exists()).toBe(false);
+
+    const externalLink = bioRoot.get('a[href="https://alice.dev/"]');
+    await externalLink.trigger("click", { button: 0 });
+    expect(confirmExternalOpenMock).toHaveBeenCalledTimes(1);
+    expect(confirmExternalOpenMock).toHaveBeenCalledWith("https://alice.dev/");
+
+    await externalLink.trigger("click", { button: 0, ctrlKey: true });
+    expect(confirmExternalOpenMock).toHaveBeenCalledTimes(1);
+
+    const mailtoLink = bioRoot.get('a[href="mailto:alice@example.com"]');
+    await mailtoLink.trigger("click", { button: 0 });
+    expect(confirmExternalOpenMock).toHaveBeenCalledTimes(1);
+    wrapper.unmount();
+  });
+
+  it("shows bio quick-edit link on own profile for both empty and populated bio", async () => {
+    const emptyMount = await mountAuthorPage({
+      currentUser: {
+        id: "u1",
+        public_username: "Alice",
+        github_name: "Alice Dev",
+        bio: "",
+        role: "user",
+        is_developer: false,
+      },
+      authorPayload: {
+        username: "Alice",
+        display_name: "Alice Dev",
+        bio: "",
+        oauth_profiles: [],
+        items: [],
+      },
+    });
+
+    const addLink = emptyMount.wrapper.find(".author-bio-placeholder");
+    expect(addLink.exists()).toBe(true);
+    expect(addLink.attributes("href")).toBe("/settings/personal#profile-bio");
+    emptyMount.wrapper.unmount();
+
+    const filledMount = await mountAuthorPage({
+      currentUser: {
+        id: "u1",
+        public_username: "Alice",
+        github_name: "Alice Dev",
+        bio: "这是来自实时账号状态的 *个人简介*",
+        role: "user",
+        is_developer: false,
+      },
+      authorPayload: {
+        username: "Alice",
+        display_name: "Alice Dev",
+        bio: "旧简介",
+        oauth_profiles: [],
+        items: [],
+      },
+    });
+
+    expect(filledMount.wrapper.find(".author-bio-content em").text()).toBe("个人简介");
+    const editLink = filledMount.wrapper.find(".author-bio-edit-link");
+    expect(editLink.exists()).toBe(true);
+    expect(editLink.attributes("href")).toBe("/settings/personal#profile-bio");
+    filledMount.wrapper.unmount();
+  });
 });

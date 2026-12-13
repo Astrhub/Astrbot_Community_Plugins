@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, shallowRef, watch } from "vue";
+import { computed, nextTick, onMounted, reactive, shallowRef, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { storeToRefs } from "pinia";
 import {
@@ -91,6 +91,7 @@ const invitingCollaboration = shallowRef(false);
 const collaborationBusyIds = reactive<Record<string, string>>({});
 const formData = reactive({
   github_name: "",
+  bio: "",
   github_token: "",
   github_refresh_interval_seconds: 3600,
   notification_email: "",
@@ -125,8 +126,18 @@ const fallbackNotificationEmail = computed(() => {
   return currentUser.value?.github_email || "";
 });
 
+const loadedBio = shallowRef("");
+
+function normalizeBioInput(value: string | null | undefined): string {
+  return String(value || "")
+    .replace(/\r\n?/g, "\n")
+    .trim();
+}
+
 function applyCurrentUser() {
   formData.github_name = currentUser.value?.github_name || "";
+  formData.bio = currentUser.value?.bio || "";
+  loadedBio.value = normalizeBioInput(formData.bio);
   formData.github_token = "";
   formData.github_refresh_interval_seconds = Number(
     currentUser.value?.github_refresh_interval_seconds || 3600,
@@ -177,6 +188,10 @@ async function saveProfile() {
       github_name: formData.github_name.trim(),
       github_refresh_interval_seconds: Number(formData.github_refresh_interval_seconds || 3600),
     };
+    const normalizedBio = normalizeBioInput(formData.bio);
+    if (normalizedBio !== loadedBio.value) {
+      payload.bio = normalizedBio;
+    }
     if (formData.github_token.trim()) {
       payload.github_token = formData.github_token.trim();
     }
@@ -564,6 +579,10 @@ onMounted(async () => {
   if (activeTab.value === "collaboration") tasks.push(refreshCollaboration());
   await Promise.allSettled(tasks);
   loading.value = false;
+  if (route.hash === "#profile-bio") {
+    await nextTick();
+    document.getElementById("profile-bio")?.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
 });
 </script>
 
@@ -592,6 +611,7 @@ onMounted(async () => {
             <div class="profile-tab-content">
               <ProfileAccountSection
                 v-model:github-name="formData.github_name"
+                v-model:bio="formData.bio"
                 v-model:github-token="formData.github_token"
                 v-model:refresh-interval="formData.github_refresh_interval_seconds"
                 :current-user="currentUser"

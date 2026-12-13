@@ -170,6 +170,7 @@ def test_artifact_foundation_migration_declares_required_schema() -> None:
         "20261211_023_github_app_installations",
         "20261211_024_plugin_management_grants",
         "20261213_025_plugin_ranking_views",
+        "20261213_026_user_profile_bio",
     ]
     sql = migrations[0].sql
     for table in (
@@ -338,6 +339,8 @@ async def run_artifact_migrations(database_url: str) -> None:
             "20261209_022_plugin_reports",
             "20261211_023_github_app_installations",
             "20261211_024_plugin_management_grants",
+            "20261213_025_plugin_ranking_views",
+            "20261213_026_user_profile_bio",
         ]
         assert second == []
         table_names = await connection.fetch(
@@ -396,6 +399,16 @@ async def run_artifact_migrations(database_url: str) -> None:
             "category_reason",
             "download_count",
         } <= columns
+
+        user_columns = await connection.fetch(
+            """
+            SELECT column_name
+              FROM information_schema.columns
+             WHERE table_schema = current_schema()
+               AND table_name = 'market_users'
+            """
+        )
+        assert "bio" in {str(row["column_name"]) for row in user_columns}
 
         artifact_columns = await connection.fetch(
             """
@@ -505,3 +518,16 @@ def test_plugin_ranking_views_migration_declares_views_and_trend_indexes() -> No
     ):
         assert index in migration_sql
     assert "REFERENCES market_plugins(id) ON DELETE CASCADE" in migration_sql
+
+
+def test_user_profile_bio_migration_and_inline_schema_declare_bio_column() -> None:
+    migration_sql = next(
+        item.sql
+        for item in discover_schema_migrations()
+        if item.version == "20261213_026_user_profile_bio"
+    )
+
+    assert "ALTER TABLE market_users" in migration_sql
+    assert "ADD COLUMN IF NOT EXISTS bio text NOT NULL DEFAULT ''" in migration_sql
+    assert "CHECK (char_length(bio) <= 500)" in migration_sql
+    assert "bio text NOT NULL DEFAULT '' CHECK (char_length(bio) <= 500)" in SCHEMA_SQL

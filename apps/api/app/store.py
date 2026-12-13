@@ -154,6 +154,7 @@ USER_PROFILE_FIELDS = (
     "github_id",
     "github_login",
     "github_name",
+    "bio",
     "github_email",
     "email",
     "email_verified_at",
@@ -2116,6 +2117,9 @@ class InMemoryMarketStore(app_grants.MemoryGithubAppStore, plugin_grants.MemoryP
             target["uploaded_avatar_sha256"] = source["uploaded_avatar_sha256"]
             target["uploaded_avatar_updated_at"] = source.get("uploaded_avatar_updated_at")
             target["updated_at"] = utc_now()
+        if not str(target.get("bio") or "").strip() and str(source.get("bio") or "").strip():
+            target["bio"] = source["bio"]
+            target["updated_at"] = utc_now()
         self.state["users"] = [user for user in self.state["users"] if user["id"] != from_user_id]
         return deepcopy(target)
 
@@ -2803,6 +2807,7 @@ class InMemoryMarketStore(app_grants.MemoryGithubAppStore, plugin_grants.MemoryP
             or internal_username
             or user.get("login")
             or "",
+            "bio": str(user.get("bio") or ""),
             "muted_until": user.get("muted_until") or None,
             "muted_reason": user.get("muted_reason") or "",
         }
@@ -3801,6 +3806,7 @@ CREATE TABLE IF NOT EXISTS market_users (
     password_hash text NOT NULL DEFAULT '',
     auth_source text NOT NULL DEFAULT 'github' CHECK (auth_source IN ('github', 'internal')),
     github_name text NOT NULL DEFAULT '',
+    bio text NOT NULL DEFAULT '' CHECK (char_length(bio) <= 500),
     github_email text NOT NULL DEFAULT '',
     avatar_url text NOT NULL DEFAULT '',
     github_token text NOT NULL DEFAULT '',
@@ -4133,6 +4139,10 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
             await connection.execute(
                 "ALTER TABLE market_users ADD COLUMN IF NOT EXISTS "
                 "uploaded_avatar_updated_at timestamptz"
+            )
+            await connection.execute(
+                "ALTER TABLE market_users ADD COLUMN IF NOT EXISTS bio text "
+                "NOT NULL DEFAULT '' CHECK (char_length(bio) <= 500)"
             )
             await apply_schema_migrations(connection)
 
@@ -6507,8 +6517,26 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
                     from_user_id,
                     to_user_id,
                 )
+                # Keep the personal bio when only the source account had one.
+                await connection.execute(
+                    """
+                    UPDATE market_users
+                       SET bio = source.bio,
+                           updated_at = now()
+                      FROM (SELECT bio FROM market_users WHERE id = $1) AS source
+                     WHERE market_users.id = $2
+                       AND btrim(COALESCE(market_users.bio, '')) = ''
+                       AND btrim(COALESCE(source.bio, '')) <> ''
+                    """,
+                    from_user_id,
+                    to_user_id,
+                )
                 await connection.execute("DELETE FROM market_users WHERE id = $1", from_user_id)
-                return self._user_from_record(target)
+                refreshed_target = await connection.fetchrow(
+                    "SELECT * FROM market_users WHERE id = $1",
+                    to_user_id,
+                )
+                return self._user_from_record(refreshed_target or target)
 
     async def publish_announcement(
         self,
