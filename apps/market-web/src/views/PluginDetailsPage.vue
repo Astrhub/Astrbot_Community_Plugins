@@ -1,5 +1,14 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, ref, shallowRef, watch, type Component } from "vue";
+import {
+  computed,
+  defineAsyncComponent,
+  onMounted,
+  onUnmounted,
+  ref,
+  shallowRef,
+  watch,
+  type Component,
+} from "vue";
 import { useRoute, useRouter, type RouteLocationRaw } from "vue-router";
 import { storeToRefs } from "pinia";
 import {
@@ -321,10 +330,60 @@ function resetTabStates(): void {
   mobileInfoOpen.value = false;
 }
 
+const PLUGIN_VIEW_DWELL_MS = 2000;
+let viewTimer: ReturnType<typeof setTimeout> | null = null;
+let reportedViewPluginId = "";
+
+function clearViewTimer(): void {
+  if (viewTimer !== null) {
+    clearTimeout(viewTimer);
+    viewTimer = null;
+  }
+}
+
+function schedulePluginView(pluginId: string): void {
+  const id = String(pluginId || "").trim();
+  if (!id || reportedViewPluginId === id) return;
+  clearViewTimer();
+  if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+  viewTimer = setTimeout(() => {
+    viewTimer = null;
+    if (String(plugin.value?.id || "") !== id || reportedViewPluginId === id) return;
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+    reportedViewPluginId = id;
+    store.recordPluginView(id);
+  }, PLUGIN_VIEW_DWELL_MS);
+}
+
+function handleVisibilityChange(): void {
+  if (typeof document === "undefined") return;
+  if (document.visibilityState === "hidden") {
+    clearViewTimer();
+    return;
+  }
+  const activeId = String(plugin.value?.id || "").trim();
+  if (activeId) schedulePluginView(activeId);
+}
+
+onMounted(() => {
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+  }
+});
+
+onUnmounted(() => {
+  clearViewTimer();
+  if (typeof document !== "undefined") {
+    document.removeEventListener("visibilitychange", handleVisibilityChange);
+  }
+});
+
 watch(
   [pluginUsername, pluginName],
   async ([username, name]) => {
     const request = ++detailRequest;
+    clearViewTimer();
+    reportedViewPluginId = "";
     loading.value = true;
     notFound.value = false;
     plugin.value = null;
@@ -338,6 +397,7 @@ watch(
       const detail = await store.loadPluginByAuthor(username, name);
       if (request !== detailRequest) return;
       plugin.value = detail;
+      schedulePluginView(String(detail.id || ""));
       const path = pluginDetailPath(detail);
       if (path && path !== route.path) {
         await router.replace({ path, query: route.query, hash: route.hash });

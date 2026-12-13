@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import secrets
+import time
 import uuid
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager, suppress
@@ -166,6 +167,17 @@ from .object_storage import (
 from .object_storage.models import ObjectStorageError, StoragePurpose
 from .media_proxy import detect_safe_image_mime
 from .plugin_identity import PluginIdentityConflict, plugin_canonical_path
+from .plugin_ranking import (
+    RANKING_WINDOW_DAYS,
+    VIEW_RATE_LIMIT_RPM,
+    VIEW_VISITOR_RETENTION_DAYS,
+    PluginRankingSignals,
+    build_plugin_view_visitor_hash,
+    compute_plugin_ranking_scores,
+    extract_client_ip,
+    is_automated_view_request,
+    sort_plugins_by_default_ranking,
+)
 from .plugin_report_routes import build_plugin_report_router
 from .plugin_search import (
     MAX_QUERY_LENGTH,
@@ -1735,7 +1747,7 @@ def register_routes(app: FastAPI) -> None:
         "/v1/plugins/search",
         tags=["plugins"],
         summary="搜索已上架插件",
-        description="使用服务端多字段 BM25 索引检索已上架插件，按相关性得分排序。",
+        description="使用服务端多字段 BM25 索引检索已上架插件，并结合默认综合分做轻度加权排序。",
         responses={200: {"description": "检索命中列表"}},
     )
     async def search_plugins(
@@ -1748,6 +1760,8 @@ def register_routes(app: FastAPI) -> None:
             return {"query": "", "total": 0, "items": []}
 
         plugins = await call_store(request, "list_public_plugins")
+        signals = await load_plugin_ranking_signals(request)
+        ranking_scores = compute_plugin_ranking_scores(plugins, signals)
         fingerprint = compute_plugins_search_fingerprint(plugins)
         cached = getattr(request.app.state, "plugin_search_cache", None)
         if cached is not None and cached[0] == fingerprint:
@@ -1756,7 +1770,7 @@ def register_routes(app: FastAPI) -> None:
             index = PluginSearchIndex(plugins)
             request.app.state.plugin_search_cache = (fingerprint, index)
 
-        items = index.search(query_text, category=category)
+        items = index.search(query_text, category=category, ranking_scores=ranking_scores)
         return {"query": query_text, "total": len(items), "items": items}
 
     @app.get(
@@ -2505,6 +2519,36 @@ def register_routes(app: FastAPI) -> None:
             raise_errors=True,
         )
         return updated or plugin
+
+    @app.post(
+        "/v1/plugins/{plugin_id}/view",
+        status_code=204,
+        include_in_schema=False,
+    )
+    async def record_plugin_view_beacon(request: Request, plugin_id: str) -> Response:
+        if not is_automated_view_request(request):
+            user = await current_user(request)
+            user_id = str(user.get("id") or "") if user else ""
+            subject = user_id or extract_client_ip(request)
+            if await within_plugin_view_rate_limit(request, subject):
+                today = datetime.now(UTC).date()
+                salt = (
+                    request.app.state.settings.oauth_credential_key
+                    or request.app.state.settings.github_client_secret
+                    or ""
+                )
+                visitor_hash = build_plugin_view_visitor_hash(
+                    request,
+                    view_date=today,
+                    user_id=user_id or None,
+                    salt=salt,
+                )
+                method = getattr(request.app.state.store, "record_plugin_view", None)
+                if callable(method):
+                    await resolve_optional_awaitable(
+                        method(plugin_id, visitor_hash, view_date=today)
+                    )
+        return Response(status_code=204)
 
     @app.post(
         "/v1/plugins/{plugin_id}/like",
@@ -3395,7 +3439,10 @@ def register_market_web_routes(app: FastAPI) -> None:
         _require_market_web_index()
         ctx = await site_seo_context_for_request(request)
         plugins = await call_store(request, "list_public_plugins")
-        return render_market_web_page(request, ctx, build_home_page(ctx, plugins))
+        signals = await load_plugin_ranking_signals(request)
+        return render_market_web_page(
+            request, ctx, build_home_page(ctx, plugins, ranking_signals=signals)
+        )
 
     @app.api_route("/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
     async def market_web_fallback(request: Request, full_path: str) -> Response:
@@ -5007,6 +5054,17 @@ def validate_github_repo(repo: str) -> re.Match[str]:
     return match
 
 
+async def within_plugin_view_rate_limit(request: Request, subject: str) -> bool:
+    now = int(datetime.now(UTC).timestamp())
+    window = now // RATE_LIMIT_WINDOW_SECONDS
+    retry_after = RATE_LIMIT_WINDOW_SECONDS - (now % RATE_LIMIT_WINDOW_SECONDS)
+    key = f"rate_limit:plugin_view:{subject}:{window}"
+    count = await redis_rate_limit_count(request, key, RATE_LIMIT_WINDOW_SECONDS + 5)
+    if count is None:
+        count = memory_rate_limit_count(request, key, now + retry_after, now)
+    return count <= VIEW_RATE_LIMIT_RPM
+
+
 async def enforce_user_rpm_limit(
     request: Request,
     scope: str,
@@ -5076,6 +5134,7 @@ class GithubMetadataError(Exception):
 
 async def github_metadata_sync_worker(app: FastAPI) -> None:
     logger = logging.getLogger("astrbot_market.github_sync")
+    last_view_prune = 0.0
     while True:
         await asyncio.sleep(GITHUB_METADATA_SYNC_WORKER_SLEEP_SECONDS)
         try:
@@ -5088,6 +5147,12 @@ async def github_metadata_sync_worker(app: FastAPI) -> None:
                 app,
                 repository_loader=lambda repo: fetch_publication_repository(app, repo),
             )
+            now_mono = time.monotonic()
+            if now_mono - last_view_prune >= 3600.0:
+                prune = getattr(app.state.store, "prune_plugin_view_visitors", None)
+                if callable(prune):
+                    await resolve_optional_awaitable(prune(VIEW_VISITOR_RETENTION_DAYS))
+                last_view_prune = now_mono
         except Exception:
             logger.exception("github sync worker crashed, will retry next cycle")
 
@@ -8743,8 +8808,17 @@ async def enrich_plugins_with_artifacts(
     return enriched
 
 
+async def load_plugin_ranking_signals(request: Request) -> dict[str, PluginRankingSignals]:
+    method = getattr(request.app.state.store, "list_plugin_ranking_signals", None)
+    if not callable(method):
+        return {}
+    return await resolve_optional_awaitable(method(RANKING_WINDOW_DAYS))
+
+
 async def list_public_plugins_with_artifacts(request: Request) -> list[dict[str, Any]]:
     plugins = await call_store(request, "list_public_plugins")
+    signals = await load_plugin_ranking_signals(request)
+    plugins = sort_plugins_by_default_ranking(plugins, signals)
     runtime = request.app.state.artifact_runtime
     plugins = [{**plugin, "download_url": ""} for plugin in plugins]
     if not runtime.config.enabled:

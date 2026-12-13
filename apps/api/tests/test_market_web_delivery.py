@@ -145,6 +145,7 @@ def test_cache_control_classification() -> None:
     assert cache_control_for_path("/v1/site") == "public, max-age=60"
     assert cache_control_for_path("/v1/authors") == "public, max-age=60"
     assert cache_control_for_path("/v1/plugins/demo") == "private, no-store"
+    assert cache_control_for_path("/v1/plugins/demo/view") == "private, no-store"
     assert cache_control_for_path("/plugins.json") == "public, max-age=300"
     assert cache_control_for_path("/plugins-md5.json") == "public, max-age=300"
     assert cache_control_for_path("/v1/astrbot/plugins") == "public, max-age=300"

@@ -10,6 +10,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from .plugin_ranking import ranking_search_multiplier
 from .seo_render import LEGACY_PLUGIN_CATEGORY_LABELS, PLUGIN_CATEGORY_LABELS
 
 MAX_QUERY_LENGTH = 128
@@ -394,7 +395,13 @@ class PluginSearchIndex:
                     total += spec.weight * term_weight * _PREFIX_DISCOUNT * best_prefix
         return total
 
-    def search(self, raw_query: str, *, category: str = "") -> list[dict[str, Any]]:
+    def search(
+        self,
+        raw_query: str,
+        *,
+        category: str = "",
+        ranking_scores: Mapping[str, float] | None = None,
+    ) -> list[dict[str, Any]]:
         normalized_query = str(raw_query or "").strip()[:MAX_QUERY_LENGTH].lower()
         if not normalized_query or self._total_docs == 0:
             return []
@@ -414,15 +421,22 @@ class PluginSearchIndex:
             all_direct_terms.update(terms)
 
         if not all_direct_terms:
-            matches: list[dict[str, Any]] = []
+            fallback_scored: list[tuple[float, int, str]] = []
             for doc in self._docs:
                 if filter_category and doc.category != filter_category:
                     continue
                 if doc.plugin_id and any(
                     normalized_query in text for text in doc.public_texts_lower
                 ):
-                    matches.append({"id": doc.plugin_id, "score": 1.0})
-            return matches
+                    score = 1.0
+                    if ranking_scores is not None:
+                        score *= ranking_search_multiplier(ranking_scores.get(doc.plugin_id, 0.0))
+                    fallback_scored.append((score, doc.doc_index, doc.plugin_id))
+            fallback_scored.sort(key=lambda item: (-item[0], item[1]))
+            return [
+                {"id": plugin_id, "score": round(score, 4)}
+                for score, _, plugin_id in fallback_scored
+            ]
 
         prefix_lookup: dict[str, tuple[str, ...]] = {}
         clause_specs: list[tuple[list[str], list[str]]] = []
@@ -508,6 +522,9 @@ class PluginSearchIndex:
                     total_score += 2.0
                 elif any(normalized_query in tag for tag in doc.tags_lower):
                     total_score += 1.0
+
+            if ranking_scores is not None:
+                total_score *= ranking_search_multiplier(ranking_scores.get(doc.plugin_id, 0.0))
 
             scored.append((total_score, doc.doc_index, doc.plugin_id))
 

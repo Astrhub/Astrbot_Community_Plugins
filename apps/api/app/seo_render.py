@@ -22,6 +22,7 @@ from .config import (
     Settings,
 )
 from .git_sources.models import GitSourceError, parse_repository_ref
+from .plugin_ranking import PluginRankingSignals, sort_plugins_by_default_ranking
 
 LOGGER = logging.getLogger(__name__)
 
@@ -469,16 +470,17 @@ def _render_plugin_list_items(plugins: Iterable[Mapping[str, Any]]) -> str:
     return f'<ul class="ssr-list">{"".join(items)}</ul>'
 
 
-def build_home_page(ctx: SiteSeoContext, listed_plugins: Iterable[Mapping[str, Any]]) -> PageSpec:
-    recent_plugins = sorted(
-        (item for item in listed_plugins if item.get("status", "listed") == "listed"),
-        key=lambda item: (
-            _plugin_timestamp(item),
-            str(item.get("name") or item.get("id") or ""),
-        ),
-        reverse=True,
+def build_home_page(
+    ctx: SiteSeoContext,
+    listed_plugins: Iterable[Mapping[str, Any]],
+    *,
+    ranking_signals: Mapping[str, PluginRankingSignals | Mapping[str, Any]] | None = None,
+) -> PageSpec:
+    ranked_plugins = sort_plugins_by_default_ranking(
+        (dict(item) for item in listed_plugins if item.get("status", "listed") == "listed"),
+        ranking_signals,
     )[:HOME_PLUGIN_LIST_LIMIT]
-    list_html = _render_plugin_list_items(recent_plugins)
+    list_html = _render_plugin_list_items(ranked_plugins)
     body_html = (
         '<main class="ssr-shell">'
         "<h1>社区插件市场</h1>"

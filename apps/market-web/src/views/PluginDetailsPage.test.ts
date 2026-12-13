@@ -170,6 +170,9 @@ async function mountPluginDetailsPage(
       if (pathname === `/v1/plugins/${payload.id}/versions`) {
         return new Response(JSON.stringify(versionsFixture), { status: 200 });
       }
+      if (pathname === `/v1/plugins/${payload.id}/view`) {
+        return new Response(null, { status: 204 });
+      }
       return new Response("{}", { status: 404 });
     }),
   );
@@ -685,5 +688,42 @@ describe("PluginDetailsPage", () => {
       | undefined;
     expect(seoCall?.jsonLd?.value?.dateModified).toBe("2026-12-05T08:00:00Z");
     wrapper.unmount();
+  });
+
+  it("sends one silent view beacon after dwelling on a visible page and cancels on quick leave", async () => {
+    vi.useFakeTimers();
+    try {
+      const quickLeave = await mountPluginDetailsPage();
+      await vi.advanceTimersByTimeAsync(1500);
+      quickLeave.wrapper.unmount();
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(quickLeave.requestedPaths).not.toContain(`/v1/plugins/${basePlugin.id}/view`);
+
+      const stayed = await mountPluginDetailsPage();
+      await vi.advanceTimersByTimeAsync(1900);
+      expect(stayed.requestedPaths).not.toContain(`/v1/plugins/${basePlugin.id}/view`);
+
+      await vi.advanceTimersByTimeAsync(200);
+      await flushPromises();
+      expect(
+        stayed.requestedPaths.filter((path) => path === `/v1/plugins/${basePlugin.id}/view`),
+      ).toHaveLength(1);
+
+      // Reloading detail state (e.g. after login change) does not resend the beacon.
+      const store = usePluginStore();
+      store.currentUser = {
+        id: "u1",
+        role: "user",
+        public_username: "bob",
+      } as User;
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(
+        stayed.requestedPaths.filter((path) => path === `/v1/plugins/${basePlugin.id}/view`),
+      ).toHaveLength(1);
+      stayed.wrapper.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
