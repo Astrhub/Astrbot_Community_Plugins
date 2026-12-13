@@ -39,7 +39,7 @@ function handleClick(event: MouseEvent): void {
   --bio-code-border: #cbd5e1;
 }
 
-:global(.dark) .user-bio-markdown {
+.dark .user-bio-markdown {
   --bio-text-color: var(--text-secondary, #d4d4d8);
   --bio-muted-color: var(--text-tertiary, #a1a1aa);
   --bio-border-color: var(--border-base, #2d323b);

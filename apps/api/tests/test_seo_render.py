@@ -1169,17 +1169,16 @@ def test_markdown_bio_to_plain_text_strips_images_html_and_markers() -> None:
         "![ban](https://evil.example/a.png)\n"
         "[![badge](https://img.example/b.svg)](https://alice.dev)\n"
         "维护 **astrbot_plugin_demo** 与 [个人博客](https://alice.dev/blog_(cn))。\n"
-        "> 欢迎 `PR` 与 *交流*<script>alert(1)</script><b>加粗</b>"
+        "主页：<https://alice.dev> 邮箱：<mailto:alice@example.com> 联系：<bob@example.com>\n"
+        "> 欢迎 `PR` 与 *交流*<script>alert(1)</script><style>body{}</style><javascript:alert(1)><b>加粗</b>"
     )
     plain = markdown_bio_to_plain_text(raw)
-    assert "evil.example" not in plain
-    assert "badge" not in plain
-    assert "alert(1)" not in plain
-    assert "<script>" not in plain
-    assert "<b>" not in plain
-    assert "astrbot_plugin_demo" in plain
-    assert "个人博客" in plain
-    assert "欢迎 PR 与 交流加粗" in plain
+    assert plain == (
+        "标题 维护 astrbot_plugin_demo 与 个人博客。"
+        " 主页：https://alice.dev 邮箱：mailto:alice@example.com 联系：bob@example.com"
+        " 欢迎 PR 与 交流加粗"
+    )
+    assert markdown_bio_to_plain_text("<https://alice.dev>") == "https://alice.dev"
 
 
 def test_author_ssr_page_renders_escaped_bio_in_body_meta_and_json_ld(
@@ -1192,7 +1191,7 @@ def test_author_ssr_page_renders_escaped_bio_in_body_meta_and_json_ld(
         {
             "bio": (
                 "![pic](https://evil.example/x.png)\n"
-                "维护 **AstrBot** 工具插件，详情见 [官网](https://alice.dev)。\n"
+                "维护 **AstrBot** 工具插件，详情见 <https://alice.dev>。\n"
                 "<script>alert(1)</script>"
             )
         },
@@ -1204,9 +1203,9 @@ def test_author_ssr_page_renders_escaped_bio_in_body_meta_and_json_ld(
     assert _count_h1(resp.text) == 1
     assert "<img" not in resp.text
     assert "<script>alert(1)</script>" not in resp.text
-    assert '<p class="ssr-bio">维护 AstrBot 工具插件，详情见 官网。</p>' in resp.text
+    assert '<p class="ssr-bio">维护 AstrBot 工具插件，详情见 https://alice.dev。</p>' in resp.text
     assert (
-        '<meta name="description" content="Bio Author：维护 AstrBot 工具插件，详情见 官网。" />'
+        '<meta name="description" content="Bio Author：维护 AstrBot 工具插件，详情见 https://alice.dev。" />'
         in resp.text
     )
 
@@ -1217,4 +1216,6 @@ def test_author_ssr_page_renders_escaped_bio_in_body_meta_and_json_ld(
     assert ld_match is not None
     ld_data = json.loads(ld_match.group(1))
     assert ld_data["mainEntity"]["@type"] == "Person"
-    assert ld_data["mainEntity"]["description"] == "维护 AstrBot 工具插件，详情见 官网。"
+    assert (
+        ld_data["mainEntity"]["description"] == "维护 AstrBot 工具插件，详情见 https://alice.dev。"
+    )

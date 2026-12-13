@@ -739,6 +739,46 @@ def _replace_markdown_links(text: str, *, images_only: bool) -> str:
     return "".join(output)
 
 
+def _is_markdown_autolink_inner(inner: str) -> bool:
+    if not inner:
+        return False
+    lower = inner.lower()
+    if lower.startswith(("https://", "http://")):
+        return bool(safe_external_http_url(inner))
+    if lower.startswith("mailto:"):
+        address = inner[7:]
+        return bool(address) and "@" in address
+    if ":" in inner or "/" in inner or inner.count("@") != 1:
+        return False
+    local_part, domain = inner.split("@", 1)
+    return (
+        bool(local_part)
+        and "." in domain
+        and not domain.startswith(".")
+        and not domain.endswith(".")
+    )
+
+
+def _replace_markdown_autolinks(text: str) -> str:
+    output: list[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        if text[index] == "<":
+            end = index + 1
+            while end < length and text[end] not in {"<", ">", "\n", "\r", " ", "\t"}:
+                end += 1
+            if end < length and text[end] == ">":
+                inner = text[index + 1 : end]
+                if _is_markdown_autolink_inner(inner):
+                    output.append(inner)
+                    index = end + 1
+                    continue
+        output.append(text[index])
+        index += 1
+    return "".join(output)
+
+
 def _strip_line_markdown_prefix(line: str) -> str:
     stripped = line.lstrip()
     while stripped.startswith(">"):
@@ -772,8 +812,9 @@ def markdown_bio_to_plain_text(raw_bio: Any) -> str:
         return ""
     without_images = _replace_markdown_links(source, images_only=True)
     without_links = _replace_markdown_links(without_images, images_only=False)
+    without_autolinks = _replace_markdown_autolinks(without_links)
     extractor = _PlainTextHtmlExtractor()
-    extractor.feed(without_links)
+    extractor.feed(without_autolinks)
     extractor.close()
     plain_lines: list[str] = []
     for raw_line in extractor.text().splitlines():

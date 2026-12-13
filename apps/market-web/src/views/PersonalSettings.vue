@@ -126,9 +126,18 @@ const fallbackNotificationEmail = computed(() => {
   return currentUser.value?.github_email || "";
 });
 
+const loadedBio = shallowRef("");
+
+function normalizeBioInput(value: string | null | undefined): string {
+  return String(value || "")
+    .replace(/\r\n?/g, "\n")
+    .trim();
+}
+
 function applyCurrentUser() {
   formData.github_name = currentUser.value?.github_name || "";
   formData.bio = currentUser.value?.bio || "";
+  loadedBio.value = normalizeBioInput(formData.bio);
   formData.github_token = "";
   formData.github_refresh_interval_seconds = Number(
     currentUser.value?.github_refresh_interval_seconds || 3600,
@@ -177,9 +186,12 @@ async function saveProfile() {
   try {
     const payload: Record<string, unknown> = {
       github_name: formData.github_name.trim(),
-      bio: formData.bio.replace(/\r\n?/g, "\n").trim(),
       github_refresh_interval_seconds: Number(formData.github_refresh_interval_seconds || 3600),
     };
+    const normalizedBio = normalizeBioInput(formData.bio);
+    if (normalizedBio !== loadedBio.value) {
+      payload.bio = normalizedBio;
+    }
     if (formData.github_token.trim()) {
       payload.github_token = formData.github_token.trim();
     }

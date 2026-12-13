@@ -129,6 +129,7 @@ const bioPreviewMode = shallowRef(false);
 const hasBioPreviewContent = computed(
   () => bioPreviewMode.value && Boolean(renderSafeUserBioMarkdown(bio.value)),
 );
+const countBioCodePoints = (value: string): number => Array.from(value).length;
 
 function pickAvatar() {
   avatarInputRef.value?.click();
@@ -452,6 +453,7 @@ function confirmUnbind(identity: OAuthIdentity): void {
               v-model:value="bio"
               type="textarea"
               :maxlength="USER_BIO_MAX_LENGTH"
+              :count-graphemes="countBioCodePoints"
               show-count
               :autosize="{ minRows: 3, maxRows: 7 }"
               placeholder="介绍一下你自己、关注方向或维护的插件，支持基础 Markdown 和链接"

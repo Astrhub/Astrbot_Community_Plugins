@@ -172,7 +172,6 @@ describe("ProfileAccountSection avatar controls", () => {
 
     const textarea = wrapper.find("#profile-bio textarea");
     expect(textarea.exists()).toBe(true);
-    expect(textarea.attributes("maxlength")).toBe("500");
 
     const previewBtn = wrapper
       .findAll("#profile-bio button")
@@ -191,6 +190,33 @@ describe("ProfileAccountSection avatar controls", () => {
     await link.trigger("click");
     expect(dialogInfo).toHaveBeenCalledTimes(1);
     expect(dialogInfo.mock.calls[0][0].content).toContain("https://alice.dev/");
+    wrapper.unmount();
+  });
+
+  it("counts bio length by Unicode code points and enforces the 500-character limit", async () => {
+    const wrapper = mountSection({}, { bio: "" });
+    const textarea = wrapper.get("#profile-bio textarea");
+
+    const threeHundredEmoji = "😀".repeat(300);
+    await textarea.setValue(threeHundredEmoji);
+    await flushPromises();
+    expect(wrapper.get("#profile-bio .n-input-word-count").text()).toBe("300 / 500");
+    expect(wrapper.emitted("update:bio")?.at(-1)).toEqual([threeHundredEmoji]);
+
+    const exactAscii = "a".repeat(500);
+    await textarea.setValue(exactAscii);
+    await flushPromises();
+    expect(wrapper.get("#profile-bio .n-input-word-count").text()).toBe("500 / 500");
+    expect(wrapper.emitted("update:bio")?.at(-1)).toEqual([exactAscii]);
+
+    const prevEmitCount = wrapper.emitted("update:bio")?.length ?? 0;
+    await textarea.setValue("a".repeat(501));
+    await flushPromises();
+    expect(wrapper.emitted("update:bio")?.length ?? 0).toBe(prevEmitCount);
+
+    await textarea.setValue("😀".repeat(501));
+    await flushPromises();
+    expect(wrapper.emitted("update:bio")?.length ?? 0).toBe(prevEmitCount);
     wrapper.unmount();
   });
 });
