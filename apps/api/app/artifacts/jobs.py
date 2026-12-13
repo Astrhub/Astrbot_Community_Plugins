@@ -1082,7 +1082,7 @@ def _job_failure(error: Exception) -> tuple[str, bool]:
     if isinstance(error, JobExecutionError):
         return error.code, error.retryable
     if isinstance(error, ArtifactStorageError):
-        return error.code, error.code == "quarantine_object_missing"
+        return error.code, error.retryable or error.code == "quarantine_object_missing"
     return "artifact_job_failed", True
 
 

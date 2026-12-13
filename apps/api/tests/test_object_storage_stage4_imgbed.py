@@ -782,3 +782,100 @@ def test_imgbed_purpose_gates_migration_history_url_and_controlled_decommission_
 
     # Historical URL STILL works even after legacy-old-pkg is retired and removed!
     assert client.get(f"/packages/{plugin_key}").content == plugin_bytes
+
+
+def test_imgbed_upload_uses_extended_timeout_and_marks_transient_errors_retryable() -> None:
+    from app.artifacts.storage import _map_publish_error
+    from app.object_storage.imgbed_driver import (
+        DEFAULT_IMGBED_TIMEOUT_SECONDS,
+        DEFAULT_IMGBED_UPLOAD_TIMEOUT_SECONDS,
+        ImgBedObjectStorageDriver,
+        _imgbed_status_error,
+    )
+    from app.object_storage.models import ObjectStorageError
+    from app.object_storage.webdav_driver import _status_error as webdav_status_error
+
+    captured_timeouts: list[tuple[str, object]] = []
+    server = FakeImgBedServer(
+        expected_token="tok_valid",
+        granted_scopes={"upload", "list", "delete"},
+    )
+
+    class InspectingTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            captured_timeouts.append((request.method, request.extensions.get("timeout")))
+            return await server.handle_async_request(request)
+
+    async def scenario() -> None:
+        client = httpx.AsyncClient(transport=InspectingTransport())
+        driver = ImgBedObjectStorageDriver(
+            profile_id="imgbed-timeout-test",
+            base_url="https://imgbed.example.test",
+            token="tok_valid",
+            upload_folder="plugins",
+            scopes=["upload", "list", "delete"],
+            allow_private_network=True,
+            client=client,
+        )
+        try:
+            stored = await driver.put_object(
+                "owner/repo/1.0.0/demo.zip",
+                b"PK\x03\x04demo-zip-payload",
+                if_absent=True,
+            )
+            assert stored.size_bytes == len(b"PK\x03\x04demo-zip-payload")
+        finally:
+            await client.aclose()
+
+        class TimeoutTransport(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+                if request.method == "POST":
+                    raise httpx.ReadTimeout("timed out")
+                return await server.handle_async_request(request)
+
+        timeout_client = httpx.AsyncClient(transport=TimeoutTransport())
+        timeout_driver = ImgBedObjectStorageDriver(
+            profile_id="imgbed-timeout-test",
+            base_url="https://imgbed.example.test",
+            token="tok_valid",
+            upload_folder="plugins",
+            scopes=["upload", "list", "delete"],
+            allow_private_network=True,
+            client=timeout_client,
+        )
+        try:
+            with pytest.raises(ObjectStorageError) as exc_info:
+                await timeout_driver.put_object(
+                    "owner/repo/2.0.0/demo.zip",
+                    b"PK\x03\x04demo-zip-2",
+                    if_absent=True,
+                )
+            assert exc_info.value.code == "imgbed_network_error"
+            assert exc_info.value.retryable is True
+            mapped = _map_publish_error(exc_info.value)
+            assert mapped.code == "imgbed_network_error"
+            assert mapped.retryable is True
+        finally:
+            await timeout_client.aclose()
+
+    asyncio.run(scenario())
+
+    post_timeouts = [timeout for method, timeout in captured_timeouts if method == "POST"]
+    assert len(post_timeouts) == 1
+    assert post_timeouts[0] == {
+        "connect": DEFAULT_IMGBED_TIMEOUT_SECONDS,
+        "read": DEFAULT_IMGBED_UPLOAD_TIMEOUT_SECONDS,
+        "write": DEFAULT_IMGBED_UPLOAD_TIMEOUT_SECONDS,
+        "pool": DEFAULT_IMGBED_TIMEOUT_SECONDS,
+    }
+
+    assert _imgbed_status_error("imgbed_upload_failed", httpx.Response(502)).retryable is True
+    assert _imgbed_status_error("imgbed_upload_failed", httpx.Response(429)).retryable is True
+    assert _imgbed_status_error("imgbed_upload_failed", httpx.Response(401)).retryable is False
+    assert _imgbed_status_error("imgbed_upload_failed", httpx.Response(415)).retryable is False
+    assert _imgbed_status_error("imgbed_upload_failed", httpx.Response(400)).retryable is False
+
+    assert webdav_status_error("webdav_put_failed", httpx.Response(503)).retryable is True
+    assert webdav_status_error("webdav_put_failed", httpx.Response(429)).retryable is True
+    assert webdav_status_error("webdav_put_failed", httpx.Response(401)).retryable is False
+    assert webdav_status_error("webdav_put_failed", httpx.Response(400)).retryable is False

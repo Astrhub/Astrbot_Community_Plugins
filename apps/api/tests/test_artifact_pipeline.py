@@ -1027,3 +1027,134 @@ def test_object_success_database_failure_never_exposes_release(tmp_path: Path) -
     assert plugin.get("current_artifact_id") in {None, ""}
     assert before_cleanup == 1
     assert after_cleanup == 0
+
+
+def test_publish_retries_transient_storage_error_and_fails_immediately_on_permanent_error(
+    tmp_path: Path,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from app.artifacts.storage import ArtifactStorageError
+
+    async def run_case(failure: ArtifactStorageError) -> tuple[dict, dict, list[dict]]:
+        settings = load_settings(
+            {
+                "ARTIFACT_LOCAL_ROOT": str(tmp_path / failure.code),
+                "ARTIFACT_CDN_BASE_URL": "https://cdn.example.test",
+                "DATABASE_URL": "postgresql://example.invalid/market",
+            }
+        )
+        store = InMemoryMarketStore()
+        owner = store.upsert_github_user({"id": "100", "login": "alice", "name": "Alice"})
+        plugin = store.register_plugin(
+            owner,
+            {
+                "name": "astrbot_plugin_demo",
+                "display_name": "Demo",
+                "desc": "Demo plugin",
+                "author": "Alice",
+                "repo": "https://github.com/alice/astrbot_plugin_demo",
+                "tags": [],
+            },
+        )
+        plugin = store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.0.0"})
+        repository = InMemoryArtifactRepository(store)
+        storage = LocalArtifactStorage(
+            settings.artifacts.local_root, settings.artifacts.cdn_base_url
+        )
+        service = ArtifactService(
+            repository=repository,
+            storage=storage,
+            github=GithubSourceClient(),
+            max_upload_bytes=settings.artifacts.max_upload_bytes,
+        )
+        runner = ArtifactJobRunner(
+            repository=repository,
+            storage=storage,
+            prechecker=ArchivePrechecker(settings.artifacts),
+            scanner=StaticScanner(),
+            worker_id=f"publish-retry-{failure.code}",
+            lease_seconds=60,
+            poll_seconds=1,
+        )
+        try:
+            submitted = await service.submit_upload(
+                plugin=plugin,
+                user=owner,
+                stream=byte_stream(plugin_zip()),
+            )
+            await runner.run_once()
+            await runner.run_once()
+            await service.approve(
+                artifact_id=submitted["id"],
+                reviewer={"id": "admin", "internal_username": "admin"},
+                reason="passed",
+                idempotency_key=f"approve-{failure.code}",
+            )
+
+            real_publish = storage.publish_if_absent
+            calls = 0
+
+            async def flaky_publish(source_key: str, published_key: str, expected_sha256: str):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise failure
+                return await real_publish(source_key, published_key, expected_sha256)
+
+            storage.publish_if_absent = flaky_publish  # type: ignore[method-assign]
+            await runner.run_once()
+
+            publish_job = next(
+                job
+                for job in repository.jobs.values()
+                if job["artifact_id"] == submitted["id"] and job["type"] == "publish"
+            )
+            if failure.retryable:
+                assert publish_job["status"] == "queued"
+                assert publish_job["attempts"] == 1
+                assert publish_job["last_error_code"] == failure.code
+                assert not any(
+                    ev["event_type"] == "artifact_publish_failed"
+                    for ev in repository.outbox.values()
+                )
+                publish_job["available_at"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+                # Run cleanup_orphan and the retried publish attempt.
+                await runner.run_once()
+                await runner.run_once()
+            return (
+                await repository.get_artifact(submitted["id"]),
+                dict(publish_job),
+                list(repository.outbox.values()),
+            )
+        finally:
+            await service.close()
+
+    transient_artifact, transient_job, transient_outbox = asyncio.run(
+        run_case(
+            ArtifactStorageError(
+                "imgbed_network_error",
+                "ImgBed POST request failed: ReadTimeout",
+                retryable=True,
+            )
+        )
+    )
+    assert transient_artifact["publication_status"] == "published"
+    assert transient_job["status"] == "succeeded"
+    assert transient_job["attempts"] == 2
+    assert any(ev["event_type"] == "artifact_published" for ev in transient_outbox)
+    assert not any(ev["event_type"] == "artifact_publish_failed" for ev in transient_outbox)
+
+    perm_artifact, perm_job, perm_outbox = asyncio.run(
+        run_case(
+            ArtifactStorageError(
+                "imgbed_auth_failed",
+                "ImgBed rejected token (401)",
+                retryable=False,
+            )
+        )
+    )
+    assert perm_artifact["publication_status"] == "publish_failed"
+    assert perm_job["status"] == "failed"
+    assert perm_job["attempts"] == 1
+    assert any(ev["event_type"] == "artifact_publish_failed" for ev in perm_outbox)

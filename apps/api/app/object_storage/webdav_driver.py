@@ -496,7 +496,9 @@ class WebDavObjectStorageDriver:
         except ObjectStorageError:
             raise
         except httpx.HTTPError as exc:
-            raise ObjectStorageError("webdav_network_error", f"WebDAV GET failed: {exc}") from exc
+            raise ObjectStorageError(
+                "webdav_network_error", f"WebDAV GET failed: {exc}", retryable=True
+            ) from exc
         content = b"".join(chunks)
         validate_expected_sha256(expected_sha256, digest.hexdigest())
         return content
@@ -648,7 +650,9 @@ class WebDavObjectStorageDriver:
             raise
         except httpx.HTTPError as exc:
             temporary.unlink(missing_ok=True)
-            raise ObjectStorageError("webdav_network_error", f"WebDAV GET failed: {exc}") from exc
+            raise ObjectStorageError(
+                "webdav_network_error", f"WebDAV GET failed: {exc}", retryable=True
+            ) from exc
         except Exception:
             temporary.unlink(missing_ok=True)
             raise
@@ -1115,6 +1119,7 @@ class WebDavObjectStorageDriver:
             raise ObjectStorageError(
                 "webdav_network_error",
                 f"WebDAV {method} request failed: {exc.__class__.__name__}",
+                retryable=True,
             ) from exc
 
     def _auth_headers(self, *, extra: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -1185,7 +1190,11 @@ def _status_error(code: str, response: httpx.Response) -> ObjectStorageError:
         return ObjectStorageError("webdav_auth_failed", f"WebDAV rejected credentials ({status})")
     if status == 404:
         return ObjectStorageError("object_missing", "WebDAV resource not found")
-    return ObjectStorageError(code, f"WebDAV request returned HTTP {status}")
+    return ObjectStorageError(
+        code,
+        f"WebDAV request returned HTTP {status}",
+        retryable=status == 429 or status >= 500,
+    )
 
 
 def _parse_propfind_xml(
