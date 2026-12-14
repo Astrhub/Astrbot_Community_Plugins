@@ -1,5 +1,7 @@
 import { expect, test, type Route } from "@playwright/test";
 
+test.use({ timezoneId: "Asia/Shanghai" });
+
 const plugin = {
   id: "astrbot_plugin_owned",
   name: "astrbot_plugin_owned",
@@ -27,6 +29,9 @@ async function json(route: Route, body: unknown, status = 200): Promise<void> {
 }
 
 test("authors keep plugin editing while admins have one review entry", async ({ page }) => {
+  await page.route("https://cdn.jsdelivr.net/gh/demo/profile@main/avatar.png", (route) =>
+    route.fulfill({ path: "public/logo.webp", contentType: "image/webp" }),
+  );
   let unlistRequested = false;
   let savedPayload: Record<string, unknown> | null = null;
   let synthesizedLogoRequests = 0;
@@ -191,12 +196,12 @@ test("authors keep plugin editing while admins have one review entry", async ({ 
     display_name: "预览版插件名称",
     desc: plugin.desc,
     tags: plugin.tags,
-    category: plugin.category,
+    category: "utility",
     social_link: "",
   });
 
-  await page.getByRole("button", { name: "下架" }).click();
-  await page.locator(".n-dialog").getByRole("button", { name: "下架" }).click();
+  await page.getByRole("button", { name: "下架", exact: true }).click();
+  await page.locator(".n-dialog").getByRole("button", { name: "下架", exact: true }).click();
   await expect(page.locator(".owner-status-tag", { hasText: "已下架" })).toBeVisible();
   await expect(page.getByRole("button", { name: "申请上架" })).toBeVisible();
   expect(unlistRequested).toBe(true);
