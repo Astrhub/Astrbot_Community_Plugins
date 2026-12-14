@@ -342,7 +342,10 @@ create_app(settings, store)
 | 路由与 SEO | Vue Router 4（`createWebHistory`）、`@unhead/vue` 与后端运行时 HTML 注入（`apps/api/app/seo_render.py`） |
 | 状态管理 | Pinia 3：`stores/plugins.ts`（市场域）、`stores/artifacts.ts`（插件包）、`stores/reviewWorkspace.ts`（审查工作台）、`stores/reviewPolicy.ts`（策略管理） |
 | 网络请求 | 原生 `fetch`（统一携带 `credentials: "include"`） |
+| 运行时校验 | Zod 4（`src/schemas/site.ts`、`src/schemas/bootstrapCache.ts` 校验站点配置、初始化状态与本地缓存） |
 | Markdown 与文档 | `marked` + `marked-alert` + `DOMPurify` + `highlight.js`、`vue-api-playground` |
+
+前端只在 `/v1/site` 返回有效配置时更新站点状态和缓存。`setup_required` 不写入缓存；如果响应中没有有效的布尔标志，前端就查询 `/v1/setup/status`。该公开接口返回 404 表示安装已完成，其他请求错误或无效响应会提示重试。
 
 ### 路由与守卫
 

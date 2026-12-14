@@ -87,4 +87,164 @@ describe("bootstrap cache", () => {
     expect(readCachedUserPreview()).toBeNull();
     expect(localStorage.getItem(USER_PREVIEW_CACHE_KEY)).toBeNull();
   });
+
+  it("accepts legacy partial site cache and strips non-public fields", () => {
+    localStorage.setItem(
+      SITE_CONFIG_CACHE_KEY,
+      JSON.stringify({
+        version: 1,
+        savedAt: Date.now(),
+        value: {
+          name: "Legacy Market",
+          setup_required: true,
+          auth: { github_login_enabled: true, oauth_credential_key_configured: true },
+          contact_email: "ops@example.org",
+        },
+      }),
+    );
+
+    expect(readCachedSiteConfig()).toEqual({
+      name: "Legacy Market",
+      auth: { github_login_enabled: true },
+      contact_email: "ops@example.org",
+    });
+    const stored = JSON.parse(localStorage.getItem(SITE_CONFIG_CACHE_KEY) || "{}");
+    expect(stored.value.setup_required).toBeUndefined();
+    expect(stored.value.auth.oauth_credential_key_configured).toBeUndefined();
+  });
+
+  it("clears only the corrupted cache key and keeps the other entry intact", () => {
+    localStorage.setItem(
+      SITE_CONFIG_CACHE_KEY,
+      JSON.stringify({ version: 1, savedAt: Date.now(), value: { contact_email: 42 } }),
+    );
+    const preview = JSON.stringify({
+      version: 1,
+      savedAt: Date.now(),
+      value: { github_login: "reviewer" },
+    });
+    localStorage.setItem(USER_PREVIEW_CACHE_KEY, preview);
+
+    expect(readCachedSiteConfig()).toBeNull();
+    expect(localStorage.getItem(SITE_CONFIG_CACHE_KEY)).toBeNull();
+    expect(localStorage.getItem(USER_PREVIEW_CACHE_KEY)).toBe(preview);
+  });
+
+  it("does not rewrite cache when only JSON key order differs", () => {
+    const savedAt = Date.now() - 1000;
+    const preview = JSON.stringify({
+      value: { avatar_url: "https://example.com/avatar.png", github_login: "reviewer" },
+      savedAt,
+      version: 1,
+    });
+    localStorage.setItem(USER_PREVIEW_CACHE_KEY, preview);
+
+    expect(readCachedUserPreview()).toEqual({
+      github_login: "reviewer",
+      avatar_url: "https://example.com/avatar.png",
+    });
+    expect(localStorage.getItem(USER_PREVIEW_CACHE_KEY)).toBe(preview);
+  });
+
+  it("clears malformed envelopes and non-finite timestamps", () => {
+    localStorage.setItem(SITE_CONFIG_CACHE_KEY, "{not-json");
+    expect(readCachedSiteConfig()).toBeNull();
+    expect(localStorage.getItem(SITE_CONFIG_CACHE_KEY)).toBeNull();
+
+    localStorage.setItem(
+      USER_PREVIEW_CACHE_KEY,
+      '{"version":1,"savedAt":1e999,"value":{"github_login":"reviewer"}}',
+    );
+    expect(readCachedUserPreview()).toBeNull();
+    expect(localStorage.getItem(USER_PREVIEW_CACHE_KEY)).toBeNull();
+  });
+
+  it("sanitizes cached user previews and rejects empty or wrong-typed previews", () => {
+    const savedAt = Date.now();
+    localStorage.setItem(
+      USER_PREVIEW_CACHE_KEY,
+      JSON.stringify({
+        version: 1,
+        savedAt,
+        value: {
+          github_login: "reviewer",
+          role: "core_admin",
+          access_token: "secret-token",
+          permissions: ["admin"],
+        },
+      }),
+    );
+
+    expect(readCachedUserPreview()).toEqual({ github_login: "reviewer" });
+    const sanitized = localStorage.getItem(USER_PREVIEW_CACHE_KEY) || "";
+    expect(sanitized).not.toContain("core_admin");
+    expect(sanitized).not.toContain("secret-token");
+    expect(sanitized).not.toContain("permissions");
+    expect(JSON.parse(sanitized).savedAt).toBe(savedAt);
+
+    localStorage.setItem(
+      USER_PREVIEW_CACHE_KEY,
+      JSON.stringify({ version: 1, savedAt: Date.now(), value: { role: "core_admin" } }),
+    );
+    expect(readCachedUserPreview()).toBeNull();
+    expect(localStorage.getItem(USER_PREVIEW_CACHE_KEY)).toBeNull();
+
+    localStorage.setItem(
+      USER_PREVIEW_CACHE_KEY,
+      JSON.stringify({
+        version: 1,
+        savedAt: Date.now(),
+        value: { github_login: 42, role: "core_admin" },
+      }),
+    );
+    expect(readCachedUserPreview()).toBeNull();
+    expect(localStorage.getItem(USER_PREVIEW_CACHE_KEY)).toBeNull();
+  });
+
+  it("does not persist an empty user preview", () => {
+    expect(writeCachedUserPreview({ id: "user-1", role: "core_admin" })).toBeNull();
+    expect(localStorage.getItem(USER_PREVIEW_CACHE_KEY)).toBeNull();
+  });
+
+  it("writes only whitelisted public site fields and legal empty strings", () => {
+    const legacyInput = {
+      name: "Market",
+      contact_email: "",
+      docs_url: "",
+      setup_required: true,
+      auth: {
+        github_login_enabled: true,
+        oauth_credential_key_configured: true,
+      },
+      market: { max_plugin_tags: 0 },
+    };
+    writeCachedSiteConfig(legacyInput);
+
+    const raw = localStorage.getItem(SITE_CONFIG_CACHE_KEY) || "";
+    expect(raw).not.toContain("setup_required");
+    expect(raw).not.toContain("oauth_credential_key_configured");
+    expect(readCachedSiteConfig()).toEqual({
+      name: "Market",
+      contact_email: "",
+      docs_url: "",
+      auth: { github_login_enabled: true },
+      market: { max_plugin_tags: 0 },
+    });
+  });
+
+  it("keeps loading when storage reads or writes throw", () => {
+    const getItem = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("storage disabled");
+    });
+    expect(readCachedSiteConfig()).toBeNull();
+    expect(readCachedUserPreview()).toBeNull();
+    getItem.mockRestore();
+
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("quota exceeded");
+    });
+    expect(() => writeCachedSiteConfig({ name: "Market" })).not.toThrow();
+    expect(() => writeCachedUserPreview({ id: "user-1", github_login: "reviewer" })).not.toThrow();
+    setItem.mockRestore();
+  });
 });

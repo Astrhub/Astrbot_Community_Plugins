@@ -156,4 +156,30 @@ describe("bootRecovery", () => {
     expect(mailLink?.getAttribute("href")).toBe("mailto:cached@example.org");
     expect(mailLink?.textContent).toBe("cached@example.org");
   });
+
+  it("marks loading classes for malformed cache records without trusting cached email", () => {
+    localStorage.setItem(
+      "astrhub_site_config_v1",
+      JSON.stringify({ version: 1, savedAt: Date.now(), value: "not-an-object" }),
+    );
+    localStorage.setItem(
+      "astrhub_user_preview_v1",
+      JSON.stringify({ version: 1, savedAt: Date.now(), value: [] }),
+    );
+    document.head.innerHTML =
+      '<meta name="astrhub-repo-url" content="https://github.com/Astrhub/Astrbot_Community_Plugins" />';
+    document.body.innerHTML = `
+      <div id="app"></div>
+      <div id="boot-overlay" class="boot-overlay" aria-hidden="true">
+        <div class="boot-loading-dots"><span></span><span></span><span></span></div>
+      </div>
+    `;
+
+    runInlineBootScript(indexHtml);
+
+    expect(document.documentElement.classList.contains("site-config-loading")).toBe(true);
+    expect(document.documentElement.classList.contains("auth-session-loading")).toBe(true);
+    window.__showBootError?.();
+    expect(document.querySelector('#boot-overlay a[href^="mailto:"]')).toBeNull();
+  });
 });

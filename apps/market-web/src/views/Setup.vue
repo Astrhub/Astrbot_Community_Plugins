@@ -18,6 +18,8 @@
             <div class="card-title">
               <h2>安装向导</h2>
               <n-tag v-if="activated" type="success" :bordered="false">已启用</n-tag>
+              <n-tag v-else-if="statusLoading" type="info" :bordered="false">加载中</n-tag>
+              <n-tag v-else-if="statusError" type="error" :bordered="false">状态加载失败</n-tag>
               <n-tag v-else-if="setupStatus.required" type="warning" :bordered="false"
                 >未完成</n-tag
               >
@@ -31,6 +33,15 @@
                 ? "配置已保存，本地单文件存储已在当前服务中启用。"
                 : "配置已保存，PostgreSQL 和 Redis 已在当前服务中启用。"
             }}
+          </n-alert>
+          <n-alert
+            v-else-if="statusError"
+            type="error"
+            :bordered="false"
+            class="setup-alert"
+            role="alert"
+          >
+            {{ statusError }}
           </n-alert>
           <n-alert v-else type="info" :bordered="false" class="setup-alert">
             {{
@@ -182,21 +193,34 @@
 
           <template #footer>
             <div class="actions">
-              <n-button tertiary :disabled="saving || activated" @click="reloadStatus"
+              <n-button
+                tertiary
+                :disabled="saving || activated"
+                :loading="statusLoading"
+                @click="reloadStatus"
                 >刷新状态</n-button
               >
               <div class="step-actions">
-                <n-button v-if="!isFirstStep" :disabled="saving || activated" @click="previousStep">
+                <n-button
+                  v-if="!isFirstStep"
+                  :disabled="saving || stepActionsDisabled"
+                  @click="previousStep"
+                >
                   上一步
                 </n-button>
-                <n-button v-if="!isLastStep" type="primary" :disabled="activated" @click="nextStep">
+                <n-button
+                  v-if="!isLastStep"
+                  type="primary"
+                  :disabled="stepActionsDisabled"
+                  @click="nextStep"
+                >
                   下一步
                 </n-button>
                 <n-button
                   v-else
                   type="primary"
                   :loading="saving"
-                  :disabled="activated"
+                  :disabled="stepActionsDisabled"
                   @click="save"
                 >
                   保存并启用
@@ -229,6 +253,7 @@ import {
   NTag,
   useMessage,
 } from "naive-ui";
+import type { SetupSavedConfig } from "@/types";
 import { usePluginStore } from "@/stores/plugins";
 import ThemeModeButton from "@/components/ThemeModeButton.vue";
 
@@ -258,6 +283,8 @@ const steps = computed(() =>
 const activeStep = ref(0);
 const saving = ref(false);
 const activated = ref(false);
+const statusLoading = ref(true);
+const statusError = ref("");
 
 const formData = reactive({
   site: {
@@ -288,6 +315,9 @@ const formData = reactive({
 const currentStep = computed(() => steps.value[activeStep.value] || steps.value[0]);
 const isFirstStep = computed(() => activeStep.value === 0);
 const isLastStep = computed(() => activeStep.value === steps.value.length - 1);
+const stepActionsDisabled = computed(
+  () => activated.value || statusLoading.value || statusError.value !== "",
+);
 
 function normalizeNumberFields() {
   formData.postgres.port = Number(formData.postgres.port || 5432);
@@ -295,21 +325,29 @@ function normalizeNumberFields() {
   formData.redis.database = Number(formData.redis.database || 0);
 }
 
-function applySetupConfig(config: Partial<Record<string, any>> = {}) {
-  Object.assign(formData.site, config.site || {});
-  Object.assign(formData.postgres, config.postgres || {});
-  Object.assign(formData.redis, config.redis || {});
-  if (config.admin?.username) formData.admin.username = config.admin.username;
+function applySetupConfig(config: SetupSavedConfig) {
+  Object.assign(formData.site, config.site);
+  Object.assign(formData.postgres, config.postgres);
+  Object.assign(formData.redis, config.redis);
+  if (config.admin.username) formData.admin.username = config.admin.username;
 }
 
 async function reloadStatus() {
-  const status = await loadSetupStatus();
-  if (!status.required) {
-    router.replace("/");
-    return;
+  statusLoading.value = true;
+  statusError.value = "";
+  try {
+    const status = await loadSetupStatus();
+    if (!status.required) {
+      router.replace("/");
+      return;
+    }
+    if (activeStep.value >= steps.value.length) activeStep.value = 0;
+    applySetupConfig(status.saved_setup);
+  } catch {
+    statusError.value = "加载安装状态失败，请稍后重试";
+  } finally {
+    statusLoading.value = false;
   }
-  if (activeStep.value >= steps.value.length) activeStep.value = 0;
-  applySetupConfig(status.saved_setup);
 }
 
 function setupPayload() {

@@ -1,15 +1,20 @@
 // @vitest-environment jsdom
 import { createPinia, setActivePinia } from "pinia";
-import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { SITE_CONFIG_CACHE_KEY } from "@/utils/bootstrapCache";
 import { usePluginStore } from "./plugins";
 
-describe("loadSiteConfig setup_required integration", () => {
-  beforeEach(() => {
-    localStorage.clear();
-    vi.unstubAllGlobals();
-  });
+beforeEach(() => {
+  localStorage.clear();
+  vi.unstubAllGlobals();
+  setActivePinia(createPinia());
+});
 
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe("loadSiteConfig setup_required integration", () => {
   it("propagates setup_required from /v1/site without persisting it to localStorage cache", async () => {
     vi.stubGlobal(
       "fetch",
@@ -205,5 +210,483 @@ describe("loadSiteConfig setup_required integration", () => {
       next_page: null,
       restricted_organizations: [],
     });
+  });
+});
+
+function oauthProvider(
+  provider: "github" | "gitlab" | "gitee" | "atomgit" | "gitea",
+  label: string,
+  enabled = false,
+) {
+  return {
+    provider,
+    label,
+    host: `${provider}.com`,
+    instance_url: `https://${provider}.com`,
+    enabled,
+    configured: enabled,
+    login_path:
+      provider === "github" ? "/v1/auth/github/login" : `/v1/auth/oauth/${provider}/login`,
+  };
+}
+
+const oauthProviders = [
+  oauthProvider("github", "GitHub", true),
+  oauthProvider("gitlab", "GitLab"),
+  oauthProvider("gitee", "Gitee"),
+  oauthProvider("atomgit", "AtomGit"),
+  oauthProvider("gitea", "Gitea"),
+];
+
+describe("loadSiteConfig validation and admin projection", () => {
+  it("keeps memory and cache when /v1/site fails or returns invalid data", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          name: "初始站点",
+          icon_url: "/logo.webp",
+          auth: {
+            github_login_enabled: true,
+            github_app_enabled: true,
+            oauth_providers: oauthProviders,
+            terms_revision: "rev-1",
+          },
+          market: { max_plugin_tags: 0 },
+          setup_required: false,
+        }),
+      }),
+    );
+    setActivePinia(createPinia());
+    const store = usePluginStore();
+    const loaded = await store.loadSiteConfig();
+    expect(loaded.name).toBe("初始站点");
+    expect(loaded.auth.oauth_providers).toHaveLength(5);
+    expect(loaded.auth.terms_revision).toBe("rev-1");
+    expect(loaded.market.max_plugin_tags).toBe(0);
+    const initialConfig = JSON.parse(JSON.stringify(store.siteConfig));
+    const cachedRaw = localStorage.getItem(SITE_CONFIG_CACHE_KEY);
+    expect(cachedRaw).toBeTruthy();
+
+    const badResponses = [
+      vi.fn().mockResolvedValue({ ok: false, status: 500, json: async () => ({ name: "错误" }) }),
+      vi.fn().mockRejectedValue(new Error("network error")),
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => {
+          throw new SyntaxError("bad json");
+        },
+      }),
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({ name: "错误", auth: { github_login_enabled: "true" } }),
+      }),
+      vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) }),
+      vi.fn().mockResolvedValue({ ok: true, json: async () => [] }),
+    ];
+    for (const fetchMock of badResponses) {
+      vi.stubGlobal("fetch", fetchMock);
+      const result = await store.loadSiteConfig();
+      expect(result.setup_required).toBeUndefined();
+      expect(JSON.parse(JSON.stringify(store.siteConfig))).toEqual(initialConfig);
+      expect(localStorage.getItem(SITE_CONFIG_CACHE_KEY)).toBe(cachedRaw);
+    }
+  });
+
+  it("loads a valid legacy cache without setup_required and preserves it on failure", async () => {
+    localStorage.setItem(
+      SITE_CONFIG_CACHE_KEY,
+      JSON.stringify({
+        version: 1,
+        savedAt: Date.now(),
+        value: {
+          name: "缓存站点",
+          icon_url: "/logo.webp",
+          auth: { github_login_enabled: true },
+          market: { max_plugin_tags: 0 },
+        },
+      }),
+    );
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));
+    setActivePinia(createPinia());
+    const store = usePluginStore();
+
+    expect(store.siteConfig.name).toBe("缓存站点");
+    expect(store.siteConfig.auth.github_login_enabled).toBe(true);
+    expect(store.siteConfig.market.max_plugin_tags).toBe(0);
+    expect(store.siteConfig.setup_required).toBeUndefined();
+    const cachedRaw = localStorage.getItem(SITE_CONFIG_CACHE_KEY);
+
+    const loaded = await store.loadSiteConfig();
+    expect(loaded.name).toBe("缓存站点");
+    expect(store.siteConfig.name).toBe("缓存站点");
+    expect(localStorage.getItem(SITE_CONFIG_CACHE_KEY)).toBe(cachedRaw);
+  });
+
+  it("uses a valid setup_required flag independently from invalid site config", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({ setup_required: true, name: 123 }),
+      }),
+    );
+    setActivePinia(createPinia());
+    const store = usePluginStore();
+    const loaded = await store.loadSiteConfig();
+    expect(loaded.setup_required).toBe(true);
+    expect(store.setupStatus.required).toBe(true);
+    expect(store.siteConfig.name).toBe("Astrhub 插件市场");
+    expect(localStorage.getItem(SITE_CONFIG_CACHE_KEY)).toBeNull();
+  });
+
+  it("ignores non-boolean setup_required values", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({ name: "站点", setup_required: "false" }),
+      }),
+    );
+    setActivePinia(createPinia());
+    const store = usePluginStore();
+    const loaded = await store.loadSiteConfig();
+    expect(loaded.setup_required).toBeUndefined();
+    expect(store.setupStatus.required).toBe(false);
+    expect(store.siteConfig.name).toBe("站点");
+  });
+
+  it("projects only validated public fields from admin settings responses", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          name: "旧站点",
+          icon_url: "/old.webp",
+          web_url: "https://old.example.com",
+          subtitle: "old",
+          description: "old",
+          contact_email: "old@example.com",
+          docs_url: "https://docs.example.com",
+          storage_mode: "local",
+          setup_required: false,
+          auth: {
+            github_login_enabled: true,
+            public_login_enabled: true,
+            email_service_enabled: true,
+            github_app_enabled: true,
+            github_app_configured: true,
+            github_app_slug: "app-slug",
+            oauth_providers: oauthProviders,
+            terms_revision: "rev-1",
+          },
+          market: { max_plugin_tags: 8, plugin_auto_approve_enabled: true },
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          saved: true,
+          restart_required: false,
+          settings: {
+            site: {
+              name: "新站点",
+              icon_url: "/new.webp",
+              docs_url: "",
+              storage_mode: "local",
+            },
+            auth: {
+              github_login_enabled: false,
+              public_login_enabled: false,
+              github_app_enabled: false,
+              github_app_slug: "bad-slug",
+              oauth_providers: oauthProviders.slice(0, 1),
+              terms_revision: "changed",
+              oauth_credential_key_configured: true,
+              email_service_enabled: false,
+            },
+            market: {
+              submissions_enabled: false,
+              max_plugin_tags: 0,
+              plugin_auto_approve_enabled: false,
+              api_token: "secret-token",
+              api_token_configured: true,
+            },
+            github: { client_secret: "secret-github" },
+            email: { smtp: { password: "secret-smtp" } },
+          },
+        }),
+      });
+    vi.stubGlobal("fetch", fetchMock);
+    setActivePinia(createPinia());
+    const store = usePluginStore();
+    await store.loadSiteConfig();
+    const cachedAfterLoad = localStorage.getItem(SITE_CONFIG_CACHE_KEY);
+
+    await store.saveSystemSettings({});
+
+    expect(store.siteConfig.name).toBe("新站点");
+    expect(store.siteConfig.icon_url).toBe("/new.webp");
+    expect(store.siteConfig.contact_email).toBe("old@example.com");
+    expect(store.siteConfig.docs_url).toBe("");
+    expect(store.siteConfig.storage_mode).toBe("local");
+    expect(store.siteConfig.auth.github_login_enabled).toBe(false);
+    expect(store.siteConfig.auth.public_login_enabled).toBe(false);
+    expect(store.siteConfig.auth.github_app_enabled).toBe(true);
+    expect(store.siteConfig.auth.github_app_configured).toBe(true);
+    expect(store.siteConfig.auth.github_app_slug).toBe("app-slug");
+    expect(store.siteConfig.auth.oauth_providers).toEqual(oauthProviders);
+    expect(store.siteConfig.auth.terms_revision).toBe("rev-1");
+    expect(store.siteConfig.auth.email_service_enabled).toBe(true);
+    expect(store.siteConfig.auth).not.toHaveProperty("oauth_credential_key_configured");
+    expect(store.siteConfig.market.submissions_enabled).toBe(false);
+    expect(store.siteConfig.market.max_plugin_tags).toBe(0);
+    expect(store.siteConfig.market.plugin_auto_approve_enabled).toBe(true);
+    expect(store.siteConfig.market).not.toHaveProperty("api_token");
+    expect(JSON.stringify(store.siteConfig)).not.toContain("secret");
+    expect(localStorage.getItem(SITE_CONFIG_CACHE_KEY)).toBe(cachedAfterLoad);
+  });
+
+  it("leaves site state unchanged when admin settings response is malformed", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ name: "旧站点", icon_url: "/old.webp" }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          saved: true,
+          settings: { site: { name: 123 }, auth: { oauth_providers: [] } },
+        }),
+      });
+    vi.stubGlobal("fetch", fetchMock);
+    setActivePinia(createPinia());
+    const store = usePluginStore();
+    await store.loadSiteConfig();
+    const before = JSON.parse(JSON.stringify(store.siteConfig));
+    await store.saveSystemSettings({});
+    expect(JSON.parse(JSON.stringify(store.siteConfig))).toEqual(before);
+  });
+});
+
+describe("loadSetupStatus validation", () => {
+  it("parses strict setup status and local mode fields", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          required: true,
+          missing: ["core_admin"],
+          storage_mode: "local",
+          local_data_path: "/data/market-state.json",
+          database_configured: false,
+          redis_configured: false,
+          saved_setup: { site: { name: "已保存站点", icon_url: "/logo.webp" } },
+          restart_required: true,
+        }),
+      }),
+    );
+    setActivePinia(createPinia());
+    const store = usePluginStore();
+    const status = await store.loadSetupStatus();
+    expect(status.required).toBe(true);
+    expect(status.missing).toEqual(["core_admin"]);
+    expect(status.storage_mode).toBe("local");
+    expect(status.local_data_path).toBe("/data/market-state.json");
+    expect(status.database_configured).toBe(false);
+    expect(status.redis_configured).toBe(false);
+    expect(status.restart_required).toBe(true);
+    expect(status.saved_setup.site.name).toBe("已保存站点");
+  });
+
+  it("accepts a minimal valid setup status without coercing missing fields", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({ ok: true, json: async () => ({ required: false }) }),
+    );
+    setActivePinia(createPinia());
+    const store = usePluginStore();
+    const status = await store.loadSetupStatus();
+    expect(status.required).toBe(false);
+    expect(status.missing).toEqual([]);
+    expect(status.storage_mode).toBe("postgres");
+    expect(status.database_configured).toBe(false);
+  });
+
+  it("rejects malformed setup status responses without marking setup complete", async () => {
+    setActivePinia(createPinia());
+    const store = usePluginStore();
+    store.setupStatus = {
+      ...store.setupStatus,
+      required: true,
+      missing: ["core_admin"],
+    };
+    const malformed = [
+      vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) }),
+      vi.fn().mockResolvedValue({ ok: true, json: async () => ({ required: "false" }) }),
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({ required: false, database_configured: "yes" }),
+      }),
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => {
+          throw new SyntaxError("bad json");
+        },
+      }),
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 500,
+        json: async () => ({ required: false }),
+      }),
+      vi.fn().mockRejectedValue(new TypeError("Failed to fetch")),
+    ];
+    for (const fetchMock of malformed) {
+      vi.stubGlobal("fetch", fetchMock);
+      await expect(store.loadSetupStatus()).rejects.toThrow("加载安装状态失败，请稍后重试");
+      expect(store.setupStatus.required).toBe(true);
+      expect(store.setupStatus.missing).toEqual(["core_admin"]);
+    }
+  });
+
+  it("treats only the public setup status 404 as completed", async () => {
+    setActivePinia(createPinia());
+    const store = usePluginStore();
+    store.setupStatus = { ...store.setupStatus, required: true, missing: ["core_admin"] };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({ ok: false, status: 404, json: async () => ({}) }),
+    );
+    const status = await store.loadSetupStatus();
+    expect(status.required).toBe(false);
+    expect(store.setupStatus.missing).toEqual([]);
+
+    store.setupStatus = { ...store.setupStatus, required: true, missing: ["core_admin"] };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({ ok: false, status: 404, json: async () => ({}) }),
+    );
+    await expect(store.loadAdminSetupStatus()).rejects.toThrow("加载安装状态失败，请稍后重试");
+    expect(store.setupStatus.required).toBe(true);
+    expect(store.setupStatus.missing).toEqual(["core_admin"]);
+  });
+
+  it("restores top-level site fallback and drops passwords and unsupported saved_setup fields", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          required: true,
+          site: { name: "顶层站点", icon_url: "/top.webp" },
+          saved_setup: {
+            postgres: {
+              host: "db.internal",
+              port: 5433,
+              database: "market",
+              username: "market",
+              password: "pg-secret",
+              ssl: true,
+              extra: "ignored",
+            },
+            redis: {
+              host: "redis.internal",
+              port: 6380,
+              database: 2,
+              password: "redis-secret",
+              ssl: false,
+            },
+            admin: { username: "root", password: "admin-secret" },
+            auth: { github_login_enabled: true },
+            email: { smtp: { password: "mail-secret" } },
+          },
+        }),
+      }),
+    );
+    const store = usePluginStore();
+    const status = await store.loadSetupStatus();
+
+    expect(status.saved_setup.site.name).toBe("顶层站点");
+    expect(status.saved_setup.site.icon_url).toBe("/top.webp");
+    expect(status.saved_setup.admin).toEqual({ username: "root", password: "" });
+    expect(status.saved_setup.postgres).toEqual({
+      host: "db.internal",
+      port: 5433,
+      database: "market",
+      username: "market",
+      password: "",
+      ssl: true,
+    });
+    expect(status.saved_setup.redis).toMatchObject({
+      host: "redis.internal",
+      port: 6380,
+      database: 2,
+      password: "",
+      ssl: false,
+    });
+    expect(Object.keys(status.saved_setup).sort()).toEqual(["admin", "postgres", "redis", "site"]);
+    expect(Object.keys(status.saved_setup.site).sort()).toEqual([
+      "contact_email",
+      "description",
+      "docs_url",
+      "icon_url",
+      "name",
+      "subtitle",
+      "web_url",
+    ]);
+    expect(status.saved_setup.admin.password).toBe("");
+    expect(status.saved_setup.postgres.password).toBe("");
+    expect(status.saved_setup.redis.password).toBe("");
+    expect(JSON.stringify(status.saved_setup)).not.toContain("secret");
+  });
+
+  it("falls back to top-level site and ignores malformed saved_setup sections", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          required: true,
+          site: { name: "顶层站点", icon_url: "/top.webp" },
+          saved_setup: {
+            site: { name: 123 },
+            postgres: { host: "db", port: "not-a-port", password: "pg-secret", ssl: "yes" },
+            redis: [],
+            admin: { username: { name: "root" }, password: "admin-secret" },
+          },
+        }),
+      }),
+    );
+    const store = usePluginStore();
+    const status = await store.loadSetupStatus();
+
+    expect(status.saved_setup.site.name).toBe("顶层站点");
+    expect(status.saved_setup.site.icon_url).toBe("/top.webp");
+    expect(status.saved_setup.postgres).toMatchObject({
+      host: "127.0.0.1",
+      port: 5432,
+      database: "",
+      username: "",
+      password: "",
+      ssl: false,
+    });
+    expect(status.saved_setup.redis).toMatchObject({
+      host: "127.0.0.1",
+      port: 6379,
+      database: 0,
+      password: "",
+      ssl: false,
+    });
+    expect(status.saved_setup.admin).toEqual({ username: "admin", password: "" });
+    expect(Object.keys(status.saved_setup).sort()).toEqual(["admin", "postgres", "redis", "site"]);
+    expect(status.saved_setup.postgres.password).toBe("");
+    expect(status.saved_setup.redis.password).toBe("");
+    expect(JSON.stringify(status.saved_setup)).not.toContain("secret");
   });
 });
