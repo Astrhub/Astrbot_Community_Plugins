@@ -910,6 +910,12 @@ export const usePluginStore = defineStore("plugins", () => {
     };
   }
 
+  function hasActivatedSetupReceipt(data: unknown): data is Record<string, unknown> {
+    if (!data || typeof data !== "object" || Array.isArray(data)) return false;
+    const receipt = data as Record<string, unknown>;
+    return receipt.saved === true && receipt.activated === true;
+  }
+
   async function saveSetupConfig(
     payload: SetupConfig | SetupSubmitPayload,
   ): Promise<Record<string, unknown>> {
@@ -921,7 +927,10 @@ export const usePluginStore = defineStore("plugins", () => {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "保存失败");
-    await loadSetupStatus();
+    if (!hasActivatedSetupReceipt(data)) {
+      throw new Error("安装结果无法确认，请刷新页面核对");
+    }
+    applySetupRequiredFlag(false);
     return data;
   }
 

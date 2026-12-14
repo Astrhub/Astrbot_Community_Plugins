@@ -237,9 +237,15 @@ describe("site schemas", () => {
       name: "Admin",
       icon_url: "/icon.webp",
       auth: { github_login_enabled: false },
+      market: { max_plugin_tags: 0, plugin_auto_approve_enabled: true },
+    });
+    expect(parseAdminSiteSettings({ market: { plugin_auto_approve_enabled: false } })).toEqual({
+      market: { plugin_auto_approve_enabled: false },
+    });
+    expect(parseAdminSiteSettings({ market: { max_plugin_tags: 0 } })).toEqual({
       market: { max_plugin_tags: 0 },
     });
-    expect(adminSettings?.market).not.toHaveProperty("plugin_auto_approve_enabled");
+    expect(parseAdminSiteSettings({ market: { plugin_auto_approve_enabled: "true" } })).toBeNull();
     expect(parseAdminSiteSettings({ site: { name: 1 } })).toBeNull();
     expect(parseAdminSiteSettings({ site: {}, auth: {}, market: {} })).toBeNull();
     expect(parseAdminSiteSettings({})).toBeNull();

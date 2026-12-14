@@ -167,4 +167,56 @@ describe("Setup wizard modes", () => {
     expect(routerReplace).toHaveBeenCalledWith("/");
     wrapper.unmount();
   });
+
+  it("keeps setup incomplete and shows the receipt error when /v1/setup lacks valid flags", async () => {
+    messages.success.mockClear();
+    messages.error.mockClear();
+    routerReplace.mockClear();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          required: true,
+          missing: ["core_admin"],
+          storage_mode: "local",
+          local_data_path: "/var/lib/astrbot-market/data/market-state.json",
+          database_configured: false,
+          redis_configured: false,
+          saved_setup: { site: { name: "未完成站点", icon_url: "/logo.webp" } },
+          restart_required: false,
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ saved: true, activated: "true" }),
+      });
+    vi.stubGlobal("fetch", fetchMock);
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    const store = usePluginStore();
+    const wrapper = mount(Setup, { global: { plugins: [pinia] } });
+    await flushPromises();
+
+    const nextButton = () => wrapper.findAll("button").find((button) => button.text() === "下一步");
+    await nextButton()!.trigger("click");
+    await flushPromises();
+    await wrapper.get('input[type="password"]').setValue("password123");
+    await nextButton()!.trigger("click");
+    await flushPromises();
+
+    const saveButton = wrapper.findAll("button").find((button) => button.text() === "保存并启用");
+    await saveButton!.trigger("click");
+    await flushPromises();
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1][1]).toMatchObject({ method: "POST" });
+    expect(messages.error).toHaveBeenCalledWith("安装结果无法确认，请刷新页面核对");
+    expect(messages.success).not.toHaveBeenCalled();
+    expect(store.setupStatus.required).toBe(true);
+    expect(store.setupStatus.missing).toEqual(["core_admin"]);
+    expect(routerReplace).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
 });

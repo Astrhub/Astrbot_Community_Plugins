@@ -14,6 +14,14 @@ vi.mock("vue-router", () => ({
 }));
 vi.mock("@unhead/vue", () => ({ useHead: vi.fn() }));
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
 describe("App boot initialization", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -22,14 +30,15 @@ describe("App boot initialization", () => {
     routeState.path = "/";
   });
 
-  it("shows a retryable fixed Chinese error when setup status fails without locking loading", async () => {
+  it("keeps the boot error visible with loading feedback during retry and prevents duplicate requests", async () => {
     document.documentElement.classList.add("site-config-loading", "auth-session-loading");
     const pinia = createTestingPinia({ createSpy: vi.fn });
     const store = usePluginStore(pinia);
     vi.mocked(store.loadSiteConfig).mockResolvedValue({ ...store.siteConfig });
+    const retryStatus = deferred<typeof store.setupStatus>();
     vi.mocked(store.loadSetupStatus)
       .mockRejectedValueOnce(new Error("内部异常细节"))
-      .mockResolvedValueOnce({ ...store.setupStatus, required: false });
+      .mockReturnValueOnce(retryStatus.promise);
     vi.mocked(store.loadCurrentUser).mockResolvedValue(undefined);
     const wrapper = mount(App, {
       global: {
@@ -48,14 +57,56 @@ describe("App boot initialization", () => {
     expect(wrapper.find(".app-boot-error").exists()).toBe(true);
 
     const retryButton = wrapper.findAll("button").find((button) => button.text() === "重试");
+    void retryButton!.trigger("click");
     await retryButton!.trigger("click");
+    await flushPromises();
+
+    expect(wrapper.find(".app-boot-error").exists()).toBe(true);
+    expect(wrapper.text()).toContain("加载安装状态失败，请稍后重试");
+    expect(retryButton!.classes()).toContain("n-button--loading");
+    expect(store.loadSetupStatus).toHaveBeenCalledTimes(2);
+    expect(store.loadCurrentUser).not.toHaveBeenCalled();
+
+    await retryButton!.trigger("click");
+    await flushPromises();
+    expect(store.loadSetupStatus).toHaveBeenCalledTimes(2);
+
+    retryStatus.resolve({ ...store.setupStatus, required: false });
     await flushPromises();
 
     expect(store.loadSetupStatus).toHaveBeenCalledTimes(2);
     expect(store.loadCurrentUser).toHaveBeenCalledTimes(1);
     expect(routerReplace).not.toHaveBeenCalled();
     expect(wrapper.text()).not.toContain("加载安装状态失败");
+    expect(wrapper.find(".app-boot-error").exists()).toBe(false);
     expect(document.documentElement.classList.contains("auth-session-loading")).toBe(false);
+    wrapper.unmount();
+  });
+
+  it("clears the boot error after a successful retry redirects to setup", async () => {
+    const pinia = createTestingPinia({ createSpy: vi.fn });
+    const store = usePluginStore(pinia);
+    vi.mocked(store.loadSiteConfig).mockResolvedValue({ ...store.siteConfig });
+    vi.mocked(store.loadSetupStatus)
+      .mockRejectedValueOnce(new Error("首次失败"))
+      .mockResolvedValueOnce({ ...store.setupStatus, required: true });
+    const wrapper = mount(App, {
+      global: {
+        plugins: [pinia],
+        stubs: { RouterView: true, BackToTop: true, IrisMask: true },
+      },
+    });
+
+    await flushPromises();
+    expect(wrapper.find(".app-boot-error").exists()).toBe(true);
+
+    const retryButton = wrapper.findAll("button").find((button) => button.text() === "重试");
+    await retryButton!.trigger("click");
+    await flushPromises();
+
+    expect(routerReplace).toHaveBeenCalledWith("/setup");
+    expect(store.loadCurrentUser).not.toHaveBeenCalled();
+    expect(wrapper.find(".app-boot-error").exists()).toBe(false);
     wrapper.unmount();
   });
 

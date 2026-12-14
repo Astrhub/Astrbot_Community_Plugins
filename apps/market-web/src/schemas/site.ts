@@ -52,13 +52,6 @@ const publicMarketSchema = z.object({
   plugin_auto_approve_enabled: z.boolean().optional(),
 });
 
-const adminMarketSchema = z.object({
-  submissions_enabled: z.boolean().optional(),
-  comments_enabled: z.boolean().optional(),
-  likes_enabled: z.boolean().optional(),
-  max_plugin_tags: z.number().int().min(0).optional(),
-});
-
 const publicSiteSchema = siteFieldsSchema.extend({
   storage_mode: z.enum(["local", "postgres"]).optional(),
   auth: publicAuthSchema.optional(),
@@ -70,7 +63,7 @@ export type SiteConfigPatch = z.infer<typeof publicSiteSchema>;
 const adminSiteSettingsSchema = z.object({
   site: siteFieldsSchema.optional(),
   auth: authSettingsSchema.optional(),
-  market: adminMarketSchema.optional(),
+  market: publicMarketSchema.optional(),
 });
 
 const savedPostgresSchema = z.object({

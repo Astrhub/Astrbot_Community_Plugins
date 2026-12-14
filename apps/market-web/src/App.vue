@@ -43,7 +43,6 @@ const bootRetrying = ref(false);
 async function initializeApp(): Promise<void> {
   if (bootRetrying.value) return;
   bootRetrying.value = true;
-  bootError.value = "";
   try {
     let loadedSite: SiteConfig | null = null;
     try {
@@ -64,9 +63,11 @@ async function initializeApp(): Promise<void> {
     }
     if (setupRequired) {
       if (route.path !== "/setup") await router.replace("/setup");
+      bootError.value = "";
       return;
     }
     await store.loadCurrentUser();
+    bootError.value = "";
   } catch {
     bootError.value = "加载站点状态失败，请稍后重试";
   } finally {

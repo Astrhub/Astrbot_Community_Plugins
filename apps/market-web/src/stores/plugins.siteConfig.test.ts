@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { createPinia, setActivePinia } from "pinia";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import type { SetupSubmitPayload } from "@/types";
 import { SITE_CONFIG_CACHE_KEY } from "@/utils/bootstrapCache";
 import { usePluginStore } from "./plugins";
 
@@ -443,10 +444,16 @@ describe("loadSiteConfig validation and admin projection", () => {
     expect(store.siteConfig.auth).not.toHaveProperty("oauth_credential_key_configured");
     expect(store.siteConfig.market.submissions_enabled).toBe(false);
     expect(store.siteConfig.market.max_plugin_tags).toBe(0);
-    expect(store.siteConfig.market.plugin_auto_approve_enabled).toBe(true);
+    expect(store.siteConfig.market.plugin_auto_approve_enabled).toBe(false);
     expect(store.siteConfig.market).not.toHaveProperty("api_token");
+    expect(store.siteConfig.market).not.toHaveProperty("api_token_configured");
+    expect(store.siteConfig).not.toHaveProperty("github");
+    expect(store.siteConfig).not.toHaveProperty("email");
     expect(JSON.stringify(store.siteConfig)).not.toContain("secret");
     expect(localStorage.getItem(SITE_CONFIG_CACHE_KEY)).toBe(cachedAfterLoad);
+    expect(cachedAfterLoad ?? "").not.toContain("secret");
+    expect(cachedAfterLoad ?? "").not.toContain("oauth_credential_key_configured");
+    expect(cachedAfterLoad ?? "").not.toContain("api_token");
   });
 
   it("leaves site state unchanged when admin settings response is malformed", async () => {
@@ -688,5 +695,143 @@ describe("loadSetupStatus validation", () => {
     expect(status.saved_setup.postgres.password).toBe("");
     expect(status.saved_setup.redis.password).toBe("");
     expect(JSON.stringify(status.saved_setup)).not.toContain("secret");
+  });
+});
+
+describe("saveSetupConfig receipt handling", () => {
+  const setupPayloads: ["local" | "postgres", SetupSubmitPayload][] = [
+    [
+      "local",
+      {
+        site: { name: "本地站点", icon_url: "/logo.webp" },
+        admin: { username: "admin", password: "password123" },
+      },
+    ],
+    [
+      "postgres",
+      {
+        site: { name: "完整站点", icon_url: "/logo.webp" },
+        admin: { username: "admin", password: "password123" },
+        postgres: {
+          host: "db.internal",
+          port: 5432,
+          database: "market",
+          username: "market",
+          password: "pg-secret",
+          ssl: false,
+        },
+        redis: {
+          host: "redis.internal",
+          port: 6379,
+          database: 0,
+          password: "redis-secret",
+          ssl: false,
+        },
+      },
+    ],
+  ];
+
+  it.each(setupPayloads)(
+    "completes %s setup after one POST with a valid saved and activated receipt",
+    async (mode, payload) => {
+      const fetchMock = vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({ saved: true, activated: true, restart_required: false }),
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      setActivePinia(createPinia());
+      const store = usePluginStore();
+      store.setupStatus = {
+        ...store.setupStatus,
+        required: true,
+        missing: ["core_admin"],
+        storage_mode: mode,
+        saved_setup: {
+          ...store.setupStatus.saved_setup,
+          site: { ...store.setupStatus.saved_setup.site, name: "待完成站点" },
+          admin: { username: "pending", password: "" },
+        },
+      };
+
+      await expect(store.saveSetupConfig(payload)).resolves.toMatchObject({
+        saved: true,
+        activated: true,
+      });
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+      expect(url).toContain("/v1/setup");
+      expect(init.method).toBe("POST");
+      expect(init.body).toBe(JSON.stringify(payload));
+      expect(store.setupStatus.required).toBe(false);
+      expect(store.setupStatus.missing).toEqual([]);
+      expect(store.setupStatus.saved_setup.site.name).toBe("Astrhub 插件市场");
+      expect(store.setupStatus.saved_setup.admin).toEqual({ username: "admin", password: "" });
+    },
+  );
+
+  it("keeps pending setup state and business error when /v1/setup returns an error", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 400,
+      json: async () => ({ error: "核心管理员密码至少 8 位" }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    setActivePinia(createPinia());
+    const store = usePluginStore();
+    store.setupStatus = {
+      ...store.setupStatus,
+      required: true,
+      missing: ["core_admin"],
+      saved_setup: {
+        ...store.setupStatus.saved_setup,
+        site: { ...store.setupStatus.saved_setup.site, name: "未完成站点" },
+      },
+    };
+    const before = JSON.parse(JSON.stringify(store.setupStatus));
+
+    await expect(store.saveSetupConfig(setupPayloads[0][1])).rejects.toThrow(
+      "核心管理员密码至少 8 位",
+    );
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(JSON.stringify(store.setupStatus))).toEqual(before);
+  });
+
+  const invalidReceipts: [string, () => Promise<unknown>][] = [
+    [
+      "an HTML response",
+      async () => {
+        throw new SyntaxError("Unexpected token <");
+      },
+    ],
+    ["an empty object", async () => ({})],
+    ["string boolean flags", async () => ({ saved: "true", activated: "true" })],
+    ["a missing activation flag", async () => ({ saved: true })],
+  ];
+
+  it.each(invalidReceipts)("rejects %s without changing setup state", async (_label, json) => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json });
+    vi.stubGlobal("fetch", fetchMock);
+    setActivePinia(createPinia());
+    const store = usePluginStore();
+    store.setupStatus = {
+      ...store.setupStatus,
+      required: true,
+      missing: ["core_admin"],
+      saved_setup: {
+        ...store.setupStatus.saved_setup,
+        site: { ...store.setupStatus.saved_setup.site, name: "未完成站点" },
+      },
+    };
+    const before = JSON.parse(JSON.stringify(store.setupStatus));
+
+    await expect(store.saveSetupConfig(setupPayloads[0][1])).rejects.toThrow(
+      "安装结果无法确认，请刷新页面核对",
+    );
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(JSON.stringify(store.setupStatus))).toEqual(before);
   });
 });
