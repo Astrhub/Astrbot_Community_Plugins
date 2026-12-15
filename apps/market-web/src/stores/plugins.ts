@@ -1,4 +1,4 @@
-import { ref, shallowRef, computed, watch } from "vue";
+import { ref, shallowRef, computed, watch, onScopeDispose } from "vue";
 import { defineStore } from "pinia";
 import type {
   Announcement,
@@ -43,6 +43,7 @@ import type {
 } from "@/types";
 import {
   clearCachedUserPreview,
+  isUserPreviewStorageEvent,
   readCachedSiteConfig,
   readCachedUserPreview,
   writeCachedSiteConfig,
@@ -56,6 +57,22 @@ import {
   type SetupStatusPayload,
   type SiteConfigPatch,
 } from "@/schemas/site";
+import {
+  parseUser,
+  parseLoginResponse,
+  parsePasswordChangeResponse,
+  parseAvatarResponse,
+  parseUnbindOAuthResponse,
+  parseEmailChangeVerifyResponse,
+  parseEmailChangeRequestResponse,
+  parsePasswordResetVerifyResponse,
+  parseOAuthIdentitiesResponse,
+  parseSessionListResponse,
+  parseSessionRevokeResponse,
+  parseRevokeOthersResponse,
+  type EmailChangeRequestResult,
+  type OAuthIdentityRecord,
+} from "@/schemas/user";
 import { MAX_SEARCH_QUERY_LENGTH, quickSearchPlugins } from "@/utils/pluginSearch";
 
 const normalizeBaseUrl = (value: string | undefined): string =>
@@ -371,6 +388,8 @@ export const usePluginStore = defineStore("plugins", () => {
   const plugins = ref<Plugin[]>([]);
   const myDelegatedPlugins = shallowRef<Plugin[]>([]);
   const announcements = ref<Announcement[]>([]);
+  let authEpoch = 0;
+  let loadCurrentUserEpoch = -1;
   const currentUser = ref<User | null>(null);
   const currentUserPreview = shallowRef(readCachedUserPreview());
   const currentUserError = shallowRef("");
@@ -1249,6 +1268,7 @@ export const usePluginStore = defineStore("plugins", () => {
   }
 
   async function uploadMyAvatar(file: File): Promise<User> {
+    const epoch = authEpoch;
     const form = new FormData();
     form.append("file", file);
     const response = await fetch(`${apiBaseUrl}/v1/me/avatar`, {
@@ -1258,23 +1278,26 @@ export const usePluginStore = defineStore("plugins", () => {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "上传头像失败");
-    currentUser.value = data.user;
-    currentUserPreview.value = writeCachedUserPreview(data.user);
-    currentUserLoaded = true;
-    return data.user;
+    const receipt = parseAvatarResponse(data);
+    if (!receipt) rejectInvalidReceipt();
+    const parsed = receipt.user;
+    if (epoch === authEpoch) adoptCurrentUser(parsed);
+    return parsed;
   }
 
   async function deleteMyAvatar(): Promise<User> {
+    const epoch = authEpoch;
     const response = await fetch(`${apiBaseUrl}/v1/me/avatar`, {
       method: "DELETE",
       credentials: "include",
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "清除头像失败");
-    currentUser.value = data.user;
-    currentUserPreview.value = writeCachedUserPreview(data.user);
-    currentUserLoaded = true;
-    return data.user;
+    const receipt = parseAvatarResponse(data);
+    if (!receipt) rejectInvalidReceipt();
+    const parsed = receipt.user;
+    if (epoch === authEpoch) adoptCurrentUser(parsed);
+    return parsed;
   }
 
   function updatePluginInList(plugin: Plugin): void {
@@ -1603,14 +1626,16 @@ export const usePluginStore = defineStore("plugins", () => {
   }
 
   async function loadUnreadNotificationCount(): Promise<number> {
+    const epoch = authEpoch;
     const response = await fetch(`${apiBaseUrl}/v1/me/notifications/unread-count`, {
       credentials: "include",
       cache: "no-store",
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "加载未读消息失败");
-    unreadNotificationCount.value = Number(data.count || 0);
-    return unreadNotificationCount.value;
+    const count = Number(data.count || 0);
+    if (epoch === authEpoch) unreadNotificationCount.value = count;
+    return count;
   }
 
   async function markNotificationsRead(): Promise<number> {
@@ -1805,43 +1830,84 @@ export const usePluginStore = defineStore("plugins", () => {
     return data as CommentImageUpload;
   }
 
+  function adoptCurrentUser(user: User): void {
+    if (String(currentUser.value?.id ?? "") !== String(user.id)) authEpoch += 1;
+    currentUser.value = user;
+    currentUserPreview.value = writeCachedUserPreview(user);
+    currentUserError.value = "";
+    currentUserLoaded = true;
+  }
+
+  function refreshUnreadCount(): void {
+    const epoch = authEpoch;
+    void loadUnreadNotificationCount().catch(() => {
+      if (epoch === authEpoch) unreadNotificationCount.value = 0;
+    });
+  }
+
+  function rejectInvalidReceipt(): never {
+    void loadCurrentUser({ force: true });
+    throw new Error("服务器返回异常，请刷新页面确认结果");
+  }
+
   async function loadCurrentUser(options: { force?: boolean } = {}): Promise<void> {
     const { force = false } = options;
-    if (loadCurrentUserPromise) return loadCurrentUserPromise;
-    if (currentUserLoaded && !force) return;
-    loadCurrentUserPromise = (async () => {
+    if (loadCurrentUserPromise) {
+      if (loadCurrentUserEpoch === authEpoch) return loadCurrentUserPromise;
+    } else if (currentUserLoaded && !force) {
+      return;
+    }
+    const epoch = authEpoch;
+    const request = (async () => {
       try {
         const response = await fetch(`${apiBaseUrl}/v1/me`, { credentials: "include" });
         if (response.status === 401 || response.status === 403) {
-          currentUser.value = null;
-          currentUserPreview.value = null;
-          clearCachedUserPreview();
-          unreadNotificationCount.value = 0;
-          currentUserError.value = "";
-          currentUserLoaded = true;
+          if (epoch === authEpoch) clearLocalAuthState();
           return;
         }
         if (!response.ok) {
-          currentUserError.value = `验证登录状态失败（HTTP ${response.status}）`;
+          if (epoch === authEpoch) {
+            currentUserError.value = `验证登录状态失败（HTTP ${response.status}）`;
+          }
           return;
         }
-        const user = (await response.json()) as User;
-        currentUser.value = user;
-        currentUserPreview.value = writeCachedUserPreview(user);
-        currentUserError.value = "";
-        currentUserLoaded = true;
-        void loadUnreadNotificationCount().catch(() => {
-          unreadNotificationCount.value = 0;
-        });
+        let data: unknown = null;
+        try {
+          data = await response.json();
+        } catch {
+          // 非 JSON 正文按异常回执处理
+        }
+        const user = parseUser(data);
+        if (!user) {
+          if (epoch === authEpoch) currentUserError.value = "服务器返回异常，请刷新页面确认结果";
+          return;
+        }
+        if (epoch !== authEpoch) return;
+        adoptCurrentUser(user);
+        refreshUnreadCount();
       } catch {
-        currentUserError.value = "网络异常，暂时无法验证登录状态";
+        if (epoch === authEpoch) currentUserError.value = "网络异常，暂时无法验证登录状态";
       }
     })();
+    loadCurrentUserPromise = request;
+    loadCurrentUserEpoch = epoch;
     try {
-      await loadCurrentUserPromise;
+      await request;
     } finally {
-      loadCurrentUserPromise = null;
+      if (loadCurrentUserPromise === request) loadCurrentUserPromise = null;
     }
+  }
+
+  function handleUserPreviewStorageEvent(event: StorageEvent): void {
+    if (!isUserPreviewStorageEvent(event)) return;
+    authEpoch += 1;
+    currentUserPreview.value = readCachedUserPreview();
+    void loadCurrentUser({ force: true });
+  }
+
+  if (typeof window !== "undefined") {
+    window.addEventListener("storage", handleUserPreviewStorageEvent);
+    onScopeDispose(() => window.removeEventListener("storage", handleUserPreviewStorageEvent));
   }
 
   function loginWithOAuth(
@@ -1923,6 +1989,7 @@ export const usePluginStore = defineStore("plugins", () => {
     password: string;
     trust_device?: boolean;
   }): Promise<User> {
+    const epoch = authEpoch;
     const response = await fetch(`${apiBaseUrl}/v1/auth/internal/login`, {
       method: "POST",
       credentials: "include",
@@ -1931,25 +1998,16 @@ export const usePluginStore = defineStore("plugins", () => {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(apiErrorMessage(data, "登录失败"));
-    currentUser.value = data.user;
-    currentUserPreview.value = writeCachedUserPreview(data.user);
-    currentUserError.value = "";
-    currentUserLoaded = true;
-    void loadUnreadNotificationCount().catch(() => {
-      unreadNotificationCount.value = 0;
-    });
-    return data.user;
+    return applyAuthenticatedUser(data, epoch);
   }
 
-  async function applyAuthenticatedUser(user: User): Promise<User> {
-    currentUser.value = user;
-    currentUserPreview.value = writeCachedUserPreview(user);
-    currentUserError.value = "";
-    currentUserLoaded = true;
-    void loadUnreadNotificationCount().catch(() => {
-      unreadNotificationCount.value = 0;
-    });
-    return user;
+  async function applyAuthenticatedUser(payload: unknown, epoch: number): Promise<User> {
+    const receipt = parseLoginResponse(payload);
+    if (!receipt) rejectInvalidReceipt();
+    if (epoch !== authEpoch) throw new Error("登录状态已变化，请重新登录");
+    adoptCurrentUser(receipt.user);
+    refreshUnreadCount();
+    return receipt.user;
   }
 
   async function registerWithEmailDirect(payload: {
@@ -1958,6 +2016,7 @@ export const usePluginStore = defineStore("plugins", () => {
     password: string;
     trust_device?: boolean;
   }): Promise<User> {
+    const epoch = authEpoch;
     const response = await fetch(`${apiBaseUrl}/v1/auth/email/register`, {
       method: "POST",
       credentials: "include",
@@ -1967,7 +2026,7 @@ export const usePluginStore = defineStore("plugins", () => {
     const data = await response.json().catch(() => ({}));
     if (!response.ok)
       throw Object.assign(new Error(apiErrorMessage(data, "注册失败")), { code: data.code });
-    return applyAuthenticatedUser(data.user);
+    return applyAuthenticatedUser(data, epoch);
   }
 
   async function requestEmailRegisterCode(payload: {
@@ -1992,6 +2051,7 @@ export const usePluginStore = defineStore("plugins", () => {
     code: string;
     trust_device?: boolean;
   }): Promise<User> {
+    const epoch = authEpoch;
     const response = await fetch(`${apiBaseUrl}/v1/auth/email/register/verify`, {
       method: "POST",
       credentials: "include",
@@ -2001,7 +2061,7 @@ export const usePluginStore = defineStore("plugins", () => {
     const data = await response.json().catch(() => ({}));
     if (!response.ok)
       throw Object.assign(new Error(apiErrorMessage(data, "验证码校验失败")), { code: data.code });
-    return applyAuthenticatedUser(data.user);
+    return applyAuthenticatedUser(data, epoch);
   }
 
   async function requestPasswordResetCode(payload: {
@@ -2025,7 +2085,7 @@ export const usePluginStore = defineStore("plugins", () => {
     reset_id: string;
     code: string;
     new_password: string;
-  }): Promise<{ ok: boolean }> {
+  }): Promise<{ reset: true }> {
     const response = await fetch(`${apiBaseUrl}/v1/auth/email/password-reset/verify`, {
       method: "POST",
       credentials: "include",
@@ -2035,7 +2095,9 @@ export const usePluginStore = defineStore("plugins", () => {
     const data = await response.json().catch(() => ({}));
     if (!response.ok)
       throw Object.assign(new Error(apiErrorMessage(data, "密码重置失败")), { code: data.code });
-    return data;
+    const receipt = parsePasswordResetVerifyResponse(data);
+    if (!receipt) rejectInvalidReceipt();
+    return receipt;
   }
 
   async function updateMyPassword(payload: {
@@ -2043,6 +2105,7 @@ export const usePluginStore = defineStore("plugins", () => {
     new_password: string;
     email?: string;
   }): Promise<User> {
+    const epoch = authEpoch;
     const response = await fetch(`${apiBaseUrl}/v1/me/password`, {
       method: "POST",
       credentials: "include",
@@ -2052,24 +2115,17 @@ export const usePluginStore = defineStore("plugins", () => {
     const data = await response.json().catch(() => ({}));
     if (!response.ok)
       throw Object.assign(new Error(apiErrorMessage(data, "更新密码失败")), { code: data.code });
-    if (data.user) {
-      currentUser.value = data.user;
-      currentUserPreview.value = writeCachedUserPreview(data.user);
-      return data.user;
-    }
-    return currentUser.value as User;
+    const receipt = parsePasswordChangeResponse(data);
+    if (!receipt) rejectInvalidReceipt();
+    if (epoch === authEpoch) adoptCurrentUser(receipt.user);
+    return receipt.user;
   }
 
   async function requestEmailChange(payload: {
     current_password: string;
     new_email: string;
-  }): Promise<{
-    completed?: boolean;
-    verification_required?: boolean;
-    change_id?: string;
-    expires_in?: number;
-    user?: User;
-  }> {
+  }): Promise<EmailChangeRequestResult> {
+    const epoch = authEpoch;
     const response = await fetch(`${apiBaseUrl}/v1/me/email/change/request`, {
       method: "POST",
       credentials: "include",
@@ -2079,14 +2135,14 @@ export const usePluginStore = defineStore("plugins", () => {
     const data = await response.json().catch(() => ({}));
     if (!response.ok)
       throw Object.assign(new Error(apiErrorMessage(data, "修改邮箱失败")), { code: data.code });
-    if (data.user) {
-      currentUser.value = data.user;
-      currentUserPreview.value = writeCachedUserPreview(data.user);
-    }
-    return data;
+    const receipt = parseEmailChangeRequestResponse(data);
+    if (!receipt) rejectInvalidReceipt();
+    if (receipt.completed && epoch === authEpoch) adoptCurrentUser(receipt.user);
+    return receipt;
   }
 
   async function verifyEmailChange(payload: { change_id: string; code: string }): Promise<User> {
+    const epoch = authEpoch;
     const response = await fetch(`${apiBaseUrl}/v1/me/email/change/verify`, {
       method: "POST",
       credentials: "include",
@@ -2096,25 +2152,26 @@ export const usePluginStore = defineStore("plugins", () => {
     const data = await response.json().catch(() => ({}));
     if (!response.ok)
       throw Object.assign(new Error(apiErrorMessage(data, "验证新邮箱失败")), { code: data.code });
-    if (data.user) {
-      currentUser.value = data.user;
-      currentUserPreview.value = writeCachedUserPreview(data.user);
-      return data.user;
-    }
-    return currentUser.value as User;
+    const receipt = parseEmailChangeVerifyResponse(data);
+    if (!receipt) rejectInvalidReceipt();
+    if (epoch === authEpoch) adoptCurrentUser(receipt.user);
+    return receipt.user;
   }
 
-  async function loadMyOAuthIdentities(): Promise<Record<string, unknown>[]> {
+  async function loadMyOAuthIdentities(): Promise<OAuthIdentityRecord[]> {
     const response = await fetch(`${apiBaseUrl}/v1/me/oauth-identities`, {
       credentials: "include",
       cache: "no-store",
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(apiErrorMessage(data, "加载 OAuth 绑定失败"));
-    return Array.isArray(data.items) ? data.items : [];
+    const receipt = parseOAuthIdentitiesResponse(data);
+    if (!receipt) rejectInvalidReceipt();
+    return receipt.items;
   }
 
   async function unbindMyOAuthIdentity(identityId: string): Promise<User> {
+    const epoch = authEpoch;
     const response = await fetch(
       `${apiBaseUrl}/v1/me/oauth-identities/${encodeURIComponent(identityId)}`,
       {
@@ -2125,12 +2182,10 @@ export const usePluginStore = defineStore("plugins", () => {
     const data = await response.json().catch(() => ({}));
     if (!response.ok)
       throw Object.assign(new Error(apiErrorMessage(data, "解绑 OAuth 失败")), { code: data.code });
-    if (data.user) {
-      currentUser.value = data.user;
-      currentUserPreview.value = writeCachedUserPreview(data.user);
-      return data.user;
-    }
-    return currentUser.value as User;
+    const receipt = parseUnbindOAuthResponse(data);
+    if (!receipt) rejectInvalidReceipt();
+    if (epoch === authEpoch) adoptCurrentUser(receipt.user);
+    return receipt.user;
   }
 
   function clearLocalAuthState(): void {
@@ -2140,6 +2195,7 @@ export const usePluginStore = defineStore("plugins", () => {
     currentUserError.value = "";
     currentUserLoaded = true;
     unreadNotificationCount.value = 0;
+    authEpoch += 1;
   }
 
   async function loadMySessions(): Promise<UserSession[]> {
@@ -2149,23 +2205,25 @@ export const usePluginStore = defineStore("plugins", () => {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(apiErrorMessage(data, "加载登录设备失败"));
-    return Array.isArray(data.items) ? (data.items as UserSession[]) : [];
+    const receipt = parseSessionListResponse(data);
+    if (!receipt) rejectInvalidReceipt();
+    return receipt.items;
   }
 
   async function revokeMySession(
     sessionId: string,
   ): Promise<{ revoked: boolean; is_current: boolean }> {
+    const epoch = authEpoch;
     const response = await fetch(`${apiBaseUrl}/v1/me/sessions/${encodeURIComponent(sessionId)}`, {
       method: "DELETE",
       credentials: "include",
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(apiErrorMessage(data, "下线设备失败"));
-    const isCurrent = Boolean(data.is_current);
-    if (isCurrent) {
-      clearLocalAuthState();
-    }
-    return { revoked: Boolean(data.revoked), is_current: isCurrent };
+    const receipt = parseSessionRevokeResponse(data);
+    if (!receipt) rejectInvalidReceipt();
+    if (receipt.is_current && epoch === authEpoch) clearLocalAuthState();
+    return receipt;
   }
 
   async function revokeOtherSessions(): Promise<{ revoked_count: number }> {
@@ -2175,21 +2233,25 @@ export const usePluginStore = defineStore("plugins", () => {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(apiErrorMessage(data, "注销其他设备失败"));
-    return { revoked_count: Number(data.revoked_count || 0) };
+    const receipt = parseRevokeOthersResponse(data);
+    if (!receipt) rejectInvalidReceipt();
+    return receipt;
   }
 
   async function logout(): Promise<void> {
+    const epoch = authEpoch;
     try {
       await fetch(`${apiBaseUrl}/v1/auth/logout`, {
         method: "POST",
         credentials: "include",
       });
     } finally {
-      clearLocalAuthState();
+      if (epoch === authEpoch) clearLocalAuthState();
     }
   }
 
   async function updateProfile(payload: Partial<User> & Record<string, unknown>): Promise<User> {
+    const epoch = authEpoch;
     const response = await fetch(`${apiBaseUrl}/v1/me/profile`, {
       method: "PATCH",
       credentials: "include",
@@ -2198,10 +2260,10 @@ export const usePluginStore = defineStore("plugins", () => {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.detail || data.error || "更新失败");
-    currentUser.value = data;
-    currentUserPreview.value = writeCachedUserPreview(data);
-    currentUserLoaded = true;
-    return data;
+    const parsed = parseUser(data);
+    if (!parsed) rejectInvalidReceipt();
+    if (epoch === authEpoch) adoptCurrentUser(parsed);
+    return parsed;
   }
 
   async function submitPlugin(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
