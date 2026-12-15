@@ -13,7 +13,7 @@ import type {
   GithubAppInstallationsResponse,
   GithubPluginRepository,
   HelpSection,
-  MarketConfig,
+  OAuthIdentity,
   OAuthProviderKey,
   PageOptions,
   PaginatedResult,
@@ -73,7 +73,6 @@ import {
   parseSessionRevokeResponse,
   parseRevokeOthersResponse,
   type EmailChangeRequestResult,
-  type OAuthIdentityRecord,
 } from "@/schemas/user";
 import { MAX_SEARCH_QUERY_LENGTH, quickSearchPlugins } from "@/utils/pluginSearch";
 
@@ -242,8 +241,8 @@ function normalizeSiteConfig(value: SiteConfigPatch = {}): SiteConfig {
   return {
     ...normalizeSetupSiteFields(value),
     ...(value.storage_mode === "local" ? { storage_mode: "local" as const } : {}),
-    auth: { ...DEFAULT_SITE_CONFIG.auth, ...value.auth } as SiteConfig["auth"],
-    market: { ...DEFAULT_SITE_CONFIG.market, ...value.market } as MarketConfig,
+    auth: { ...DEFAULT_SITE_CONFIG.auth, ...value.auth },
+    market: { ...DEFAULT_SITE_CONFIG.market, ...value.market },
   };
 }
 
@@ -2463,7 +2462,7 @@ export const usePluginStore = defineStore("plugins", () => {
     return receipt.user;
   }
 
-  async function loadMyOAuthIdentities(): Promise<OAuthIdentityRecord[]> {
+  async function loadMyOAuthIdentities(): Promise<OAuthIdentity[]> {
     const response = await fetch(`${apiBaseUrl}/v1/me/oauth-identities`, {
       credentials: "include",
       cache: "no-store",

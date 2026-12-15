@@ -1,10 +1,12 @@
-import { describe, expect, it, vi } from "vite-plus/test";
+import { describe, expect, expectTypeOf, it, vi } from "vite-plus/test";
+import type { SetupSavedConfig, SiteConfig } from "@/types";
 import {
   parseAdminSiteSettings,
   parseSetupRequiredFlag,
   parseSetupStatus,
   parseSetupReceipt,
   parseSiteConfig,
+  type SiteFieldsPatch,
 } from "./site";
 
 function oauthProvider(
@@ -420,5 +422,16 @@ describe("site schemas", () => {
     expect(parseSetupReceipt({ activated: true })).toBeNull();
     expect(parseSetupReceipt({ saved: "true", activated: true })).toBeNull();
     expect(parseSetupReceipt(null)).toBeNull();
+  });
+
+  it("derives the normalized site config types from the schema patch types", () => {
+    // 归一化配置把 schema 的站点字段全部补成必填，除此之外只多出这四个键。
+    expectTypeOf<Pick<SiteConfig, keyof SiteFieldsPatch>>().toEqualTypeOf<
+      Required<SiteFieldsPatch>
+    >();
+    expectTypeOf<Exclude<keyof SiteConfig, keyof SiteFieldsPatch>>().toEqualTypeOf<
+      "setup_required" | "storage_mode" | "auth" | "market"
+    >();
+    expectTypeOf<SetupSavedConfig["site"]>().toEqualTypeOf<Required<SiteFieldsPatch>>();
   });
 });

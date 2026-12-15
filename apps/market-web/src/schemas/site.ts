@@ -10,6 +10,9 @@ const siteFieldsSchema = z.object({
   docs_url: z.string().optional(),
 });
 
+/** 站点基础字段，`/v1/site` 与安装状态里全部可缺省。 */
+export type SiteFieldsPatch = z.output<typeof siteFieldsSchema>;
+
 const authSettingsSchema = z.object({
   github_login_enabled: z.boolean().optional(),
   gitlab_login_enabled: z.boolean().optional(),
@@ -25,8 +28,13 @@ const authSettingsSchema = z.object({
   service_terms_text: z.string().optional(),
 });
 
+export const oauthProviderKeySchema = z.enum(["github", "gitlab", "gitee", "atomgit", "gitea"]);
+
+/** 受支持的 Git OAuth 平台标识。 */
+export type OAuthProviderKey = z.output<typeof oauthProviderKeySchema>;
+
 const oauthProviderSchema = z.object({
-  provider: z.enum(["github", "gitlab", "gitee", "atomgit", "gitea"]),
+  provider: oauthProviderKeySchema,
   label: z.string(),
   host: z.string(),
   instance_url: z.string(),
@@ -34,6 +42,9 @@ const oauthProviderSchema = z.object({
   configured: z.boolean(),
   login_path: z.string(),
 });
+
+/** 公开站点配置返回的 OAuth 平台元信息。 */
+export type PublicOAuthProviderInfo = z.output<typeof oauthProviderSchema>;
 
 // 后端新增登录平台时，无法识别的条目会被丢弃，其余站点配置照常生效。
 const oauthProvidersSchema = z.array(z.unknown()).transform((items) =>
@@ -54,6 +65,9 @@ const publicAuthSchema = authSettingsSchema.extend({
   terms_revision: z.string().optional(),
 });
 
+/** 公开站点配置的 `auth` 区块，字段全部可缺省。 */
+export type AuthConfigPatch = z.output<typeof publicAuthSchema>;
+
 const publicMarketSchema = z.object({
   submissions_enabled: z.boolean().optional(),
   comments_enabled: z.boolean().optional(),
@@ -61,6 +75,9 @@ const publicMarketSchema = z.object({
   max_plugin_tags: z.number().int().min(0).optional(),
   plugin_auto_approve_enabled: z.boolean().optional(),
 });
+
+/** 公开站点配置的 `market` 区块，字段全部可缺省。 */
+export type MarketConfigPatch = z.output<typeof publicMarketSchema>;
 
 const storageModeSchema = z.enum(["local", "postgres"]);
 
@@ -70,7 +87,7 @@ const publicSiteSchema = siteFieldsSchema.extend({
   market: publicMarketSchema.optional(),
 });
 
-export type SiteConfigPatch = z.infer<typeof publicSiteSchema>;
+export type SiteConfigPatch = z.output<typeof publicSiteSchema>;
 
 const adminEmailSettingsSchema = z.object({
   provider: z.string().trim().min(1).optional(),
@@ -135,7 +152,7 @@ export interface SetupStatusPayload {
   local_data_path?: string;
   database_configured?: boolean;
   redis_configured?: boolean;
-  site?: z.infer<typeof siteFieldsSchema>;
+  site?: SiteFieldsPatch;
   saved_setup?: SavedSetupConfig;
   restart_required?: boolean;
 }

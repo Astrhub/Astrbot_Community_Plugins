@@ -3,7 +3,20 @@
  *
  * 这些接口描述市场 API 返回的核心实体形状，供 Pinia store 与组件共享。
  * 字段以后端 `/v1/*` 端点实际返回为准；可选字段按需标注。
+ * 用户、会话与站点配置的类型由 `@/schemas` 中的 Zod schema 推导，这里只做透传。
  */
+import type { AccountTier, OAuthIdentity, User, UserRole, UserSession } from "@/schemas/user";
+import type {
+  AuthConfigPatch,
+  MarketConfigPatch,
+  OAuthProviderKey,
+  PublicOAuthProviderInfo,
+  SiteConfigPatch,
+  SiteFieldsPatch,
+} from "@/schemas/site";
+
+export type { AccountTier, OAuthIdentity, User, UserRole, UserSession };
+export type { OAuthProviderKey, PublicOAuthProviderInfo };
 
 /** 插件分类（市场约定值，未匹配时归一化为 `other`）。 */
 export type PluginCategory =
@@ -32,26 +45,6 @@ export type SortDirection = "asc" | "desc";
 
 export type ThemeMode = "system" | "light" | "dark";
 
-/** 用户管理角色（数据库存储值）。 */
-export type UserRole = "core_admin" | "admin" | "user";
-
-/** 五级账号分层（实时推导：guest < user < developer < admin < core_admin）。 */
-export type AccountTier = "guest" | "user" | "developer" | "admin" | "core_admin";
-
-/** 受支持的 Git OAuth 平台标识。 */
-export type OAuthProviderKey = "github" | "gitlab" | "gitee" | "atomgit" | "gitea";
-
-/** 公开站点配置返回的 OAuth 平台元信息。 */
-export interface PublicOAuthProviderInfo {
-  provider: OAuthProviderKey;
-  label: string;
-  host: string;
-  instance_url: string;
-  enabled: boolean;
-  configured: boolean;
-  login_path: string;
-}
-
 /** 第三方 OAuth 平台系统设置项。 */
 export interface OAuthProviderConfig {
   client_id: string;
@@ -60,23 +53,6 @@ export interface OAuthProviderConfig {
   callback_url: string;
   scope: string;
   api_base_url?: string;
-}
-
-/** 已绑定的 OAuth 身份记录。 */
-export interface OAuthIdentity {
-  id: string;
-  provider: string;
-  instance_url: string;
-  provider_user_id: string;
-  provider_login: string;
-  provider_email?: string;
-  avatar_url?: string;
-  profile_url?: string;
-  rotation_status?: string;
-  expires_at?: string | null;
-  token_refreshed_at?: string | null;
-  created_at?: string | null;
-  updated_at?: string | null;
 }
 
 /** 作者公开页外链条目。 */
@@ -470,57 +446,6 @@ export interface CommentImageUpload {
   height: number;
 }
 
-/** 当前登录用户。 */
-export interface User {
-  id: number | string;
-  username?: string;
-  public_username?: string;
-  internal_username?: string;
-  github_login?: string;
-  github_name?: string;
-  bio?: string;
-  auth_source?: string;
-  role?: UserRole;
-  account_tier?: AccountTier;
-  is_developer?: boolean;
-  has_oauth_binding?: boolean;
-  has_github_app_installation?: boolean;
-  can_submit_plugin?: boolean;
-  has_delegated_plugins?: boolean;
-  has_active_plugins?: boolean;
-  has_password?: boolean;
-  oauth_identities?: OAuthIdentity[];
-  oauth_providers?: string[];
-  email?: string;
-  email_verified?: boolean;
-  email_verified_at?: string | null;
-  avatar?: string;
-  avatar_url?: string;
-  /** 当前生效的头像：上传头像优先，否则为 OAuth 提供的头像。 */
-  effective_avatar_url?: string;
-  /** `uploaded` 表示用户上传的头像，`oauth` 表示来自 OAuth 提供方。 */
-  avatar_backend?: "uploaded" | "oauth";
-  uploaded_avatar_url?: string;
-  muted_until?: string | null;
-  muted_by?: number | string | null;
-  muted_reason?: string | null;
-  github_email?: string;
-  notification_email?: string;
-  notify_plugin_review?: boolean;
-  notify_comments?: boolean;
-  notify_replies?: boolean;
-  notify_likes?: boolean;
-  notify_unlist?: boolean;
-  email_notify_plugin_review?: boolean;
-  email_notify_pending_review?: boolean;
-  email_notify_comments?: boolean;
-  email_notify_replies?: boolean;
-  email_notify_likes?: boolean;
-  email_notify_unlist?: boolean;
-  created_at?: string;
-  [key: string]: unknown;
-}
-
 /** 个人 / 管理员 API Key。 */
 export interface ApiKey {
   id: number | string;
@@ -533,23 +458,8 @@ export interface ApiKey {
   [key: string]: unknown;
 }
 
-/** 个人账号活跃登录设备 / 信任设备会话。 */
-export interface UserSession {
-  id: string;
-  trusted: boolean;
-  device_label: string;
-  ip_address: string;
-  created_at: string;
-  last_seen_at: string;
-  expires_at: string;
-  is_current: boolean;
-}
-
 /** 后台用户列表项。 */
-export interface AdminUser extends User {
-  muted_until?: string | null;
-  muted_reason?: string | null;
-}
+export type AdminUser = User;
 
 /** 插件提交记录。 */
 export interface Submission {
@@ -575,52 +485,40 @@ export interface PluginSubmissionMetadataPreview {
   tags?: string[];
 }
 
-/** 站点认证配置。 */
-export interface AuthConfig {
-  github_login_enabled: boolean;
-  gitlab_login_enabled?: boolean;
-  gitee_login_enabled?: boolean;
-  atomgit_login_enabled?: boolean;
-  gitea_login_enabled?: boolean;
-  github_app_enabled?: boolean;
-  github_app_configured?: boolean;
-  github_app_slug?: string;
-  oauth_providers?: PublicOAuthProviderInfo[];
-  oauth_credential_key_configured?: boolean;
-  public_login_enabled: boolean;
-  email_registration_enabled: boolean;
-  email_verification_required: boolean;
-  email_service_enabled?: boolean;
-  login_agreement_enabled: boolean;
-  login_agreement_text: string;
-  service_terms_enabled: boolean;
-  service_terms_text: string;
-  terms_revision: string;
-}
+/** 认证配置中由前端默认值补全的字段。 */
+type DefaultedAuthFields =
+  | "github_login_enabled"
+  | "public_login_enabled"
+  | "email_registration_enabled"
+  | "email_verification_required"
+  | "login_agreement_enabled"
+  | "login_agreement_text"
+  | "service_terms_enabled"
+  | "service_terms_text"
+  | "terms_revision";
 
-/** 市场行为配置。 */
-export interface MarketConfig {
-  submissions_enabled: boolean;
-  comments_enabled: boolean;
-  likes_enabled: boolean;
-  max_plugin_tags: number;
-  plugin_auto_approve_enabled?: boolean;
-}
+/** 站点认证配置（`/v1/site` 的 `auth` 经默认值补全）。 */
+export type AuthConfig = Required<Pick<AuthConfigPatch, DefaultedAuthFields>> &
+  AuthConfigPatch & {
+    oauth_credential_key_configured?: boolean;
+  };
 
-/** 公开站点配置（`/v1/site`）。 */
-export interface SiteConfig {
-  name: string;
-  icon_url: string;
-  web_url: string;
-  subtitle: string;
-  description: string;
-  contact_email: string;
-  docs_url: string;
+/** 市场行为配置（`/v1/site` 的 `market` 经默认值补全）。 */
+export type MarketConfig = Required<
+  Pick<
+    MarketConfigPatch,
+    "submissions_enabled" | "comments_enabled" | "likes_enabled" | "max_plugin_tags"
+  >
+> &
+  MarketConfigPatch;
+
+/** 公开站点配置（`/v1/site`），站点字段经默认值补全。 */
+export type SiteConfig = Required<SiteFieldsPatch> & {
   setup_required?: boolean;
-  storage_mode?: "postgres" | "local";
+  storage_mode?: SiteConfigPatch["storage_mode"];
   auth: AuthConfig;
   market: MarketConfig;
-}
+};
 
 /** 初始化提交载体（本地模式可省略数据库与 Redis）。 */
 export interface SetupSubmitPayload {
@@ -709,10 +607,7 @@ export interface DbHostConfig {
 
 /** 安装向导回填所需的最小安全配置快照。 */
 export interface SetupSavedConfig {
-  site: Pick<
-    SiteConfig,
-    "name" | "icon_url" | "web_url" | "subtitle" | "description" | "contact_email" | "docs_url"
-  >;
+  site: Required<SiteFieldsPatch>;
   admin: { username: string; password: "" };
   postgres: {
     host: string;
