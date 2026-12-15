@@ -342,10 +342,14 @@ create_app(settings, store)
 | 路由与 SEO | Vue Router 4（`createWebHistory`）、`@unhead/vue` 与后端运行时 HTML 注入（`apps/api/app/seo_render.py`） |
 | 状态管理 | Pinia 3：`stores/plugins.ts`（市场域）、`stores/artifacts.ts`（插件包）、`stores/reviewWorkspace.ts`（审查工作台）、`stores/reviewPolicy.ts`（策略管理） |
 | 网络请求 | 原生 `fetch`（统一携带 `credentials: "include"`） |
-| 运行时校验 | Zod 4（`src/schemas/site.ts`、`src/schemas/bootstrapCache.ts` 校验站点配置、初始化状态与本地缓存） |
+| 运行时校验 | Zod 4（`src/schemas/site.ts`、`src/schemas/bootstrapCache.ts`、`src/schemas/user.ts` 校验站点配置、初始化状态、本地缓存、用户、会话与认证回执） |
 | Markdown 与文档 | `marked` + `marked-alert` + `DOMPurify` + `highlight.js`、`vue-api-playground` |
 
 前端只在 `/v1/site` 返回有效配置时更新站点状态和缓存。`setup_required` 不写入缓存；响应没有有效布尔标志时查询 `/v1/setup/status`，404 表示安装已完成，其他错误或无效响应提示重试。提交 `/v1/setup` 后，只有 `saved` 和 `activated` 均为 `true` 才标记安装完成并清空缺失项，否则提示刷新页面核对。
+
+登录、退出、`/v1/me`、资料、头像、密码、邮箱、OAuth 解绑和设备会话的回执经 `src/schemas/user.ts` 校验后才写入当前用户；HTTP 成功但回执无法识别时提示“服务器返回异常，请刷新页面确认结果”并只读地重拉 `/v1/me`，不重复提交写请求。store 用身份纪元标记登录、退出、401/403、撤销当前设备和其它标签页的同步事件，纪元变化前发起的请求回执不再写入当前用户、预览缓存或未读数。
+
+预览缓存 `astrhub_user_preview_v1` 的清理和写入在 Web Locks 内按缓存键串行执行，内容相同且保存时间未超过一天时不重写；另一标签页写入或清除该键时，本页重新读取预览并强制重拉 `/v1/me`。不支持 Web Locks 的环境退回同步的比较后写入，比较与写入之间不保证原子。
 
 管理员保存系统设置后，前端同步更新站点信息、认证与市场开关，以及邮件服务、GitHub App 和 OAuth 登录方式的显示状态。
 
