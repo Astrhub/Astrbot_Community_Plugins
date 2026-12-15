@@ -19,8 +19,8 @@ export const oauthIdentitySchema = z
     rotation_status: z.string().optional(),
     expires_at: z.string().nullable().optional(),
     token_refreshed_at: z.string().nullable().optional(),
-    created_at: z.string().optional(),
-    updated_at: z.string().optional(),
+    created_at: z.string().nullable().optional(),
+    updated_at: z.string().nullable().optional(),
   })
   .loose();
 
@@ -28,7 +28,7 @@ export type OAuthIdentityRecord = z.infer<typeof oauthIdentitySchema>;
 
 export const sessionSchema = z
   .object({
-    id: z.string(),
+    id: z.string().min(1),
     trusted: z.boolean(),
     device_label: z.string(),
     ip_address: z.string(),

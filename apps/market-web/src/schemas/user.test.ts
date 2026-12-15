@@ -134,9 +134,13 @@ describe("user schemas", () => {
     expect(parseUser({ ...fullUser, oauth_identities: [{ ...oauthIdentity, id: 7 }] })).toBeNull();
     const parsed = parseUser({
       ...fullUser,
-      oauth_identities: [{ ...oauthIdentity, expires_at: null }],
+      oauth_identities: [
+        { ...oauthIdentity, expires_at: null, created_at: null, updated_at: null },
+      ],
     });
     expect(parsed?.oauth_identities?.[0]?.expires_at).toBeNull();
+    expect(parsed?.oauth_identities?.[0]?.created_at).toBeNull();
+    expect(parsed?.oauth_identities?.[0]?.updated_at).toBeNull();
   });
 
   it("parses login responses with user and session", () => {
@@ -193,6 +197,7 @@ describe("user schemas", () => {
   it("validates session lists and rejects malformed session entries", () => {
     expect(parseSessionListResponse({ items: [session] })).toEqual({ items: [session] });
     expect(parseSessionListResponse({ items: [{ ...session, created_at: null }] })).toBeNull();
+    expect(parseSessionListResponse({ items: [{ ...session, id: "" }] })).toBeNull();
     expect(parseSessionListResponse({ items: [{ ...session, is_current: "yes" }] })).toBeNull();
   });
 

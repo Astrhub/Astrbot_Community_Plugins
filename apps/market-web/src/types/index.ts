@@ -75,8 +75,8 @@ export interface OAuthIdentity {
   rotation_status?: string;
   expires_at?: string | null;
   token_refreshed_at?: string | null;
-  created_at?: string;
-  updated_at?: string;
+  created_at?: string | null;
+  updated_at?: string | null;
 }
 
 /** 作者公开页外链条目。 */
