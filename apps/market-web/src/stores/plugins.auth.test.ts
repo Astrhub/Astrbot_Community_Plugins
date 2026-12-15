@@ -1323,6 +1323,33 @@ describe("auth write confirmation and cross-tab signals", () => {
     },
   );
 
+  it("waits for a busy session lock before logging out when asked to", async () => {
+    FakeBroadcastChannel.install();
+    const locks = new FakeLockManager();
+    vi.stubGlobal("navigator", { locks });
+    let logoutRequests = 0;
+    installAuthRouter({
+      logout: () => {
+        logoutRequests += 1;
+        return noContentResponse();
+      },
+    });
+    const store = usePluginStore();
+    await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+    const release = deferred<void>();
+    const holder = locks.request("astrhub_auth_session", () => release.promise);
+
+    const pending = store.logout({ waitForLock: true });
+    await expect(store.logout()).rejects.toThrow("登录状态正在变化，请稍后重试");
+    expect(logoutRequests).toBe(0);
+    release.resolve();
+    await holder;
+
+    await expect(pending).resolves.toBeUndefined();
+    expect(logoutRequests).toBe(1);
+    expect(store.currentUser).toBeNull();
+  });
+
   it("notifies other tabs on login even when the preview cache is unchanged", async () => {
     FakeBroadcastChannel.install();
     writeUserPreviewEntry(userA as User);

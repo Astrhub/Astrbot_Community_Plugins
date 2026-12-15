@@ -12,6 +12,7 @@ import {
   useDialog,
   useMessage,
 } from "naive-ui";
+import type { DialogOptions } from "naive-ui";
 import { ArrowBack } from "@vicons/ionicons5";
 import AccessKeyManager from "@/components/settings/AccessKeyManager.vue";
 import NotificationPreferencesSection from "@/components/settings/NotificationPreferencesSection.vue";
@@ -265,14 +266,13 @@ function isDeviceContextActive(accountId: string, generation: number): boolean {
   );
 }
 
-function trackDeviceDialog(created: unknown): void {
-  if (
-    created &&
-    typeof created === "object" &&
-    typeof (created as { destroy?: unknown }).destroy === "function"
-  ) {
-    pendingDeviceDialogs.add(created as { destroy: () => void });
-  }
+// naive-ui 在取消、关闭、确认完成和 destroy() 之后都会触发 onAfterLeave，弹窗离场后即可从待清理集合移除。
+function showDeviceDialog(options: DialogOptions): void {
+  const dialogReactive = dialog.warning({
+    ...options,
+    onAfterLeave: () => pendingDeviceDialogs.delete(dialogReactive),
+  });
+  pendingDeviceDialogs.add(dialogReactive);
 }
 
 function destroyDeviceDialogs(): void {
@@ -314,7 +314,7 @@ function confirmRevokeSession(session: UserSession) {
   const accountId = currentIdentityId.value;
   if (!accountId) return;
   const generation = deviceGeneration;
-  const dialogReactive = dialog.warning({
+  showDeviceDialog({
     title: session.is_current ? "退出当前设备" : "下线该登录设备",
     content: session.is_current
       ? "退出后当前浏览器需要重新登录。"
@@ -355,14 +355,13 @@ function confirmRevokeSession(session: UserSession) {
       }
     },
   });
-  trackDeviceDialog(dialogReactive);
 }
 
 function confirmRevokeOtherSessions() {
   const accountId = currentIdentityId.value;
   if (!accountId) return;
   const generation = deviceGeneration;
-  const dialogReactive = dialog.warning({
+  showDeviceDialog({
     title: "注销其他所有设备",
     content: "除当前设备外，其他所有已登录和受信任设备都会立即下线。",
     positiveText: "全部下线",
@@ -389,7 +388,6 @@ function confirmRevokeOtherSessions() {
       }
     },
   });
-  trackDeviceDialog(dialogReactive);
 }
 
 async function createAccessKey(payload: Record<string, unknown>) {

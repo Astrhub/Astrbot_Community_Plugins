@@ -82,6 +82,7 @@ function deferred<T>() {
 interface TestDialogOptions {
   title?: string;
   onPositiveClick?: () => unknown;
+  onAfterLeave?: () => void;
 }
 
 function warningOptions(index = 0): TestDialogOptions {
@@ -448,5 +449,28 @@ describe("PersonalSettings device identity handoff", () => {
 
     expect(messageSuccess).not.toHaveBeenCalled();
     expect(messageError).not.toHaveBeenCalled();
+  });
+
+  it("forgets a device dialog after it leaves so a later account switch does not destroy it again", async () => {
+    const dialog = { destroy: vi.fn() };
+    dialogWarning.mockReturnValue(dialog);
+    const { wrapper, store } = await mountSettings(aliceUser, {
+      beforeMount: (store) => {
+        vi.mocked(store.loadMySessions).mockResolvedValue(aliceSessions);
+      },
+    });
+
+    const manager = wrapper.findComponent(SessionDeviceManager);
+    manager.vm.$emit("revoke", aliceSessions[1]);
+    await nextTick();
+    expect(warningOptions(0).onAfterLeave).toBeTypeOf("function");
+    warningOptions(0).onAfterLeave?.();
+
+    vi.mocked(store.loadMySessions).mockResolvedValue(bobSessions);
+    store.currentUser = bobUser;
+    await flushPromises();
+
+    expect(dialog.destroy).not.toHaveBeenCalled();
+    expect(store.loadMySessions).toHaveBeenCalledTimes(2);
   });
 });

@@ -2558,7 +2558,7 @@ export const usePluginStore = defineStore("plugins", () => {
     });
   }
 
-  async function logout(): Promise<void | false> {
+  async function logout(options: { waitForLock?: boolean } = {}): Promise<void | false> {
     const initialUserId = currentUserId();
     return withAuthSessionLock(
       async () => {
@@ -2574,7 +2574,7 @@ export const usePluginStore = defineStore("plugins", () => {
         }
         return (await finishSessionEnd(initialUserId, requestLoginEpoch)) ? undefined : false;
       },
-      { ifAvailable: true },
+      { ifAvailable: !options.waitForLock },
     );
   }
 
