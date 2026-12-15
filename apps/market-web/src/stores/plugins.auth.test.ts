@@ -145,6 +145,96 @@ function installQueuedPreviewLock(): QueuedLockController {
   return stubQueuedLock(USER_PREVIEW_CACHE_KEY);
 }
 
+interface FakeLockHandle {
+  name: string;
+}
+
+interface FakeLockOptions {
+  ifAvailable?: boolean;
+}
+
+type FakeLockCallback<T> = (lock: FakeLockHandle | null) => T | Promise<T>;
+
+class FakeLockManager {
+  private readonly busy = new Set<string>();
+  private readonly queues = new Map<string, Array<() => void>>();
+
+  request<T>(
+    name: string,
+    optionsOrCallback: FakeLockOptions | FakeLockCallback<T>,
+    maybeCallback?: FakeLockCallback<T>,
+  ): Promise<T | null> {
+    const options: FakeLockOptions =
+      typeof optionsOrCallback === "function" ? {} : optionsOrCallback;
+    const callback = typeof optionsOrCallback === "function" ? optionsOrCallback : maybeCallback;
+    if (!callback) throw new Error(`missing lock callback for ${name}`);
+
+    if (this.busy.has(name)) {
+      if (options.ifAvailable) return Promise.resolve(callback(null));
+      return new Promise<T | null>((resolve, reject) => {
+        const queue = this.queues.get(name) ?? [];
+        queue.push(() => {
+          this.run(name, callback).then(resolve, reject);
+        });
+        this.queues.set(name, queue);
+      });
+    }
+    return this.run(name, callback);
+  }
+
+  private run<T>(name: string, callback: FakeLockCallback<T>): Promise<T | null> {
+    this.busy.add(name);
+    let result: T | Promise<T>;
+    try {
+      result = callback({ name });
+    } catch (error) {
+      this.release(name);
+      return Promise.reject(error);
+    }
+    if (result && typeof (result as PromiseLike<T>).then === "function") {
+      return Promise.resolve(result).then(
+        (value) => {
+          this.release(name);
+          return value;
+        },
+        (error) => {
+          this.release(name);
+          throw error;
+        },
+      );
+    }
+    this.release(name);
+    return Promise.resolve(result);
+  }
+
+  private release(name: string): void {
+    this.busy.delete(name);
+    const queue = this.queues.get(name);
+    const next = queue?.shift();
+    if (queue && queue.length === 0) this.queues.delete(name);
+    if (next) next();
+  }
+}
+
+const REPRO_TIMEOUT_MS = 2000;
+
+async function withTimeout<T>(operation: Promise<T>, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`${label} did not settle within 2 seconds`)),
+          REPRO_TIMEOUT_MS,
+        );
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 let activePinia: ReturnType<typeof createPinia> | null = null;
 
 class FakeBroadcastChannel {
@@ -1716,5 +1806,103 @@ describe("auth write confirmation and cross-tab signals", () => {
     } finally {
       setItem.mockRestore();
     }
+  });
+
+  it("releases an interleaved login without waiting for the superseded confirmation", async () => {
+    FakeBroadcastChannel.install();
+    vi.stubGlobal("navigator", { locks: new FakeLockManager() });
+    const loginResponse = deferred<ReturnType<typeof jsonResponse>>();
+    const confirmMe = deferred<unknown>();
+    let meRequests = 0;
+    let logoutRequests = 0;
+    installAuthRouter({
+      login: () => loginResponse.promise,
+      logout: () => {
+        logoutRequests += 1;
+        return noContentResponse();
+      },
+      me: () => {
+        meRequests += 1;
+        if (meRequests === 1) return jsonResponse(userA);
+        if (meRequests === 2) return confirmMe.promise;
+        return jsonResponse(userA);
+      },
+    });
+    const store = usePluginStore();
+    const channel = FakeBroadcastChannel.instances[0];
+    const loginPromise = store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+    try {
+      channel.receive(null);
+      await vi.waitFor(() => expect(meRequests).toBe(1));
+      await flushMicrotasks();
+      loginResponse.resolve(jsonResponse({ user: userA, session: sessionInfo }));
+      await vi.waitFor(() => expect(meRequests).toBe(2));
+      channel.receive(null);
+      await vi.waitFor(() => expect(meRequests).toBe(3));
+      await flushMicrotasks();
+
+      const user = await withTimeout(loginPromise, "interleaved login");
+      expect(user.id).toBe("u-alice");
+      await expect(withTimeout(store.logout(), "logout")).resolves.toBeUndefined();
+      expect(logoutRequests).toBe(1);
+      expect(store.currentUser).toBeNull();
+    } finally {
+      confirmMe.resolve(jsonResponse(userA));
+      await flushMicrotasks();
+      vi.unstubAllGlobals();
+    }
+    expect(store.currentUser).toBeNull();
+    expect(localStorage.getItem(USER_PREVIEW_CACHE_KEY)).toBeNull();
+  });
+
+  it("rejects an older login confirmation that arrives after logout", async () => {
+    FakeBroadcastChannel.install();
+    const loginResponse = deferred<ReturnType<typeof jsonResponse>>();
+    const confirmMe = deferred<unknown>();
+    let meRequests = 0;
+    let logoutRequests = 0;
+    installAuthRouter({
+      login: () => loginResponse.promise,
+      logout: () => {
+        logoutRequests += 1;
+        return noContentResponse();
+      },
+      me: () => {
+        meRequests += 1;
+        if (meRequests === 1) return jsonResponse(userA);
+        if (meRequests === 2) return confirmMe.promise;
+        return jsonResponse(userA);
+      },
+    });
+    const store = usePluginStore();
+    const channel = FakeBroadcastChannel.instances[0];
+    const loginPromise = store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+
+    channel.receive(null);
+    await vi.waitFor(() => expect(meRequests).toBe(1));
+    await flushMicrotasks();
+    loginResponse.resolve(jsonResponse({ user: userA, session: sessionInfo }));
+    await vi.waitFor(() => expect(meRequests).toBe(2));
+    channel.receive(null);
+    await vi.waitFor(() => expect(meRequests).toBe(3));
+    await flushMicrotasks();
+
+    expect(store.currentUser?.id).toBe("u-alice");
+    await expect(withTimeout(store.logout(), "logout")).resolves.toBeUndefined();
+    expect(logoutRequests).toBe(1);
+    expect(store.currentUser).toBeNull();
+    expect(localStorage.getItem(USER_PREVIEW_CACHE_KEY)).toBeNull();
+
+    confirmMe.resolve(jsonResponse(userA));
+    const outcome = await withTimeout(
+      loginPromise.then(
+        (user) => ({ status: "resolved" as const, user }),
+        (error: unknown) => ({ status: "rejected" as const, error }),
+      ),
+      "initial login",
+    );
+    expect(outcome.status).toBe("rejected");
+    expect(store.currentUser).toBeNull();
+    expect(localStorage.getItem(USER_PREVIEW_CACHE_KEY)).toBeNull();
   });
 });

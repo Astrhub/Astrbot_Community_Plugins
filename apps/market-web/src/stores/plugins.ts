@@ -405,10 +405,21 @@ const createDefaultSavedSetupConfig = (): SetupSavedConfig => ({
 });
 
 type CurrentUserConfirmation =
-  | { status: "user"; user: User; previewChange: UserPreviewCacheEntry }
-  | { status: "signed-out"; previewChange: UserPreviewCacheEntry }
+  | {
+      status: "user";
+      user: User;
+      previewChange: UserPreviewCacheEntry;
+      sessionEpoch: number;
+      sessionUserId: string;
+    }
+  | {
+      status: "signed-out";
+      previewChange: UserPreviewCacheEntry;
+      sessionEpoch: number;
+      sessionUserId: string;
+    }
   | { status: "superseded"; seq: number }
-  | { status: "unconfirmed" };
+  | { status: "unconfirmed"; sessionEpoch: number; sessionUserId: string };
 export const usePluginStore = defineStore("plugins", () => {
   const plugins = ref<Plugin[]>([]);
   const myDelegatedPlugins = shallowRef<Plugin[]>([]);
@@ -420,6 +431,10 @@ export const usePluginStore = defineStore("plugins", () => {
     seq: number;
     result: CurrentUserConfirmation;
   } | null = null;
+  const supersededRequestWaiters = new Set<{
+    seq: number;
+    resolve: (result: CurrentUserConfirmation) => void;
+  }>();
   let loadCurrentUserHandle: {
     seq: number;
     epoch: number;
@@ -1899,6 +1914,52 @@ export const usePluginStore = defineStore("plugins", () => {
     });
   }
 
+  function staleIdentityConfirmation(): CurrentUserConfirmation {
+    return {
+      status: "unconfirmed",
+      sessionEpoch: authEpoch,
+      sessionUserId: currentUserId(),
+    };
+  }
+
+  function confirmationMatchesCurrentSession(confirmation: CurrentUserConfirmation): boolean {
+    if (confirmation.status === "superseded") return false;
+    if (confirmation.sessionEpoch !== authEpoch || confirmation.sessionUserId !== currentUserId()) {
+      return false;
+    }
+    if (confirmation.status === "user") {
+      return currentUserId() === String(confirmation.user.id);
+    }
+    if (confirmation.status === "signed-out") return currentUserId() === "";
+    return true;
+  }
+
+  function notifySupersededRequestWaiters(newSeq: number): void {
+    for (const waiter of supersededRequestWaiters) {
+      if (waiter.seq >= newSeq) continue;
+      supersededRequestWaiters.delete(waiter);
+      waiter.resolve({ status: "superseded", seq: waiter.seq });
+    }
+  }
+
+  function createSupersededRequestWaiter(seq: number): {
+    promise: Promise<CurrentUserConfirmation>;
+    cancel: () => void;
+  } {
+    let waiter!: {
+      seq: number;
+      resolve: (result: CurrentUserConfirmation) => void;
+    };
+    const promise = new Promise<CurrentUserConfirmation>((resolve) => {
+      waiter = { seq, resolve };
+      supersededRequestWaiters.add(waiter);
+    });
+    return {
+      promise,
+      cancel: () => supersededRequestWaiters.delete(waiter),
+    };
+  }
+
   function rejectInvalidReceipt(): never {
     void confirmCurrentUserIdentity({ followSuperseded: true }).then((confirmation) => {
       if (confirmation.status === "user" || confirmation.status === "signed-out") {
@@ -1908,7 +1969,7 @@ export const usePluginStore = defineStore("plugins", () => {
     throw new Error("服务器返回异常，请刷新页面确认结果");
   }
 
-  async function requestCurrentUserIdentity(
+  function requestCurrentUserIdentity(
     options: { force?: boolean; supersede?: boolean } = {},
   ): Promise<CurrentUserConfirmation> {
     const { force = false, supersede = false } = options;
@@ -1917,7 +1978,7 @@ export const usePluginStore = defineStore("plugins", () => {
         if (loadCurrentUserHandle.epoch === authEpoch) return loadCurrentUserHandle.promise;
       } else if (currentUserLoaded && !force) {
         const user = currentUser.value;
-        return user
+        const cached: CurrentUserConfirmation = user
           ? {
               status: "user",
               user,
@@ -1926,11 +1987,16 @@ export const usePluginStore = defineStore("plugins", () => {
                 changed: true,
                 promise: Promise.resolve(true),
               },
+              sessionEpoch: authEpoch,
+              sessionUserId: currentUserId(),
             }
           : {
               status: "signed-out",
               previewChange: { preview: null, changed: true, promise: Promise.resolve(true) },
+              sessionEpoch: authEpoch,
+              sessionUserId: currentUserId(),
             };
+        return Promise.resolve(cached);
       }
     }
     const epoch = authEpoch;
@@ -1947,12 +2013,21 @@ export const usePluginStore = defineStore("plugins", () => {
         if (response.status === 401 || response.status === 403) {
           if (!isCurrent()) return superseded();
           const previewChange = clearLocalAuthState();
-          return remember({ status: "signed-out", previewChange });
+          return remember({
+            status: "signed-out",
+            previewChange,
+            sessionEpoch: authEpoch,
+            sessionUserId: currentUserId(),
+          });
         }
         if (!response.ok) {
           if (!isCurrent()) return superseded();
           currentUserError.value = `验证登录状态失败（HTTP ${response.status}）`;
-          return remember({ status: "unconfirmed" });
+          return remember({
+            status: "unconfirmed",
+            sessionEpoch: authEpoch,
+            sessionUserId: currentUserId(),
+          });
         }
         let data: unknown = null;
         try {
@@ -1964,39 +2039,89 @@ export const usePluginStore = defineStore("plugins", () => {
         const user = parseUser(data);
         if (!user) {
           currentUserError.value = "服务器返回异常，请刷新页面确认结果";
-          return remember({ status: "unconfirmed" });
+          return remember({
+            status: "unconfirmed",
+            sessionEpoch: authEpoch,
+            sessionUserId: currentUserId(),
+          });
         }
         const previewChange = adoptCurrentUser(user);
         refreshUnreadCount();
-        return remember({ status: "user", user, previewChange });
+        return remember({
+          status: "user",
+          user,
+          previewChange,
+          sessionEpoch: authEpoch,
+          sessionUserId: currentUserId(),
+        });
       } catch {
         if (!isCurrent()) return superseded();
         currentUserError.value = "网络异常，暂时无法验证登录状态";
-        return remember({ status: "unconfirmed" });
+        return remember({
+          status: "unconfirmed",
+          sessionEpoch: authEpoch,
+          sessionUserId: currentUserId(),
+        });
       }
     })();
-    loadCurrentUserHandle = { seq, epoch, promise: request };
-    try {
-      return await request;
-    } finally {
-      if (loadCurrentUserHandle?.seq === seq) loadCurrentUserHandle = null;
-    }
+    const tracked = (async (): Promise<CurrentUserConfirmation> => {
+      try {
+        return await request;
+      } finally {
+        if (loadCurrentUserHandle?.seq === seq) loadCurrentUserHandle = null;
+      }
+    })();
+    loadCurrentUserHandle = { seq, epoch, promise: tracked };
+    notifySupersededRequestWaiters(seq);
+    return tracked;
   }
 
   async function loadCurrentUser(options: { force?: boolean } = {}): Promise<void> {
     await requestCurrentUserIdentity(options);
   }
 
+  async function followSupersededConfirmation(
+    supersededSeq: number,
+  ): Promise<CurrentUserConfirmation> {
+    const pending = loadCurrentUserHandle;
+    if (pending && pending.seq > supersededSeq) {
+      const waiter = createSupersededRequestWaiter(pending.seq);
+      let result: CurrentUserConfirmation;
+      try {
+        result = await Promise.race([pending.promise, waiter.promise]);
+      } finally {
+        waiter.cancel();
+      }
+      return confirmationMatchesCurrentSession(result) ? result : staleIdentityConfirmation();
+    }
+    const settled = lastIdentityConfirmation;
+    if (settled && settled.seq > supersededSeq) {
+      return confirmationMatchesCurrentSession(settled.result)
+        ? settled.result
+        : staleIdentityConfirmation();
+    }
+    return { status: "superseded", seq: supersededSeq };
+  }
+
   async function confirmCurrentUserIdentity(
     options: { followSuperseded?: boolean } = {},
   ): Promise<CurrentUserConfirmation> {
-    const first = await requestCurrentUserIdentity({ force: true, supersede: true });
-    if (!options.followSuperseded || first.status !== "superseded") return first;
-    const pending = loadCurrentUserHandle;
-    if (pending && pending.seq > first.seq) return pending.promise;
-    const settled = lastIdentityConfirmation;
-    if (settled && settled.seq > first.seq) return settled.result;
-    return first;
+    if (!options.followSuperseded) {
+      return requestCurrentUserIdentity({ force: true, supersede: true });
+    }
+    const firstPromise = requestCurrentUserIdentity({ force: true, supersede: true });
+    const firstSeq = loadCurrentUserSeq;
+    const waiter = createSupersededRequestWaiter(firstSeq);
+    let first: CurrentUserConfirmation;
+    try {
+      first = await Promise.race([firstPromise, waiter.promise]);
+    } finally {
+      waiter.cancel();
+    }
+    if (first.status !== "superseded") {
+      return confirmationMatchesCurrentSession(first) ? first : staleIdentityConfirmation();
+    }
+    return followSupersededConfirmation(first.seq);
   }
 
   function notifyIdentityChanged(): void {
@@ -2161,7 +2286,11 @@ export const usePluginStore = defineStore("plugins", () => {
       return receipt.user;
     }
     const confirmed = await confirmCurrentUserIdentity({ followSuperseded: true });
-    if (confirmed.status !== "user" || String(confirmed.user.id) !== String(receipt.user.id)) {
+    if (
+      confirmed.status !== "user" ||
+      String(confirmed.user.id) !== String(receipt.user.id) ||
+      !confirmationMatchesCurrentSession(confirmed)
+    ) {
       const message =
         confirmed.status === "unconfirmed" && currentUserError.value
           ? currentUserError.value
