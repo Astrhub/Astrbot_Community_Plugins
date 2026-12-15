@@ -385,14 +385,65 @@ describe("storage locks and preview refresh", () => {
   });
 
   it("skips rewriting the user preview when the value is unchanged", () => {
+    const setItem = vi.spyOn(Storage.prototype, "setItem");
     const user = { id: "u-1", username: "alice" };
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
     writeCachedUserPreview(user);
     const first = localStorage.getItem(USER_PREVIEW_CACHE_KEY);
 
+    vi.setSystemTime(new Date("2026-01-01T00:01:00Z"));
     writeCachedUserPreview(user);
 
+    expect(setItem).toHaveBeenCalledTimes(1);
     expect(first).not.toBeNull();
     expect(localStorage.getItem(USER_PREVIEW_CACHE_KEY)).toBe(first);
+  });
+
+  it("keeps undefined keys out of the stored preview and rewrites only on real changes", () => {
+    const setItem = vi.spyOn(Storage.prototype, "setItem");
+    const partialUser = { id: "u-1", github_login: "alice" };
+    const realShapeUser = {
+      id: "u-2",
+      internal_username: "smoke_user",
+      public_username: "smoke_user",
+      avatar_url: "",
+      effective_avatar_url: "",
+      avatar_backend: "oauth" as const,
+    };
+    const storedValue = () =>
+      JSON.parse(localStorage.getItem(USER_PREVIEW_CACHE_KEY) || "{}").value as Record<
+        string,
+        unknown
+      >;
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+
+    writeCachedUserPreview(partialUser);
+    expect(storedValue()).toEqual({ github_login: "alice" });
+    expect(Object.keys(readCachedUserPreview() || {})).toEqual(["github_login"]);
+
+    writeCachedUserPreview(realShapeUser);
+    expect(storedValue()).toEqual({
+      internal_username: "smoke_user",
+      public_username: "smoke_user",
+      avatar_backend: "oauth",
+    });
+    expect(Object.keys(readCachedUserPreview() || {}).sort()).toEqual(
+      Object.keys(storedValue()).sort(),
+    );
+
+    vi.setSystemTime(new Date("2026-01-01T00:01:00Z"));
+    writeCachedUserPreview(realShapeUser);
+    expect(setItem).toHaveBeenCalledTimes(2);
+
+    writeCachedUserPreview({ ...realShapeUser, public_username: "renamed" });
+    expect(setItem).toHaveBeenCalledTimes(3);
+    expect(storedValue()).toEqual({
+      internal_username: "smoke_user",
+      public_username: "renamed",
+      avatar_backend: "oauth",
+    });
   });
 
   it("refreshes savedAt when the cached preview is older than a day", () => {

@@ -6,6 +6,7 @@ test.use({ timezoneId: "Asia/Shanghai" });
 
 const apiBaseUrl = process.env.VITE_API_BASE_URL ?? "http://127.0.0.1:8787";
 const previewUrl = "http://127.0.0.1:4174";
+const apiOrigin = new URL(apiBaseUrl).origin;
 const password = "Passw0rd!x";
 
 function uniqueSuffix(): string {
@@ -69,6 +70,55 @@ async function readPreviewUsername(page: Page): Promise<string | null> {
   });
 }
 
+interface SyncTraffic {
+  me: number;
+  unread: number;
+  previewEvents: number;
+}
+
+// Counts real /v1/me and unread-count requests plus cross-tab preview storage events; nothing is
+// intercepted or mocked.
+function watchSyncTraffic(page: Page): () => Promise<SyncTraffic> {
+  let me = 0;
+  let unread = 0;
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.origin !== apiOrigin) return;
+    if (url.pathname === "/v1/me") me += 1;
+    if (url.pathname === "/v1/me/notifications/unread-count") unread += 1;
+  });
+  return async () => ({
+    me,
+    unread,
+    previewEvents: await page.evaluate(
+      () => (window as unknown as { previewStorageEvents?: number }).previewStorageEvents ?? 0,
+    ),
+  });
+}
+
+async function trackPreviewStorageEvents(context: BrowserContext): Promise<void> {
+  await context.addInitScript(() => {
+    const state = window as unknown as { previewStorageEvents?: number };
+    state.previewStorageEvents = 0;
+    window.addEventListener("storage", (event) => {
+      if (event.key === "astrhub_user_preview_v1") {
+        state.previewStorageEvents = (state.previewStorageEvents ?? 0) + 1;
+      }
+    });
+  });
+}
+
+// Once both tabs agree on the account, no further identity traffic may be exchanged for 2 seconds.
+async function expectSyncTrafficSettled(readers: Array<() => Promise<SyncTraffic>>): Promise<void> {
+  const snapshot = async () => Promise.all(readers.map((read) => read()));
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const before = await snapshot();
+  for (let sample = 0; sample < 10; sample += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(await snapshot(), `sample ${sample}`).toEqual(before);
+  }
+}
+
 test("a second tab switches the first tab to the account it signs in", async ({ browser }) => {
   const suffix = uniqueSuffix();
   const accountA = makeAccount("sync_first_a", suffix);
@@ -81,10 +131,13 @@ test("a second tab switches the first tab to the account it signs in", async ({ 
     timezoneId: "Asia/Shanghai",
   });
   try {
+    await trackPreviewStorageEvents(context);
     const page1 = await context.newPage();
+    const traffic1 = watchSyncTraffic(page1);
     await loginThroughUi(page1, accountA.username);
 
     const page2 = await context.newPage();
+    const traffic2 = watchSyncTraffic(page2);
     await page2.goto(previewUrl, { waitUntil: "domcontentloaded" });
     await headerShowsUser(page2, accountA.username);
     await logoutThroughUi(page2);
@@ -99,6 +152,8 @@ test("a second tab switches the first tab to the account it signs in", async ({ 
     await expect(page1.locator(".user-trigger")).toHaveAttribute("aria-busy", "false");
     expect(await readPreviewUsername(page1)).toBe(accountB.username);
     expect(await readPreviewUsername(page2)).toBe(accountB.username);
+
+    await expectSyncTrafficSettled([traffic1, traffic2]);
 
     const me = (await page1.evaluate(
       (baseUrl) =>
@@ -124,10 +179,13 @@ test("a late /v1/me response cannot restore the account that signed out", async 
   });
   let release: () => void = () => undefined;
   try {
+    await trackPreviewStorageEvents(context);
     const page1 = await context.newPage();
+    const traffic1 = watchSyncTraffic(page1);
     await loginThroughUi(page1, accountA.username);
 
     const page2 = await context.newPage();
+    const traffic2 = watchSyncTraffic(page2);
     let held = 0;
     let fetched: () => void = () => undefined;
     const gate = new Promise<void>((resolve) => {
@@ -162,6 +220,8 @@ test("a late /v1/me response cannot restore the account that signed out", async 
       0,
     );
     expect(await readPreviewUsername(page2)).toBe(accountB.username);
+
+    await expectSyncTrafficSettled([traffic1, traffic2]);
   } finally {
     release();
     await context.close();

@@ -179,6 +179,14 @@ function optionalText(value: unknown): string | undefined {
   return text || undefined;
 }
 
+// JSON storage drops keys whose value is undefined, so drop them before parsing to keep the
+// compared preview and the stored value in the same shape.
+function compactPreview(preview: UserPreview): UserPreview {
+  return Object.fromEntries(
+    Object.entries(preview).filter(([, value]) => value !== undefined),
+  ) as UserPreview;
+}
+
 export function readCachedSiteConfig(): SiteConfigPatch | null {
   return readEnvelope(SITE_CONFIG_CACHE_KEY, parseSiteConfig);
 }
@@ -208,7 +216,7 @@ export function writeCachedUserPreview(user: User): UserPreview | null {
         ? user.avatar_backend
         : undefined,
   };
-  const parsed = parseUserPreview(preview);
+  const parsed = parseUserPreview(compactPreview(preview));
   if (!parsed) {
     clearCachedUserPreview();
     return null;
