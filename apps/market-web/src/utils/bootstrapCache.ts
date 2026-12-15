@@ -120,22 +120,8 @@ function readEnvelope<T>(
     runWithStorageLock(key, () => removeStoredKeyIfUnchanged(storage, key, raw));
     return null;
   }
-  if (!jsonValuesEqual(envelope.value, value)) {
-    const state = storedValueState(storage, key, raw);
-    if (state === "changed") return null;
-    if (state === "unreadable") return value;
-    runWithStorageLock(key, () => {
-      if (storedValueState(storage, key, raw) !== "same") return;
-      try {
-        storage.setItem(
-          key,
-          JSON.stringify({ version: CACHE_VERSION, savedAt: envelope.savedAt, value }),
-        );
-      } catch {
-        // Storage may be unavailable or full; the sanitized value is still returned.
-      }
-    });
-  }
+  // A valid entry that only carries extra fields is returned as parsed; rewriting it here would
+  // fire storage events in tabs running a newer build during a rolling release.
   return value;
 }
 

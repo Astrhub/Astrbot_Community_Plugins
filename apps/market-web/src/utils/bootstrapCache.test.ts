@@ -88,29 +88,27 @@ describe("bootstrap cache", () => {
     expect(localStorage.getItem(USER_PREVIEW_CACHE_KEY)).toBeNull();
   });
 
-  it("accepts legacy partial site cache and strips non-public fields", () => {
-    localStorage.setItem(
-      SITE_CONFIG_CACHE_KEY,
-      JSON.stringify({
-        version: 1,
-        savedAt: Date.now(),
-        value: {
-          name: "Legacy Market",
-          setup_required: true,
-          auth: { github_login_enabled: true, oauth_credential_key_configured: true },
-          contact_email: "ops@example.org",
-        },
-      }),
-    );
+  it("accepts legacy partial site cache and strips non-public fields without rewriting", () => {
+    const raw = JSON.stringify({
+      version: 1,
+      savedAt: Date.now(),
+      value: {
+        name: "Legacy Market",
+        setup_required: true,
+        auth: { github_login_enabled: true, oauth_credential_key_configured: true },
+        contact_email: "ops@example.org",
+      },
+    });
+    localStorage.setItem(SITE_CONFIG_CACHE_KEY, raw);
+    const setItem = vi.spyOn(Storage.prototype, "setItem");
 
     expect(readCachedSiteConfig()).toEqual({
       name: "Legacy Market",
       auth: { github_login_enabled: true },
       contact_email: "ops@example.org",
     });
-    const stored = JSON.parse(localStorage.getItem(SITE_CONFIG_CACHE_KEY) || "{}");
-    expect(stored.value.setup_required).toBeUndefined();
-    expect(stored.value.auth.oauth_credential_key_configured).toBeUndefined();
+    expect(setItem).not.toHaveBeenCalled();
+    expect(localStorage.getItem(SITE_CONFIG_CACHE_KEY)).toBe(raw);
   });
 
   it("clears only the corrupted cache key and keeps the other entry intact", () => {
@@ -159,28 +157,21 @@ describe("bootstrap cache", () => {
     expect(localStorage.getItem(USER_PREVIEW_CACHE_KEY)).toBeNull();
   });
 
-  it("sanitizes cached user previews and rejects empty or wrong-typed previews", () => {
-    const savedAt = Date.now();
-    localStorage.setItem(
-      USER_PREVIEW_CACHE_KEY,
-      JSON.stringify({
-        version: 1,
-        savedAt,
-        value: {
-          github_login: "reviewer",
-          role: "core_admin",
-          access_token: "secret-token",
-          permissions: ["admin"],
-        },
-      }),
-    );
+  it("returns cached user previews without extra fields and rejects empty or wrong-typed previews", () => {
+    const raw = JSON.stringify({
+      version: 1,
+      savedAt: Date.now(),
+      value: {
+        github_login: "reviewer",
+        role: "core_admin",
+        access_token: "secret-token",
+        permissions: ["admin"],
+      },
+    });
+    localStorage.setItem(USER_PREVIEW_CACHE_KEY, raw);
 
     expect(readCachedUserPreview()).toEqual({ github_login: "reviewer" });
-    const sanitized = localStorage.getItem(USER_PREVIEW_CACHE_KEY) || "";
-    expect(sanitized).not.toContain("core_admin");
-    expect(sanitized).not.toContain("secret-token");
-    expect(sanitized).not.toContain("permissions");
-    expect(JSON.parse(sanitized).savedAt).toBe(savedAt);
+    expect(localStorage.getItem(USER_PREVIEW_CACHE_KEY)).toBe(raw);
 
     localStorage.setItem(
       USER_PREVIEW_CACHE_KEY,
@@ -253,20 +244,6 @@ describe("bootstrap cache", () => {
 
   it.each([
     {
-      name: "user preview account switch while sanitizing",
-      key: USER_PREVIEW_CACHE_KEY,
-      before: cacheEnvelope({ github_login: "old-user", role: "core_admin" }),
-      next: cacheEnvelope({ github_login: "new-user" }),
-      read: readCachedUserPreview,
-    },
-    {
-      name: "logout while sanitizing user preview",
-      key: USER_PREVIEW_CACHE_KEY,
-      before: cacheEnvelope({ github_login: "old-user", role: "core_admin" }),
-      next: null,
-      read: readCachedUserPreview,
-    },
-    {
       name: "fresh user preview replacing an expired entry",
       key: USER_PREVIEW_CACHE_KEY,
       before: cacheEnvelope(
@@ -282,13 +259,6 @@ describe("bootstrap cache", () => {
       before: "{not-json",
       next: cacheEnvelope({ github_login: "fresh-user" }),
       read: readCachedUserPreview,
-    },
-    {
-      name: "updated site config while sanitizing",
-      key: SITE_CONFIG_CACHE_KEY,
-      before: cacheEnvelope({ name: "Old Market", setup_required: true }),
-      next: cacheEnvelope({ name: "New Market" }),
-      read: readCachedSiteConfig,
     },
     {
       name: "updated site config replacing invalid data",
@@ -314,23 +284,53 @@ describe("bootstrap cache", () => {
 
   it.each([
     {
-      name: "keeping the sanitized value without writing when the cleanup check throws",
+      name: "user preview",
       key: USER_PREVIEW_CACHE_KEY,
       before: cacheEnvelope({ github_login: "old-user", role: "core_admin" }),
-      expected: { github_login: "old-user" },
+      parsed: { github_login: "old-user" },
+      next: cacheEnvelope({ github_login: "new-user" }),
       read: readCachedUserPreview,
     },
     {
-      name: "skipping deletion of an expired entry when the cleanup check throws",
+      name: "user preview removed by logout",
       key: USER_PREVIEW_CACHE_KEY,
-      before: cacheEnvelope(
-        { github_login: "stale-user" },
-        Date.now() - USER_PREVIEW_MAX_AGE_MS - 1000,
-      ),
-      expected: null,
+      before: cacheEnvelope({ github_login: "old-user", role: "core_admin" }),
+      parsed: { github_login: "old-user" },
+      next: null,
       read: readCachedUserPreview,
     },
-  ])("$name", ({ key, before, expected, read }) => {
+    {
+      name: "site config",
+      key: SITE_CONFIG_CACHE_KEY,
+      before: cacheEnvelope({ name: "Old Market", setup_required: true }),
+      parsed: { name: "Old Market" },
+      next: cacheEnvelope({ name: "New Market" }),
+      read: readCachedSiteConfig,
+    },
+  ])(
+    "returns the parsed $name entry and keeps newer storage data when it changes during the read",
+    ({ key, before, parsed, next, read }) => {
+      localStorage.setItem(key, before);
+      vi.spyOn(Storage.prototype, "getItem").mockImplementationOnce(() => {
+        if (next === null) {
+          localStorage.removeItem(key);
+        } else {
+          localStorage.setItem(key, next);
+        }
+        return before;
+      });
+
+      expect(read()).toEqual(parsed);
+      expect(localStorage.getItem(key)).toBe(next);
+    },
+  );
+
+  it("skips deleting an expired entry when the cleanup check throws", () => {
+    const key = USER_PREVIEW_CACHE_KEY;
+    const before = cacheEnvelope(
+      { github_login: "stale-user" },
+      Date.now() - USER_PREVIEW_MAX_AGE_MS - 1000,
+    );
     localStorage.setItem(key, before);
     vi.spyOn(Storage.prototype, "getItem")
       .mockReturnValueOnce(before)
@@ -340,7 +340,7 @@ describe("bootstrap cache", () => {
     const setItem = vi.spyOn(Storage.prototype, "setItem");
     const removeItem = vi.spyOn(Storage.prototype, "removeItem");
 
-    expect(read()).toEqual(expected);
+    expect(readCachedUserPreview()).toBeNull();
     expect(localStorage.getItem(key)).toBe(before);
     expect(setItem).not.toHaveBeenCalled();
     expect(removeItem).not.toHaveBeenCalled();
