@@ -345,7 +345,9 @@ create_app(settings, store)
 | 运行时校验 | Zod 4（`src/schemas/site.ts`、`src/schemas/bootstrapCache.ts` 校验站点配置、初始化状态与本地缓存） |
 | Markdown 与文档 | `marked` + `marked-alert` + `DOMPurify` + `highlight.js`、`vue-api-playground` |
 
-前端只在 `/v1/site` 返回有效配置时更新站点状态和缓存。`setup_required` 不写入缓存；如果响应中没有有效的布尔标志，前端就查询 `/v1/setup/status`。该公开接口返回 404 表示安装已完成，其他请求错误或无效响应会提示重试。安装向导提交 `/v1/setup` 后，只有响应同时包含布尔值 `saved: true` 和 `activated: true` 才直接标记安装完成并清空缺失项，缺少有效回执时提示刷新页面核对。
+前端只在 `/v1/site` 返回有效配置时更新站点状态和缓存。`setup_required` 不写入缓存；响应没有有效布尔标志时查询 `/v1/setup/status`，404 表示安装已完成，其他错误或无效响应提示重试。提交 `/v1/setup` 后，只有 `saved` 和 `activated` 均为 `true` 才标记安装完成并清空缺失项，否则提示刷新页面核对。
+
+管理员保存系统设置后，前端同步更新站点信息、认证与市场开关，以及邮件服务、GitHub App 和 OAuth 登录方式的显示状态。
 
 ### 路由与守卫
 

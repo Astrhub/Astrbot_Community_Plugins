@@ -60,10 +60,22 @@ const publicSiteSchema = siteFieldsSchema.extend({
 
 export type SiteConfigPatch = z.infer<typeof publicSiteSchema>;
 
+const adminEmailSettingsSchema = z.object({
+  provider: z.enum(["disabled", "smtp", "cloudflare"]).optional(),
+});
+
+const adminGithubAppSettingsSchema = z.object({
+  enabled: z.boolean().optional(),
+  configured: z.boolean().optional(),
+  slug: z.string().optional(),
+});
+
 const adminSiteSettingsSchema = z.object({
   site: siteFieldsSchema.optional(),
   auth: authSettingsSchema.optional(),
   market: publicMarketSchema.optional(),
+  email: adminEmailSettingsSchema.optional(),
+  github_app: adminGithubAppSettingsSchema.optional(),
 });
 
 const savedPostgresSchema = z.object({
@@ -166,8 +178,26 @@ export function parseAdminSiteSettings(raw: unknown): SiteConfigPatch | null {
   if (parsed.data.site && hasDefinedFields(parsed.data.site)) {
     Object.assign(patch, parsed.data.site);
   }
-  if (parsed.data.auth && hasDefinedFields(parsed.data.auth)) {
-    patch.auth = parsed.data.auth;
+  const auth: NonNullable<SiteConfigPatch["auth"]> = {};
+  if (parsed.data.auth) {
+    Object.assign(auth, parsed.data.auth);
+  }
+  const emailProvider = parsed.data.email?.provider;
+  if (emailProvider !== undefined) {
+    auth.email_service_enabled = emailProvider !== "disabled";
+  }
+  const githubApp = parsed.data.github_app;
+  if (githubApp?.enabled !== undefined) {
+    auth.github_app_enabled = githubApp.enabled;
+  }
+  if (githubApp?.configured !== undefined) {
+    auth.github_app_configured = githubApp.configured;
+  }
+  if (githubApp?.slug !== undefined) {
+    auth.github_app_slug = githubApp.slug;
+  }
+  if (hasDefinedFields(auth)) {
+    patch.auth = auth;
   }
   if (parsed.data.market && hasDefinedFields(parsed.data.market)) {
     patch.market = parsed.data.market;

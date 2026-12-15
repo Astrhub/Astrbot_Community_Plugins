@@ -438,7 +438,7 @@ describe("loadSiteConfig validation and admin projection", () => {
     expect(store.siteConfig.auth.github_app_enabled).toBe(true);
     expect(store.siteConfig.auth.github_app_configured).toBe(true);
     expect(store.siteConfig.auth.github_app_slug).toBe("app-slug");
-    expect(store.siteConfig.auth.oauth_providers).toEqual(oauthProviders);
+    expect(store.siteConfig.auth.oauth_providers).toEqual([]);
     expect(store.siteConfig.auth.terms_revision).toBe("rev-1");
     expect(store.siteConfig.auth.email_service_enabled).toBe(true);
     expect(store.siteConfig.auth).not.toHaveProperty("oauth_credential_key_configured");
@@ -477,6 +477,195 @@ describe("loadSiteConfig validation and admin projection", () => {
     const before = JSON.parse(JSON.stringify(store.siteConfig));
     await store.saveSystemSettings({});
     expect(JSON.parse(JSON.stringify(store.siteConfig))).toEqual(before);
+  });
+
+  const oauthLoginFlags = {
+    github_login_enabled: true,
+    gitlab_login_enabled: false,
+    gitee_login_enabled: false,
+    atomgit_login_enabled: false,
+    gitea_login_enabled: false,
+  };
+
+  const baseAdminAuth = {
+    ...oauthLoginFlags,
+    public_login_enabled: true,
+    email_registration_enabled: false,
+    email_verification_required: true,
+    email_service_enabled: false,
+    github_app_enabled: false,
+    github_app_configured: false,
+    github_app_slug: "old-slug",
+    oauth_providers: oauthProviders,
+    terms_revision: "rev-1",
+  };
+
+  const sitePayload = (auth: Partial<typeof baseAdminAuth> = {}) => ({
+    name: "旧站点",
+    icon_url: "/old.webp",
+    storage_mode: "local",
+    auth: { ...baseAdminAuth, ...auth },
+    market: { max_plugin_tags: 8, plugin_auto_approve_enabled: true },
+  });
+
+  const saved = (settings: unknown) => ({ saved: true, settings });
+
+  function createAdminSaveStore(...responses: unknown[]) {
+    const queue = [...responses];
+    const fetchMock = vi.fn(async () => {
+      const payload = queue.shift();
+      if (payload === undefined) throw new Error("unexpected fetch");
+      return { ok: true, json: async () => payload };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    setActivePinia(createPinia());
+    return { store: usePluginStore(), fetchMock };
+  }
+
+  it("syncs admin email and GitHub App display states without changing cache", async () => {
+    const loginFlags = { ...oauthLoginFlags, public_login_enabled: true };
+    const { store, fetchMock } = createAdminSaveStore(
+      sitePayload(),
+      saved({
+        auth: loginFlags,
+        github_app: {
+          enabled: true,
+          configured: true,
+          slug: "new-slug",
+          app_id: "app-id-secret",
+          client_secret_configured: true,
+        },
+        email: {
+          provider: "cloudflare",
+          smtp: { password: "secret-smtp" },
+          cloudflare: { api_token: "secret-cloudflare" },
+        },
+      }),
+      saved({
+        auth: loginFlags,
+        github_app: { enabled: false, configured: false, slug: "" },
+        email: { provider: "disabled" },
+      }),
+    );
+    await store.loadSiteConfig();
+    const cached = localStorage.getItem(SITE_CONFIG_CACHE_KEY);
+
+    await store.saveSystemSettings({});
+    expect(store.siteConfig.name).toBe("旧站点");
+    expect(store.siteConfig.storage_mode).toBe("local");
+    expect(store.siteConfig.auth.github_app_enabled).toBe(true);
+    expect(store.siteConfig.auth.github_app_configured).toBe(true);
+    expect(store.siteConfig.auth.github_app_slug).toBe("new-slug");
+    expect(store.siteConfig.auth.email_service_enabled).toBe(true);
+    expect(store.siteConfig.auth.oauth_providers).toEqual(oauthProviders);
+    expect(store.siteConfig.auth.terms_revision).toBe("rev-1");
+    expect(store.siteConfig).not.toHaveProperty("email");
+    expect(store.siteConfig).not.toHaveProperty("github_app");
+    expect(JSON.stringify(store.siteConfig)).not.toContain("secret");
+    expect(localStorage.getItem(SITE_CONFIG_CACHE_KEY)).toBe(cached);
+    expect(cached ?? "").not.toContain("secret");
+
+    await store.saveSystemSettings({});
+    expect(store.siteConfig.auth.github_app_enabled).toBe(false);
+    expect(store.siteConfig.auth.github_app_configured).toBe(false);
+    expect(store.siteConfig.auth.github_app_slug).toBe("");
+    expect(store.siteConfig.auth.email_service_enabled).toBe(false);
+    expect(store.siteConfig.auth.oauth_providers).toEqual(oauthProviders);
+    expect(localStorage.getItem(SITE_CONFIG_CACHE_KEY)).toBe(cached);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("applies partial admin responses and keeps omitted display fields", async () => {
+    const { store, fetchMock } = createAdminSaveStore(
+      sitePayload({
+        email_service_enabled: true,
+        github_app_enabled: true,
+        github_app_configured: true,
+        github_app_slug: "old-slug",
+      }),
+      saved({ auth: oauthLoginFlags, github_app: { enabled: false } }),
+      saved({ site: { name: "部分更新站点" } }),
+    );
+    await store.loadSiteConfig();
+    const cached = localStorage.getItem(SITE_CONFIG_CACHE_KEY);
+
+    await store.saveSystemSettings({});
+    expect(store.siteConfig.name).toBe("旧站点");
+    expect(store.siteConfig.auth.github_app_enabled).toBe(false);
+    expect(store.siteConfig.auth.github_app_configured).toBe(true);
+    expect(store.siteConfig.auth.github_app_slug).toBe("old-slug");
+    expect(store.siteConfig.auth.email_service_enabled).toBe(true);
+    expect(store.siteConfig.auth.oauth_providers).toEqual(oauthProviders);
+    expect(localStorage.getItem(SITE_CONFIG_CACHE_KEY)).toBe(cached);
+
+    await store.saveSystemSettings({});
+    expect(store.siteConfig.name).toBe("部分更新站点");
+    expect(store.siteConfig.auth.github_app_enabled).toBe(false);
+    expect(store.siteConfig.auth.github_app_configured).toBe(true);
+    expect(store.siteConfig.auth.github_app_slug).toBe("old-slug");
+    expect(store.siteConfig.auth.email_service_enabled).toBe(true);
+    expect(store.siteConfig.auth.oauth_providers).toEqual(oauthProviders);
+    expect(store.siteConfig.market.max_plugin_tags).toBe(8);
+    expect(localStorage.getItem(SITE_CONFIG_CACHE_KEY)).toBe(cached);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    { email: { provider: "sendgrid" } },
+    { email: { provider: 1 } },
+    { email: [] },
+    { github_app: { enabled: "false" } },
+    { github_app: { configured: 1 } },
+    { github_app: { slug: 123 } },
+    { site: { name: "坏站点" }, email: { provider: "smtp" }, github_app: [] },
+  ])("keeps site state and cache for invalid admin display fields", async (settings) => {
+    const { store, fetchMock } = createAdminSaveStore(
+      sitePayload({
+        email_service_enabled: true,
+        github_app_enabled: true,
+        github_app_configured: true,
+        github_app_slug: "old-slug",
+      }),
+      saved(settings),
+    );
+    await store.loadSiteConfig();
+    const before = JSON.parse(JSON.stringify(store.siteConfig));
+    const cached = localStorage.getItem(SITE_CONFIG_CACHE_KEY);
+
+    await store.saveSystemSettings({});
+
+    expect(JSON.parse(JSON.stringify(store.siteConfig))).toEqual(before);
+    expect(localStorage.getItem(SITE_CONFIG_CACHE_KEY)).toBe(cached);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    {
+      name: "clears stale full OAuth list when a login switch is disabled",
+      initial: sitePayload(),
+      next: { ...oauthLoginFlags, github_login_enabled: false },
+      expected: { github_login_enabled: false, gitlab_login_enabled: false },
+    },
+    {
+      name: "clears partial OAuth list when a newly enabled provider is missing",
+      initial: sitePayload({ oauth_providers: oauthProviders.slice(0, 1) }),
+      next: { ...oauthLoginFlags, gitlab_login_enabled: true },
+      expected: { github_login_enabled: true, gitlab_login_enabled: true },
+    },
+  ])("$name", async ({ initial, next, expected }) => {
+    const { store, fetchMock } = createAdminSaveStore(initial, saved({ auth: next }));
+    await store.loadSiteConfig();
+    const cached = localStorage.getItem(SITE_CONFIG_CACHE_KEY);
+
+    await store.saveSystemSettings({});
+
+    expect(store.siteConfig.auth).toMatchObject({
+      ...expected,
+      oauth_providers: [],
+      terms_revision: "rev-1",
+    });
+    expect(localStorage.getItem(SITE_CONFIG_CACHE_KEY)).toBe(cached);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });
 

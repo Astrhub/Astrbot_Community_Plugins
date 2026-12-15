@@ -236,7 +236,7 @@ describe("site schemas", () => {
     expect(adminSettings).toEqual({
       name: "Admin",
       icon_url: "/icon.webp",
-      auth: { github_login_enabled: false },
+      auth: { github_login_enabled: false, github_app_enabled: true },
       market: { max_plugin_tags: 0, plugin_auto_approve_enabled: true },
     });
     expect(parseAdminSiteSettings({ market: { plugin_auto_approve_enabled: false } })).toEqual({
@@ -250,5 +250,85 @@ describe("site schemas", () => {
     expect(parseAdminSiteSettings({ site: {}, auth: {}, market: {} })).toBeNull();
     expect(parseAdminSiteSettings({})).toBeNull();
     expect(parseAdminSiteSettings(null)).toBeNull();
+  });
+
+  it("maps admin email provider and GitHub App fields into auth display flags", () => {
+    expect(parseAdminSiteSettings({ email: { provider: "disabled" } })).toEqual({
+      auth: { email_service_enabled: false },
+    });
+    expect(parseAdminSiteSettings({ email: { provider: "smtp" } })).toEqual({
+      auth: { email_service_enabled: true },
+    });
+    expect(parseAdminSiteSettings({ email: { provider: "cloudflare" } })).toEqual({
+      auth: { email_service_enabled: true },
+    });
+    expect(
+      parseAdminSiteSettings({
+        auth: {
+          email_service_enabled: false,
+          github_app_enabled: false,
+          github_app_configured: false,
+          github_app_slug: "forged-slug",
+          terms_revision: "forged-rev",
+          oauth_providers: oauthProviders,
+        },
+        email: { provider: "smtp", smtp: { password: "secret-smtp" } },
+        github_app: {
+          enabled: true,
+          configured: true,
+          slug: "astrhub-market",
+          app_id: "app-id-secret",
+          client_secret_configured: true,
+        },
+      }),
+    ).toEqual({
+      auth: {
+        email_service_enabled: true,
+        github_app_enabled: true,
+        github_app_configured: true,
+        github_app_slug: "astrhub-market",
+      },
+    });
+    const projected = parseAdminSiteSettings({
+      email: { provider: "cloudflare", cloudflare: { api_token: "secret-token" } },
+      github_app: { enabled: false, app_id: "app-secret", private_key_configured: true },
+    });
+    expect(projected).toEqual({
+      auth: { email_service_enabled: true, github_app_enabled: false },
+    });
+    expect(projected).not.toHaveProperty("email");
+    expect(projected).not.toHaveProperty("github_app");
+    expect(projected?.auth).not.toHaveProperty("oauth_providers");
+    expect(projected?.auth).not.toHaveProperty("terms_revision");
+    expect(JSON.stringify(projected)).not.toContain("secret");
+  });
+
+  it("applies partial admin display fields and rejects missing or wrong-typed values", () => {
+    expect(parseAdminSiteSettings({ site: { name: "Only site" } })).toEqual({
+      name: "Only site",
+    });
+    expect(parseAdminSiteSettings({ name: "Only root" })).toBeNull();
+    expect(parseAdminSiteSettings({ name: "Only root", site: { name: "Only site" } })).toEqual({
+      name: "Only site",
+    });
+    expect(parseAdminSiteSettings({ email: {}, github_app: { extra: true } })).toBeNull();
+    expect(
+      parseAdminSiteSettings({
+        auth: { github_login_enabled: true },
+        github_app: { enabled: false },
+      }),
+    ).toEqual({ auth: { github_login_enabled: true, github_app_enabled: false } });
+    expect(parseAdminSiteSettings({ github_app: { configured: false, slug: "" } })).toEqual({
+      auth: { github_app_configured: false, github_app_slug: "" },
+    });
+    expect(parseAdminSiteSettings({ email: { provider: "sendgrid" } })).toBeNull();
+    expect(parseAdminSiteSettings({ email: { provider: true } })).toBeNull();
+    expect(parseAdminSiteSettings({ email: [] })).toBeNull();
+    expect(parseAdminSiteSettings({ github_app: { enabled: "true" } })).toBeNull();
+    expect(parseAdminSiteSettings({ github_app: { configured: 1 } })).toBeNull();
+    expect(parseAdminSiteSettings({ github_app: { slug: 123 } })).toBeNull();
+    expect(
+      parseAdminSiteSettings({ site: { name: "Admin" }, email: { provider: "invalid" } }),
+    ).toBeNull();
   });
 });

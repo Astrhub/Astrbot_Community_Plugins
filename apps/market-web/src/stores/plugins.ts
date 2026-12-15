@@ -207,6 +207,29 @@ function normalizeSiteConfig(value: SiteConfigPatch = {}): SiteConfig {
   };
 }
 
+const OAUTH_LOGIN_FLAGS = [
+  { provider: "github", field: "github_login_enabled" },
+  { provider: "gitlab", field: "gitlab_login_enabled" },
+  { provider: "gitee", field: "gitee_login_enabled" },
+  { provider: "atomgit", field: "atomgit_login_enabled" },
+  { provider: "gitea", field: "gitea_login_enabled" },
+] as const;
+
+function oauthLoginFlagsChanged(current: SiteConfig["auth"], next: SiteConfig["auth"]): boolean {
+  return OAUTH_LOGIN_FLAGS.some(({ field }) => Boolean(current[field]) !== Boolean(next[field]));
+}
+
+function oauthProvidersMatchLoginFlags(
+  providers: SiteConfig["auth"]["oauth_providers"],
+  auth: SiteConfig["auth"],
+): boolean {
+  return OAUTH_LOGIN_FLAGS.every(({ provider, field }) => {
+    const enabled = Boolean(auth[field]);
+    const listed = providers?.find((item) => item.provider === provider);
+    return listed ? listed.enabled === enabled : !enabled;
+  });
+}
+
 const createDefaultSetupConfig = (): SetupConfig => ({
   site: {
     name: DEFAULT_SITE_CONFIG.name,
@@ -1664,10 +1687,18 @@ export const usePluginStore = defineStore("plugins", () => {
     if (!response.ok) throw new Error(apiErrorMessage(data, "保存设置失败"));
     const adminSiteSettings = parseAdminSiteSettings(data.settings);
     if (adminSiteSettings) {
+      const currentAuth = siteConfig.value.auth;
+      const nextAuth = { ...currentAuth, ...adminSiteSettings.auth };
+      if (
+        oauthLoginFlagsChanged(currentAuth, nextAuth) &&
+        !oauthProvidersMatchLoginFlags(currentAuth.oauth_providers, nextAuth)
+      ) {
+        nextAuth.oauth_providers = [];
+      }
       applySiteConfig({
         ...siteConfig.value,
         ...adminSiteSettings,
-        auth: { ...siteConfig.value.auth, ...adminSiteSettings.auth },
+        auth: nextAuth,
         market: { ...siteConfig.value.market, ...adminSiteSettings.market },
       });
     }
