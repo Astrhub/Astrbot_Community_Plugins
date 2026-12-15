@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, reactive, shallowRef, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, shallowRef, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { storeToRefs } from "pinia";
 import {
@@ -38,6 +38,10 @@ const message = useMessage();
 const dialog = useDialog();
 const store = usePluginStore();
 const { currentUser, siteConfig } = storeToRefs(store);
+const currentIdentityId = computed(() => {
+  const id = currentUser.value?.id;
+  return id == null ? "" : String(id);
+});
 const {
   acceptPluginGrant,
   createMyApiKey,
@@ -81,6 +85,16 @@ const newAccessKey = shallowRef("");
 const accessKeyBusyIds = reactive<Record<string, string>>({});
 const sessions = shallowRef<UserSession[]>([]);
 const sessionBusyIds = reactive<Record<string, string>>({});
+let componentActive = true;
+let deviceTrackingActive = false;
+let deviceGeneration = 0;
+let sessionsRequestId = 0;
+const pendingDeviceDialogs = new Set<{ destroy: () => void }>();
+const pendingCurrentLogouts = new Set<{
+  accountId: string;
+  generation: number;
+  allowSignedOutResult: boolean;
+}>();
 const collaborationGrants = shallowRef<PluginManagementGrantsResponse>({
   outgoing: [],
   incoming: [],
@@ -242,19 +256,65 @@ async function refreshAccessKeys() {
   }
 }
 
+function isDeviceContextActive(accountId: string, generation: number): boolean {
+  return (
+    componentActive &&
+    deviceTrackingActive &&
+    generation === deviceGeneration &&
+    accountId === currentIdentityId.value
+  );
+}
+
+function trackDeviceDialog(created: unknown): void {
+  if (
+    created &&
+    typeof created === "object" &&
+    typeof (created as { destroy?: unknown }).destroy === "function"
+  ) {
+    pendingDeviceDialogs.add(created as { destroy: () => void });
+  }
+}
+
+function destroyDeviceDialogs(): void {
+  for (const item of pendingDeviceDialogs) item.destroy();
+  pendingDeviceDialogs.clear();
+}
+
+function invalidateDeviceState(): void {
+  deviceGeneration += 1;
+  sessionsRequestId += 1;
+  sessions.value = [];
+  loadingSessions.value = false;
+  revokingOtherSessions.value = false;
+  for (const key of Object.keys(sessionBusyIds)) delete sessionBusyIds[key];
+  destroyDeviceDialogs();
+}
+
 async function refreshSessions() {
+  const accountId = currentIdentityId.value;
+  if (!componentActive || !deviceTrackingActive || !accountId) return;
+  const generation = deviceGeneration;
+  const requestId = ++sessionsRequestId;
   loadingSessions.value = true;
   try {
-    sessions.value = await loadMySessions();
+    const items = await loadMySessions();
+    if (!isDeviceContextActive(accountId, generation) || requestId !== sessionsRequestId) return;
+    sessions.value = items;
   } catch (error) {
+    if (!isDeviceContextActive(accountId, generation) || requestId !== sessionsRequestId) return;
     message.error(error instanceof Error ? error.message : "登录设备列表加载失败");
   } finally {
-    loadingSessions.value = false;
+    if (isDeviceContextActive(accountId, generation) && requestId === sessionsRequestId) {
+      loadingSessions.value = false;
+    }
   }
 }
 
 function confirmRevokeSession(session: UserSession) {
-  dialog.warning({
+  const accountId = currentIdentityId.value;
+  if (!accountId) return;
+  const generation = deviceGeneration;
+  const dialogReactive = dialog.warning({
     title: session.is_current ? "退出当前设备" : "下线该登录设备",
     content: session.is_current
       ? "退出后当前浏览器需要重新登录。"
@@ -262,35 +322,58 @@ function confirmRevokeSession(session: UserSession) {
     positiveText: session.is_current ? "退出" : "下线",
     negativeText: "取消",
     onPositiveClick: async () => {
+      if (!isDeviceContextActive(accountId, generation)) return;
+      const logoutToken = session.is_current
+        ? { accountId, generation, allowSignedOutResult: false }
+        : null;
+      if (logoutToken) pendingCurrentLogouts.add(logoutToken);
       sessionBusyIds[session.id] = "revoke";
       try {
         const result = await revokeMySession(session.id);
+        if (!result) return;
         if (result.is_current) {
-          message.success("已退出当前设备");
-          router.replace("/");
+          if (
+            componentActive &&
+            logoutToken?.allowSignedOutResult &&
+            currentIdentityId.value === ""
+          ) {
+            message.success("已退出当前设备");
+            router.replace("/");
+          }
           return;
         }
+        if (!isDeviceContextActive(accountId, generation)) return;
         sessions.value = sessions.value.filter((item) => item.id !== session.id);
         message.success("已下线该设备");
       } catch (error) {
-        message.error(error instanceof Error ? error.message : "下线设备失败");
+        if (isDeviceContextActive(accountId, generation)) {
+          message.error(error instanceof Error ? error.message : "下线设备失败");
+        }
       } finally {
-        delete sessionBusyIds[session.id];
+        if (logoutToken) pendingCurrentLogouts.delete(logoutToken);
+        if (isDeviceContextActive(accountId, generation)) delete sessionBusyIds[session.id];
       }
     },
   });
+  trackDeviceDialog(dialogReactive);
 }
 
 function confirmRevokeOtherSessions() {
-  dialog.warning({
+  const accountId = currentIdentityId.value;
+  if (!accountId) return;
+  const generation = deviceGeneration;
+  const dialogReactive = dialog.warning({
     title: "注销其他所有设备",
     content: "除当前设备外，其他所有已登录和受信任设备都会立即下线。",
     positiveText: "全部下线",
     negativeText: "取消",
     onPositiveClick: async () => {
+      if (!isDeviceContextActive(accountId, generation)) return;
       revokingOtherSessions.value = true;
       try {
         const result = await revokeOtherSessions();
+        if (!result) return;
+        if (!isDeviceContextActive(accountId, generation)) return;
         sessions.value = sessions.value.filter((item) => item.is_current);
         message.success(
           result.revoked_count > 0
@@ -298,12 +381,15 @@ function confirmRevokeOtherSessions() {
             : "当前没有其他活跃设备",
         );
       } catch (error) {
-        message.error(error instanceof Error ? error.message : "注销其他设备失败");
+        if (isDeviceContextActive(accountId, generation)) {
+          message.error(error instanceof Error ? error.message : "注销其他设备失败");
+        }
       } finally {
-        revokingOtherSessions.value = false;
+        if (isDeviceContextActive(accountId, generation)) revokingOtherSessions.value = false;
       }
     },
   });
+  trackDeviceDialog(dialogReactive);
 }
 
 async function createAccessKey(payload: Record<string, unknown>) {
@@ -553,6 +639,24 @@ function confirmLeaveGrant(grant: PluginManagementGrant) {
 }
 
 watch(
+  currentIdentityId,
+  (nextId, previousId) => {
+    if (!deviceTrackingActive || !componentActive) return;
+    if (!nextId && previousId) {
+      for (const pending of pendingCurrentLogouts) {
+        if (pending.accountId === previousId && pending.generation === deviceGeneration) {
+          pending.allowSignedOutResult = true;
+        }
+      }
+    }
+    invalidateDeviceState();
+    applyCurrentUser();
+    if (nextId) void refreshSessions();
+  },
+  { flush: "sync" },
+);
+
+watch(
   () => route.query.section,
   (section) => {
     if (section === "collaboration") {
@@ -567,17 +671,27 @@ watch(activeTab, (tab) => {
   if (tab === "collaboration" && currentUser.value) void refreshCollaboration();
 });
 
+onBeforeUnmount(() => {
+  componentActive = false;
+  deviceTrackingActive = false;
+  invalidateDeviceState();
+  pendingCurrentLogouts.clear();
+});
+
 onMounted(async () => {
   await loadCurrentUser();
+  if (!componentActive) return;
   if (!currentUser.value) {
     message.warning("请先登录");
     router.replace("/");
     return;
   }
   applyCurrentUser();
+  deviceTrackingActive = true;
   const tasks: Promise<unknown>[] = [refreshAccessKeys(), refreshSessions()];
   if (activeTab.value === "collaboration") tasks.push(refreshCollaboration());
   await Promise.allSettled(tasks);
+  if (!componentActive) return;
   loading.value = false;
   if (route.hash === "#profile-bio") {
     await nextTick();

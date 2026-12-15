@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { defineComponent, nextTick } from "vue";
 import { flushPromises, mount } from "@vue/test-utils";
-import { createPinia, setActivePinia } from "pinia";
+import { createPinia, disposePinia, setActivePinia } from "pinia";
 import { createMemoryHistory, createRouter } from "vue-router";
 import { NConfigProvider, NDialogProvider, NMessageProvider } from "naive-ui";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -9,11 +9,21 @@ import AppHeader from "./AppHeader.vue";
 import { usePluginStore } from "@/stores/plugins";
 import type { User } from "@/types";
 
+const messageSuccess = vi.fn();
+const messageError = vi.fn();
+const messageWarning = vi.fn();
+const cleanups: Array<() => void> = [];
+
 vi.mock("naive-ui", async (importOriginal) => {
   const original = await importOriginal<typeof import("naive-ui")>();
   const { defineComponent: defComp, h } = await import("vue");
   return {
     ...original,
+    useMessage: () => ({
+      success: messageSuccess,
+      error: messageError,
+      warning: messageWarning,
+    }),
     NDropdown: defComp({
       name: "NDropdownStub",
       props: {
@@ -65,7 +75,10 @@ vi.mock("naive-ui", async (importOriginal) => {
   };
 });
 
-async function createTestApp(userOverride?: User) {
+async function createTestApp(
+  userOverride?: User,
+  configureStore?: (store: ReturnType<typeof usePluginStore>) => void,
+) {
   const pinia = createPinia();
   setActivePinia(pinia);
   const store = usePluginStore();
@@ -76,6 +89,7 @@ async function createTestApp(userOverride?: User) {
     role: "user",
     is_developer: true,
   };
+  configureStore?.(store);
 
   const router = createRouter({
     history: createMemoryHistory(),
@@ -113,6 +127,10 @@ async function createTestApp(userOverride?: User) {
       },
     },
   });
+  cleanups.push(() => {
+    wrapper.unmount();
+    disposePinia(pinia);
+  });
 
   return { wrapper, router, store };
 }
@@ -123,7 +141,9 @@ describe("AppHeader user dropdown", () => {
   });
 
   afterEach(() => {
+    while (cleanups.length) cleanups.pop()?.();
     vi.useRealTimers();
+    vi.clearAllMocks();
   });
 
   it("opens on hover, stays open while pointer enters menu, and auto-closes on leave", async () => {
@@ -146,7 +166,6 @@ describe("AppHeader user dropdown", () => {
     vi.advanceTimersByTime(200);
     await nextTick();
     expect(wrapper.find(".dropdown-menu-stub").exists()).toBe(false);
-    wrapper.unmount();
   });
 
   it("pins dropdown on click so mouseleave keeps it open, and closes on outside click", async () => {
@@ -169,7 +188,6 @@ describe("AppHeader user dropdown", () => {
     await nextTick();
     expect(wrapper.find(".dropdown-menu-stub").exists()).toBe(false);
     expect(trigger.classes()).not.toContain("is-pinned");
-    wrapper.unmount();
   });
 
   it("renders 我的插件 as a crawlable router-link and navigates to /author/:username", async () => {
@@ -189,7 +207,6 @@ describe("AppHeader user dropdown", () => {
 
     expect(router.currentRoute.value.path).toBe("/author/AlicePublic");
     expect(wrapper.find(".dropdown-menu-stub").exists()).toBe(false);
-    wrapper.unmount();
   });
 
   it("omits 我的插件 when user has only an internal_username without public handle", async () => {
@@ -206,6 +223,41 @@ describe("AppHeader user dropdown", () => {
     expect(wrapper.get('[data-key="profile"] a.user-menu-link').attributes("href")).toBe(
       "/settings/personal",
     );
-    wrapper.unmount();
   });
+
+  it.each(["success", "stale", "failure"] as const)(
+    "handles logout result %s without redirecting or notifying prematurely",
+    async (outcome) => {
+      const { wrapper, router, store } = await createTestApp(undefined, (store) => {
+        const logout = vi.spyOn(store, "logout");
+        if (outcome === "success") {
+          logout.mockResolvedValue(undefined);
+        } else if (outcome === "stale") {
+          logout.mockResolvedValue(false);
+        } else {
+          logout.mockRejectedValue(new Error("退出失败"));
+        }
+      });
+      await router.push("/settings/personal");
+      await nextTick();
+      await wrapper.get(".user-trigger").trigger("click");
+      await nextTick();
+      await wrapper.get('[data-key="logout"]').trigger("click");
+      await flushPromises();
+
+      expect(store.logout).toHaveBeenCalled();
+      if (outcome === "success") {
+        expect(messageSuccess).toHaveBeenCalledWith("已退出登录");
+        expect(router.currentRoute.value.path).toBe("/");
+      } else if (outcome === "stale") {
+        expect(messageSuccess).not.toHaveBeenCalled();
+        expect(messageError).not.toHaveBeenCalled();
+        expect(router.currentRoute.value.path).toBe("/settings/personal");
+      } else {
+        expect(messageError).toHaveBeenCalledWith("退出失败");
+        expect(messageSuccess).not.toHaveBeenCalled();
+        expect(router.currentRoute.value.path).toBe("/settings/personal");
+      }
+    },
+  );
 });

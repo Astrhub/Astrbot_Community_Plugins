@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { createPinia, setActivePinia } from "pinia";
+import { createPinia, disposePinia, setActivePinia } from "pinia";
 import { beforeEach, afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { USER_PREVIEW_CACHE_KEY, writeCachedUserPreview } from "@/utils/bootstrapCache";
 import type { User } from "@/types";
@@ -102,13 +102,79 @@ async function flushMicrotasks(): Promise<void> {
   await Promise.resolve();
 }
 
+let activePinia: ReturnType<typeof createPinia> | null = null;
+
+class FakeBroadcastChannel {
+  static instances: FakeBroadcastChannel[] = [];
+  readonly name: string;
+  onmessage: ((event: MessageEvent) => void) | null = null;
+  messages: unknown[] = [];
+  closed = false;
+
+  constructor(name: string) {
+    this.name = name;
+    FakeBroadcastChannel.instances.push(this);
+  }
+
+  postMessage(message: unknown): void {
+    this.messages.push(message);
+  }
+
+  close(): void {
+    this.closed = true;
+  }
+
+  receive(message: unknown): void {
+    this.onmessage?.({ data: message } as MessageEvent);
+  }
+
+  static install(): void {
+    FakeBroadcastChannel.instances = [];
+    vi.stubGlobal("BroadcastChannel", FakeBroadcastChannel);
+  }
+}
+
+interface AuthRouterOptions {
+  login?: (init?: RequestInit) => unknown;
+  logout?: (init?: RequestInit) => unknown;
+  me?: () => unknown;
+  unread?: () => unknown;
+  extra?: (pathname: string, init?: RequestInit) => unknown;
+}
+
+function installAuthRouter(options: AuthRouterOptions = {}): void {
+  installFetchRouter((pathname, init) => {
+    const method = init?.method || "GET";
+    if (pathname === "/v1/auth/internal/login" && method === "POST") {
+      return options.login ? options.login(init) : loginReceipt(init);
+    }
+    if (pathname === "/v1/auth/logout" && method === "POST") {
+      return options.logout ? options.logout(init) : noContentResponse();
+    }
+    if (pathname === "/v1/me/notifications/unread-count" && method === "GET") {
+      return options.unread ? options.unread() : jsonResponse({ count: 0 });
+    }
+    if (pathname === "/v1/me" && method === "GET" && options.me) {
+      return options.me();
+    }
+    if (options.extra) {
+      const result = options.extra(pathname, init);
+      if (result !== undefined) return result;
+    }
+    throw new Error(`unexpected request ${method} ${pathname}`);
+  });
+}
+
 beforeEach(() => {
   localStorage.clear();
   vi.unstubAllGlobals();
-  setActivePinia(createPinia());
+  activePinia = createPinia();
+  setActivePinia(activePinia);
 });
 
 afterEach(() => {
+  if (activePinia) disposePinia(activePinia);
+  activePinia = null;
   vi.unstubAllGlobals();
 });
 
@@ -228,6 +294,7 @@ describe("identity and session responses", () => {
       if (pathname === "/v1/me/notifications/unread-count" && method === "GET") {
         return jsonResponse({ count: 0 });
       }
+      if (pathname === "/v1/me" && method === "GET") return jsonResponse(userB);
       if (pathname === "/v1/me/sessions/sess-old" && method === "DELETE") {
         return revokeResponse.promise;
       }
@@ -240,7 +307,7 @@ describe("identity and session responses", () => {
     await store.logout();
     await store.loginWithPassword({ username: "bob", password: "Passw0rd!x" });
     revokeResponse.resolve(jsonResponse({ revoked: true, is_current: true }));
-    await pending;
+    await expect(pending).resolves.toBeNull();
 
     expect(store.currentUser?.id).toBe("u-bob");
     const cached = JSON.parse(localStorage.getItem(USER_PREVIEW_CACHE_KEY)!);
@@ -255,6 +322,7 @@ describe("identity and session responses", () => {
       if (pathname === "/v1/me/notifications/unread-count" && method === "GET") {
         return jsonResponse({ count: 0 });
       }
+      if (pathname === "/v1/me" && method === "GET") return jsonResponse(userB);
       if (pathname === "/v1/auth/logout" && method === "POST") return logoutResponse.promise;
       throw new Error(`unexpected request ${method} ${pathname}`);
     });
@@ -264,7 +332,7 @@ describe("identity and session responses", () => {
     const pending = store.logout();
     await store.loginWithPassword({ username: "bob", password: "Passw0rd!x" });
     logoutResponse.resolve(noContentResponse());
-    await pending;
+    await expect(pending).resolves.toBe(false);
 
     expect(store.currentUser?.id).toBe("u-bob");
     const cached = JSON.parse(localStorage.getItem(USER_PREVIEW_CACHE_KEY)!);
@@ -568,5 +636,749 @@ describe("cross-tab preview sync", () => {
 
     expect(store.currentUser?.id).toBe("u-bob");
     expect(store.currentUserPreview?.username).toBe("bob");
+  });
+});
+
+describe("auth write confirmation and cross-tab signals", () => {
+  it("keeps a successful password login after a same-account preview refresh and returns the verified user", async () => {
+    const loginResponse = deferred<ReturnType<typeof jsonResponse>>();
+    const staleAdmin = { ...userA, role: "admin", account_tier: "admin" };
+    const verifiedUser = { ...userA, role: "user", account_tier: "user" };
+    let meRequests = 0;
+    installAuthRouter({
+      login: () => loginResponse.promise,
+      me: () => {
+        meRequests += 1;
+        return jsonResponse(verifiedUser);
+      },
+    });
+    const store = usePluginStore();
+
+    const pending = store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+    writeCachedUserPreview(userA as User);
+    window.dispatchEvent(
+      new StorageEvent("storage", {
+        key: USER_PREVIEW_CACHE_KEY,
+        newValue: localStorage.getItem(USER_PREVIEW_CACHE_KEY),
+        storageArea: localStorage,
+      }),
+    );
+    await vi.waitFor(() => expect(store.currentUser?.id).toBe("u-alice"));
+    loginResponse.resolve(jsonResponse({ user: staleAdmin, session: sessionInfo }));
+
+    await expect(pending).resolves.toMatchObject({
+      id: "u-alice",
+      role: "user",
+      account_tier: "user",
+    });
+    expect(store.currentUser?.role).toBe("user");
+    expect(meRequests).toBe(2);
+  });
+
+  it("confirms an interleaved login with one unread refresh and ignores the stale read", async () => {
+    const staleMe = deferred<unknown>();
+    const loginResponse = deferred<ReturnType<typeof jsonResponse>>();
+    let meRequests = 0;
+    let unreadRequests = 0;
+    installAuthRouter({
+      login: () => loginResponse.promise,
+      me: () => {
+        meRequests += 1;
+        return meRequests === 1 ? staleMe.promise : jsonResponse(userA);
+      },
+      unread: () => {
+        unreadRequests += 1;
+        return jsonResponse({ count: 0 });
+      },
+    });
+    const store = usePluginStore();
+
+    const pending = store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+    writeCachedUserPreview(userA as User);
+    window.dispatchEvent(
+      new StorageEvent("storage", {
+        key: USER_PREVIEW_CACHE_KEY,
+        newValue: localStorage.getItem(USER_PREVIEW_CACHE_KEY),
+        storageArea: localStorage,
+      }),
+    );
+    loginResponse.resolve(jsonResponse({ user: userA, session: sessionInfo }));
+
+    await expect(pending).resolves.toMatchObject({ id: "u-alice" });
+    expect(meRequests).toBe(2);
+    expect(unreadRequests).toBe(1);
+    staleMe.resolve(jsonResponse(userB));
+    await flushMicrotasks();
+    expect(store.currentUser?.id).toBe("u-alice");
+    expect(unreadRequests).toBe(1);
+  });
+
+  it("rejects an interleaved login when confirmation reports signed out", async () => {
+    const loginResponse = deferred<ReturnType<typeof jsonResponse>>();
+    installAuthRouter({
+      login: () => loginResponse.promise,
+      me: () => jsonResponse({}, 401),
+    });
+    const store = usePluginStore();
+
+    const pending = store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+    writeCachedUserPreview(userA as User);
+    window.dispatchEvent(
+      new StorageEvent("storage", {
+        key: USER_PREVIEW_CACHE_KEY,
+        newValue: localStorage.getItem(USER_PREVIEW_CACHE_KEY),
+        storageArea: localStorage,
+      }),
+    );
+    await flushMicrotasks();
+    loginResponse.resolve(jsonResponse({ user: userA, session: sessionInfo }));
+
+    await expect(pending).rejects.toThrow("登录状态已变化");
+    expect(store.currentUser).toBeNull();
+  });
+
+  it("keeps a successful password login when an earlier /v1/me query returns 401 first", async () => {
+    const firstMe = deferred<unknown>();
+    const loginResponse = deferred<ReturnType<typeof jsonResponse>>();
+    let meRequests = 0;
+    installAuthRouter({
+      login: () => loginResponse.promise,
+      me: () => {
+        meRequests += 1;
+        return meRequests === 1 ? firstMe.promise : jsonResponse(userA);
+      },
+    });
+    const store = usePluginStore();
+
+    const staleLoad = store.loadCurrentUser();
+    const loginPromise = store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+    firstMe.resolve(jsonResponse({}, 401));
+    await staleLoad;
+    loginResponse.resolve(jsonResponse({ user: userA, session: sessionInfo }));
+
+    await expect(loginPromise).resolves.toMatchObject({ id: "u-alice" });
+    expect(store.currentUser?.id).toBe("u-alice");
+    expect(meRequests).toBe(2);
+  });
+
+  it("rejects an older login receipt when a newer login is the confirmed server identity", async () => {
+    const aliceResponse = deferred<ReturnType<typeof jsonResponse>>();
+    const staleAdmin = { ...userA, role: "admin", account_tier: "admin" };
+    installAuthRouter({
+      login: (init) => {
+        const rawBody = init?.body;
+        const payload = JSON.parse(typeof rawBody === "string" ? rawBody : "{}") as {
+          username?: string;
+        };
+        if (payload.username === "bob") return loginReceipt(init);
+        return aliceResponse.promise;
+      },
+      me: () => jsonResponse(userB),
+    });
+    const store = usePluginStore();
+
+    const aliceLogin = store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+    await store.loginWithPassword({ username: "bob", password: "Passw0rd!x" });
+    aliceResponse.resolve(jsonResponse({ user: staleAdmin, session: sessionInfo }));
+
+    await expect(aliceLogin).rejects.toThrow("登录状态已变化");
+    expect(store.currentUser?.id).toBe("u-bob");
+    expect(store.currentUser?.role).toBe("user");
+    const cached = JSON.parse(localStorage.getItem(USER_PREVIEW_CACHE_KEY)!);
+    expect(cached.value.username).toBe("bob");
+  });
+
+  it.each(["success", "401", "403", "http", "network", "format"])(
+    "ignores a superseded /v1/me read after an invalid profile receipt (%s)",
+    async (outcome) => {
+      const oldMe = deferred<unknown>();
+      let meRequests = 0;
+      let profileRequests = 0;
+      installAuthRouter({
+        me: () => {
+          meRequests += 1;
+          return meRequests === 1 ? oldMe.promise : jsonResponse(userA);
+        },
+        unread: () => jsonResponse({ count: 3 }),
+        extra: (pathname, init) => {
+          if (pathname === "/v1/me/profile" && init?.method === "PATCH") {
+            profileRequests += 1;
+            return jsonResponse({});
+          }
+          return undefined;
+        },
+      });
+      const store = usePluginStore();
+
+      await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+      await vi.waitFor(() => expect(store.unreadNotificationCount).toBe(3));
+      const oldLoad = store.loadCurrentUser({ force: true });
+      expect(meRequests).toBe(1);
+      await expect(store.updateProfile({ bio: "新简介" })).rejects.toThrow("服务器返回异常");
+      expect(meRequests).toBe(2);
+
+      if (outcome === "success") {
+        oldMe.resolve(jsonResponse(userB));
+      } else if (outcome === "401") {
+        oldMe.resolve(jsonResponse({}, 401));
+      } else if (outcome === "403") {
+        oldMe.resolve(jsonResponse({}, 403));
+      } else if (outcome === "http") {
+        oldMe.resolve(jsonResponse({ error: "boom" }, 500));
+      } else if (outcome === "network") {
+        oldMe.reject(new Error("offline"));
+      } else {
+        oldMe.resolve({
+          ok: true,
+          status: 200,
+          json: async () => {
+            throw new SyntaxError("bad json");
+          },
+        });
+      }
+      await oldLoad;
+      await flushMicrotasks();
+
+      expect(profileRequests).toBe(1);
+      expect(meRequests).toBe(2);
+      expect(store.currentUser?.id).toBe("u-alice");
+      expect(store.currentUserError).toBe("");
+      expect(store.unreadNotificationCount).toBe(3);
+      const cached = JSON.parse(localStorage.getItem(USER_PREVIEW_CACHE_KEY)!);
+      expect(cached.value.username).toBe("alice");
+    },
+  );
+
+  it("coalesces a normal forced read while still refetching after it settles", async () => {
+    const pendingMe = deferred<ReturnType<typeof jsonResponse>>();
+    let meRequests = 0;
+    installAuthRouter({
+      me: () => {
+        meRequests += 1;
+        return meRequests === 1 ? pendingMe.promise : jsonResponse(userA);
+      },
+    });
+    const store = usePluginStore();
+
+    await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+    const first = store.loadCurrentUser({ force: true });
+    const second = store.loadCurrentUser({ force: true });
+    expect(meRequests).toBe(1);
+    pendingMe.resolve(jsonResponse(userA));
+    await Promise.all([first, second]);
+    expect(meRequests).toBe(1);
+
+    await store.loadCurrentUser();
+    expect(meRequests).toBe(1);
+    await store.loadCurrentUser({ force: true });
+    expect(meRequests).toBe(2);
+  });
+
+  it.each(["http", "network"])(
+    "does not clear identity or notify when logout fails by %s",
+    async (failure) => {
+      FakeBroadcastChannel.install();
+      installAuthRouter({
+        logout: () => {
+          if (failure === "network") throw new Error("offline");
+          return jsonResponse({ error: "服务器拒绝退出" }, 500);
+        },
+      });
+      const store = usePluginStore();
+
+      await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+      const channel = FakeBroadcastChannel.instances[0];
+      channel.messages.length = 0;
+
+      await expect(store.logout()).rejects.toThrow();
+      expect(store.currentUser?.id).toBe("u-alice");
+      const cached = JSON.parse(localStorage.getItem(USER_PREVIEW_CACHE_KEY)!);
+      expect(cached.value.username).toBe("alice");
+      expect(channel.messages).toEqual([]);
+    },
+  );
+
+  it("logs out after HTTP success, clears local identity without an extra /v1/me request", async () => {
+    FakeBroadcastChannel.install();
+    let meRequests = 0;
+    installAuthRouter({
+      me: () => {
+        meRequests += 1;
+        return jsonResponse(userA);
+      },
+    });
+    const store = usePluginStore();
+
+    await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+    const channel = FakeBroadcastChannel.instances[0];
+    channel.messages.length = 0;
+
+    await expect(store.logout()).resolves.toBeUndefined();
+    expect(store.currentUser).toBeNull();
+    expect(store.currentUserPreview).toBeNull();
+    expect(localStorage.getItem(USER_PREVIEW_CACHE_KEY)).toBeNull();
+    expect(meRequests).toBe(0);
+    expect(channel.messages).toEqual([]);
+  });
+
+  it("returns false from an interleaved logout and keeps the new account confirmed by /v1/me", async () => {
+    FakeBroadcastChannel.install();
+    const logoutResponse = deferred<ReturnType<typeof noContentResponse>>();
+    let meRequests = 0;
+    installAuthRouter({
+      logout: () => logoutResponse.promise,
+      me: () => {
+        meRequests += 1;
+        return jsonResponse(userB);
+      },
+    });
+    const store = usePluginStore();
+
+    await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+    const channel = FakeBroadcastChannel.instances[0];
+    channel.messages.length = 0;
+    const pending = store.logout();
+    await store.loginWithPassword({ username: "bob", password: "Passw0rd!x" });
+    logoutResponse.resolve(noContentResponse());
+
+    await expect(pending).resolves.toBe(false);
+    expect(store.currentUser?.id).toBe("u-bob");
+    const cached = JSON.parse(localStorage.getItem(USER_PREVIEW_CACHE_KEY)!);
+    expect(cached.value.username).toBe("bob");
+    expect(meRequests).toBe(1);
+    expect(channel.messages).toEqual([]);
+  });
+
+  it("clears the new local account when an interleaved logout is confirmed signed out", async () => {
+    FakeBroadcastChannel.install();
+    const logoutResponse = deferred<ReturnType<typeof noContentResponse>>();
+    let meRequests = 0;
+    installAuthRouter({
+      logout: () => logoutResponse.promise,
+      me: () => {
+        meRequests += 1;
+        return jsonResponse({}, 401);
+      },
+    });
+    const store = usePluginStore();
+
+    await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+    const channel = FakeBroadcastChannel.instances[0];
+    channel.messages.length = 0;
+    const pending = store.logout();
+    await store.loginWithPassword({ username: "bob", password: "Passw0rd!x" });
+    logoutResponse.resolve(noContentResponse());
+
+    await expect(pending).resolves.toBeUndefined();
+    expect(store.currentUser).toBeNull();
+    expect(store.currentUserPreview).toBeNull();
+    expect(meRequests).toBe(1);
+    expect(channel.messages).toEqual([]);
+  });
+
+  it("returns null for an outdated current-session revoke and keeps the new account", async () => {
+    FakeBroadcastChannel.install();
+    const revokeResponse = deferred<unknown>();
+    let meRequests = 0;
+    installAuthRouter({
+      me: () => {
+        meRequests += 1;
+        return jsonResponse(userB);
+      },
+      extra: (pathname, init) => {
+        if (pathname === "/v1/me/sessions/sess-old" && init?.method === "DELETE") {
+          return revokeResponse.promise;
+        }
+        return undefined;
+      },
+    });
+    const store = usePluginStore();
+
+    await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+    const channel = FakeBroadcastChannel.instances[0];
+    channel.messages.length = 0;
+    const pending = store.revokeMySession("sess-old");
+    await store.loginWithPassword({ username: "bob", password: "Passw0rd!x" });
+    revokeResponse.resolve(jsonResponse({ revoked: true, is_current: true }));
+
+    await expect(pending).resolves.toBeNull();
+    expect(store.currentUser?.id).toBe("u-bob");
+    const cached = JSON.parse(localStorage.getItem(USER_PREVIEW_CACHE_KEY)!);
+    expect(cached.value.username).toBe("bob");
+    expect(meRequests).toBe(1);
+    expect(channel.messages).toEqual([]);
+  });
+
+  it("revokes the current session after HTTP success without an extra /v1/me request", async () => {
+    FakeBroadcastChannel.install();
+    let meRequests = 0;
+    installAuthRouter({
+      me: () => {
+        meRequests += 1;
+        return jsonResponse(userA);
+      },
+      extra: (pathname, init) => {
+        if (pathname === "/v1/me/sessions/sess-old" && init?.method === "DELETE") {
+          return jsonResponse({ revoked: true, is_current: true });
+        }
+        return undefined;
+      },
+    });
+    const store = usePluginStore();
+
+    await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+    const channel = FakeBroadcastChannel.instances[0];
+    channel.messages.length = 0;
+
+    await expect(store.revokeMySession("sess-old")).resolves.toEqual({
+      revoked: true,
+      is_current: true,
+    });
+    expect(store.currentUser).toBeNull();
+    expect(store.currentUserPreview).toBeNull();
+    expect(meRequests).toBe(0);
+    expect(channel.messages).toEqual([]);
+  });
+
+  it("confirms the same account before revoking other sessions", async () => {
+    let meRequests = 0;
+    let revokeRequests = 0;
+    installAuthRouter({
+      me: () => {
+        meRequests += 1;
+        return jsonResponse(userA);
+      },
+      extra: (pathname, init) => {
+        if (pathname === "/v1/me/sessions/revoke-others" && init?.method === "POST") {
+          revokeRequests += 1;
+          return jsonResponse({ revoked_count: 2 });
+        }
+        return undefined;
+      },
+    });
+    const store = usePluginStore();
+
+    await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+    const request = vi.fn((_name: string, options: unknown, task?: unknown) => {
+      const callback = (typeof options === "function" ? options : task) as (
+        lock: object,
+      ) => unknown;
+      return Promise.resolve(callback({}));
+    });
+    vi.stubGlobal("navigator", { locks: { request } });
+
+    await expect(store.revokeOtherSessions()).resolves.toEqual({ revoked_count: 2 });
+    expect(request.mock.calls[0]?.[0]).toBe("astrhub_auth_session");
+    expect(request.mock.calls[0]?.[1]).toEqual({ mode: "exclusive" });
+    expect(meRequests).toBe(1);
+    expect(revokeRequests).toBe(1);
+  });
+
+  it.each(["401", "http", "network", "different-user"])(
+    "does not revoke other sessions when confirmation is %s",
+    async (failure) => {
+      let revokeRequests = 0;
+      installAuthRouter({
+        me: () => {
+          if (failure === "401") return jsonResponse({}, 401);
+          if (failure === "http") return jsonResponse({}, 500);
+          if (failure === "network") throw new Error("offline");
+          return jsonResponse(userB);
+        },
+        extra: (pathname, init) => {
+          if (pathname === "/v1/me/sessions/revoke-others" && init?.method === "POST") {
+            revokeRequests += 1;
+            return jsonResponse({ revoked_count: 1 });
+          }
+          return undefined;
+        },
+      });
+      const store = usePluginStore();
+
+      await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+      await expect(store.revokeOtherSessions()).resolves.toBeNull();
+      expect(revokeRequests).toBe(0);
+    },
+  );
+
+  it("returns null for an outdated revoke-other-sessions confirmation", async () => {
+    const staleMe = deferred<unknown>();
+    let revokeRequests = 0;
+    installAuthRouter({
+      me: () => staleMe.promise,
+      extra: (pathname, init) => {
+        if (pathname === "/v1/me/sessions/revoke-others" && init?.method === "POST") {
+          revokeRequests += 1;
+          return jsonResponse({ revoked_count: 1 });
+        }
+        return undefined;
+      },
+    });
+    const store = usePluginStore();
+
+    await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+    const pending = store.revokeOtherSessions();
+    await store.loginWithPassword({ username: "bob", password: "Passw0rd!x" });
+    staleMe.resolve(jsonResponse(userA));
+
+    await expect(pending).resolves.toBeNull();
+    expect(revokeRequests).toBe(0);
+  });
+
+  it.each(["logout", "revokeMySession"] as const)(
+    "rejects %s promptly when the session lock is busy",
+    async (action) => {
+      let destructiveRequests = 0;
+      installAuthRouter({
+        logout: () => {
+          destructiveRequests += 1;
+          return noContentResponse();
+        },
+        extra: (pathname, init) => {
+          if (pathname === "/v1/me/sessions/sess-old" && init?.method === "DELETE") {
+            destructiveRequests += 1;
+            return jsonResponse({ revoked: true, is_current: true });
+          }
+          return undefined;
+        },
+      });
+      const store = usePluginStore();
+      await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+
+      const request = vi.fn((_name: string, options: unknown, task?: unknown) => {
+        const callback = (typeof options === "function" ? options : task) as (
+          lock: null,
+        ) => unknown;
+        return Promise.resolve().then(() => callback(null));
+      });
+      vi.stubGlobal("navigator", { locks: { request } });
+
+      await expect(
+        action === "logout" ? store.logout() : store.revokeMySession("sess-old"),
+      ).rejects.toThrow("登录状态正在变化，请稍后重试");
+      expect(request.mock.calls[0]?.[1]).toMatchObject({
+        mode: "exclusive",
+        ifAvailable: true,
+      });
+      expect(destructiveRequests).toBe(0);
+      expect(store.currentUser?.id).toBe("u-alice");
+    },
+  );
+
+  it("notifies other tabs on login even when the preview cache is unchanged", async () => {
+    FakeBroadcastChannel.install();
+    writeCachedUserPreview(userA as User);
+    const before = localStorage.getItem(USER_PREVIEW_CACHE_KEY);
+    installAuthRouter();
+    const store = usePluginStore();
+    const channel = FakeBroadcastChannel.instances[0];
+
+    await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+    expect(localStorage.getItem(USER_PREVIEW_CACHE_KEY)).toBe(before);
+    expect(channel.messages).toEqual([null]);
+  });
+
+  it("notifies other tabs on login when the preview cache write fails", async () => {
+    FakeBroadcastChannel.install();
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("storage full");
+    });
+    try {
+      installAuthRouter();
+      const store = usePluginStore();
+      const channel = FakeBroadcastChannel.instances[0];
+
+      await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+      expect(channel.messages).toEqual([null]);
+    } finally {
+      setItem.mockRestore();
+    }
+  });
+
+  it("notifies other tabs on logout even when the preview cache key is absent", async () => {
+    FakeBroadcastChannel.install();
+    installAuthRouter();
+    const store = usePluginStore();
+
+    await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+    const channel = FakeBroadcastChannel.instances[0];
+    localStorage.removeItem(USER_PREVIEW_CACHE_KEY);
+    channel.messages.length = 0;
+
+    await store.logout();
+    expect(store.currentUser).toBeNull();
+    expect(channel.messages).toEqual([null]);
+  });
+
+  it("reloads identity from a cross-tab signal without broadcasting back", async () => {
+    FakeBroadcastChannel.install();
+    let meRequests = 0;
+    installAuthRouter({
+      me: () => {
+        meRequests += 1;
+        return jsonResponse(userB);
+      },
+    });
+    const store = usePluginStore();
+
+    await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+    const channel = FakeBroadcastChannel.instances[0];
+    channel.messages.length = 0;
+    channel.receive(null);
+
+    await vi.waitFor(() => expect(store.currentUser?.id).toBe("u-bob"));
+    expect(meRequests).toBe(1);
+    expect(channel.messages).toEqual([]);
+  });
+
+  it("lets a later cross-tab notification supersede an older identity read", async () => {
+    FakeBroadcastChannel.install();
+    const oldMe = deferred<unknown>();
+    let meRequests = 0;
+    installAuthRouter({
+      me: () => {
+        meRequests += 1;
+        return meRequests === 1 ? oldMe.promise : jsonResponse(userB);
+      },
+    });
+    const store = usePluginStore();
+
+    await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+    const channel = FakeBroadcastChannel.instances[0];
+    window.dispatchEvent(
+      new StorageEvent("storage", {
+        key: USER_PREVIEW_CACHE_KEY,
+        newValue: localStorage.getItem(USER_PREVIEW_CACHE_KEY),
+        storageArea: localStorage,
+      }),
+    );
+    expect(meRequests).toBe(1);
+    channel.receive(null);
+    expect(meRequests).toBe(2);
+
+    await vi.waitFor(() => expect(store.currentUser?.id).toBe("u-bob"));
+    oldMe.resolve(jsonResponse(userA));
+    await flushMicrotasks();
+
+    expect(store.currentUser?.id).toBe("u-bob");
+    const cached = JSON.parse(localStorage.getItem(USER_PREVIEW_CACHE_KEY)!);
+    expect(cached.value.username).toBe("bob");
+    expect(meRequests).toBe(2);
+  });
+
+  it("keeps the same account when an interleaved logout confirmation fails", async () => {
+    const logoutResponse = deferred<ReturnType<typeof noContentResponse>>();
+    let meRequests = 0;
+    installAuthRouter({
+      logout: () => logoutResponse.promise,
+      me: () => {
+        meRequests += 1;
+        return jsonResponse({}, 500);
+      },
+    });
+    const store = usePluginStore();
+
+    await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+    const pending = store.logout();
+    await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+    logoutResponse.resolve(noContentResponse());
+
+    await expect(pending).resolves.toBe(false);
+    expect(store.currentUser?.id).toBe("u-alice");
+    const cached = JSON.parse(localStorage.getItem(USER_PREVIEW_CACHE_KEY)!);
+    expect(cached.value.username).toBe("alice");
+    expect(meRequests).toBe(1);
+  });
+
+  it("returns null without clearing identity when an interleaved revoke confirmation fails", async () => {
+    const revokeResponse = deferred<unknown>();
+    let meRequests = 0;
+    installAuthRouter({
+      me: () => {
+        meRequests += 1;
+        return jsonResponse({}, 503);
+      },
+      extra: (pathname, init) => {
+        if (pathname === "/v1/me/sessions/sess-old" && init?.method === "DELETE") {
+          return revokeResponse.promise;
+        }
+        return undefined;
+      },
+    });
+    const store = usePluginStore();
+
+    await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+    const pending = store.revokeMySession("sess-old");
+    await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+    revokeResponse.resolve(jsonResponse({ revoked: true, is_current: true }));
+
+    await expect(pending).resolves.toBeNull();
+    expect(store.currentUser?.id).toBe("u-alice");
+    const cached = JSON.parse(localStorage.getItem(USER_PREVIEW_CACHE_KEY)!);
+    expect(cached.value.username).toBe("alice");
+    expect(meRequests).toBe(1);
+  });
+
+  it("does not treat a superseded 401 confirmation as signed out during logout", async () => {
+    FakeBroadcastChannel.install();
+    const logoutResponse = deferred<ReturnType<typeof noContentResponse>>();
+    const oldConfirm = deferred<unknown>();
+    let meRequests = 0;
+    installAuthRouter({
+      logout: () => logoutResponse.promise,
+      me: () => {
+        meRequests += 1;
+        return meRequests === 1 ? oldConfirm.promise : jsonResponse(userB);
+      },
+    });
+    const store = usePluginStore();
+
+    await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+    const channel = FakeBroadcastChannel.instances[0];
+    const pending = store.logout();
+    await store.loginWithPassword({ username: "bob", password: "Passw0rd!x" });
+    logoutResponse.resolve(noContentResponse());
+    await vi.waitFor(() => expect(meRequests).toBe(1));
+    channel.receive(null);
+    await vi.waitFor(() => expect(meRequests).toBe(2));
+    oldConfirm.resolve(jsonResponse({}, 401));
+
+    await expect(pending).resolves.toBe(false);
+    expect(store.currentUser?.id).toBe("u-bob");
+    const cached = JSON.parse(localStorage.getItem(USER_PREVIEW_CACHE_KEY)!);
+    expect(cached.value.username).toBe("bob");
+  });
+
+  it("releases the cross-tab channel and storage listener when pinia is disposed", async () => {
+    FakeBroadcastChannel.install();
+    let meRequests = 0;
+    installAuthRouter({
+      me: () => {
+        meRequests += 1;
+        return jsonResponse(userB);
+      },
+    });
+    const store = usePluginStore();
+
+    await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+    const channel = FakeBroadcastChannel.instances[0];
+    disposePinia(activePinia!);
+    activePinia = null;
+
+    expect(channel.closed).toBe(true);
+    expect(channel.onmessage).toBeNull();
+    channel.receive(null);
+    writeCachedUserPreview(userB as User);
+    window.dispatchEvent(
+      new StorageEvent("storage", {
+        key: USER_PREVIEW_CACHE_KEY,
+        newValue: localStorage.getItem(USER_PREVIEW_CACHE_KEY),
+        storageArea: localStorage,
+      }),
+    );
+    await flushMicrotasks();
+    expect(meRequests).toBe(0);
+    expect(store.currentUser?.id).toBe("u-alice");
+    vi.unstubAllGlobals();
   });
 });

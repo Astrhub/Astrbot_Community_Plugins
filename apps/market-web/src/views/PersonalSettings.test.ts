@@ -1,18 +1,22 @@
 // @vitest-environment jsdom
 import { flushPromises, mount } from "@vue/test-utils";
+import { nextTick } from "vue";
 import { createTestingPinia } from "@pinia/testing";
+import { disposePinia } from "pinia";
 import { createMemoryHistory, createRouter } from "vue-router";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 const messageSuccess = vi.fn();
 const messageError = vi.fn();
 const messageWarning = vi.fn();
+const dialogWarning = vi.fn();
+const dialogInfo = vi.fn();
 
 vi.mock("naive-ui", async (importOriginal) => {
   const original = await importOriginal<typeof import("naive-ui")>();
   return {
     ...original,
-    useDialog: () => ({ warning: vi.fn(), info: vi.fn() }),
+    useDialog: () => ({ warning: dialogWarning, info: dialogInfo }),
     useMessage: () => ({
       success: messageSuccess,
       error: messageError,
@@ -22,43 +26,130 @@ vi.mock("naive-ui", async (importOriginal) => {
 });
 
 import PersonalSettings from "./PersonalSettings.vue";
+import SessionDeviceManager from "@/components/settings/SessionDeviceManager.vue";
 import { usePluginStore } from "@/stores/plugins";
-import type { User } from "@/types";
+import type { User, UserSession } from "@/types";
+
+const aliceUser: User = {
+  id: "u-alice",
+  public_username: "alice",
+  github_name: "Alice",
+  bio: "A 的简介",
+  role: "user",
+  is_developer: false,
+};
+
+const bobUser: User = {
+  ...aliceUser,
+  id: "u-bob",
+  public_username: "bob",
+  github_name: "Bob",
+  bio: "B 的简介",
+};
+
+function makeSession(id: string, label: string, isCurrent: boolean): UserSession {
+  return {
+    id,
+    trusted: isCurrent,
+    device_label: label,
+    ip_address: "127.0.0.1",
+    created_at: "2026-01-01T00:00:00Z",
+    last_seen_at: "2026-01-02T00:00:00Z",
+    expires_at: "2027-01-01T00:00:00Z",
+    is_current: isCurrent,
+  };
+}
+
+const aliceSessions = [
+  makeSession("alice-current", "Alice 当前设备", true),
+  makeSession("alice-other", "Alice 手机", false),
+];
+const bobSessions = [
+  makeSession("bob-current", "Bob 当前设备", true),
+  makeSession("bob-other", "Bob 平板", false),
+];
+
+function deferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+interface TestDialogOptions {
+  title?: string;
+  onPositiveClick?: () => unknown;
+}
+
+function warningOptions(index = 0): TestDialogOptions {
+  return (dialogWarning.mock.calls[index]?.[0] ?? {}) as TestDialogOptions;
+}
+
+const cleanups: Array<() => void> = [];
+
+interface MountSettingsOptions {
+  beforeMount?: (store: ReturnType<typeof usePluginStore>) => void;
+}
+
+async function mountSettings(user: User | null = aliceUser, options: MountSettingsOptions = {}) {
+  const pinia = createTestingPinia({ createSpy: vi.fn });
+  const store = usePluginStore(pinia);
+  if (user) store.currentUser = user;
+  vi.mocked(store.loadCurrentUser).mockResolvedValue(undefined);
+  vi.mocked(store.loadMyApiKeys).mockResolvedValue([]);
+  vi.mocked(store.loadMySessions).mockResolvedValue([]);
+  vi.mocked(store.updateProfile).mockImplementation(async (payload) => {
+    const updated = { ...store.currentUser, ...payload } as User;
+    store.currentUser = updated;
+    return updated;
+  });
+  options.beforeMount?.(store);
+
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [
+      { path: "/", component: { template: "<div />" } },
+      { path: "/settings/personal", component: { template: "<div />" } },
+    ],
+  });
+  await router.push("/settings/personal");
+  await router.isReady();
+
+  const wrapper = mount(PersonalSettings, {
+    global: {
+      plugins: [pinia, router],
+      stubs: { teleport: true },
+    },
+  });
+  let mounted = true;
+  const unmount = () => {
+    if (!mounted) return;
+    mounted = false;
+    wrapper.unmount();
+  };
+  cleanups.push(() => {
+    unmount();
+    disposePinia(pinia);
+  });
+  await flushPromises();
+  return { wrapper, store, router, unmount };
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  dialogWarning.mockReset();
+});
+
+afterEach(() => {
+  while (cleanups.length) cleanups.pop()?.();
+  vi.clearAllMocks();
+  dialogWarning.mockReset();
+});
 
 describe("PersonalSettings profile bio save flow", () => {
-  async function mountSettings(user: User) {
-    const pinia = createTestingPinia({ createSpy: vi.fn });
-    const store = usePluginStore(pinia);
-    store.currentUser = user;
-    vi.mocked(store.loadCurrentUser).mockResolvedValue(undefined);
-    vi.mocked(store.loadMyApiKeys).mockResolvedValue([]);
-    vi.mocked(store.loadMySessions).mockResolvedValue([]);
-    vi.mocked(store.updateProfile).mockImplementation(async (payload) => {
-      const updated = { ...store.currentUser, ...payload } as User;
-      store.currentUser = updated;
-      return updated;
-    });
-
-    const router = createRouter({
-      history: createMemoryHistory(),
-      routes: [
-        { path: "/", component: { template: "<div />" } },
-        { path: "/settings/personal", component: { template: "<div />" } },
-      ],
-    });
-    await router.push("/settings/personal");
-    await router.isReady();
-
-    const wrapper = mount(PersonalSettings, {
-      global: {
-        plugins: [pinia, router],
-        stubs: { teleport: true },
-      },
-    });
-    await flushPromises();
-    return { wrapper, store };
-  }
-
   it("loads current bio, submits normalized bio when edited, and allows explicit clear", async () => {
     const user: User = {
       id: "u1",
@@ -95,7 +186,6 @@ describe("PersonalSettings profile bio save flow", () => {
       bio: "",
       github_refresh_interval_seconds: 3600,
     });
-    wrapper.unmount();
   });
 
   it("omits bio from updateProfile payload when bio was not modified", async () => {
@@ -123,6 +213,240 @@ describe("PersonalSettings profile bio save flow", () => {
       github_name: "Alice Updated",
       github_refresh_interval_seconds: 3600,
     });
-    wrapper.unmount();
+  });
+});
+
+describe("PersonalSettings device identity handoff", () => {
+  it("loads sessions once on mount and keeps drafts during same-account updates", async () => {
+    const { wrapper, store } = await mountSettings(null, {
+      beforeMount: (store) => {
+        vi.mocked(store.loadCurrentUser).mockImplementation(async () => {
+          store.currentUser = aliceUser;
+        });
+        vi.mocked(store.loadMySessions).mockResolvedValue(aliceSessions);
+      },
+    });
+
+    expect(store.loadMySessions).toHaveBeenCalledTimes(1);
+    expect(wrapper.text()).toContain("Alice 手机");
+
+    const textarea = wrapper.get("#profile-bio textarea");
+    await textarea.setValue("未保存草稿");
+    store.currentUser = { ...aliceUser, bio: "其他标签页更新" };
+    await nextTick();
+    await flushPromises();
+
+    expect(store.loadMySessions).toHaveBeenCalledTimes(1);
+    expect((textarea.element as HTMLTextAreaElement).value).toBe("未保存草稿");
+    expect(wrapper.text()).toContain("Alice 手机");
+  });
+
+  it("destroys both device dialogs and drops stale confirmations on account switch", async () => {
+    const singleDialog = { destroy: vi.fn() };
+    const batchDialog = { destroy: vi.fn() };
+    dialogWarning.mockReturnValueOnce(singleDialog).mockReturnValueOnce(batchDialog);
+    const { wrapper, store } = await mountSettings(aliceUser, {
+      beforeMount: (store) => {
+        vi.mocked(store.loadMySessions).mockResolvedValue(aliceSessions);
+      },
+    });
+
+    const manager = wrapper.findComponent(SessionDeviceManager);
+    manager.vm.$emit("revoke", aliceSessions[1]);
+    manager.vm.$emit("revoke-others");
+    await nextTick();
+    expect(dialogWarning).toHaveBeenCalledTimes(2);
+    const singleOptions = warningOptions(0);
+    const batchOptions = warningOptions(1);
+
+    vi.mocked(store.loadMySessions).mockResolvedValue(bobSessions);
+    store.currentUser = bobUser;
+    await flushPromises();
+
+    expect(singleDialog.destroy).toHaveBeenCalledTimes(1);
+    expect(batchDialog.destroy).toHaveBeenCalledTimes(1);
+    expect(store.loadMySessions).toHaveBeenCalledTimes(2);
+    expect(wrapper.text()).toContain("Bob 当前设备");
+
+    await singleOptions.onPositiveClick?.();
+    await batchOptions.onPositiveClick?.();
+    expect(store.revokeMySession).not.toHaveBeenCalled();
+    expect(store.revokeOtherSessions).not.toHaveBeenCalled();
+    expect(wrapper.text()).toContain("Bob 平板");
+  });
+
+  it.each(["resolve", "reject"] as const)(
+    "ignores a late device list that settles with %s after A→B→A",
+    async (outcome) => {
+      const lateList = deferred<UserSession[]>();
+      let loadCalls = 0;
+      const { wrapper, store } = await mountSettings(aliceUser, {
+        beforeMount: (store) => {
+          vi.mocked(store.loadMySessions).mockImplementation(() => {
+            loadCalls += 1;
+            if (loadCalls === 1) return Promise.resolve(aliceSessions);
+            if (loadCalls === 2) return lateList.promise;
+            if (loadCalls === 3) return Promise.resolve(bobSessions);
+            return Promise.resolve(aliceSessions);
+          });
+        },
+      });
+      const manager = wrapper.findComponent(SessionDeviceManager);
+      manager.vm.$emit("refresh");
+      await nextTick();
+
+      store.currentUser = bobUser;
+      await flushPromises();
+      expect(wrapper.text()).toContain("Bob 当前设备");
+
+      store.currentUser = aliceUser;
+      await flushPromises();
+      expect(wrapper.text()).toContain("Alice 当前设备");
+
+      if (outcome === "resolve") {
+        lateList.resolve(bobSessions);
+      } else {
+        lateList.reject(new Error("旧列表失败"));
+      }
+      await flushPromises();
+
+      expect(wrapper.text()).toContain("Alice 当前设备");
+      expect(wrapper.text()).not.toContain("Bob 当前设备");
+      expect(messageError).not.toHaveBeenCalled();
+      expect(manager.props("loading")).toBe(false);
+    },
+  );
+
+  it.each(["resolve", "reject"] as const)(
+    "ignores late single and batch revoke results that settle with %s after switch",
+    async (outcome) => {
+      const singleResult = deferred<{ revoked: boolean; is_current: boolean } | null>();
+      const batchResult = deferred<{ revoked_count: number } | null>();
+      const singleDialog = { destroy: vi.fn() };
+      const batchDialog = { destroy: vi.fn() };
+      dialogWarning.mockReturnValueOnce(singleDialog).mockReturnValueOnce(batchDialog);
+      const { wrapper, store, router } = await mountSettings(aliceUser, {
+        beforeMount: (store) => {
+          vi.mocked(store.loadMySessions).mockResolvedValue(aliceSessions);
+          vi.mocked(store.revokeMySession).mockReturnValue(singleResult.promise);
+          vi.mocked(store.revokeOtherSessions).mockReturnValue(batchResult.promise);
+        },
+      });
+
+      const manager = wrapper.findComponent(SessionDeviceManager);
+      manager.vm.$emit("revoke", aliceSessions[1]);
+      manager.vm.$emit("revoke-others");
+      await nextTick();
+      const singlePending = warningOptions(0).onPositiveClick?.();
+      const batchPending = warningOptions(1).onPositiveClick?.();
+
+      vi.mocked(store.loadMySessions).mockResolvedValue(bobSessions);
+      store.currentUser = bobUser;
+      await flushPromises();
+
+      if (outcome === "resolve") {
+        singleResult.resolve({ revoked: true, is_current: false });
+        batchResult.resolve({ revoked_count: 2 });
+      } else {
+        singleResult.reject(new Error("旧撤销失败"));
+        batchResult.reject(new Error("旧批量撤销失败"));
+      }
+      await Promise.all([singlePending, batchPending]);
+      await flushPromises();
+
+      if (outcome === "resolve") {
+        expect(messageSuccess).not.toHaveBeenCalled();
+      } else {
+        expect(messageError).not.toHaveBeenCalled();
+      }
+      expect(router.currentRoute.value.path).toBe("/settings/personal");
+      expect(wrapper.text()).toContain("Bob 当前设备");
+      expect(wrapper.text()).toContain("Bob 平板");
+      expect(manager.props("busyIds")).toEqual({});
+      expect(manager.props("revokingOthers")).toBe(false);
+    },
+  );
+
+  it("does not redirect or toast for a stale current-device revoke result", async () => {
+    const currentResult = deferred<{ revoked: boolean; is_current: boolean } | null>();
+    dialogWarning.mockReturnValue({ destroy: vi.fn() });
+    const { wrapper, store, router } = await mountSettings(aliceUser, {
+      beforeMount: (store) => {
+        vi.mocked(store.loadMySessions).mockResolvedValue(aliceSessions);
+        vi.mocked(store.revokeMySession).mockReturnValue(currentResult.promise);
+      },
+    });
+
+    const manager = wrapper.findComponent(SessionDeviceManager);
+    manager.vm.$emit("revoke", aliceSessions[0]);
+    await nextTick();
+    const pending = warningOptions(0).onPositiveClick?.();
+
+    vi.mocked(store.loadMySessions).mockResolvedValue(bobSessions);
+    store.currentUser = bobUser;
+    await flushPromises();
+    currentResult.resolve({ revoked: true, is_current: true });
+    await pending;
+    await flushPromises();
+
+    expect(messageSuccess).not.toHaveBeenCalled();
+    expect(messageWarning).not.toHaveBeenCalled();
+    expect(store.currentUser?.id).toBe("u-bob");
+    expect(router.currentRoute.value.path).toBe("/settings/personal");
+    expect(wrapper.text()).toContain("Bob 当前设备");
+  });
+
+  it("shows the current-device logout confirmation and returns home after store clears the user", async () => {
+    const dialog = { destroy: vi.fn() };
+    dialogWarning.mockReturnValue(dialog);
+    const { wrapper, router } = await mountSettings(aliceUser, {
+      beforeMount: (store) => {
+        vi.mocked(store.loadMySessions).mockResolvedValue(aliceSessions);
+        vi.mocked(store.revokeMySession).mockImplementation(async () => {
+          store.currentUser = null;
+          return { revoked: true, is_current: true };
+        });
+      },
+    });
+
+    const manager = wrapper.findComponent(SessionDeviceManager);
+    manager.vm.$emit("revoke", aliceSessions[0]);
+    await nextTick();
+    await warningOptions(0).onPositiveClick?.();
+    await flushPromises();
+
+    expect(dialog.destroy).toHaveBeenCalledTimes(1);
+    expect(messageSuccess).toHaveBeenCalledWith("已退出当前设备");
+    expect(router.currentRoute.value.path).toBe("/");
+  });
+
+  it("drops pending device dialogs and late results when unmounted", async () => {
+    const dialog = { destroy: vi.fn() };
+    dialogWarning.mockReturnValue(dialog);
+    const lateList = deferred<UserSession[]>();
+    const lateRevoke = deferred<{ revoked: boolean; is_current: boolean } | null>();
+    const { wrapper, store, unmount } = await mountSettings(aliceUser, {
+      beforeMount: (store) => {
+        vi.mocked(store.loadMySessions).mockResolvedValue(aliceSessions);
+        vi.mocked(store.revokeMySession).mockReturnValue(lateRevoke.promise);
+      },
+    });
+
+    const manager = wrapper.findComponent(SessionDeviceManager);
+    vi.mocked(store.loadMySessions).mockReturnValueOnce(lateList.promise);
+    manager.vm.$emit("refresh");
+    manager.vm.$emit("revoke", aliceSessions[1]);
+    await nextTick();
+    const pending = warningOptions(0).onPositiveClick?.();
+
+    unmount();
+    expect(dialog.destroy).toHaveBeenCalledTimes(1);
+    lateRevoke.resolve({ revoked: true, is_current: false });
+    lateList.reject(new Error("卸载后的旧列表失败"));
+    await pending;
+    await flushPromises();
+
+    expect(messageSuccess).not.toHaveBeenCalled();
+    expect(messageError).not.toHaveBeenCalled();
   });
 });
