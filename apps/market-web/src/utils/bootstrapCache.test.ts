@@ -1,15 +1,15 @@
 // @vitest-environment jsdom
 
-import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   SITE_CONFIG_CACHE_KEY,
   USER_PREVIEW_CACHE_KEY,
   USER_PREVIEW_MAX_AGE_MS,
-  clearCachedUserPreview,
+  clearUserPreviewEntry,
   readCachedSiteConfig,
   readCachedUserPreview,
   writeCachedSiteConfig,
-  writeCachedUserPreview,
+  writeUserPreviewEntry,
 } from "./bootstrapCache";
 
 describe("bootstrap cache", () => {
@@ -53,7 +53,7 @@ describe("bootstrap cache", () => {
   });
 
   it("stores only display-safe user fields and clears them explicitly", () => {
-    writeCachedUserPreview({
+    writeUserPreviewEntry({
       id: "user-1",
       role: "core_admin",
       github_login: "reviewer",
@@ -69,7 +69,7 @@ describe("bootstrap cache", () => {
     expect(raw).not.toContain("core_admin");
     expect(raw).not.toContain("must-not-be-cached");
 
-    clearCachedUserPreview();
+    clearUserPreviewEntry();
     expect(readCachedUserPreview()).toBeNull();
   });
 
@@ -202,7 +202,7 @@ describe("bootstrap cache", () => {
   });
 
   it("does not persist an empty user preview", () => {
-    expect(writeCachedUserPreview({ id: "user-1", role: "core_admin" })).toBeNull();
+    expect(writeUserPreviewEntry({ id: "user-1", role: "core_admin" }).preview).toBeNull();
     expect(localStorage.getItem(USER_PREVIEW_CACHE_KEY)).toBeNull();
   });
 
@@ -244,7 +244,7 @@ describe("bootstrap cache", () => {
       throw new Error("quota exceeded");
     });
     expect(() => writeCachedSiteConfig({ name: "Market" })).not.toThrow();
-    expect(() => writeCachedUserPreview({ id: "user-1", github_login: "reviewer" })).not.toThrow();
+    expect(() => writeUserPreviewEntry({ id: "user-1", github_login: "reviewer" })).not.toThrow();
     setItem.mockRestore();
   });
 
@@ -370,5 +370,151 @@ describe("bootstrap cache", () => {
     expect(getItem).toHaveBeenCalledTimes(1);
     expect(setItem).not.toHaveBeenCalled();
     expect(localStorage.getItem(key)).toBe(raw);
+  });
+});
+
+describe("storage locks and preview refresh", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it("reports changed true when writing changes the preview cache", async () => {
+    const result = writeUserPreviewEntry({ id: "u-1", username: "alice" });
+    expect(result.preview).toEqual({ username: "alice" });
+    expect(result.changed).toBe(true);
+    await expect(result.promise).resolves.toBe(true);
+  });
+
+  it("reports changed false when the same preview is written within a day", async () => {
+    const user = { id: "u-1", username: "alice" };
+    const first = writeUserPreviewEntry(user);
+    const second = writeUserPreviewEntry(user);
+    expect(first.changed).toBe(true);
+    expect(second.changed).toBe(false);
+    await expect(second.promise).resolves.toBe(false);
+  });
+
+  it("reports changed false when clearing an absent preview key", async () => {
+    const result = clearUserPreviewEntry();
+    expect(result.preview).toBeNull();
+    expect(result.changed).toBe(false);
+    await expect(result.promise).resolves.toBe(false);
+  });
+
+  it("skips rewriting the user preview when the value is unchanged", () => {
+    const setItem = vi.spyOn(Storage.prototype, "setItem");
+    const user = { id: "u-1", username: "alice" };
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    writeUserPreviewEntry(user);
+    const first = localStorage.getItem(USER_PREVIEW_CACHE_KEY);
+
+    vi.setSystemTime(new Date("2026-01-01T00:01:00Z"));
+    writeUserPreviewEntry(user);
+
+    expect(setItem).toHaveBeenCalledTimes(1);
+    expect(first).not.toBeNull();
+    expect(localStorage.getItem(USER_PREVIEW_CACHE_KEY)).toBe(first);
+  });
+
+  it("keeps undefined keys out of the stored preview and rewrites only on real changes", () => {
+    const setItem = vi.spyOn(Storage.prototype, "setItem");
+    const partialUser = { id: "u-1", github_login: "alice" };
+    const realShapeUser = {
+      id: "u-2",
+      internal_username: "smoke_user",
+      public_username: "smoke_user",
+      avatar_url: "",
+      effective_avatar_url: "",
+      avatar_backend: "oauth" as const,
+    };
+    const storedValue = () =>
+      JSON.parse(localStorage.getItem(USER_PREVIEW_CACHE_KEY) || "{}").value as Record<
+        string,
+        unknown
+      >;
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+
+    writeUserPreviewEntry(partialUser);
+    expect(storedValue()).toEqual({ github_login: "alice" });
+    expect(Object.keys(readCachedUserPreview() || {})).toEqual(["github_login"]);
+
+    writeUserPreviewEntry(realShapeUser);
+    expect(storedValue()).toEqual({
+      internal_username: "smoke_user",
+      public_username: "smoke_user",
+      avatar_backend: "oauth",
+    });
+    expect(Object.keys(readCachedUserPreview() || {}).sort()).toEqual(
+      Object.keys(storedValue()).sort(),
+    );
+
+    vi.setSystemTime(new Date("2026-01-01T00:01:00Z"));
+    writeUserPreviewEntry(realShapeUser);
+    expect(setItem).toHaveBeenCalledTimes(2);
+
+    writeUserPreviewEntry({ ...realShapeUser, public_username: "renamed" });
+    expect(setItem).toHaveBeenCalledTimes(3);
+    expect(storedValue()).toEqual({
+      internal_username: "smoke_user",
+      public_username: "renamed",
+      avatar_backend: "oauth",
+    });
+  });
+
+  it("refreshes savedAt when the cached preview is older than a day", () => {
+    const user = { id: "u-1", username: "alice" };
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+      writeUserPreviewEntry(user);
+      const firstSavedAt = JSON.parse(localStorage.getItem(USER_PREVIEW_CACHE_KEY) || "{}").savedAt;
+
+      vi.setSystemTime(new Date("2026-01-03T00:00:00Z"));
+      writeUserPreviewEntry(user);
+      const refreshed = JSON.parse(localStorage.getItem(USER_PREVIEW_CACHE_KEY) || "{}");
+
+      expect(refreshed.savedAt).toBe(Date.now());
+      expect(refreshed.savedAt).not.toBe(firstSavedAt);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("runs cache cleanup inside the named lock when Web Locks is available", () => {
+    const request = vi.fn((_name: string, task: () => void) => Promise.resolve(task()));
+    vi.stubGlobal(
+      "navigator",
+      Object.create(navigator, { locks: { value: { request }, configurable: true } }),
+    );
+    localStorage.setItem(USER_PREVIEW_CACHE_KEY, "{not-json");
+
+    expect(readCachedUserPreview()).toBeNull();
+    expect(request).toHaveBeenCalledWith(USER_PREVIEW_CACHE_KEY, expect.any(Function));
+    expect(localStorage.getItem(USER_PREVIEW_CACHE_KEY)).toBeNull();
+  });
+
+  it("defers cache cleanup to the lock callback", async () => {
+    const request = vi.fn(
+      (_name: string, task: () => void) =>
+        new Promise<void>((resolve) => setTimeout(() => resolve(task()), 0)),
+    );
+    vi.stubGlobal(
+      "navigator",
+      Object.create(navigator, { locks: { value: { request }, configurable: true } }),
+    );
+    localStorage.setItem(USER_PREVIEW_CACHE_KEY, "{not-json");
+
+    expect(readCachedUserPreview()).toBeNull();
+    expect(localStorage.getItem(USER_PREVIEW_CACHE_KEY)).toBe("{not-json");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(localStorage.getItem(USER_PREVIEW_CACHE_KEY)).toBeNull();
   });
 });

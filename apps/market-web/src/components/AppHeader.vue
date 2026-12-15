@@ -242,7 +242,8 @@ async function handleUserMenuSelect(key: string): Promise<void> {
   if (key !== "logout") return;
 
   try {
-    await logout();
+    const result = await logout();
+    if (result === false) return;
     message.success("已退出登录");
     await router.push("/");
   } catch (error) {
