@@ -31,6 +31,7 @@ import type {
   PluginVersionsResponse,
   RawPlugin,
   SetupConfig,
+  SetupSavedConfig,
   SetupStatus,
   SetupSubmitPayload,
   SiteConfig,
@@ -47,6 +48,14 @@ import {
   writeCachedSiteConfig,
   writeCachedUserPreview,
 } from "@/utils/bootstrapCache";
+import {
+  parseAdminSiteSettings,
+  parseSetupRequiredFlag,
+  parseSetupStatus,
+  parseSiteConfig,
+  type SetupStatusPayload,
+  type SiteConfigPatch,
+} from "@/schemas/site";
 import { MAX_SEARCH_QUERY_LENGTH, quickSearchPlugins } from "@/utils/pluginSearch";
 
 const normalizeBaseUrl = (value: string | undefined): string =>
@@ -176,21 +185,49 @@ const DEFAULT_SITE_CONFIG: SiteConfig = Object.freeze({
   },
 });
 
-function normalizeSiteConfig(value: Partial<SiteConfig> = {}): SiteConfig {
+function normalizeSetupSiteFields(value: SiteConfigPatch = {}): SetupSavedConfig["site"] {
   return {
-    name: String(value.name || DEFAULT_SITE_CONFIG.name).trim() || DEFAULT_SITE_CONFIG.name,
+    name: (value.name ?? DEFAULT_SITE_CONFIG.name).trim() || DEFAULT_SITE_CONFIG.name,
     icon_url:
-      String(value.icon_url || DEFAULT_SITE_CONFIG.icon_url).trim() || DEFAULT_SITE_CONFIG.icon_url,
-    web_url:
-      String(value.web_url || DEFAULT_SITE_CONFIG.web_url).trim() || DEFAULT_SITE_CONFIG.web_url,
-    subtitle: String(value.subtitle ?? DEFAULT_SITE_CONFIG.subtitle).trim(),
-    description: String(value.description ?? DEFAULT_SITE_CONFIG.description).trim(),
-    contact_email: String(value.contact_email || "").trim(),
-    docs_url: String(value.docs_url ?? DEFAULT_SITE_CONFIG.docs_url).trim(),
+      (value.icon_url ?? DEFAULT_SITE_CONFIG.icon_url).trim() || DEFAULT_SITE_CONFIG.icon_url,
+    web_url: (value.web_url ?? DEFAULT_SITE_CONFIG.web_url).trim() || DEFAULT_SITE_CONFIG.web_url,
+    subtitle: (value.subtitle ?? DEFAULT_SITE_CONFIG.subtitle).trim(),
+    description: (value.description ?? DEFAULT_SITE_CONFIG.description).trim(),
+    contact_email: (value.contact_email ?? "").trim(),
+    docs_url: (value.docs_url ?? DEFAULT_SITE_CONFIG.docs_url).trim(),
+  };
+}
+
+function normalizeSiteConfig(value: SiteConfigPatch = {}): SiteConfig {
+  return {
+    ...normalizeSetupSiteFields(value),
     ...(value.storage_mode === "local" ? { storage_mode: "local" as const } : {}),
-    auth: { ...DEFAULT_SITE_CONFIG.auth, ...value.auth },
+    auth: { ...DEFAULT_SITE_CONFIG.auth, ...value.auth } as SiteConfig["auth"],
     market: { ...DEFAULT_SITE_CONFIG.market, ...value.market } as MarketConfig,
   };
+}
+
+const OAUTH_LOGIN_FLAGS = [
+  { provider: "github", field: "github_login_enabled" },
+  { provider: "gitlab", field: "gitlab_login_enabled" },
+  { provider: "gitee", field: "gitee_login_enabled" },
+  { provider: "atomgit", field: "atomgit_login_enabled" },
+  { provider: "gitea", field: "gitea_login_enabled" },
+] as const;
+
+function oauthLoginFlagsChanged(current: SiteConfig["auth"], next: SiteConfig["auth"]): boolean {
+  return OAUTH_LOGIN_FLAGS.some(({ field }) => Boolean(current[field]) !== Boolean(next[field]));
+}
+
+function oauthProvidersMatchLoginFlags(
+  providers: SiteConfig["auth"]["oauth_providers"],
+  auth: SiteConfig["auth"],
+): boolean {
+  return OAUTH_LOGIN_FLAGS.every(({ provider, field }) => {
+    const enabled = Boolean(auth[field]);
+    const listed = providers?.find((item) => item.provider === provider);
+    return listed ? listed.enabled === enabled : !enabled;
+  });
 }
 
 const createDefaultSetupConfig = (): SetupConfig => ({
@@ -310,6 +347,26 @@ const createDefaultSetupConfig = (): SetupConfig => ({
   },
 });
 
+const createDefaultSavedSetupConfig = (): SetupSavedConfig => ({
+  site: normalizeSetupSiteFields(),
+  admin: { username: "admin", password: "" },
+  postgres: {
+    host: "127.0.0.1",
+    port: 5432,
+    database: "",
+    username: "",
+    password: "",
+    ssl: false,
+  },
+  redis: {
+    host: "127.0.0.1",
+    port: 6379,
+    database: 0,
+    password: "",
+    ssl: false,
+  },
+});
+
 export const usePluginStore = defineStore("plugins", () => {
   const plugins = ref<Plugin[]>([]);
   const myDelegatedPlugins = shallowRef<Plugin[]>([]);
@@ -323,7 +380,7 @@ export const usePluginStore = defineStore("plugins", () => {
     missing: [],
     database_configured: true,
     redis_configured: true,
-    saved_setup: createDefaultSetupConfig(),
+    saved_setup: createDefaultSavedSetupConfig(),
     restart_required: false,
   });
   const siteConfig = ref<SiteConfig>(normalizeSiteConfig(readCachedSiteConfig() || {}));
@@ -435,7 +492,7 @@ export const usePluginStore = defineStore("plugins", () => {
     syncDocumentTheme(dark);
   });
 
-  function applySiteConfig(value: Partial<SiteConfig>): SiteConfig {
+  function applySiteConfig(value: SiteConfigPatch): SiteConfig {
     const config = normalizeSiteConfig(value);
     siteConfig.value = config;
     return config;
@@ -747,37 +804,78 @@ export const usePluginStore = defineStore("plugins", () => {
     }
   }
 
+  function applySetupRequiredFlag(required: boolean): void {
+    setupStatus.value = {
+      ...setupStatus.value,
+      required,
+      ...(required ? {} : { missing: [], saved_setup: createDefaultSavedSetupConfig() }),
+    };
+  }
+
+  function buildSavedSetupConfig(payload: SetupStatusPayload): SetupSavedConfig {
+    const defaults = createDefaultSavedSetupConfig();
+    const saved = payload.saved_setup;
+    const site = saved?.site ?? payload.site;
+    return {
+      site: normalizeSetupSiteFields(site ?? {}),
+      admin: {
+        username: saved?.admin?.username || defaults.admin.username,
+        password: "",
+      },
+      postgres: {
+        host: saved?.postgres?.host ?? defaults.postgres.host,
+        port: saved?.postgres?.port ?? defaults.postgres.port,
+        database: saved?.postgres?.database ?? defaults.postgres.database,
+        username: saved?.postgres?.username ?? defaults.postgres.username,
+        password: "",
+        ssl: saved?.postgres?.ssl ?? defaults.postgres.ssl,
+      },
+      redis: {
+        host: saved?.redis?.host ?? defaults.redis.host,
+        port: saved?.redis?.port ?? defaults.redis.port,
+        database: saved?.redis?.database ?? defaults.redis.database,
+        password: "",
+        ssl: saved?.redis?.ssl ?? defaults.redis.ssl,
+      },
+    };
+  }
+
   async function loadSetupStatus(path = "/v1/setup/status"): Promise<SetupStatus> {
-    const response = await fetch(`${apiBaseUrl}${path}`, {
-      credentials: "include",
-      cache: "no-store",
-    });
-    const data = await response.json().catch(() => ({}));
+    const isPublicStatus = path === "/v1/setup/status";
+    let response: Response;
+    try {
+      response = await fetch(`${apiBaseUrl}${path}`, {
+        credentials: "include",
+        cache: "no-store",
+      });
+    } catch {
+      throw new Error("加载安装状态失败，请稍后重试");
+    }
     if (!response.ok) {
-      if (response.status === 404) {
+      if (response.status === 404 && isPublicStatus) {
         setupStatus.value = {
           ...setupStatus.value,
           required: false,
           missing: [],
-          saved_setup: createDefaultSetupConfig(),
+          saved_setup: createDefaultSavedSetupConfig(),
         };
         return setupStatus.value;
       }
-      throw new Error(data.error || "加载安装状态失败");
+      throw new Error("加载安装状态失败，请稍后重试");
     }
-    const setupConfig = mergeSetupConfig(
-      data.saved_setup,
-      data.saved_setup?.site || data.site || {},
-    );
+    const data = await response.json().catch(() => null);
+    const parsed = parseSetupStatus(data);
+    if (!parsed) throw new Error("加载安装状态失败，请稍后重试");
+    const setupConfig = buildSavedSetupConfig(parsed);
     setupStatus.value = {
-      required: Boolean(data.required),
-      missing: Array.isArray(data.missing) ? data.missing : [],
-      storage_mode: data.storage_mode === "local" ? "local" : "postgres",
-      ...(data.local_data_path ? { local_data_path: String(data.local_data_path) } : {}),
-      database_configured: Boolean(data.database_configured),
-      redis_configured: Boolean(data.redis_configured),
+      required: parsed.required,
+      missing: parsed.missing ?? [],
+      storage_mode: parsed.storage_mode === "local" ? "local" : "postgres",
+      ...(parsed.local_data_path ? { local_data_path: parsed.local_data_path } : {}),
+      database_configured: parsed.database_configured ?? false,
+      redis_configured: parsed.redis_configured ?? false,
       saved_setup: setupConfig,
-      restart_required: Boolean(data.restart_required),
+      restart_required: parsed.restart_required ?? false,
     };
     return setupStatus.value;
   }
@@ -787,33 +885,34 @@ export const usePluginStore = defineStore("plugins", () => {
   }
 
   async function loadSiteConfig(): Promise<SiteConfig> {
+    let data: unknown;
     try {
       const response = await fetch(`${apiBaseUrl}/v1/site`, { cache: "no-store" });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) return applySiteConfig(siteConfig.value);
-      const config = applySiteConfig(data);
-      writeCachedSiteConfig(config);
-      if (typeof data.setup_required === "boolean") {
-        setupStatus.value = {
-          ...setupStatus.value,
-          required: data.setup_required,
-          ...(data.setup_required ? {} : { missing: [], saved_setup: createDefaultSetupConfig() }),
-        };
-        return { ...config, setup_required: data.setup_required };
-      }
-      return config;
+      if (!response.ok) return siteConfig.value;
+      data = await response.json().catch(() => null);
     } catch {
-      return applySiteConfig(siteConfig.value);
+      return siteConfig.value;
     }
+    const setupRequired = parseSetupRequiredFlag(data);
+    const configPatch = parseSiteConfig(data);
+    let loaded = siteConfig.value;
+    if (configPatch) {
+      loaded = applySiteConfig(configPatch);
+      writeCachedSiteConfig(loaded);
+    }
+    if (typeof setupRequired === "boolean") {
+      applySetupRequiredFlag(setupRequired);
+      return { ...loaded, setup_required: setupRequired };
+    }
+    return loaded;
   }
 
-  function mergeSetupConfig(
-    value: Partial<SetupConfig> = {},
-    site: Partial<SiteConfig> = siteConfig.value,
-  ): SetupConfig {
+  function mergeSetupConfig(value: Partial<SetupConfig> = {}, siteOverride?: unknown): SetupConfig {
     const defaults = createDefaultSetupConfig();
+    const savedSite = parseSiteConfig(value.site) ?? {};
+    const overrideSite = parseSiteConfig(siteOverride) ?? {};
     return {
-      site: normalizeSiteConfig({ ...value.site, ...(site as object) }),
+      site: normalizeSiteConfig({ ...savedSite, ...overrideSite }),
       admin: { ...defaults.admin, ...value.admin },
       auth: { ...defaults.auth, ...value.auth },
       github: { ...defaults.github, ...value.github },
@@ -834,6 +933,12 @@ export const usePluginStore = defineStore("plugins", () => {
     };
   }
 
+  function hasActivatedSetupReceipt(data: unknown): data is Record<string, unknown> {
+    if (!data || typeof data !== "object" || Array.isArray(data)) return false;
+    const receipt = data as Record<string, unknown>;
+    return receipt.saved === true && receipt.activated === true;
+  }
+
   async function saveSetupConfig(
     payload: SetupConfig | SetupSubmitPayload,
   ): Promise<Record<string, unknown>> {
@@ -845,7 +950,10 @@ export const usePluginStore = defineStore("plugins", () => {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "保存失败");
-    await loadSetupStatus();
+    if (!hasActivatedSetupReceipt(data)) {
+      throw new Error("安装结果无法确认，请刷新页面核对");
+    }
+    applySetupRequiredFlag(false);
     return data;
   }
 
@@ -1577,11 +1685,21 @@ export const usePluginStore = defineStore("plugins", () => {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(apiErrorMessage(data, "保存设置失败"));
-    if (data.settings?.site) {
+    const adminSiteSettings = parseAdminSiteSettings(data.settings);
+    if (adminSiteSettings) {
+      const currentAuth = siteConfig.value.auth;
+      const nextAuth = { ...currentAuth, ...adminSiteSettings.auth };
+      if (
+        oauthLoginFlagsChanged(currentAuth, nextAuth) &&
+        !oauthProvidersMatchLoginFlags(currentAuth.oauth_providers, nextAuth)
+      ) {
+        nextAuth.oauth_providers = [];
+      }
       applySiteConfig({
-        ...data.settings.site,
-        auth: data.settings.auth,
-        market: data.settings.market,
+        ...siteConfig.value,
+        ...adminSiteSettings,
+        auth: nextAuth,
+        market: { ...siteConfig.value.market, ...adminSiteSettings.market },
       });
     }
     return data;

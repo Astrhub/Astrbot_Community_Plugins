@@ -1,0 +1,334 @@
+import { describe, expect, it } from "vite-plus/test";
+import {
+  parseAdminSiteSettings,
+  parseSetupRequiredFlag,
+  parseSetupStatus,
+  parseSiteConfig,
+} from "./site";
+
+function oauthProvider(
+  provider: "github" | "gitlab" | "gitee" | "atomgit" | "gitea",
+  label: string,
+  enabled = false,
+) {
+  return {
+    provider,
+    label,
+    host: `${provider}.com`,
+    instance_url: `https://${provider}.com`,
+    enabled,
+    configured: enabled,
+    login_path:
+      provider === "github" ? "/v1/auth/github/login" : `/v1/auth/oauth/${provider}/login`,
+  };
+}
+
+const oauthProviders = [
+  oauthProvider("github", "GitHub", true),
+  oauthProvider("gitlab", "GitLab"),
+  oauthProvider("gitee", "Gitee"),
+  oauthProvider("atomgit", "AtomGit"),
+  oauthProvider("gitea", "Gitea"),
+];
+
+describe("site schemas", () => {
+  it("accepts valid partial configs, empty strings, relative icons and local mode", () => {
+    expect(parseSiteConfig({ name: "Market" })).toEqual({ name: "Market" });
+    expect(parseSiteConfig({ auth: { github_login_enabled: true } })).toEqual({
+      auth: { github_login_enabled: true },
+    });
+    expect(
+      parseSiteConfig({
+        icon_url: "/logo.webp",
+        subtitle: "",
+        contact_email: "",
+        docs_url: "",
+      }),
+    ).toEqual({
+      icon_url: "/logo.webp",
+      subtitle: "",
+      contact_email: "",
+      docs_url: "",
+    });
+    expect(parseSiteConfig({ name: "Local", storage_mode: "local" })).toEqual({
+      name: "Local",
+      storage_mode: "local",
+    });
+  });
+
+  it("keeps public optional fields, GitHub App flags, five OAuth platforms and zero tags", () => {
+    expect(
+      parseSiteConfig({
+        name: "Market",
+        extra: "ignored",
+        auth: {
+          github_app_enabled: true,
+          github_app_configured: true,
+          github_app_slug: "astrhub-market",
+          oauth_providers: oauthProviders,
+          terms_revision: "rev-1",
+          email_service_enabled: true,
+          oauth_credential_key_configured: true,
+        },
+        market: {
+          max_plugin_tags: 0,
+          plugin_auto_approve_enabled: true,
+          api_token: "ignored",
+        },
+      }),
+    ).toEqual({
+      name: "Market",
+      auth: {
+        github_app_enabled: true,
+        github_app_configured: true,
+        github_app_slug: "astrhub-market",
+        oauth_providers: oauthProviders,
+        terms_revision: "rev-1",
+        email_service_enabled: true,
+      },
+      market: {
+        max_plugin_tags: 0,
+        plugin_auto_approve_enabled: true,
+      },
+    });
+  });
+
+  it("rejects empty shells, wrong types and coercion attempts", () => {
+    expect(parseSiteConfig({})).toBeNull();
+    expect(parseSiteConfig({ setup_required: false })).toBeNull();
+    expect(parseSiteConfig({ auth: {} })).toBeNull();
+    expect(parseSiteConfig({ market: { unknown: true } })).toBeNull();
+    expect(parseSiteConfig(null)).toBeNull();
+    expect(parseSiteConfig([])).toBeNull();
+    expect(parseSiteConfig({ name: 1 })).toBeNull();
+    expect(parseSiteConfig({ auth: { github_login_enabled: "true" } })).toBeNull();
+    expect(parseSiteConfig({ market: { max_plugin_tags: "8" } })).toBeNull();
+    expect(parseSiteConfig({ market: { max_plugin_tags: -1 } })).toBeNull();
+    expect(parseSiteConfig({ market: { max_plugin_tags: 1.5 } })).toBeNull();
+    expect(
+      parseSiteConfig({
+        name: "Market",
+        market: { max_plugin_tags: "8" },
+      }),
+    ).toBeNull();
+    expect(
+      parseSiteConfig({
+        auth: {
+          oauth_providers: [{ ...oauthProviders[0], enabled: 1 }],
+        },
+      }),
+    ).toBeNull();
+  });
+
+  it("parses only boolean setup_required flags", () => {
+    expect(parseSetupRequiredFlag({ setup_required: true })).toBe(true);
+    expect(parseSetupRequiredFlag({ setup_required: false })).toBe(false);
+    expect(parseSetupRequiredFlag({ setup_required: "false" })).toBeUndefined();
+    expect(parseSetupRequiredFlag({})).toBeUndefined();
+    expect(parseSetupRequiredFlag(null)).toBeUndefined();
+  });
+
+  it("validates setup status responses strictly", () => {
+    const status = {
+      required: false,
+      missing: [],
+      storage_mode: "local",
+      local_data_path: "/var/lib/astrbot-market/market-state.json",
+      database_configured: true,
+      redis_configured: true,
+      saved_setup: {},
+      restart_required: false,
+    };
+    expect(parseSetupStatus(status)).toEqual(status);
+    expect(parseSetupStatus({ required: true })).toEqual({ required: true });
+    expect(parseSetupStatus({})).toBeNull();
+    expect(parseSetupStatus({ required: "false" })).toBeNull();
+    expect(parseSetupStatus({ required: false, database_configured: "yes" })).toBeNull();
+    expect(parseSetupStatus({ required: false, missing: "core_admin" })).toBeNull();
+    expect(parseSetupStatus({ required: false, saved_setup: [] })).toBeNull();
+  });
+
+  it("projects supported saved_setup fields and strips passwords and unrelated settings", () => {
+    expect(
+      parseSetupStatus({
+        required: true,
+        site: { name: "顶层站点", icon_url: "/top.webp", contact_email: "ops@example.org" },
+        saved_setup: {
+          site: { name: "已保存站点", icon_url: "/saved.webp", extra: "ignored" },
+          postgres: {
+            host: "db.internal",
+            port: 5433,
+            database: "market",
+            username: "market",
+            password: "pg-secret",
+            ssl: true,
+          },
+          redis: {
+            host: "redis.internal",
+            port: 6380,
+            database: 2,
+            password: "redis-secret",
+            ssl: false,
+          },
+          admin: { username: "root", password: "admin-secret" },
+          auth: { github_login_enabled: true },
+          market: { plugin_auto_approve_enabled: true },
+          email: { smtp: { password: "mail-secret" } },
+        },
+      }),
+    ).toEqual({
+      required: true,
+      site: { name: "顶层站点", icon_url: "/top.webp", contact_email: "ops@example.org" },
+      saved_setup: {
+        site: { name: "已保存站点", icon_url: "/saved.webp" },
+        postgres: {
+          host: "db.internal",
+          port: 5433,
+          database: "market",
+          username: "market",
+          ssl: true,
+        },
+        redis: { host: "redis.internal", port: 6380, database: 2, ssl: false },
+        admin: { username: "root" },
+      },
+    });
+  });
+
+  it("drops malformed saved_setup sections without accepting malicious values", () => {
+    const parsed = parseSetupStatus({
+      required: true,
+      site: { name: 123 },
+      saved_setup: {
+        site: { name: 123, icon_url: ["bad"] },
+        postgres: { host: "db", port: "5432", password: "pg-secret", ssl: "yes" },
+        redis: { host: "redis", port: 6379, database: -1 },
+        admin: { username: { name: "root" }, password: "admin-secret" },
+      },
+    });
+    expect(parsed).toEqual({ required: true, saved_setup: {} });
+    expect(
+      parseSetupStatus({ required: true, saved_setup: { admin: { password: "secret" } } }),
+    ).toEqual({ required: true, saved_setup: {} });
+    expect(JSON.stringify(parsed)).not.toContain("secret");
+  });
+
+  it("projects only validated public fields from admin settings responses", () => {
+    const adminSettings = parseAdminSiteSettings({
+      site: {
+        name: "Admin",
+        icon_url: "/icon.webp",
+        storage_mode: "local",
+      },
+      auth: {
+        github_login_enabled: false,
+        oauth_providers: oauthProviders,
+        terms_revision: "rev-2",
+        github_app_enabled: true,
+        oauth_credential_key_configured: true,
+      },
+      market: {
+        max_plugin_tags: 0,
+        plugin_auto_approve_enabled: true,
+        api_token: "secret",
+      },
+      github_app: { enabled: true },
+    });
+    expect(adminSettings).toEqual({
+      name: "Admin",
+      icon_url: "/icon.webp",
+      auth: { github_login_enabled: false, github_app_enabled: true },
+      market: { max_plugin_tags: 0, plugin_auto_approve_enabled: true },
+    });
+    expect(parseAdminSiteSettings({ market: { plugin_auto_approve_enabled: false } })).toEqual({
+      market: { plugin_auto_approve_enabled: false },
+    });
+    expect(parseAdminSiteSettings({ market: { max_plugin_tags: 0 } })).toEqual({
+      market: { max_plugin_tags: 0 },
+    });
+    expect(parseAdminSiteSettings({ market: { plugin_auto_approve_enabled: "true" } })).toBeNull();
+    expect(parseAdminSiteSettings({ site: { name: 1 } })).toBeNull();
+    expect(parseAdminSiteSettings({ site: {}, auth: {}, market: {} })).toBeNull();
+    expect(parseAdminSiteSettings({})).toBeNull();
+    expect(parseAdminSiteSettings(null)).toBeNull();
+  });
+
+  it("maps admin email provider and GitHub App fields into auth display flags", () => {
+    expect(parseAdminSiteSettings({ email: { provider: "disabled" } })).toEqual({
+      auth: { email_service_enabled: false },
+    });
+    expect(parseAdminSiteSettings({ email: { provider: "smtp" } })).toEqual({
+      auth: { email_service_enabled: true },
+    });
+    expect(parseAdminSiteSettings({ email: { provider: "cloudflare" } })).toEqual({
+      auth: { email_service_enabled: true },
+    });
+    expect(
+      parseAdminSiteSettings({
+        auth: {
+          email_service_enabled: false,
+          github_app_enabled: false,
+          github_app_configured: false,
+          github_app_slug: "forged-slug",
+          terms_revision: "forged-rev",
+          oauth_providers: oauthProviders,
+        },
+        email: { provider: "smtp", smtp: { password: "secret-smtp" } },
+        github_app: {
+          enabled: true,
+          configured: true,
+          slug: "astrhub-market",
+          app_id: "app-id-secret",
+          client_secret_configured: true,
+        },
+      }),
+    ).toEqual({
+      auth: {
+        email_service_enabled: true,
+        github_app_enabled: true,
+        github_app_configured: true,
+        github_app_slug: "astrhub-market",
+      },
+    });
+    const projected = parseAdminSiteSettings({
+      email: { provider: "cloudflare", cloudflare: { api_token: "secret-token" } },
+      github_app: { enabled: false, app_id: "app-secret", private_key_configured: true },
+    });
+    expect(projected).toEqual({
+      auth: { email_service_enabled: true, github_app_enabled: false },
+    });
+    expect(projected).not.toHaveProperty("email");
+    expect(projected).not.toHaveProperty("github_app");
+    expect(projected?.auth).not.toHaveProperty("oauth_providers");
+    expect(projected?.auth).not.toHaveProperty("terms_revision");
+    expect(JSON.stringify(projected)).not.toContain("secret");
+  });
+
+  it("applies partial admin display fields and rejects missing or wrong-typed values", () => {
+    expect(parseAdminSiteSettings({ site: { name: "Only site" } })).toEqual({
+      name: "Only site",
+    });
+    expect(parseAdminSiteSettings({ name: "Only root" })).toBeNull();
+    expect(parseAdminSiteSettings({ name: "Only root", site: { name: "Only site" } })).toEqual({
+      name: "Only site",
+    });
+    expect(parseAdminSiteSettings({ email: {}, github_app: { extra: true } })).toBeNull();
+    expect(
+      parseAdminSiteSettings({
+        auth: { github_login_enabled: true },
+        github_app: { enabled: false },
+      }),
+    ).toEqual({ auth: { github_login_enabled: true, github_app_enabled: false } });
+    expect(parseAdminSiteSettings({ github_app: { configured: false, slug: "" } })).toEqual({
+      auth: { github_app_configured: false, github_app_slug: "" },
+    });
+    expect(parseAdminSiteSettings({ email: { provider: "sendgrid" } })).toBeNull();
+    expect(parseAdminSiteSettings({ email: { provider: true } })).toBeNull();
+    expect(parseAdminSiteSettings({ email: [] })).toBeNull();
+    expect(parseAdminSiteSettings({ github_app: { enabled: "true" } })).toBeNull();
+    expect(parseAdminSiteSettings({ github_app: { configured: 1 } })).toBeNull();
+    expect(parseAdminSiteSettings({ github_app: { slug: 123 } })).toBeNull();
+    expect(
+      parseAdminSiteSettings({ site: { name: "Admin" }, email: { provider: "invalid" } }),
+    ).toBeNull();
+  });
+});

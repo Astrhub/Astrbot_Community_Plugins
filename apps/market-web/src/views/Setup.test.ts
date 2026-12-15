@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { flushPromises, mount } from "@vue/test-utils";
 import { createTestingPinia } from "@pinia/testing";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { createPinia, setActivePinia } from "pinia";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { usePluginStore } from "../stores/plugins";
 import Setup from "./Setup.vue";
 
@@ -13,6 +14,15 @@ vi.mock("naive-ui", async (original) => ({
   ...(await original<typeof import("naive-ui")>()),
   useMessage: () => messages,
 }));
+
+beforeEach(() => {
+  localStorage.clear();
+  vi.unstubAllGlobals();
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 function mountSetup(storageMode: "local" | "postgres") {
   messages.success.mockClear();
@@ -82,6 +92,131 @@ describe("Setup wizard modes", () => {
 
     expect(wrapper.text()).toContain("PostgreSQL");
     expect(wrapper.text()).toContain("Redis");
+    wrapper.unmount();
+  });
+
+  it("shows a retryable error when setup status fails and recovers to unfinished actions", async () => {
+    messages.error.mockClear();
+    routerReplace.mockClear();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 500,
+        json: async () => ({ error: "内部错误" }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          required: true,
+          missing: ["core_admin"],
+          storage_mode: "local",
+          local_data_path: "/var/lib/astrbot-market/data/market-state.json",
+          database_configured: false,
+          redis_configured: false,
+          site: { name: "恢复站点", icon_url: "/logo.webp" },
+          saved_setup: { site: { name: "恢复站点", icon_url: "/logo.webp" } },
+          restart_required: false,
+        }),
+      });
+    vi.stubGlobal("fetch", fetchMock);
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    const wrapper = mount(Setup, { global: { plugins: [pinia] } });
+    await flushPromises();
+
+    expect(routerReplace).not.toHaveBeenCalled();
+    expect(wrapper.text()).toContain("状态加载失败");
+    expect(wrapper.text()).toContain("加载安装状态失败，请稍后重试");
+    expect(wrapper.text()).not.toContain("内部错误");
+
+    const refreshButton = wrapper.findAll("button").find((button) => button.text() === "刷新状态");
+    await refreshButton!.trigger("click");
+    await flushPromises();
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(wrapper.text()).not.toContain("状态加载失败");
+    expect(wrapper.text()).toContain("未完成");
+    expect((wrapper.get("input").element as HTMLInputElement).value).toBe("恢复站点");
+    expect(routerReplace).not.toHaveBeenCalled();
+    const nextButton = wrapper.findAll("button").find((button) => button.text() === "下一步");
+    expect((nextButton!.element as HTMLButtonElement).disabled).toBe(false);
+    await nextButton!.trigger("click");
+    await flushPromises();
+    expect(wrapper.text()).toContain("核心管理员");
+    wrapper.unmount();
+  });
+
+  it("redirects home only after a valid completed setup status", async () => {
+    messages.error.mockClear();
+    routerReplace.mockClear();
+    const pinia = createTestingPinia({ createSpy: vi.fn });
+    const store = usePluginStore(pinia);
+    const status = {
+      required: false,
+      missing: [],
+      database_configured: true,
+      redis_configured: true,
+      saved_setup: store.setupStatus.saved_setup,
+      restart_required: false,
+    };
+    vi.mocked(store.loadSetupStatus).mockResolvedValue(status);
+    const wrapper = mount(Setup, { global: { plugins: [pinia] } });
+    await flushPromises();
+
+    expect(routerReplace).toHaveBeenCalledWith("/");
+    wrapper.unmount();
+  });
+
+  it("keeps setup incomplete and shows the receipt error when /v1/setup lacks valid flags", async () => {
+    messages.success.mockClear();
+    messages.error.mockClear();
+    routerReplace.mockClear();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          required: true,
+          missing: ["core_admin"],
+          storage_mode: "local",
+          local_data_path: "/var/lib/astrbot-market/data/market-state.json",
+          database_configured: false,
+          redis_configured: false,
+          saved_setup: { site: { name: "未完成站点", icon_url: "/logo.webp" } },
+          restart_required: false,
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ saved: true, activated: "true" }),
+      });
+    vi.stubGlobal("fetch", fetchMock);
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    const store = usePluginStore();
+    const wrapper = mount(Setup, { global: { plugins: [pinia] } });
+    await flushPromises();
+
+    const nextButton = () => wrapper.findAll("button").find((button) => button.text() === "下一步");
+    await nextButton()!.trigger("click");
+    await flushPromises();
+    await wrapper.get('input[type="password"]').setValue("password123");
+    await nextButton()!.trigger("click");
+    await flushPromises();
+
+    const saveButton = wrapper.findAll("button").find((button) => button.text() === "保存并启用");
+    await saveButton!.trigger("click");
+    await flushPromises();
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1][1]).toMatchObject({ method: "POST" });
+    expect(messages.error).toHaveBeenCalledWith("安装结果无法确认，请刷新页面核对");
+    expect(messages.success).not.toHaveBeenCalled();
+    expect(store.setupStatus.required).toBe(true);
+    expect(store.setupStatus.missing).toEqual(["core_admin"]);
+    expect(routerReplace).not.toHaveBeenCalled();
     wrapper.unmount();
   });
 });

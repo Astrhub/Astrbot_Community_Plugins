@@ -707,6 +707,30 @@ export interface DbHostConfig {
   ssl: boolean;
 }
 
+/** 安装向导回填所需的最小安全配置快照。 */
+export interface SetupSavedConfig {
+  site: Pick<
+    SiteConfig,
+    "name" | "icon_url" | "web_url" | "subtitle" | "description" | "contact_email" | "docs_url"
+  >;
+  admin: { username: string; password: "" };
+  postgres: {
+    host: string;
+    port: number;
+    database: string;
+    username: string;
+    password: "";
+    ssl: boolean;
+  };
+  redis: {
+    host: string;
+    port: number;
+    database: number;
+    password: "";
+    ssl: boolean;
+  };
+}
+
 /** Setup 状态（`/v1/setup/status`）。 */
 export interface SetupStatus {
   required: boolean;
@@ -715,7 +739,7 @@ export interface SetupStatus {
   local_data_path?: string;
   database_configured: boolean;
   redis_configured: boolean;
-  saved_setup: SetupConfig;
+  saved_setup: SetupSavedConfig;
   restart_required: boolean;
 }
 

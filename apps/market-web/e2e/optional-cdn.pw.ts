@@ -69,13 +69,16 @@ for (const enabled of [false, true]) {
   test(`submission sends explicit CDN consent: ${enabled}`, async ({ page }, testInfo) => {
     const writes = await mockMarket(page);
     await page.goto("/submit");
-    const checkbox = page.getByRole("checkbox", { name: "使用社区源 CDN（需审查）" });
+    const checkbox = page.getByRole("switch", { name: "社区源 CDN", exact: true });
     await expect(checkbox).toHaveAttribute("aria-checked", "false");
-    await expect(page.getByText("每次版本更新都需要审查", { exact: false })).toBeVisible();
+    await expect(page.getByText("不使用 CDN 可直接上架", { exact: false })).toBeVisible();
     await page.getByLabel("选择 GitHub 插件仓库").click();
     await page.getByText("alice/astrbot_plugin_demo", { exact: true }).click();
     await expect(page.locator('[name="plugin-name"]')).toHaveValue("astrbot_plugin_demo");
-    if (enabled) await checkbox.click();
+    if (enabled) {
+      await checkbox.click();
+      await expect(page.getByText("每次版本更新都需要审查", { exact: false })).toBeVisible();
+    }
     await page.screenshot({ path: testInfo.outputPath(`submit-${enabled}.png`), fullPage: true });
     await page
       .getByRole("button", { name: enabled ? "提交 CDN 审查" : "提交并上架", exact: true })

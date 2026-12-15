@@ -315,7 +315,13 @@
             const raw = localStorage.getItem(key);
             if (!raw) return null;
             const cached = JSON.parse(raw);
-            if (cached?.version !== 1 || !cached.value || !Number.isFinite(cached.savedAt)) {
+            if (
+              cached?.version !== 1 ||
+              !cached.value ||
+              typeof cached.value !== "object" ||
+              Array.isArray(cached.value) ||
+              !Number.isFinite(cached.savedAt)
+            ) {
               return null;
             }
             if (maxAge && Date.now() - cached.savedAt > maxAge) return null;
