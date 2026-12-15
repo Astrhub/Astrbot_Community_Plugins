@@ -91,7 +91,7 @@ async function submitInternalLogin() {
       trust_device: loginForm.value.trustDevice,
     });
     if (user.role !== "core_admin") {
-      await store.logout();
+      await store.logout({ waitForLock: true });
       message.error("只有核心管理员可以登录后台");
       return;
     }

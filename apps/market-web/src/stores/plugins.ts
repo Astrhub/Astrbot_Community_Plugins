@@ -55,6 +55,7 @@ import {
   parseSetupRequiredFlag,
   parseSetupStatus,
   parseSiteConfig,
+  parseSetupReceipt,
   type SetupStatusPayload,
   type SiteConfigPatch,
 } from "@/schemas/site";
@@ -89,6 +90,8 @@ const AUTH_SESSION_LOCK_NAME = "astrhub_auth_session";
 const AUTH_SYNC_CHANNEL_NAME = "astrhub_auth_sync_v1";
 
 const AUTH_SESSION_BUSY_MESSAGE = "登录状态正在变化，请稍后重试";
+
+const MAX_SUPERSEDED_FOLLOW_HOPS = 8;
 
 function withAuthSessionLock<T>(
   task: () => Promise<T>,
@@ -966,7 +969,13 @@ export const usePluginStore = defineStore("plugins", () => {
     const configPatch = parseSiteConfig(data);
     let loaded = siteConfig.value;
     if (configPatch) {
-      loaded = applySiteConfig(configPatch);
+      // 分块校验会丢弃无法识别的分块，应用前先与当前配置按分块合并，避免缺省分块回退为默认值。
+      loaded = applySiteConfig({
+        ...siteConfig.value,
+        ...configPatch,
+        auth: { ...siteConfig.value.auth, ...configPatch.auth },
+        market: { ...siteConfig.value.market, ...configPatch.market },
+      });
       writeCachedSiteConfig(loaded);
     }
     if (typeof setupRequired === "boolean") {
@@ -1002,12 +1011,6 @@ export const usePluginStore = defineStore("plugins", () => {
     };
   }
 
-  function hasActivatedSetupReceipt(data: unknown): data is Record<string, unknown> {
-    if (!data || typeof data !== "object" || Array.isArray(data)) return false;
-    const receipt = data as Record<string, unknown>;
-    return receipt.saved === true && receipt.activated === true;
-  }
-
   async function saveSetupConfig(
     payload: SetupConfig | SetupSubmitPayload,
   ): Promise<Record<string, unknown>> {
@@ -1019,7 +1022,7 @@ export const usePluginStore = defineStore("plugins", () => {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "保存失败");
-    if (!hasActivatedSetupReceipt(data)) {
+    if (!parseSetupReceipt(data)) {
       throw new Error("安装结果无法确认，请刷新页面核对");
     }
     applySetupRequiredFlag(false);
@@ -2080,11 +2083,19 @@ export const usePluginStore = defineStore("plugins", () => {
     await requestCurrentUserIdentity(options);
   }
 
+  // 跟随期间最新的请求也可能再次被取代，所以循环等待直到出现最终结果，并用跳数上限防止异常循环。
   async function followSupersededConfirmation(
     supersededSeq: number,
   ): Promise<CurrentUserConfirmation> {
-    const pending = loadCurrentUserHandle;
-    if (pending && pending.seq > supersededSeq) {
+    let followedSeq = supersededSeq;
+    for (let hop = 0; hop < MAX_SUPERSEDED_FOLLOW_HOPS; hop += 1) {
+      const pending = loadCurrentUserHandle;
+      if (!(pending && pending.seq > followedSeq)) {
+        const settled = lastIdentityConfirmation;
+        const latest = settled && settled.seq > followedSeq ? settled.result : null;
+        if (!latest) break;
+        return confirmationMatchesCurrentSession(latest) ? latest : staleIdentityConfirmation();
+      }
       const waiter = createSupersededRequestWaiter(pending.seq);
       let result: CurrentUserConfirmation;
       try {
@@ -2092,15 +2103,12 @@ export const usePluginStore = defineStore("plugins", () => {
       } finally {
         waiter.cancel();
       }
-      return confirmationMatchesCurrentSession(result) ? result : staleIdentityConfirmation();
+      if (result.status !== "superseded") {
+        return confirmationMatchesCurrentSession(result) ? result : staleIdentityConfirmation();
+      }
+      followedSeq = result.seq;
     }
-    const settled = lastIdentityConfirmation;
-    if (settled && settled.seq > supersededSeq) {
-      return confirmationMatchesCurrentSession(settled.result)
-        ? settled.result
-        : staleIdentityConfirmation();
-    }
-    return { status: "superseded", seq: supersededSeq };
+    return { status: "superseded", seq: followedSeq };
   }
 
   async function confirmCurrentUserIdentity(
@@ -2556,11 +2564,20 @@ export const usePluginStore = defineStore("plugins", () => {
     });
   }
 
-  async function logout(): Promise<void | false> {
+  async function logout(options: { waitForLock?: boolean } = {}): Promise<void | false> {
     const initialUserId = currentUserId();
     return withAuthSessionLock(
       async () => {
         if (currentUserId() !== initialUserId) return false;
+        // 等待锁期间其他标签页可能已换号而本页尚未刷新，所以获锁后先向服务端核对当前身份。
+        if (options.waitForLock) {
+          const confirmed = await confirmCurrentUserIdentity({ followSuperseded: true });
+          if (confirmed.status === "signed-out") return false;
+          if (currentUserId() !== initialUserId) return false;
+          if (confirmed.status !== "user") {
+            throw new Error(currentUserError.value || "验证登录状态失败，请稍后重试");
+          }
+        }
         const requestLoginEpoch = explicitLoginEpoch;
         const response = await fetch(`${apiBaseUrl}/v1/auth/logout`, {
           method: "POST",
@@ -2572,7 +2589,7 @@ export const usePluginStore = defineStore("plugins", () => {
         }
         return (await finishSessionEnd(initialUserId, requestLoginEpoch)) ? undefined : false;
       },
-      { ifAvailable: true },
+      { ifAvailable: !options.waitForLock },
     );
   }
 

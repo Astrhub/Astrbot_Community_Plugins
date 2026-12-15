@@ -1323,6 +1323,91 @@ describe("auth write confirmation and cross-tab signals", () => {
     },
   );
 
+  it("waits for a busy session lock before logging out when asked to", async () => {
+    FakeBroadcastChannel.install();
+    const locks = new FakeLockManager();
+    vi.stubGlobal("navigator", { locks });
+    let logoutRequests = 0;
+    let meRequests = 0;
+    installAuthRouter({
+      logout: () => {
+        logoutRequests += 1;
+        return noContentResponse();
+      },
+      me: () => {
+        meRequests += 1;
+        return jsonResponse(userA);
+      },
+    });
+    const store = usePluginStore();
+    await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+    const release = deferred<void>();
+    const holder = locks.request("astrhub_auth_session", () => release.promise);
+
+    const pending = store.logout({ waitForLock: true });
+    await expect(store.logout()).rejects.toThrow("登录状态正在变化，请稍后重试");
+    expect(logoutRequests).toBe(0);
+    release.resolve();
+    await holder;
+
+    await expect(pending).resolves.toBeUndefined();
+    expect(logoutRequests).toBe(1);
+    expect(meRequests).toBe(1);
+    expect(store.currentUser).toBeNull();
+  });
+
+  it.each([
+    { name: "another account", me: () => jsonResponse(userB), outcome: "false", userId: "u-bob" },
+    {
+      name: "a signed-out session",
+      me: () => jsonResponse({}, 401),
+      outcome: "false",
+      userId: null,
+    },
+    {
+      name: "an unconfirmed identity",
+      me: () => jsonResponse({}, 500),
+      outcome: "throw",
+      userId: "u-alice",
+    },
+  ])(
+    "aborts a lock-waiting logout when /v1/me reports $name after the lock is released",
+    async ({ me, outcome, userId }) => {
+      FakeBroadcastChannel.install();
+      const locks = new FakeLockManager();
+      vi.stubGlobal("navigator", { locks });
+      let logoutRequests = 0;
+      let meRequests = 0;
+      installAuthRouter({
+        logout: () => {
+          logoutRequests += 1;
+          return noContentResponse();
+        },
+        me: () => {
+          meRequests += 1;
+          return me();
+        },
+      });
+      const store = usePluginStore();
+      await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+      const release = deferred<void>();
+      const holder = locks.request("astrhub_auth_session", () => release.promise);
+      const pending = store.logout({ waitForLock: true });
+      expect(store.currentUser?.id).toBe("u-alice");
+      release.resolve();
+      await holder;
+
+      if (outcome === "false") {
+        await expect(pending).resolves.toBe(false);
+      } else {
+        await expect(pending).rejects.toThrow("验证登录状态失败（HTTP 500）");
+      }
+      expect(logoutRequests).toBe(0);
+      expect(meRequests).toBe(1);
+      expect(store.currentUser?.id ?? null).toBe(userId);
+    },
+  );
+
   it("notifies other tabs on login even when the preview cache is unchanged", async () => {
     FakeBroadcastChannel.install();
     writeUserPreviewEntry(userA as User);
@@ -1718,7 +1803,7 @@ describe("auth write confirmation and cross-tab signals", () => {
     expect(cached.value.username).toBe("bob");
   });
 
-  it("rejects an interleaved login when the followed confirmation is superseded again", async () => {
+  it("keeps following when the followed confirmation is superseded again", async () => {
     FakeBroadcastChannel.install();
     const loginResponse = deferred<ReturnType<typeof jsonResponse>>();
     const confirmMe = deferred<unknown>();
@@ -1731,7 +1816,45 @@ describe("auth write confirmation and cross-tab signals", () => {
         if (meRequests === 1) return jsonResponse(userA);
         if (meRequests === 2) return confirmMe.promise;
         if (meRequests === 3) return followedMe.promise;
-        return new Promise<unknown>(() => undefined);
+        return jsonResponse(userA);
+      },
+    });
+    const store = usePluginStore();
+    const channel = FakeBroadcastChannel.instances[0];
+    const pending = store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+
+    channel.receive(null);
+    await vi.waitFor(() => expect(meRequests).toBe(1));
+    await flushMicrotasks();
+    loginResponse.resolve(jsonResponse({ user: userA, session: sessionInfo }));
+    await vi.waitFor(() => expect(meRequests).toBe(2));
+    channel.receive(null);
+    await vi.waitFor(() => expect(meRequests).toBe(3));
+    confirmMe.resolve(jsonResponse({}, 401));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    channel.receive(null);
+    await vi.waitFor(() => expect(meRequests).toBe(4));
+    followedMe.resolve(jsonResponse(userA));
+
+    await expect(pending).resolves.toMatchObject({ id: "u-alice" });
+    expect(store.currentUser?.id).toBe("u-alice");
+    expect(meRequests).toBe(4);
+  });
+
+  it("rejects an interleaved login when a twice-followed confirmation reports another account", async () => {
+    FakeBroadcastChannel.install();
+    const loginResponse = deferred<ReturnType<typeof jsonResponse>>();
+    const confirmMe = deferred<unknown>();
+    const followedMe = deferred<unknown>();
+    let meRequests = 0;
+    installAuthRouter({
+      login: () => loginResponse.promise,
+      me: () => {
+        meRequests += 1;
+        if (meRequests === 1) return jsonResponse(userA);
+        if (meRequests === 2) return confirmMe.promise;
+        if (meRequests === 3) return followedMe.promise;
+        return jsonResponse(userB);
       },
     });
     const store = usePluginStore();
@@ -1752,6 +1875,48 @@ describe("auth write confirmation and cross-tab signals", () => {
     followedMe.resolve(jsonResponse(userA));
 
     await expect(pending).rejects.toThrow("登录状态已变化，请重新登录");
+    expect(store.currentUser?.id).toBe("u-bob");
+    const cached = JSON.parse(localStorage.getItem(USER_PREVIEW_CACHE_KEY)!);
+    expect(cached.value.username).toBe("bob");
+  });
+
+  it("clears the account signed out by /v1/me after following two superseded logout confirmations", async () => {
+    FakeBroadcastChannel.install();
+    const logoutResponse = deferred<ReturnType<typeof noContentResponse>>();
+    const confirmMe = deferred<unknown>();
+    const followedMe = deferred<unknown>();
+    let meRequests = 0;
+    installAuthRouter({
+      logout: () => logoutResponse.promise,
+      me: () => {
+        meRequests += 1;
+        if (meRequests === 1) return confirmMe.promise;
+        if (meRequests === 2) return followedMe.promise;
+        return jsonResponse({}, 401);
+      },
+    });
+    const store = usePluginStore();
+
+    await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+    const channel = FakeBroadcastChannel.instances[0];
+    channel.messages.length = 0;
+    const pending = store.logout();
+    await store.loginWithPassword({ username: "bob", password: "Passw0rd!x" });
+    logoutResponse.resolve(noContentResponse());
+    await vi.waitFor(() => expect(meRequests).toBe(1));
+    channel.receive(null);
+    await vi.waitFor(() => expect(meRequests).toBe(2));
+    confirmMe.resolve(jsonResponse(userB));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    channel.receive(null);
+    await vi.waitFor(() => expect(meRequests).toBe(3));
+    followedMe.resolve(jsonResponse(userB));
+
+    await expect(pending).resolves.toBeUndefined();
+    expect(store.currentUser).toBeNull();
+    expect(store.currentUserPreview).toBeNull();
+    expect(meRequests).toBe(3);
+    expect(channel.messages).toEqual([]);
   });
 
   it("notifies other tabs after an invalid receipt confirms a new identity with an unchanged preview", async () => {
