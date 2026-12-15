@@ -90,6 +90,8 @@ const AUTH_SYNC_CHANNEL_NAME = "astrhub_auth_sync_v1";
 
 const AUTH_SESSION_BUSY_MESSAGE = "登录状态正在变化，请稍后重试";
 
+const MAX_SUPERSEDED_FOLLOW_HOPS = 8;
+
 function withAuthSessionLock<T>(
   task: () => Promise<T>,
   options: { ifAvailable?: boolean } = {},
@@ -2080,11 +2082,19 @@ export const usePluginStore = defineStore("plugins", () => {
     await requestCurrentUserIdentity(options);
   }
 
+  // 跟随期间最新的请求也可能再次被取代，所以循环等待直到出现最终结果，并用跳数上限防止异常循环。
   async function followSupersededConfirmation(
     supersededSeq: number,
   ): Promise<CurrentUserConfirmation> {
-    const pending = loadCurrentUserHandle;
-    if (pending && pending.seq > supersededSeq) {
+    let followedSeq = supersededSeq;
+    for (let hop = 0; hop < MAX_SUPERSEDED_FOLLOW_HOPS; hop += 1) {
+      const pending = loadCurrentUserHandle;
+      if (!(pending && pending.seq > followedSeq)) {
+        const settled = lastIdentityConfirmation;
+        const latest = settled && settled.seq > followedSeq ? settled.result : null;
+        if (!latest) break;
+        return confirmationMatchesCurrentSession(latest) ? latest : staleIdentityConfirmation();
+      }
       const waiter = createSupersededRequestWaiter(pending.seq);
       let result: CurrentUserConfirmation;
       try {
@@ -2092,15 +2102,12 @@ export const usePluginStore = defineStore("plugins", () => {
       } finally {
         waiter.cancel();
       }
-      return confirmationMatchesCurrentSession(result) ? result : staleIdentityConfirmation();
+      if (result.status !== "superseded") {
+        return confirmationMatchesCurrentSession(result) ? result : staleIdentityConfirmation();
+      }
+      followedSeq = result.seq;
     }
-    const settled = lastIdentityConfirmation;
-    if (settled && settled.seq > supersededSeq) {
-      return confirmationMatchesCurrentSession(settled.result)
-        ? settled.result
-        : staleIdentityConfirmation();
-    }
-    return { status: "superseded", seq: supersededSeq };
+    return { status: "superseded", seq: followedSeq };
   }
 
   async function confirmCurrentUserIdentity(

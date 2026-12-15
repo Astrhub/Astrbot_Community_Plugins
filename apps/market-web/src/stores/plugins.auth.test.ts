@@ -1718,7 +1718,7 @@ describe("auth write confirmation and cross-tab signals", () => {
     expect(cached.value.username).toBe("bob");
   });
 
-  it("rejects an interleaved login when the followed confirmation is superseded again", async () => {
+  it("keeps following when the followed confirmation is superseded again", async () => {
     FakeBroadcastChannel.install();
     const loginResponse = deferred<ReturnType<typeof jsonResponse>>();
     const confirmMe = deferred<unknown>();
@@ -1731,7 +1731,45 @@ describe("auth write confirmation and cross-tab signals", () => {
         if (meRequests === 1) return jsonResponse(userA);
         if (meRequests === 2) return confirmMe.promise;
         if (meRequests === 3) return followedMe.promise;
-        return new Promise<unknown>(() => undefined);
+        return jsonResponse(userA);
+      },
+    });
+    const store = usePluginStore();
+    const channel = FakeBroadcastChannel.instances[0];
+    const pending = store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+
+    channel.receive(null);
+    await vi.waitFor(() => expect(meRequests).toBe(1));
+    await flushMicrotasks();
+    loginResponse.resolve(jsonResponse({ user: userA, session: sessionInfo }));
+    await vi.waitFor(() => expect(meRequests).toBe(2));
+    channel.receive(null);
+    await vi.waitFor(() => expect(meRequests).toBe(3));
+    confirmMe.resolve(jsonResponse({}, 401));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    channel.receive(null);
+    await vi.waitFor(() => expect(meRequests).toBe(4));
+    followedMe.resolve(jsonResponse(userA));
+
+    await expect(pending).resolves.toMatchObject({ id: "u-alice" });
+    expect(store.currentUser?.id).toBe("u-alice");
+    expect(meRequests).toBe(4);
+  });
+
+  it("rejects an interleaved login when a twice-followed confirmation reports another account", async () => {
+    FakeBroadcastChannel.install();
+    const loginResponse = deferred<ReturnType<typeof jsonResponse>>();
+    const confirmMe = deferred<unknown>();
+    const followedMe = deferred<unknown>();
+    let meRequests = 0;
+    installAuthRouter({
+      login: () => loginResponse.promise,
+      me: () => {
+        meRequests += 1;
+        if (meRequests === 1) return jsonResponse(userA);
+        if (meRequests === 2) return confirmMe.promise;
+        if (meRequests === 3) return followedMe.promise;
+        return jsonResponse(userB);
       },
     });
     const store = usePluginStore();
@@ -1752,6 +1790,48 @@ describe("auth write confirmation and cross-tab signals", () => {
     followedMe.resolve(jsonResponse(userA));
 
     await expect(pending).rejects.toThrow("登录状态已变化，请重新登录");
+    expect(store.currentUser?.id).toBe("u-bob");
+    const cached = JSON.parse(localStorage.getItem(USER_PREVIEW_CACHE_KEY)!);
+    expect(cached.value.username).toBe("bob");
+  });
+
+  it("clears the account signed out by /v1/me after following two superseded logout confirmations", async () => {
+    FakeBroadcastChannel.install();
+    const logoutResponse = deferred<ReturnType<typeof noContentResponse>>();
+    const confirmMe = deferred<unknown>();
+    const followedMe = deferred<unknown>();
+    let meRequests = 0;
+    installAuthRouter({
+      logout: () => logoutResponse.promise,
+      me: () => {
+        meRequests += 1;
+        if (meRequests === 1) return confirmMe.promise;
+        if (meRequests === 2) return followedMe.promise;
+        return jsonResponse({}, 401);
+      },
+    });
+    const store = usePluginStore();
+
+    await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+    const channel = FakeBroadcastChannel.instances[0];
+    channel.messages.length = 0;
+    const pending = store.logout();
+    await store.loginWithPassword({ username: "bob", password: "Passw0rd!x" });
+    logoutResponse.resolve(noContentResponse());
+    await vi.waitFor(() => expect(meRequests).toBe(1));
+    channel.receive(null);
+    await vi.waitFor(() => expect(meRequests).toBe(2));
+    confirmMe.resolve(jsonResponse(userB));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    channel.receive(null);
+    await vi.waitFor(() => expect(meRequests).toBe(3));
+    followedMe.resolve(jsonResponse(userB));
+
+    await expect(pending).resolves.toBeUndefined();
+    expect(store.currentUser).toBeNull();
+    expect(store.currentUserPreview).toBeNull();
+    expect(meRequests).toBe(3);
+    expect(channel.messages).toEqual([]);
   });
 
   it("notifies other tabs after an invalid receipt confirms a new identity with an unchanged preview", async () => {
