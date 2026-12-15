@@ -389,7 +389,8 @@ export const usePluginStore = defineStore("plugins", () => {
   const myDelegatedPlugins = shallowRef<Plugin[]>([]);
   const announcements = ref<Announcement[]>([]);
   let authEpoch = 0;
-  let loadCurrentUserEpoch = -1;
+  let loadCurrentUserHandle: { seq: number; epoch: number; promise: Promise<void> } | null = null;
+  let loadCurrentUserSeq = 0;
   const currentUser = ref<User | null>(null);
   const currentUserPreview = shallowRef(readCachedUserPreview());
   const currentUserError = shallowRef("");
@@ -466,7 +467,6 @@ export const usePluginStore = defineStore("plugins", () => {
   let loadPluginsPromise: Promise<Plugin[]> | null = null;
   let loadPluginsVersion = 0;
   let loadAnnouncementsPromise: Promise<Announcement[]> | null = null;
-  let loadCurrentUserPromise: Promise<void> | null = null;
   let serverSearchTimer: ReturnType<typeof setTimeout> | null = null;
   let serverSearchController: AbortController | null = null;
   let serverSearchSeq = 0;
@@ -1852,12 +1852,13 @@ export const usePluginStore = defineStore("plugins", () => {
 
   async function loadCurrentUser(options: { force?: boolean } = {}): Promise<void> {
     const { force = false } = options;
-    if (loadCurrentUserPromise) {
-      if (loadCurrentUserEpoch === authEpoch) return loadCurrentUserPromise;
+    if (loadCurrentUserHandle) {
+      if (loadCurrentUserHandle.epoch === authEpoch) return loadCurrentUserHandle.promise;
     } else if (currentUserLoaded && !force) {
       return;
     }
     const epoch = authEpoch;
+    const seq = ++loadCurrentUserSeq;
     const request = (async () => {
       try {
         const response = await fetch(`${apiBaseUrl}/v1/me`, { credentials: "include" });
@@ -1889,12 +1890,11 @@ export const usePluginStore = defineStore("plugins", () => {
         if (epoch === authEpoch) currentUserError.value = "网络异常，暂时无法验证登录状态";
       }
     })();
-    loadCurrentUserPromise = request;
-    loadCurrentUserEpoch = epoch;
+    loadCurrentUserHandle = { seq, epoch, promise: request };
     try {
       await request;
     } finally {
-      if (loadCurrentUserPromise === request) loadCurrentUserPromise = null;
+      if (loadCurrentUserHandle?.seq === seq) loadCurrentUserHandle = null;
     }
   }
 

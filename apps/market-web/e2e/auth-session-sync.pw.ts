@@ -1,4 +1,5 @@
 /// <reference types="node" />
+import { randomUUID } from "node:crypto";
 import { expect, request, test, type BrowserContext, type Page } from "@playwright/test";
 
 test.use({ timezoneId: "Asia/Shanghai" });
@@ -8,9 +9,7 @@ const previewUrl = "http://127.0.0.1:4174";
 const password = "Passw0rd!x";
 
 function uniqueSuffix(): string {
-  const timestamp = Date.now().toString(36);
-  const random = Math.random().toString(36).slice(2, 8).padEnd(6, "0");
-  return `${timestamp}${random}`;
+  return `${Date.now().toString(36)}${randomUUID().replace(/-/g, "").slice(0, 8)}`;
 }
 
 function makeAccount(prefix: string, suffix: string): { username: string; email: string } {
