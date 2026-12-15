@@ -313,6 +313,10 @@ describe("site schemas", () => {
       auth: { email_service_enabled: true },
     });
     expect(parseAdminSiteSettings({ email: { provider: true } })).toBeNull();
+    expect(parseAdminSiteSettings({ email: { provider: "   " } })).toBeNull();
+    expect(parseAdminSiteSettings({ email: { provider: " smtp " } })).toEqual({
+      auth: { email_service_enabled: true },
+    });
     expect(parseAdminSiteSettings({ email: [] })).toBeNull();
     expect(parseAdminSiteSettings({ github_app: { enabled: "true" } })).toBeNull();
     expect(parseAdminSiteSettings({ github_app: { configured: 1 } })).toBeNull();

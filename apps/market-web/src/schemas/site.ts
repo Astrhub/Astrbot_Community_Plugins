@@ -73,7 +73,7 @@ const publicSiteSchema = siteFieldsSchema.extend({
 export type SiteConfigPatch = z.infer<typeof publicSiteSchema>;
 
 const adminEmailSettingsSchema = z.object({
-  provider: z.string().min(1).optional(),
+  provider: z.string().trim().min(1).optional(),
 });
 
 const adminGithubAppSettingsSchema = z.object({

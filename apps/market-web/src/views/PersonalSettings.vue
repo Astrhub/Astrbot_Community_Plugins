@@ -270,7 +270,10 @@ function isDeviceContextActive(accountId: string, generation: number): boolean {
 function showDeviceDialog(options: DialogOptions): void {
   const dialogReactive = dialog.warning({
     ...options,
-    onAfterLeave: () => pendingDeviceDialogs.delete(dialogReactive),
+    onAfterLeave: () => {
+      options.onAfterLeave?.();
+      pendingDeviceDialogs.delete(dialogReactive);
+    },
   });
   pendingDeviceDialogs.add(dialogReactive);
 }
