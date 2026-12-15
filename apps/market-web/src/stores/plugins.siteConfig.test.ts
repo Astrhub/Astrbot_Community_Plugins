@@ -281,7 +281,7 @@ describe("loadSiteConfig validation and admin projection", () => {
       }),
       vi.fn().mockResolvedValue({
         ok: true,
-        json: async () => ({ name: "错误", auth: { github_login_enabled: "true" } }),
+        json: async () => ({ name: 123, auth: { github_login_enabled: "true" } }),
       }),
       vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) }),
       vi.fn().mockResolvedValue({ ok: true, json: async () => [] }),
@@ -611,13 +611,13 @@ describe("loadSiteConfig validation and admin projection", () => {
   });
 
   it.each([
-    { email: { provider: "sendgrid" } },
+    { email: { provider: "" } },
     { email: { provider: 1 } },
     { email: [] },
     { github_app: { enabled: "false" } },
     { github_app: { configured: 1 } },
     { github_app: { slug: 123 } },
-    { site: { name: "坏站点" }, email: { provider: "smtp" }, github_app: [] },
+    { site: { name: 123 }, email: { provider: "" }, github_app: [] },
   ])("keeps site state and cache for invalid admin display fields", async (settings) => {
     const { store, fetchMock } = createAdminSaveStore(
       sitePayload({

@@ -1,8 +1,9 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import {
   parseAdminSiteSettings,
   parseSetupRequiredFlag,
   parseSetupStatus,
+  parseSetupReceipt,
   parseSiteConfig,
 } from "./site";
 
@@ -105,19 +106,6 @@ describe("site schemas", () => {
     expect(parseSiteConfig({ market: { max_plugin_tags: "8" } })).toBeNull();
     expect(parseSiteConfig({ market: { max_plugin_tags: -1 } })).toBeNull();
     expect(parseSiteConfig({ market: { max_plugin_tags: 1.5 } })).toBeNull();
-    expect(
-      parseSiteConfig({
-        name: "Market",
-        market: { max_plugin_tags: "8" },
-      }),
-    ).toBeNull();
-    expect(
-      parseSiteConfig({
-        auth: {
-          oauth_providers: [{ ...oauthProviders[0], enabled: 1 }],
-        },
-      }),
-    ).toBeNull();
   });
 
   it("parses only boolean setup_required flags", () => {
@@ -321,7 +309,9 @@ describe("site schemas", () => {
     expect(parseAdminSiteSettings({ github_app: { configured: false, slug: "" } })).toEqual({
       auth: { github_app_configured: false, github_app_slug: "" },
     });
-    expect(parseAdminSiteSettings({ email: { provider: "sendgrid" } })).toBeNull();
+    expect(parseAdminSiteSettings({ email: { provider: "sendgrid" } })).toEqual({
+      auth: { email_service_enabled: true },
+    });
     expect(parseAdminSiteSettings({ email: { provider: true } })).toBeNull();
     expect(parseAdminSiteSettings({ email: [] })).toBeNull();
     expect(parseAdminSiteSettings({ github_app: { enabled: "true" } })).toBeNull();
@@ -329,6 +319,102 @@ describe("site schemas", () => {
     expect(parseAdminSiteSettings({ github_app: { slug: 123 } })).toBeNull();
     expect(
       parseAdminSiteSettings({ site: { name: "Admin" }, email: { provider: "invalid" } }),
-    ).toBeNull();
+    ).toEqual({ name: "Admin", auth: { email_service_enabled: true } });
+  });
+
+  it("drops unknown OAuth providers and keeps the rest of the site config", () => {
+    expect(
+      parseSiteConfig({
+        name: "Market",
+        auth: {
+          github_login_enabled: true,
+          oauth_providers: [
+            oauthProviders[0],
+            { ...oauthProviders[1], provider: "bitbucket" },
+            { ...oauthProviders[2], label: 1 },
+            oauthProviders[3],
+          ],
+        },
+        market: { max_plugin_tags: 3 },
+      }),
+    ).toEqual({
+      name: "Market",
+      auth: {
+        github_login_enabled: true,
+        oauth_providers: [oauthProviders[0], oauthProviders[3]],
+      },
+      market: { max_plugin_tags: 3 },
+    });
+    expect(parseSiteConfig({ auth: { oauth_providers: [{ provider: "bitbucket" }] } })).toEqual({
+      auth: { oauth_providers: [] },
+    });
+    expect(parseSiteConfig({ name: "Market", auth: { oauth_providers: "github" } })).toEqual({
+      name: "Market",
+    });
+  });
+
+  it("keeps valid chunks when another chunk is malformed", () => {
+    expect(
+      parseSiteConfig({
+        name: "Market",
+        storage_mode: "sqlite",
+        auth: { github_login_enabled: "true" },
+        market: { max_plugin_tags: "8" },
+      }),
+    ).toEqual({ name: "Market" });
+    expect(
+      parseSiteConfig({
+        storage_mode: "local",
+        auth: { login_agreement_enabled: true, login_agreement_text: 5 },
+      }),
+    ).toEqual({ storage_mode: "local" });
+    expect(
+      parseSiteConfig({
+        auth: { oauth_providers: [{ ...oauthProviders[0], enabled: 1 }] },
+      }),
+    ).toEqual({ auth: { oauth_providers: [] } });
+    expect(
+      parseAdminSiteSettings({
+        site: { name: "Admin" },
+        auth: { github_login_enabled: "yes" },
+        email: { provider: "sendgrid" },
+        github_app: { enabled: "true" },
+      }),
+    ).toEqual({ name: "Admin", auth: { email_service_enabled: true } });
+  });
+
+  it("warns in development about ignored chunks instead of failing silently", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      vi.stubEnv("DEV", true);
+      expect(parseSiteConfig({ name: "Market", market: { max_plugin_tags: "8" } })).toEqual({
+        name: "Market",
+      });
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0][0]).toBe("[site] 已忽略无法识别的 /v1/site market");
+      expect(warn.mock.calls[0][1]).toEqual([
+        expect.objectContaining({ path: ["max_plugin_tags"] }),
+      ]);
+
+      vi.stubEnv("DEV", false);
+      expect(parseSiteConfig({ name: "Market", market: { max_plugin_tags: "8" } })).toEqual({
+        name: "Market",
+      });
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllEnvs();
+      warn.mockRestore();
+    }
+  });
+
+  it("accepts only setup receipts where saved and activated are both true", () => {
+    expect(parseSetupReceipt({ saved: true, activated: true, restart_required: false })).toEqual({
+      saved: true,
+      activated: true,
+    });
+    expect(parseSetupReceipt({ saved: true, activated: false })).toBeNull();
+    expect(parseSetupReceipt({ activated: true })).toBeNull();
+    expect(parseSetupReceipt({ saved: "true", activated: true })).toBeNull();
+    expect(parseSetupReceipt(null)).toBeNull();
   });
 });
