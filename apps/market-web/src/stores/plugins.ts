@@ -2569,6 +2569,15 @@ export const usePluginStore = defineStore("plugins", () => {
     return withAuthSessionLock(
       async () => {
         if (currentUserId() !== initialUserId) return false;
+        // 等待锁期间其他标签页可能已换号而本页尚未刷新，所以获锁后先向服务端核对当前身份。
+        if (options.waitForLock) {
+          const confirmed = await confirmCurrentUserIdentity({ followSuperseded: true });
+          if (confirmed.status === "signed-out") return false;
+          if (currentUserId() !== initialUserId) return false;
+          if (confirmed.status !== "user") {
+            throw new Error(currentUserError.value || "验证登录状态失败，请稍后重试");
+          }
+        }
         const requestLoginEpoch = explicitLoginEpoch;
         const response = await fetch(`${apiBaseUrl}/v1/auth/logout`, {
           method: "POST",

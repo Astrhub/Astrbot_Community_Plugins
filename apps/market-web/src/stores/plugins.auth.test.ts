@@ -1328,10 +1328,15 @@ describe("auth write confirmation and cross-tab signals", () => {
     const locks = new FakeLockManager();
     vi.stubGlobal("navigator", { locks });
     let logoutRequests = 0;
+    let meRequests = 0;
     installAuthRouter({
       logout: () => {
         logoutRequests += 1;
         return noContentResponse();
+      },
+      me: () => {
+        meRequests += 1;
+        return jsonResponse(userA);
       },
     });
     const store = usePluginStore();
@@ -1347,8 +1352,61 @@ describe("auth write confirmation and cross-tab signals", () => {
 
     await expect(pending).resolves.toBeUndefined();
     expect(logoutRequests).toBe(1);
+    expect(meRequests).toBe(1);
     expect(store.currentUser).toBeNull();
   });
+
+  it.each([
+    { name: "another account", me: () => jsonResponse(userB), outcome: "false", userId: "u-bob" },
+    {
+      name: "a signed-out session",
+      me: () => jsonResponse({}, 401),
+      outcome: "false",
+      userId: null,
+    },
+    {
+      name: "an unconfirmed identity",
+      me: () => jsonResponse({}, 500),
+      outcome: "throw",
+      userId: "u-alice",
+    },
+  ])(
+    "aborts a lock-waiting logout when /v1/me reports $name after the lock is released",
+    async ({ me, outcome, userId }) => {
+      FakeBroadcastChannel.install();
+      const locks = new FakeLockManager();
+      vi.stubGlobal("navigator", { locks });
+      let logoutRequests = 0;
+      let meRequests = 0;
+      installAuthRouter({
+        logout: () => {
+          logoutRequests += 1;
+          return noContentResponse();
+        },
+        me: () => {
+          meRequests += 1;
+          return me();
+        },
+      });
+      const store = usePluginStore();
+      await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+      const release = deferred<void>();
+      const holder = locks.request("astrhub_auth_session", () => release.promise);
+      const pending = store.logout({ waitForLock: true });
+      expect(store.currentUser?.id).toBe("u-alice");
+      release.resolve();
+      await holder;
+
+      if (outcome === "false") {
+        await expect(pending).resolves.toBe(false);
+      } else {
+        await expect(pending).rejects.toThrow("验证登录状态失败（HTTP 500）");
+      }
+      expect(logoutRequests).toBe(0);
+      expect(meRequests).toBe(1);
+      expect(store.currentUser?.id ?? null).toBe(userId);
+    },
+  );
 
   it("notifies other tabs on login even when the preview cache is unchanged", async () => {
     FakeBroadcastChannel.install();
