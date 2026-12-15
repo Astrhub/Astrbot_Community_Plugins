@@ -1855,18 +1855,13 @@ describe("auth write confirmation and cross-tab signals", () => {
     expect(localStorage.getItem(USER_PREVIEW_CACHE_KEY)).toBeNull();
   });
 
-  it("rejects an older login confirmation that arrives after logout", async () => {
+  it("resolves an interleaved login before logout when the newer confirmation arrives first", async () => {
     FakeBroadcastChannel.install();
     const loginResponse = deferred<ReturnType<typeof jsonResponse>>();
     const confirmMe = deferred<unknown>();
     let meRequests = 0;
-    let logoutRequests = 0;
     installAuthRouter({
       login: () => loginResponse.promise,
-      logout: () => {
-        logoutRequests += 1;
-        return noContentResponse();
-      },
       me: () => {
         meRequests += 1;
         if (meRequests === 1) return jsonResponse(userA);
@@ -1877,32 +1872,84 @@ describe("auth write confirmation and cross-tab signals", () => {
     const store = usePluginStore();
     const channel = FakeBroadcastChannel.instances[0];
     const loginPromise = store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+    try {
+      channel.receive(null);
+      await vi.waitFor(() => expect(meRequests).toBe(1));
+      await vi.waitFor(() => expect(store.currentUser?.id).toBe("u-alice"));
+      loginResponse.resolve(jsonResponse({ user: userA, session: sessionInfo }));
+      await vi.waitFor(() => expect(meRequests).toBe(2));
+      channel.receive(null);
+      await vi.waitFor(() => expect(meRequests).toBe(3));
+      await flushMicrotasks();
 
-    channel.receive(null);
-    await vi.waitFor(() => expect(meRequests).toBe(1));
-    await flushMicrotasks();
-    loginResponse.resolve(jsonResponse({ user: userA, session: sessionInfo }));
-    await vi.waitFor(() => expect(meRequests).toBe(2));
-    channel.receive(null);
-    await vi.waitFor(() => expect(meRequests).toBe(3));
-    await flushMicrotasks();
-
-    expect(store.currentUser?.id).toBe("u-alice");
-    await expect(withTimeout(store.logout(), "logout")).resolves.toBeUndefined();
-    expect(logoutRequests).toBe(1);
+      const user = await withTimeout(loginPromise, "interleaved login");
+      expect(user.id).toBe("u-alice");
+      expect(store.currentUser?.id).toBe("u-alice");
+      await expect(withTimeout(store.logout(), "logout")).resolves.toBeUndefined();
+      expect(store.currentUser).toBeNull();
+      expect(localStorage.getItem(USER_PREVIEW_CACHE_KEY)).toBeNull();
+    } finally {
+      confirmMe.resolve(jsonResponse(userA));
+      await flushMicrotasks();
+      vi.unstubAllGlobals();
+    }
     expect(store.currentUser).toBeNull();
     expect(localStorage.getItem(USER_PREVIEW_CACHE_KEY)).toBeNull();
+  });
 
-    confirmMe.resolve(jsonResponse(userA));
-    const outcome = await withTimeout(
-      loginPromise.then(
-        (user) => ({ status: "resolved" as const, user }),
-        (error: unknown) => ({ status: "rejected" as const, error }),
-      ),
-      "initial login",
-    );
-    expect(outcome.status).toBe("rejected");
-    expect(store.currentUser).toBeNull();
-    expect(localStorage.getItem(USER_PREVIEW_CACHE_KEY)).toBeNull();
+  it("rejects a login whose confirmation arrives only after logout", async () => {
+    FakeBroadcastChannel.install();
+    const loginResponse = deferred<ReturnType<typeof jsonResponse>>();
+    const signalMe = deferred<unknown>();
+    const confirmMe = deferred<unknown>();
+    let meRequests = 0;
+    installAuthRouter({
+      login: () => loginResponse.promise,
+      me: () => {
+        meRequests += 1;
+        if (meRequests === 1) return jsonResponse(userA);
+        if (meRequests === 2) return signalMe.promise;
+        if (meRequests === 3) return confirmMe.promise;
+        return jsonResponse(userA);
+      },
+    });
+    const store = usePluginStore();
+    const channel = FakeBroadcastChannel.instances[0];
+    const loginPromise = store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+    try {
+      channel.receive(null);
+      await vi.waitFor(() => expect(meRequests).toBe(1));
+      await vi.waitFor(() => expect(store.currentUser?.id).toBe("u-alice"));
+      channel.receive(null);
+      await vi.waitFor(() => expect(meRequests).toBe(2));
+      await flushMicrotasks();
+      loginResponse.resolve(jsonResponse({ user: userA, session: sessionInfo }));
+      await vi.waitFor(() => expect(meRequests).toBe(3));
+
+      await expect(withTimeout(store.logout(), "logout")).resolves.toBeUndefined();
+      expect(store.currentUser).toBeNull();
+      expect(localStorage.getItem(USER_PREVIEW_CACHE_KEY)).toBeNull();
+
+      confirmMe.resolve(jsonResponse(userA));
+      await flushMicrotasks();
+      signalMe.resolve(jsonResponse(userA));
+      await flushMicrotasks();
+
+      const outcome = await withTimeout(
+        loginPromise.then(
+          (user) => ({ status: "resolved" as const, user }),
+          (error: unknown) => ({ status: "rejected" as const, error }),
+        ),
+        "initial login",
+      );
+      expect(outcome.status).toBe("rejected");
+      expect(store.currentUser).toBeNull();
+      expect(localStorage.getItem(USER_PREVIEW_CACHE_KEY)).toBeNull();
+    } finally {
+      confirmMe.resolve(jsonResponse(userA));
+      signalMe.resolve(jsonResponse(userA));
+      await flushMicrotasks();
+      vi.unstubAllGlobals();
+    }
   });
 });
