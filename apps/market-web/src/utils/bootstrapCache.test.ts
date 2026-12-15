@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   SITE_CONFIG_CACHE_KEY,
   USER_PREVIEW_CACHE_KEY,
@@ -370,5 +370,77 @@ describe("bootstrap cache", () => {
     expect(getItem).toHaveBeenCalledTimes(1);
     expect(setItem).not.toHaveBeenCalled();
     expect(localStorage.getItem(key)).toBe(raw);
+  });
+});
+
+describe("storage locks and preview refresh", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it("skips rewriting the user preview when the value is unchanged", () => {
+    const user = { id: "u-1", username: "alice" };
+    writeCachedUserPreview(user);
+    const first = localStorage.getItem(USER_PREVIEW_CACHE_KEY);
+
+    writeCachedUserPreview(user);
+
+    expect(first).not.toBeNull();
+    expect(localStorage.getItem(USER_PREVIEW_CACHE_KEY)).toBe(first);
+  });
+
+  it("refreshes savedAt when the cached preview is older than a day", () => {
+    const user = { id: "u-1", username: "alice" };
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+      writeCachedUserPreview(user);
+      const firstSavedAt = JSON.parse(localStorage.getItem(USER_PREVIEW_CACHE_KEY) || "{}").savedAt;
+
+      vi.setSystemTime(new Date("2026-01-03T00:00:00Z"));
+      writeCachedUserPreview(user);
+      const refreshed = JSON.parse(localStorage.getItem(USER_PREVIEW_CACHE_KEY) || "{}");
+
+      expect(refreshed.savedAt).toBe(Date.now());
+      expect(refreshed.savedAt).not.toBe(firstSavedAt);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("runs cache cleanup inside the named lock when Web Locks is available", () => {
+    const request = vi.fn((_name: string, task: () => void) => Promise.resolve(task()));
+    vi.stubGlobal(
+      "navigator",
+      Object.create(navigator, { locks: { value: { request }, configurable: true } }),
+    );
+    localStorage.setItem(USER_PREVIEW_CACHE_KEY, "{not-json");
+
+    expect(readCachedUserPreview()).toBeNull();
+    expect(request).toHaveBeenCalledWith(USER_PREVIEW_CACHE_KEY, expect.any(Function));
+    expect(localStorage.getItem(USER_PREVIEW_CACHE_KEY)).toBeNull();
+  });
+
+  it("defers cache cleanup to the lock callback", async () => {
+    const request = vi.fn(
+      (_name: string, task: () => void) =>
+        new Promise<void>((resolve) => setTimeout(() => resolve(task()), 0)),
+    );
+    vi.stubGlobal(
+      "navigator",
+      Object.create(navigator, { locks: { value: { request }, configurable: true } }),
+    );
+    localStorage.setItem(USER_PREVIEW_CACHE_KEY, "{not-json");
+
+    expect(readCachedUserPreview()).toBeNull();
+    expect(localStorage.getItem(USER_PREVIEW_CACHE_KEY)).toBe("{not-json");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(localStorage.getItem(USER_PREVIEW_CACHE_KEY)).toBeNull();
   });
 });

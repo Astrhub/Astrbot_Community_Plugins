@@ -10,6 +10,7 @@ import { parseSiteConfig, type SiteConfigPatch } from "@/schemas/site";
 export const SITE_CONFIG_CACHE_KEY = "astrhub_site_config_v1";
 export const USER_PREVIEW_CACHE_KEY = "astrhub_user_preview_v1";
 export const USER_PREVIEW_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+export const USER_PREVIEW_REFRESH_AFTER_MS = USER_PREVIEW_MAX_AGE_MS / 7;
 
 export type { UserPreview };
 
@@ -19,6 +20,17 @@ function getStorage(): Storage | null {
   } catch {
     return null;
   }
+}
+
+// Web Locks serializes cache cleanup and writes across same-origin tabs; without it, the
+// synchronous compare-then-write fallback is not atomic.
+function runWithStorageLock(key: string, task: () => void): void {
+  const locks = typeof navigator === "undefined" ? undefined : navigator.locks;
+  if (locks) {
+    void locks.request(key, task).catch(() => undefined);
+    return;
+  }
+  task();
 }
 
 type StoredValueState = "same" | "changed" | "unreadable";
@@ -89,49 +101,77 @@ function readEnvelope<T>(
   try {
     parsedJson = JSON.parse(raw);
   } catch {
-    removeStoredKeyIfUnchanged(storage, key, raw);
+    runWithStorageLock(key, () => removeStoredKeyIfUnchanged(storage, key, raw));
     return null;
   }
 
   const envelope = parseCacheEnvelope(parsedJson);
   if (!envelope) {
-    removeStoredKeyIfUnchanged(storage, key, raw);
+    runWithStorageLock(key, () => removeStoredKeyIfUnchanged(storage, key, raw));
     return null;
   }
   if (maxAgeMs && Date.now() - envelope.savedAt > maxAgeMs) {
-    removeStoredKeyIfUnchanged(storage, key, raw);
+    runWithStorageLock(key, () => removeStoredKeyIfUnchanged(storage, key, raw));
     return null;
   }
 
   const value = parseValue(envelope.value);
   if (value === null) {
-    removeStoredKeyIfUnchanged(storage, key, raw);
+    runWithStorageLock(key, () => removeStoredKeyIfUnchanged(storage, key, raw));
     return null;
   }
   if (!jsonValuesEqual(envelope.value, value)) {
     const state = storedValueState(storage, key, raw);
     if (state === "changed") return null;
     if (state === "unreadable") return value;
-    try {
-      storage.setItem(
-        key,
-        JSON.stringify({ version: CACHE_VERSION, savedAt: envelope.savedAt, value }),
-      );
-    } catch {
-      // Storage may be unavailable or full; the sanitized value is still returned.
-    }
+    runWithStorageLock(key, () => {
+      if (storedValueState(storage, key, raw) !== "same") return;
+      try {
+        storage.setItem(
+          key,
+          JSON.stringify({ version: CACHE_VERSION, savedAt: envelope.savedAt, value }),
+        );
+      } catch {
+        // Storage may be unavailable or full; the sanitized value is still returned.
+      }
+    });
   }
   return value;
 }
 
-function writeEnvelope<T>(key: string, value: T): void {
-  const storage = getStorage();
-  if (!storage) return;
-  try {
-    storage.setItem(key, JSON.stringify({ version: CACHE_VERSION, savedAt: Date.now(), value }));
-  } catch {
-    // Storage may be unavailable or full; network data remains the source of truth.
-  }
+function writeEnvelope<T>(key: string, value: T, refreshAfterMs?: number): void {
+  runWithStorageLock(key, () => {
+    const storage = getStorage();
+    if (!storage) return;
+    const now = Date.now();
+    let existingRaw: string | null = null;
+    try {
+      existingRaw = storage.getItem(key);
+    } catch {
+      // Storage may be unavailable; attempt the write with the entry treated as absent.
+    }
+    if (existingRaw) {
+      let parsed: unknown = null;
+      try {
+        parsed = JSON.parse(existingRaw);
+      } catch {
+        // Corrupted entries are replaced below.
+      }
+      const existing = parseCacheEnvelope(parsed);
+      if (
+        existing &&
+        jsonValuesEqual(existing.value, value) &&
+        (refreshAfterMs === undefined || now - existing.savedAt < refreshAfterMs)
+      ) {
+        return;
+      }
+    }
+    try {
+      storage.setItem(key, JSON.stringify({ version: CACHE_VERSION, savedAt: Date.now(), value }));
+    } catch {
+      // Storage may be unavailable or full; network data remains the source of truth.
+    }
+  });
 }
 
 function optionalText(value: unknown): string | undefined {
@@ -173,12 +213,23 @@ export function writeCachedUserPreview(user: User): UserPreview | null {
     clearCachedUserPreview();
     return null;
   }
-  writeEnvelope(USER_PREVIEW_CACHE_KEY, parsed);
+  writeEnvelope(USER_PREVIEW_CACHE_KEY, parsed, USER_PREVIEW_REFRESH_AFTER_MS);
   return parsed;
 }
 
 export function clearCachedUserPreview(): void {
   const storage = getStorage();
   if (!storage) return;
-  removeStoredKey(storage, USER_PREVIEW_CACHE_KEY);
+  runWithStorageLock(USER_PREVIEW_CACHE_KEY, () => {
+    removeStoredKey(storage, USER_PREVIEW_CACHE_KEY);
+  });
+}
+
+export function isUserPreviewStorageEvent(event: StorageEvent): boolean {
+  if (event.key !== USER_PREVIEW_CACHE_KEY && event.key !== null) return false;
+  try {
+    return event.storageArea === localStorage;
+  } catch {
+    return false;
+  }
 }
