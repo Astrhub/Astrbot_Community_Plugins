@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { createPinia, disposePinia, setActivePinia } from "pinia";
 import { beforeEach, afterEach, describe, expect, it, vi } from "vite-plus/test";
-import { USER_PREVIEW_CACHE_KEY, writeCachedUserPreview } from "@/utils/bootstrapCache";
+import { USER_PREVIEW_CACHE_KEY, writeUserPreviewEntry } from "@/utils/bootstrapCache";
 import type { User } from "@/types";
 import { usePluginStore } from "./plugins";
 
@@ -100,6 +100,49 @@ async function flushMicrotasks(): Promise<void> {
   await Promise.resolve();
   await Promise.resolve();
   await Promise.resolve();
+}
+
+interface QueuedLockController {
+  releaseNext: () => Promise<void>;
+  pendingCount: () => number;
+}
+
+function stubQueuedLock(queuedLockName: string): QueuedLockController {
+  const queue: Array<() => void> = [];
+  vi.stubGlobal("navigator", {
+    locks: {
+      request: vi.fn((name: string, optionsOrTask: unknown, maybeTask?: unknown) => {
+        const callback = (typeof optionsOrTask === "function" ? optionsOrTask : maybeTask) as (
+          lock: object,
+        ) => unknown;
+        if (name !== queuedLockName) return Promise.resolve(callback({}));
+        return new Promise<unknown>((resolve, reject) => {
+          queue.push(() => {
+            Promise.resolve()
+              .then(() => callback({}))
+              .then(resolve, reject);
+          });
+        });
+      }),
+    },
+  });
+  return {
+    async releaseNext() {
+      const next = queue.shift();
+      if (!next) return;
+      next();
+      await flushMicrotasks();
+    },
+    pendingCount: () => queue.length,
+  };
+}
+
+function installQueuedSessionLock(): QueuedLockController {
+  return stubQueuedLock("astrhub_auth_session");
+}
+
+function installQueuedPreviewLock(): QueuedLockController {
+  return stubQueuedLock(USER_PREVIEW_CACHE_KEY);
 }
 
 let activePinia: ReturnType<typeof createPinia> | null = null;
@@ -585,7 +628,7 @@ describe("cross-tab preview sync", () => {
     const store = usePluginStore();
 
     await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
-    writeCachedUserPreview(userB as User);
+    writeUserPreviewEntry(userB as User);
     const newValue = localStorage.getItem(USER_PREVIEW_CACHE_KEY);
     dispatchPreviewStorageEvent(newValue);
 
@@ -626,7 +669,7 @@ describe("cross-tab preview sync", () => {
 
     await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     const pending = store.loadCurrentUser({ force: true });
-    writeCachedUserPreview(userB as User);
+    writeUserPreviewEntry(userB as User);
     const newValue = localStorage.getItem(USER_PREVIEW_CACHE_KEY);
     dispatchPreviewStorageEvent(newValue);
 
@@ -655,7 +698,7 @@ describe("auth write confirmation and cross-tab signals", () => {
     const store = usePluginStore();
 
     const pending = store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
-    writeCachedUserPreview(userA as User);
+    writeUserPreviewEntry(userA as User);
     window.dispatchEvent(
       new StorageEvent("storage", {
         key: USER_PREVIEW_CACHE_KEY,
@@ -694,7 +737,7 @@ describe("auth write confirmation and cross-tab signals", () => {
     const store = usePluginStore();
 
     const pending = store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
-    writeCachedUserPreview(userA as User);
+    writeUserPreviewEntry(userA as User);
     window.dispatchEvent(
       new StorageEvent("storage", {
         key: USER_PREVIEW_CACHE_KEY,
@@ -722,7 +765,7 @@ describe("auth write confirmation and cross-tab signals", () => {
     const store = usePluginStore();
 
     const pending = store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
-    writeCachedUserPreview(userA as User);
+    writeUserPreviewEntry(userA as User);
     window.dispatchEvent(
       new StorageEvent("storage", {
         key: USER_PREVIEW_CACHE_KEY,
@@ -1074,17 +1117,12 @@ describe("auth write confirmation and cross-tab signals", () => {
     expect(revokeRequests).toBe(1);
   });
 
-  it.each(["401", "http", "network", "different-user"])(
-    "does not revoke other sessions when confirmation is %s",
+  it.each(["401", "different-user"])(
+    "returns null without revoking other sessions when confirmation is %s",
     async (failure) => {
       let revokeRequests = 0;
       installAuthRouter({
-        me: () => {
-          if (failure === "401") return jsonResponse({}, 401);
-          if (failure === "http") return jsonResponse({}, 500);
-          if (failure === "network") throw new Error("offline");
-          return jsonResponse(userB);
-        },
+        me: () => (failure === "401" ? jsonResponse({}, 401) : jsonResponse(userB)),
         extra: (pathname, init) => {
           if (pathname === "/v1/me/sessions/revoke-others" && init?.method === "POST") {
             revokeRequests += 1;
@@ -1097,6 +1135,36 @@ describe("auth write confirmation and cross-tab signals", () => {
 
       await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
       await expect(store.revokeOtherSessions()).resolves.toBeNull();
+      expect(revokeRequests).toBe(0);
+    },
+  );
+
+  it.each([
+    ["http", "验证登录状态失败（HTTP 500）"],
+    ["network", "网络异常，暂时无法验证登录状态"],
+    ["format", "服务器返回异常，请刷新页面确认结果"],
+  ] as const)(
+    "throws with the confirmation failure when revoking other sessions fails by %s",
+    async (failure, message) => {
+      let revokeRequests = 0;
+      installAuthRouter({
+        me: () => {
+          if (failure === "http") return jsonResponse({}, 500);
+          if (failure === "network") throw new Error("offline");
+          return jsonResponse({});
+        },
+        extra: (pathname, init) => {
+          if (pathname === "/v1/me/sessions/revoke-others" && init?.method === "POST") {
+            revokeRequests += 1;
+            return jsonResponse({ revoked_count: 1 });
+          }
+          return undefined;
+        },
+      });
+      const store = usePluginStore();
+
+      await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+      await expect(store.revokeOtherSessions()).rejects.toThrow(message);
       expect(revokeRequests).toBe(0);
     },
   );
@@ -1167,7 +1235,7 @@ describe("auth write confirmation and cross-tab signals", () => {
 
   it("notifies other tabs on login even when the preview cache is unchanged", async () => {
     FakeBroadcastChannel.install();
-    writeCachedUserPreview(userA as User);
+    writeUserPreviewEntry(userA as User);
     const before = localStorage.getItem(USER_PREVIEW_CACHE_KEY);
     installAuthRouter();
     const store = usePluginStore();
@@ -1368,7 +1436,7 @@ describe("auth write confirmation and cross-tab signals", () => {
     expect(channel.closed).toBe(true);
     expect(channel.onmessage).toBeNull();
     channel.receive(null);
-    writeCachedUserPreview(userB as User);
+    writeUserPreviewEntry(userB as User);
     window.dispatchEvent(
       new StorageEvent("storage", {
         key: USER_PREVIEW_CACHE_KEY,
@@ -1380,5 +1448,273 @@ describe("auth write confirmation and cross-tab signals", () => {
     expect(meRequests).toBe(0);
     expect(store.currentUser?.id).toBe("u-alice");
     vi.unstubAllGlobals();
+  });
+
+  it.each(["logout", "revokeMySession", "revokeOtherSessions"] as const)(
+    "executes %s after a same-account cross-tab refresh while waiting for the session lock",
+    async (action) => {
+      FakeBroadcastChannel.install();
+      let destructiveRequests = 0;
+      let meRequests = 0;
+      installAuthRouter({
+        me: () => {
+          meRequests += 1;
+          return jsonResponse(userA);
+        },
+        logout: () => {
+          destructiveRequests += 1;
+          return noContentResponse();
+        },
+        extra: (pathname, init) => {
+          if (pathname === "/v1/me/sessions/sess-old" && init?.method === "DELETE") {
+            destructiveRequests += 1;
+            return jsonResponse({ revoked: true, is_current: true });
+          }
+          if (pathname === "/v1/me/sessions/revoke-others" && init?.method === "POST") {
+            destructiveRequests += 1;
+            return jsonResponse({ revoked_count: 2 });
+          }
+          return undefined;
+        },
+      });
+      const store = usePluginStore();
+      await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+      const channel = FakeBroadcastChannel.instances[0];
+      const locks = installQueuedSessionLock();
+      const pending =
+        action === "logout"
+          ? store.logout()
+          : action === "revokeMySession"
+            ? store.revokeMySession("sess-old")
+            : store.revokeOtherSessions();
+
+      expect(locks.pendingCount()).toBe(1);
+      channel.receive(null);
+      await vi.waitFor(() => expect(meRequests).toBe(1));
+      await flushMicrotasks();
+      await locks.releaseNext();
+
+      if (action === "logout") {
+        await expect(pending).resolves.toBeUndefined();
+        expect(store.currentUser).toBeNull();
+      } else if (action === "revokeMySession") {
+        await expect(pending).resolves.toEqual({ revoked: true, is_current: true });
+        expect(store.currentUser).toBeNull();
+      } else {
+        await expect(pending).resolves.toEqual({ revoked_count: 2 });
+        expect(meRequests).toBe(2);
+      }
+      expect(destructiveRequests).toBe(1);
+    },
+  );
+
+  it.each(["logout", "revokeMySession", "revokeOtherSessions"] as const)(
+    "silently cancels %s when the account switches while waiting for the session lock",
+    async (action) => {
+      FakeBroadcastChannel.install();
+      let destructiveRequests = 0;
+      let meRequests = 0;
+      installAuthRouter({
+        me: () => {
+          meRequests += 1;
+          return jsonResponse(userB);
+        },
+        logout: () => {
+          destructiveRequests += 1;
+          return noContentResponse();
+        },
+        extra: (pathname, init) => {
+          if (pathname === "/v1/me/sessions/sess-old" && init?.method === "DELETE") {
+            destructiveRequests += 1;
+            return jsonResponse({ revoked: true, is_current: true });
+          }
+          if (pathname === "/v1/me/sessions/revoke-others" && init?.method === "POST") {
+            destructiveRequests += 1;
+            return jsonResponse({ revoked_count: 2 });
+          }
+          return undefined;
+        },
+      });
+      const store = usePluginStore();
+      await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+      const channel = FakeBroadcastChannel.instances[0];
+      const locks = installQueuedSessionLock();
+      const pending =
+        action === "logout"
+          ? store.logout()
+          : action === "revokeMySession"
+            ? store.revokeMySession("sess-old")
+            : store.revokeOtherSessions();
+
+      expect(locks.pendingCount()).toBe(1);
+      channel.receive(null);
+      await vi.waitFor(() => expect(store.currentUser?.id).toBe("u-bob"));
+      await locks.releaseNext();
+
+      if (action === "logout") {
+        await expect(pending).resolves.toBe(false);
+      } else {
+        await expect(pending).resolves.toBeNull();
+      }
+      expect(destructiveRequests).toBe(0);
+      expect(store.currentUser?.id).toBe("u-bob");
+      expect(meRequests).toBe(1);
+    },
+  );
+
+  it("waits for a newer same-account confirmation instead of failing an interleaved login", async () => {
+    FakeBroadcastChannel.install();
+    const loginResponse = deferred<ReturnType<typeof jsonResponse>>();
+    const confirmMe = deferred<unknown>();
+    let meRequests = 0;
+    installAuthRouter({
+      login: () => loginResponse.promise,
+      me: () => {
+        meRequests += 1;
+        if (meRequests === 1) return jsonResponse(userA);
+        if (meRequests === 2) return confirmMe.promise;
+        return jsonResponse(userA);
+      },
+    });
+    const store = usePluginStore();
+    const channel = FakeBroadcastChannel.instances[0];
+    const pending = store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+
+    channel.receive(null);
+    await vi.waitFor(() => expect(meRequests).toBe(1));
+    await flushMicrotasks();
+    loginResponse.resolve(jsonResponse({ user: userA, session: sessionInfo }));
+    await vi.waitFor(() => expect(meRequests).toBe(2));
+    channel.receive(null);
+    await vi.waitFor(() => expect(meRequests).toBe(3));
+    await flushMicrotasks();
+    confirmMe.resolve(jsonResponse({}, 401));
+
+    await expect(pending).resolves.toMatchObject({ id: "u-alice" });
+    expect(store.currentUser?.id).toBe("u-alice");
+    expect(meRequests).toBe(3);
+  });
+
+  it("rejects an interleaved login when the newer confirmation reports another account", async () => {
+    FakeBroadcastChannel.install();
+    const loginResponse = deferred<ReturnType<typeof jsonResponse>>();
+    const confirmMe = deferred<unknown>();
+    let meRequests = 0;
+    installAuthRouter({
+      login: () => loginResponse.promise,
+      me: () => {
+        meRequests += 1;
+        if (meRequests === 1) return jsonResponse(userA);
+        if (meRequests === 2) return confirmMe.promise;
+        return jsonResponse(userB);
+      },
+    });
+    const store = usePluginStore();
+    const channel = FakeBroadcastChannel.instances[0];
+    const pending = store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+
+    channel.receive(null);
+    await vi.waitFor(() => expect(meRequests).toBe(1));
+    await flushMicrotasks();
+    loginResponse.resolve(jsonResponse({ user: userA, session: sessionInfo }));
+    await vi.waitFor(() => expect(meRequests).toBe(2));
+    channel.receive(null);
+    await vi.waitFor(() => expect(meRequests).toBe(3));
+    confirmMe.resolve(jsonResponse({}, 401));
+
+    await expect(pending).rejects.toThrow("登录状态已变化，请重新登录");
+    expect(store.currentUser?.id).toBe("u-bob");
+    const cached = JSON.parse(localStorage.getItem(USER_PREVIEW_CACHE_KEY)!);
+    expect(cached.value.username).toBe("bob");
+  });
+
+  it("rejects an interleaved login when the followed confirmation is superseded again", async () => {
+    FakeBroadcastChannel.install();
+    const loginResponse = deferred<ReturnType<typeof jsonResponse>>();
+    const confirmMe = deferred<unknown>();
+    const followedMe = deferred<unknown>();
+    let meRequests = 0;
+    installAuthRouter({
+      login: () => loginResponse.promise,
+      me: () => {
+        meRequests += 1;
+        if (meRequests === 1) return jsonResponse(userA);
+        if (meRequests === 2) return confirmMe.promise;
+        if (meRequests === 3) return followedMe.promise;
+        return new Promise<unknown>(() => undefined);
+      },
+    });
+    const store = usePluginStore();
+    const channel = FakeBroadcastChannel.instances[0];
+    const pending = store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+
+    channel.receive(null);
+    await vi.waitFor(() => expect(meRequests).toBe(1));
+    await flushMicrotasks();
+    loginResponse.resolve(jsonResponse({ user: userA, session: sessionInfo }));
+    await vi.waitFor(() => expect(meRequests).toBe(2));
+    channel.receive(null);
+    await vi.waitFor(() => expect(meRequests).toBe(3));
+    confirmMe.resolve(jsonResponse({}, 401));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    channel.receive(null);
+    await vi.waitFor(() => expect(meRequests).toBe(4));
+    followedMe.resolve(jsonResponse(userA));
+
+    await expect(pending).rejects.toThrow("登录状态已变化，请重新登录");
+  });
+
+  it("notifies other tabs after an invalid receipt confirms a new identity with an unchanged preview", async () => {
+    FakeBroadcastChannel.install();
+    let meRequests = 0;
+    installAuthRouter({
+      me: () => {
+        meRequests += 1;
+        return jsonResponse(userB);
+      },
+      extra: (pathname, init) => {
+        if (pathname === "/v1/me/profile" && init?.method === "PATCH") return jsonResponse({});
+        return undefined;
+      },
+    });
+    const store = usePluginStore();
+    await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
+    const channel = FakeBroadcastChannel.instances[0];
+    channel.messages.length = 0;
+    writeUserPreviewEntry(userB as User);
+
+    await expect(store.updateProfile({ bio: "新简介" })).rejects.toThrow("服务器返回异常");
+    await vi.waitFor(() => expect(store.currentUser?.id).toBe("u-bob"));
+    await vi.waitFor(() => expect(channel.messages).toEqual([null]));
+    expect(meRequests).toBe(1);
+    expect(store.currentUserError).toBe("");
+  });
+
+  it("notifies other tabs when a stale preview from another tab makes this cache write fail", async () => {
+    FakeBroadcastChannel.install();
+    installAuthRouter();
+    const store = usePluginStore();
+    const channel = FakeBroadcastChannel.instances[0];
+    const locks = installQueuedPreviewLock();
+    const pending = store.loginWithPassword({ username: "bob", password: "Passw0rd!x" });
+
+    await vi.waitFor(() => expect(locks.pendingCount()).toBe(1));
+    localStorage.setItem(
+      USER_PREVIEW_CACHE_KEY,
+      JSON.stringify({ version: 1, savedAt: Date.now(), value: { username: "alice" } }),
+    );
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("storage full");
+    });
+    try {
+      await locks.releaseNext();
+      await pending;
+      await vi.waitFor(() => expect(channel.messages).toEqual([null]));
+      expect(store.currentUser?.id).toBe("u-bob");
+      const cached = JSON.parse(localStorage.getItem(USER_PREVIEW_CACHE_KEY)!);
+      expect(cached.value.username).toBe("alice");
+    } finally {
+      setItem.mockRestore();
+    }
   });
 });

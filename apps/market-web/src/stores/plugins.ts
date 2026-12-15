@@ -42,13 +42,13 @@ import type {
   UserSession,
 } from "@/types";
 import {
-  USER_PREVIEW_CACHE_KEY,
-  clearCachedUserPreview,
+  clearUserPreviewEntry,
   isUserPreviewStorageEvent,
   readCachedSiteConfig,
   readCachedUserPreview,
   writeCachedSiteConfig,
-  writeCachedUserPreview,
+  writeUserPreviewEntry,
+  type UserPreviewCacheEntry,
 } from "@/utils/bootstrapCache";
 import {
   parseAdminSiteSettings,
@@ -405,16 +405,21 @@ const createDefaultSavedSetupConfig = (): SetupSavedConfig => ({
 });
 
 type CurrentUserConfirmation =
-  | { status: "user"; user: User }
-  | { status: "signed-out" }
+  | { status: "user"; user: User; previewChange: UserPreviewCacheEntry }
+  | { status: "signed-out"; previewChange: UserPreviewCacheEntry }
+  | { status: "superseded"; seq: number }
   | { status: "unconfirmed" };
-
 export const usePluginStore = defineStore("plugins", () => {
   const plugins = ref<Plugin[]>([]);
   const myDelegatedPlugins = shallowRef<Plugin[]>([]);
   const announcements = ref<Announcement[]>([]);
   let authEpoch = 0;
+  let explicitLoginEpoch = 0;
   let identitySyncChannel: BroadcastChannel | null = null;
+  let lastIdentityConfirmation: {
+    seq: number;
+    result: CurrentUserConfirmation;
+  } | null = null;
   let loadCurrentUserHandle: {
     seq: number;
     epoch: number;
@@ -1311,7 +1316,7 @@ export const usePluginStore = defineStore("plugins", () => {
     const receipt = parseAvatarResponse(data);
     if (!receipt) rejectInvalidReceipt();
     const parsed = receipt.user;
-    if (epoch === authEpoch) adoptCurrentUser(parsed);
+    if (epoch === authEpoch) void adoptCurrentUser(parsed);
     return parsed;
   }
 
@@ -1326,7 +1331,7 @@ export const usePluginStore = defineStore("plugins", () => {
     const receipt = parseAvatarResponse(data);
     if (!receipt) rejectInvalidReceipt();
     const parsed = receipt.user;
-    if (epoch === authEpoch) adoptCurrentUser(parsed);
+    if (epoch === authEpoch) void adoptCurrentUser(parsed);
     return parsed;
   }
 
@@ -1860,12 +1865,31 @@ export const usePluginStore = defineStore("plugins", () => {
     return data as CommentImageUpload;
   }
 
-  function adoptCurrentUser(user: User): void {
-    if (String(currentUser.value?.id ?? "") !== String(user.id)) authEpoch += 1;
+  function currentUserId(): string {
+    return currentUser.value ? String(currentUser.value.id) : "";
+  }
+
+  function adoptCurrentUser(user: User): UserPreviewCacheEntry {
+    if (currentUserId() !== String(user.id)) authEpoch += 1;
     currentUser.value = user;
-    currentUserPreview.value = writeCachedUserPreview(user);
+    const entry = writeUserPreviewEntry(user);
+    currentUserPreview.value = entry.preview;
     currentUserError.value = "";
     currentUserLoaded = true;
+    return entry;
+  }
+
+  function notifyIdentityChangedAfterPreviewChange(previewChange: UserPreviewCacheEntry): void {
+    if (previewChange.changed !== null) {
+      if (!previewChange.changed) notifyIdentityChanged();
+      return;
+    }
+    void previewChange.promise.then(
+      (changed) => {
+        if (changed === false) notifyIdentityChanged();
+      },
+      () => notifyIdentityChanged(),
+    );
   }
 
   function refreshUnreadCount(): void {
@@ -1876,7 +1900,11 @@ export const usePluginStore = defineStore("plugins", () => {
   }
 
   function rejectInvalidReceipt(): never {
-    void confirmCurrentUserIdentity();
+    void confirmCurrentUserIdentity({ followSuperseded: true }).then((confirmation) => {
+      if (confirmation.status === "user" || confirmation.status === "signed-out") {
+        notifyIdentityChangedAfterPreviewChange(confirmation.previewChange);
+      }
+    });
     throw new Error("服务器返回异常，请刷新页面确认结果");
   }
 
@@ -1889,25 +1917,42 @@ export const usePluginStore = defineStore("plugins", () => {
         if (loadCurrentUserHandle.epoch === authEpoch) return loadCurrentUserHandle.promise;
       } else if (currentUserLoaded && !force) {
         const user = currentUser.value;
-        return user ? { status: "user", user } : { status: "signed-out" };
+        return user
+          ? {
+              status: "user",
+              user,
+              previewChange: {
+                preview: currentUserPreview.value,
+                changed: true,
+                promise: Promise.resolve(true),
+              },
+            }
+          : {
+              status: "signed-out",
+              previewChange: { preview: null, changed: true, promise: Promise.resolve(true) },
+            };
       }
     }
     const epoch = authEpoch;
     const seq = ++loadCurrentUserSeq;
+    const superseded = (): CurrentUserConfirmation => ({ status: "superseded", seq });
+    const remember = (result: CurrentUserConfirmation): CurrentUserConfirmation => {
+      lastIdentityConfirmation = { seq, result };
+      return result;
+    };
     const request = (async (): Promise<CurrentUserConfirmation> => {
       const isCurrent = () => seq === loadCurrentUserSeq && epoch === authEpoch;
       try {
         const response = await fetch(`${apiBaseUrl}/v1/me`, { credentials: "include" });
         if (response.status === 401 || response.status === 403) {
-          if (!isCurrent()) return { status: "unconfirmed" };
-          clearLocalAuthState();
-          return { status: "signed-out" };
+          if (!isCurrent()) return superseded();
+          const previewChange = clearLocalAuthState();
+          return remember({ status: "signed-out", previewChange });
         }
         if (!response.ok) {
-          if (isCurrent()) {
-            currentUserError.value = `验证登录状态失败（HTTP ${response.status}）`;
-          }
-          return { status: "unconfirmed" };
+          if (!isCurrent()) return superseded();
+          currentUserError.value = `验证登录状态失败（HTTP ${response.status}）`;
+          return remember({ status: "unconfirmed" });
         }
         let data: unknown = null;
         try {
@@ -1915,18 +1960,19 @@ export const usePluginStore = defineStore("plugins", () => {
         } catch {
           // 非 JSON 正文按异常回执处理
         }
+        if (!isCurrent()) return superseded();
         const user = parseUser(data);
         if (!user) {
-          if (isCurrent()) currentUserError.value = "服务器返回异常，请刷新页面确认结果";
-          return { status: "unconfirmed" };
+          currentUserError.value = "服务器返回异常，请刷新页面确认结果";
+          return remember({ status: "unconfirmed" });
         }
-        if (!isCurrent()) return { status: "unconfirmed" };
-        adoptCurrentUser(user);
+        const previewChange = adoptCurrentUser(user);
         refreshUnreadCount();
-        return { status: "user", user };
+        return remember({ status: "user", user, previewChange });
       } catch {
-        if (isCurrent()) currentUserError.value = "网络异常，暂时无法验证登录状态";
-        return { status: "unconfirmed" };
+        if (!isCurrent()) return superseded();
+        currentUserError.value = "网络异常，暂时无法验证登录状态";
+        return remember({ status: "unconfirmed" });
       }
     })();
     loadCurrentUserHandle = { seq, epoch, promise: request };
@@ -1941,8 +1987,16 @@ export const usePluginStore = defineStore("plugins", () => {
     await requestCurrentUserIdentity(options);
   }
 
-  function confirmCurrentUserIdentity(): Promise<CurrentUserConfirmation> {
-    return requestCurrentUserIdentity({ force: true, supersede: true });
+  async function confirmCurrentUserIdentity(
+    options: { followSuperseded?: boolean } = {},
+  ): Promise<CurrentUserConfirmation> {
+    const first = await requestCurrentUserIdentity({ force: true, supersede: true });
+    if (!options.followSuperseded || first.status !== "superseded") return first;
+    const pending = loadCurrentUserHandle;
+    if (pending && pending.seq > first.seq) return pending.promise;
+    const settled = lastIdentityConfirmation;
+    if (settled && settled.seq > first.seq) return settled.result;
+    return first;
   }
 
   function notifyIdentityChanged(): void {
@@ -1953,42 +2007,17 @@ export const usePluginStore = defineStore("plugins", () => {
     }
   }
 
-  function readStoredUserPreviewRaw(): string | null {
-    try {
-      if (typeof localStorage === "undefined") return null;
-      return localStorage.getItem(USER_PREVIEW_CACHE_KEY);
-    } catch {
-      return null;
-    }
-  }
-
-  function notifyIdentityChangedIfPreviewUnchanged(previewBefore: string | null): void {
-    const notifyIfUnchanged = () => {
-      if (readStoredUserPreviewRaw() === previewBefore) notifyIdentityChanged();
-    };
-    const locks = typeof navigator === "undefined" ? undefined : navigator.locks;
-    if (!locks || typeof locks.request !== "function") {
-      notifyIfUnchanged();
-      return;
-    }
-    void locks
-      .request(USER_PREVIEW_CACHE_KEY, () => {
-        notifyIfUnchanged();
-      })
-      .catch(() => notifyIfUnchanged());
-  }
-
-  async function finishSessionEnd(epoch: number): Promise<boolean> {
-    if (epoch === authEpoch) {
-      const previewBefore = readStoredUserPreviewRaw();
-      clearLocalAuthState();
-      notifyIdentityChangedIfPreviewUnchanged(previewBefore);
+  async function finishSessionEnd(
+    initialUserId: string,
+    requestLoginEpoch: number,
+  ): Promise<boolean> {
+    if (currentUserId() === initialUserId && explicitLoginEpoch === requestLoginEpoch) {
+      notifyIdentityChangedAfterPreviewChange(clearLocalAuthState());
       return true;
     }
-    const previewBefore = readStoredUserPreviewRaw();
-    const confirmation = await confirmCurrentUserIdentity();
+    const confirmation = await confirmCurrentUserIdentity({ followSuperseded: true });
     if (confirmation.status !== "signed-out") return false;
-    notifyIdentityChangedIfPreviewUnchanged(previewBefore);
+    notifyIdentityChangedAfterPreviewChange(confirmation.previewChange);
     return true;
   }
 
@@ -2123,19 +2152,23 @@ export const usePluginStore = defineStore("plugins", () => {
     const receipt = parseLoginResponse(payload);
     if (!receipt) rejectInvalidReceipt();
     const changedDuringLogin = epoch !== authEpoch;
-    const previewBefore = readStoredUserPreviewRaw();
     authEpoch += 1;
+    explicitLoginEpoch += 1;
     if (!changedDuringLogin) {
-      adoptCurrentUser(receipt.user);
+      const previewChange = adoptCurrentUser(receipt.user);
       refreshUnreadCount();
-      notifyIdentityChangedIfPreviewUnchanged(previewBefore);
+      notifyIdentityChangedAfterPreviewChange(previewChange);
       return receipt.user;
     }
-    const confirmed = await confirmCurrentUserIdentity();
+    const confirmed = await confirmCurrentUserIdentity({ followSuperseded: true });
     if (confirmed.status !== "user" || String(confirmed.user.id) !== String(receipt.user.id)) {
-      throw new Error("登录状态已变化，请重新登录");
+      const message =
+        confirmed.status === "unconfirmed" && currentUserError.value
+          ? currentUserError.value
+          : "登录状态已变化，请重新登录";
+      throw new Error(message);
     }
-    notifyIdentityChangedIfPreviewUnchanged(previewBefore);
+    notifyIdentityChangedAfterPreviewChange(confirmed.previewChange);
     return confirmed.user;
   }
 
@@ -2252,7 +2285,7 @@ export const usePluginStore = defineStore("plugins", () => {
       throw Object.assign(new Error(apiErrorMessage(data, "更新密码失败")), { code: data.code });
     const receipt = parsePasswordChangeResponse(data);
     if (!receipt) rejectInvalidReceipt();
-    if (epoch === authEpoch) adoptCurrentUser(receipt.user);
+    if (epoch === authEpoch) void adoptCurrentUser(receipt.user);
     return receipt.user;
   }
 
@@ -2272,7 +2305,7 @@ export const usePluginStore = defineStore("plugins", () => {
       throw Object.assign(new Error(apiErrorMessage(data, "修改邮箱失败")), { code: data.code });
     const receipt = parseEmailChangeRequestResponse(data);
     if (!receipt) rejectInvalidReceipt();
-    if (receipt.completed && epoch === authEpoch) adoptCurrentUser(receipt.user);
+    if (receipt.completed && epoch === authEpoch) void adoptCurrentUser(receipt.user);
     return receipt;
   }
 
@@ -2289,7 +2322,7 @@ export const usePluginStore = defineStore("plugins", () => {
       throw Object.assign(new Error(apiErrorMessage(data, "验证新邮箱失败")), { code: data.code });
     const receipt = parseEmailChangeVerifyResponse(data);
     if (!receipt) rejectInvalidReceipt();
-    if (epoch === authEpoch) adoptCurrentUser(receipt.user);
+    if (epoch === authEpoch) void adoptCurrentUser(receipt.user);
     return receipt.user;
   }
 
@@ -2319,18 +2352,18 @@ export const usePluginStore = defineStore("plugins", () => {
       throw Object.assign(new Error(apiErrorMessage(data, "解绑 OAuth 失败")), { code: data.code });
     const receipt = parseUnbindOAuthResponse(data);
     if (!receipt) rejectInvalidReceipt();
-    if (epoch === authEpoch) adoptCurrentUser(receipt.user);
+    if (epoch === authEpoch) void adoptCurrentUser(receipt.user);
     return receipt.user;
   }
 
-  function clearLocalAuthState(): void {
+  function clearLocalAuthState(): UserPreviewCacheEntry {
     currentUser.value = null;
     currentUserPreview.value = null;
-    clearCachedUserPreview();
     currentUserError.value = "";
     currentUserLoaded = true;
     unreadNotificationCount.value = 0;
     authEpoch += 1;
+    return clearUserPreviewEntry();
   }
 
   async function loadMySessions(): Promise<UserSession[]> {
@@ -2348,10 +2381,11 @@ export const usePluginStore = defineStore("plugins", () => {
   async function revokeMySession(
     sessionId: string,
   ): Promise<{ revoked: boolean; is_current: boolean } | null> {
-    const epoch = authEpoch;
+    const initialUserId = currentUserId();
     return withAuthSessionLock(
       async () => {
-        if (epoch !== authEpoch) return null;
+        if (currentUserId() !== initialUserId) return null;
+        const requestLoginEpoch = explicitLoginEpoch;
         const response = await fetch(
           `${apiBaseUrl}/v1/me/sessions/${encodeURIComponent(sessionId)}`,
           {
@@ -2363,23 +2397,23 @@ export const usePluginStore = defineStore("plugins", () => {
         if (!response.ok) throw new Error(apiErrorMessage(data, "下线设备失败"));
         const receipt = parseSessionRevokeResponse(data);
         if (!receipt) rejectInvalidReceipt();
-        if (!receipt.is_current) return epoch === authEpoch ? receipt : null;
-        return (await finishSessionEnd(epoch)) ? receipt : null;
+        if (!receipt.is_current) return currentUserId() === initialUserId ? receipt : null;
+        return (await finishSessionEnd(initialUserId, requestLoginEpoch)) ? receipt : null;
       },
       { ifAvailable: true },
     );
   }
 
   async function revokeOtherSessions(): Promise<{ revoked_count: number } | null> {
-    const epoch = authEpoch;
-    const initialUserId = currentUser.value ? String(currentUser.value.id) : "";
+    const initialUserId = currentUserId();
     return withAuthSessionLock(async () => {
-      if (!initialUserId || epoch !== authEpoch) return null;
-      const confirmed = await confirmCurrentUserIdentity();
-      if (confirmed.status !== "user" || String(confirmed.user.id) !== initialUserId) {
-        return null;
+      if (!initialUserId || currentUserId() !== initialUserId) return null;
+      const confirmed = await confirmCurrentUserIdentity({ followSuperseded: true });
+      if (confirmed.status === "signed-out") return null;
+      if (currentUserId() !== initialUserId) return null;
+      if (confirmed.status !== "user") {
+        throw new Error(currentUserError.value || "验证登录状态失败，请稍后重试");
       }
-      if (epoch !== authEpoch) return null;
       const response = await fetch(`${apiBaseUrl}/v1/me/sessions/revoke-others`, {
         method: "POST",
         credentials: "include",
@@ -2388,18 +2422,17 @@ export const usePluginStore = defineStore("plugins", () => {
       if (!response.ok) throw new Error(apiErrorMessage(data, "注销其他设备失败"));
       const receipt = parseRevokeOthersResponse(data);
       if (!receipt) rejectInvalidReceipt();
-      if (epoch !== authEpoch || String(currentUser.value?.id ?? "") !== initialUserId) {
-        return null;
-      }
+      if (currentUserId() !== initialUserId) return null;
       return receipt;
     });
   }
 
   async function logout(): Promise<void | false> {
-    const epoch = authEpoch;
+    const initialUserId = currentUserId();
     return withAuthSessionLock(
       async () => {
-        if (epoch !== authEpoch) return currentUser.value ? false : undefined;
+        if (currentUserId() !== initialUserId) return false;
+        const requestLoginEpoch = explicitLoginEpoch;
         const response = await fetch(`${apiBaseUrl}/v1/auth/logout`, {
           method: "POST",
           credentials: "include",
@@ -2408,7 +2441,7 @@ export const usePluginStore = defineStore("plugins", () => {
           const data = await response.json().catch(() => ({}));
           throw new Error(apiErrorMessage(data, "退出失败"));
         }
-        return (await finishSessionEnd(epoch)) ? undefined : false;
+        return (await finishSessionEnd(initialUserId, requestLoginEpoch)) ? undefined : false;
       },
       { ifAvailable: true },
     );
@@ -2426,7 +2459,7 @@ export const usePluginStore = defineStore("plugins", () => {
     if (!response.ok) throw new Error(data.detail || data.error || "更新失败");
     const parsed = parseUser(data);
     if (!parsed) rejectInvalidReceipt();
-    if (epoch === authEpoch) adoptCurrentUser(parsed);
+    if (epoch === authEpoch) void adoptCurrentUser(parsed);
     return parsed;
   }
 

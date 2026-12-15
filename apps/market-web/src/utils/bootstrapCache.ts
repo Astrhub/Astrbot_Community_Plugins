@@ -201,7 +201,7 @@ export function readCachedUserPreview(): UserPreview | null {
   return readEnvelope(USER_PREVIEW_CACHE_KEY, parseUserPreview, USER_PREVIEW_MAX_AGE_MS);
 }
 
-export function writeCachedUserPreview(user: User): UserPreview | null {
+function buildUserPreview(user: User): UserPreview | null {
   const preview: UserPreview = {
     username: optionalText(user.username),
     public_username: optionalText(user.public_username),
@@ -216,21 +216,93 @@ export function writeCachedUserPreview(user: User): UserPreview | null {
         ? user.avatar_backend
         : undefined,
   };
-  const parsed = parseUserPreview(compactPreview(preview));
-  if (!parsed) {
-    clearCachedUserPreview();
-    return null;
-  }
-  writeEnvelope(USER_PREVIEW_CACHE_KEY, parsed, USER_PREVIEW_REFRESH_AFTER_MS);
-  return parsed;
+  return parseUserPreview(compactPreview(preview));
 }
 
-export function clearCachedUserPreview(): void {
+export interface UserPreviewCacheEntry {
+  preview: UserPreview | null;
+  changed: boolean | null;
+  promise: Promise<boolean>;
+}
+
+function readStoredRaw(storage: Storage, key: string): { readable: boolean; raw: string | null } {
+  try {
+    return { readable: true, raw: storage.getItem(key) };
+  } catch {
+    return { readable: false, raw: null };
+  }
+}
+
+function updateUserPreviewCache(preview: UserPreview | null): boolean {
   const storage = getStorage();
-  if (!storage) return;
-  runWithStorageLock(USER_PREVIEW_CACHE_KEY, () => {
-    removeStoredKey(storage, USER_PREVIEW_CACHE_KEY);
-  });
+  if (!storage) return false;
+  const before = readStoredRaw(storage, USER_PREVIEW_CACHE_KEY);
+  if (!before.readable) return false;
+
+  if (preview === null) {
+    if (before.raw === null) return false;
+    try {
+      storage.removeItem(USER_PREVIEW_CACHE_KEY);
+    } catch {
+      return false;
+    }
+  } else {
+    const now = Date.now();
+    if (before.raw) {
+      let parsed: unknown = null;
+      try {
+        parsed = JSON.parse(before.raw);
+      } catch {
+        // Corrupted entries are replaced below.
+      }
+      const existing = parseCacheEnvelope(parsed);
+      if (
+        existing &&
+        jsonValuesEqual(existing.value, preview) &&
+        now - existing.savedAt < USER_PREVIEW_REFRESH_AFTER_MS
+      ) {
+        return false;
+      }
+    }
+    try {
+      storage.setItem(
+        USER_PREVIEW_CACHE_KEY,
+        JSON.stringify({ version: CACHE_VERSION, savedAt: Date.now(), value: preview }),
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  const after = readStoredRaw(storage, USER_PREVIEW_CACHE_KEY);
+  return before.readable && after.readable && before.raw !== after.raw;
+}
+
+function runUserPreviewCacheTask(
+  task: () => boolean,
+): Pick<UserPreviewCacheEntry, "changed" | "promise"> {
+  const locks = typeof navigator === "undefined" ? undefined : navigator.locks;
+  if (!locks || typeof locks.request !== "function") {
+    const changed = task();
+    return { changed, promise: Promise.resolve(changed) };
+  }
+  let requested: Promise<boolean>;
+  try {
+    requested = Promise.resolve(locks.request(USER_PREVIEW_CACHE_KEY, task));
+  } catch {
+    return { changed: null, promise: Promise.resolve(false) };
+  }
+  const promise = requested.then((changed) => changed === true).catch(() => false);
+  return { changed: null, promise };
+}
+
+export function writeUserPreviewEntry(user: User): UserPreviewCacheEntry {
+  const preview = buildUserPreview(user);
+  return { preview, ...runUserPreviewCacheTask(() => updateUserPreviewCache(preview)) };
+}
+
+export function clearUserPreviewEntry(): UserPreviewCacheEntry {
+  return { preview: null, ...runUserPreviewCacheTask(() => updateUserPreviewCache(null)) };
 }
 
 export function isUserPreviewStorageEvent(event: StorageEvent): boolean {
