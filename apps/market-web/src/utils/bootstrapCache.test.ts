@@ -247,4 +247,128 @@ describe("bootstrap cache", () => {
     expect(() => writeCachedUserPreview({ id: "user-1", github_login: "reviewer" })).not.toThrow();
     setItem.mockRestore();
   });
+
+  const cacheEnvelope = (value: unknown, savedAt = Date.now()): string =>
+    JSON.stringify({ version: 1, savedAt, value });
+
+  it.each([
+    {
+      name: "user preview account switch while sanitizing",
+      key: USER_PREVIEW_CACHE_KEY,
+      before: cacheEnvelope({ github_login: "old-user", role: "core_admin" }),
+      next: cacheEnvelope({ github_login: "new-user" }),
+      read: readCachedUserPreview,
+    },
+    {
+      name: "logout while sanitizing user preview",
+      key: USER_PREVIEW_CACHE_KEY,
+      before: cacheEnvelope({ github_login: "old-user", role: "core_admin" }),
+      next: null,
+      read: readCachedUserPreview,
+    },
+    {
+      name: "fresh user preview replacing an expired entry",
+      key: USER_PREVIEW_CACHE_KEY,
+      before: cacheEnvelope(
+        { github_login: "expired-user" },
+        Date.now() - USER_PREVIEW_MAX_AGE_MS - 1000,
+      ),
+      next: cacheEnvelope({ github_login: "fresh-user" }),
+      read: readCachedUserPreview,
+    },
+    {
+      name: "fresh user preview replacing malformed JSON",
+      key: USER_PREVIEW_CACHE_KEY,
+      before: "{not-json",
+      next: cacheEnvelope({ github_login: "fresh-user" }),
+      read: readCachedUserPreview,
+    },
+    {
+      name: "updated site config while sanitizing",
+      key: SITE_CONFIG_CACHE_KEY,
+      before: cacheEnvelope({ name: "Old Market", setup_required: true }),
+      next: cacheEnvelope({ name: "New Market" }),
+      read: readCachedSiteConfig,
+    },
+    {
+      name: "updated site config replacing invalid data",
+      key: SITE_CONFIG_CACHE_KEY,
+      before: cacheEnvelope({ name: false }),
+      next: cacheEnvelope({ name: "New Market" }),
+      read: readCachedSiteConfig,
+    },
+  ])("keeps newer storage data during read-time cleanup: $name", ({ key, before, next, read }) => {
+    localStorage.setItem(key, before);
+    vi.spyOn(Storage.prototype, "getItem").mockImplementationOnce(() => {
+      if (next === null) {
+        localStorage.removeItem(key);
+      } else {
+        localStorage.setItem(key, next);
+      }
+      return before;
+    });
+
+    expect(read()).toBeNull();
+    expect(localStorage.getItem(key)).toBe(next);
+  });
+
+  it.each([
+    {
+      name: "keeping the sanitized value without writing when the cleanup check throws",
+      key: USER_PREVIEW_CACHE_KEY,
+      before: cacheEnvelope({ github_login: "old-user", role: "core_admin" }),
+      expected: { github_login: "old-user" },
+      read: readCachedUserPreview,
+    },
+    {
+      name: "skipping deletion of an expired entry when the cleanup check throws",
+      key: USER_PREVIEW_CACHE_KEY,
+      before: cacheEnvelope(
+        { github_login: "stale-user" },
+        Date.now() - USER_PREVIEW_MAX_AGE_MS - 1000,
+      ),
+      expected: null,
+      read: readCachedUserPreview,
+    },
+  ])("$name", ({ key, before, expected, read }) => {
+    localStorage.setItem(key, before);
+    vi.spyOn(Storage.prototype, "getItem")
+      .mockReturnValueOnce(before)
+      .mockImplementationOnce(() => {
+        throw new Error("storage read failed");
+      });
+    const setItem = vi.spyOn(Storage.prototype, "setItem");
+    const removeItem = vi.spyOn(Storage.prototype, "removeItem");
+
+    expect(read()).toEqual(expected);
+    expect(localStorage.getItem(key)).toBe(before);
+    expect(setItem).not.toHaveBeenCalled();
+    expect(removeItem).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      name: "site config",
+      key: SITE_CONFIG_CACHE_KEY,
+      raw: cacheEnvelope({ name: "Market" }),
+      expected: { name: "Market" },
+      read: readCachedSiteConfig,
+    },
+    {
+      name: "user preview",
+      key: USER_PREVIEW_CACHE_KEY,
+      raw: cacheEnvelope({ github_login: "reviewer" }),
+      expected: { github_login: "reviewer" },
+      read: readCachedUserPreview,
+    },
+  ])("reads a clean $name cache once without rewriting it", ({ key, raw, expected, read }) => {
+    localStorage.setItem(key, raw);
+    const getItem = vi.spyOn(Storage.prototype, "getItem");
+    const setItem = vi.spyOn(Storage.prototype, "setItem");
+
+    expect(read()).toEqual(expected);
+    expect(getItem).toHaveBeenCalledTimes(1);
+    expect(setItem).not.toHaveBeenCalled();
+    expect(localStorage.getItem(key)).toBe(raw);
+  });
 });

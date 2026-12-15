@@ -21,13 +21,27 @@ function getStorage(): Storage | null {
   }
 }
 
-function removeStoredKey(key: string): void {
-  const storage = getStorage();
-  if (!storage) return;
+type StoredValueState = "same" | "changed" | "unreadable";
+
+function storedValueState(storage: Storage, key: string, raw: string): StoredValueState {
+  try {
+    return storage.getItem(key) === raw ? "same" : "changed";
+  } catch {
+    return "unreadable";
+  }
+}
+
+function removeStoredKey(storage: Storage, key: string): void {
   try {
     storage.removeItem(key);
   } catch {
     // Storage may be unavailable; memory state remains usable.
+  }
+}
+
+function removeStoredKeyIfUnchanged(storage: Storage, key: string, raw: string): void {
+  if (storedValueState(storage, key, raw) === "same") {
+    removeStoredKey(storage, key);
   }
 }
 
@@ -75,34 +89,37 @@ function readEnvelope<T>(
   try {
     parsedJson = JSON.parse(raw);
   } catch {
-    removeStoredKey(key);
+    removeStoredKeyIfUnchanged(storage, key, raw);
     return null;
   }
 
   const envelope = parseCacheEnvelope(parsedJson);
   if (!envelope) {
-    removeStoredKey(key);
+    removeStoredKeyIfUnchanged(storage, key, raw);
     return null;
   }
   if (maxAgeMs && Date.now() - envelope.savedAt > maxAgeMs) {
-    removeStoredKey(key);
+    removeStoredKeyIfUnchanged(storage, key, raw);
     return null;
   }
 
   const value = parseValue(envelope.value);
   if (value === null) {
-    removeStoredKey(key);
+    removeStoredKeyIfUnchanged(storage, key, raw);
     return null;
   }
-  try {
-    if (!jsonValuesEqual(envelope.value, value)) {
+  if (!jsonValuesEqual(envelope.value, value)) {
+    const state = storedValueState(storage, key, raw);
+    if (state === "changed") return null;
+    if (state === "unreadable") return value;
+    try {
       storage.setItem(
         key,
         JSON.stringify({ version: CACHE_VERSION, savedAt: envelope.savedAt, value }),
       );
+    } catch {
+      // Storage may be unavailable or full; the sanitized value is still returned.
     }
-  } catch {
-    // Storage may be unavailable or full; the sanitized value is still returned.
   }
   return value;
 }
@@ -161,5 +178,7 @@ export function writeCachedUserPreview(user: User): UserPreview | null {
 }
 
 export function clearCachedUserPreview(): void {
-  removeStoredKey(USER_PREVIEW_CACHE_KEY);
+  const storage = getStorage();
+  if (!storage) return;
+  removeStoredKey(storage, USER_PREVIEW_CACHE_KEY);
 }

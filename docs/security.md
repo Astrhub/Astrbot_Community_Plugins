@@ -78,7 +78,7 @@ Cookie 安全属性如下：
 
 - **OpenAPI 引用闭包裁剪**：`GET /openapi.json` 在按五级角色过滤 `paths` 与 `tags` 后，还会对 `components` 执行 `$ref` 可达性闭包裁剪，只保留当前角色可见路由实际引用的 schema 与组件。匿名、注册用户、开发者与普通管理员视图不会暴露 `SetupConfig`、数据库／Redis／SMTP／OAuth 配置与 `SystemSettingsPayload` 等系统配置模型；开发调试路由 `GET /v1/auth/debug-login` 通过 `include_in_schema=False` 排除在所有角色的 OpenAPI 文档之外。
 - **公开插件响应白名单**：`GET /v1/plugins`、`GET /v1/authors/{username}/plugins`、`GET /v1/plugins/{plugin_id}`、`GET /v1/plugins/by-author/{username}/{name}` 及点赞／取消点赞响应统一通过 `public_market_plugin()` 白名单塑形，剥离 `owner_user_id`、`moderated_by`、`github_sync_*`、`unlist_*`、`current_artifact_id`、`repo_external_id`、`normalized_repo`、`cdn_generation`、`cdn_whitelist` 及内部 AI 分类元数据；详情接口以布尔字段 `can_manage` 替代向公开响应透传 `owner_user_id`。审核与同步等内部字段仅在需鉴权的 `/v1/me/plugins`、`/v1/admin/plugins` 等所有者／管理员接口返回。
-- **启动数据白名单**：前端只从管理员设置中提取公开站点字段，安装向导不回填密码。用户预览缓存仅保留昵称、账号名和头像相关字段，有效期为 7 天，不参与身份或权限判断。
+- **启动数据白名单**：前端只从管理员设置中提取公开站点字段，安装向导不回填密码。用户预览缓存仅保留昵称、账号名和头像相关字段，有效期为 7 天，不参与身份或权限判断。清理旧缓存前，前端会再次读取该项。如果内容已变或已被删除，就跳过清理。
 
 ## API Key
 
