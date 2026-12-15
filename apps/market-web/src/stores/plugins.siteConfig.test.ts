@@ -295,6 +295,135 @@ describe("loadSiteConfig validation and admin projection", () => {
     }
   });
 
+  it("keeps cached chunks that /v1/site leaves invalid instead of resetting them to defaults", async () => {
+    localStorage.setItem(
+      SITE_CONFIG_CACHE_KEY,
+      JSON.stringify({
+        version: 1,
+        savedAt: Date.now(),
+        value: {
+          name: "缓存站点",
+          storage_mode: "local",
+          auth: {
+            github_login_enabled: true,
+            public_login_enabled: false,
+            oauth_providers: oauthProviders.slice(0, 1),
+          },
+          market: { max_plugin_tags: 0, comments_enabled: false },
+        },
+      }),
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          name: "新站点",
+          auth: { github_login_enabled: "true" },
+          market: { comments_enabled: true, max_plugin_tags: 5 },
+        }),
+      }),
+    );
+    setActivePinia(createPinia());
+    const store = usePluginStore();
+
+    const firstLoad = await store.loadSiteConfig();
+
+    expect(firstLoad.name).toBe("新站点");
+    expect(firstLoad.storage_mode).toBe("local");
+    expect(firstLoad.auth).toMatchObject({
+      github_login_enabled: true,
+      public_login_enabled: false,
+      oauth_providers: oauthProviders.slice(0, 1),
+    });
+    expect(firstLoad.market).toMatchObject({ comments_enabled: true, max_plugin_tags: 5 });
+    const cachedAfterFirstLoad = JSON.parse(localStorage.getItem(SITE_CONFIG_CACHE_KEY) || "{}");
+    expect(cachedAfterFirstLoad.value).toMatchObject({
+      name: "新站点",
+      storage_mode: "local",
+      auth: { github_login_enabled: true, public_login_enabled: false },
+      market: { comments_enabled: true, max_plugin_tags: 5 },
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          storage_mode: "postgres",
+          auth: { email_registration_enabled: true },
+          market: { max_plugin_tags: "8" },
+        }),
+      }),
+    );
+    const secondLoad = await store.loadSiteConfig();
+
+    expect(secondLoad.storage_mode).toBeUndefined();
+    expect(secondLoad.name).toBe("新站点");
+    expect(secondLoad.auth).toMatchObject({
+      github_login_enabled: true,
+      public_login_enabled: false,
+      email_registration_enabled: true,
+    });
+    expect(secondLoad.market).toMatchObject({ comments_enabled: true, max_plugin_tags: 5 });
+    const cachedAfterSecondLoad = JSON.parse(localStorage.getItem(SITE_CONFIG_CACHE_KEY) || "{}");
+    expect(cachedAfterSecondLoad.value).toMatchObject({
+      auth: {
+        github_login_enabled: true,
+        public_login_enabled: false,
+        email_registration_enabled: true,
+      },
+      market: { comments_enabled: true, max_plugin_tags: 5 },
+    });
+    expect(cachedAfterSecondLoad.value.storage_mode).toBeUndefined();
+  });
+
+  it("lets explicit false, zero, empty string and empty list in valid chunks override cached values", async () => {
+    localStorage.setItem(
+      SITE_CONFIG_CACHE_KEY,
+      JSON.stringify({
+        version: 1,
+        savedAt: Date.now(),
+        value: {
+          name: "缓存站点",
+          auth: {
+            github_app_slug: "old-slug",
+            public_login_enabled: true,
+            oauth_providers: oauthProviders,
+          },
+          market: { max_plugin_tags: 5 },
+        },
+      }),
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          auth: { github_app_slug: "", public_login_enabled: false, oauth_providers: [] },
+          market: { max_plugin_tags: 0 },
+        }),
+      }),
+    );
+    setActivePinia(createPinia());
+    const store = usePluginStore();
+
+    const loaded = await store.loadSiteConfig();
+
+    expect(loaded.name).toBe("缓存站点");
+    expect(loaded.auth).toMatchObject({
+      github_app_slug: "",
+      public_login_enabled: false,
+      oauth_providers: [],
+    });
+    expect(loaded.market.max_plugin_tags).toBe(0);
+    const cached = JSON.parse(localStorage.getItem(SITE_CONFIG_CACHE_KEY) || "{}");
+    expect(cached.value).toMatchObject({
+      auth: { github_app_slug: "", public_login_enabled: false, oauth_providers: [] },
+      market: { max_plugin_tags: 0 },
+    });
+  });
+
   it("loads a valid legacy cache without setup_required and preserves it on failure", async () => {
     localStorage.setItem(
       SITE_CONFIG_CACHE_KEY,

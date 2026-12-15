@@ -969,7 +969,13 @@ export const usePluginStore = defineStore("plugins", () => {
     const configPatch = parseSiteConfig(data);
     let loaded = siteConfig.value;
     if (configPatch) {
-      loaded = applySiteConfig(configPatch);
+      // 分块校验会丢弃无法识别的分块，应用前先与当前配置按分块合并，避免缺省分块回退为默认值。
+      loaded = applySiteConfig({
+        ...siteConfig.value,
+        ...configPatch,
+        auth: { ...siteConfig.value.auth, ...configPatch.auth },
+        market: { ...siteConfig.value.market, ...configPatch.market },
+      });
       writeCachedSiteConfig(loaded);
     }
     if (typeof setupRequired === "boolean") {
