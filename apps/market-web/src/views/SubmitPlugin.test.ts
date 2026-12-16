@@ -257,6 +257,8 @@ describe("SubmitPlugin repository selection", () => {
         expect(wrapper.text()).toContain("每次版本更新都需要审查");
       } else {
         expect(wrapper.text()).toContain("不使用 CDN");
+        expect(wrapper.text()).toContain(scenario.auto ? "可直接上架" : "进行上架审核");
+        expect(wrapper.text()).not.toContain(scenario.auto ? "进行上架审核" : "可直接上架");
         expect(wrapper.text()).not.toContain("每次版本更新都需要审查");
       }
       const button = wrapper.findAll("button").find((item) => item.text() === scenario.label)!;
@@ -269,6 +271,50 @@ describe("SubmitPlugin repository selection", () => {
       wrapper.unmount();
     },
   );
+
+  it("truncates autofilled tags to the site limit and reports tags over the limit", async () => {
+    const context = setup();
+    context.siteStore.siteConfig.market.max_plugin_tags = 1;
+    vi.mocked(context.store.fetchPluginSubmissionMetadata).mockResolvedValue({
+      name: "astrbot_plugin_a",
+      tags: ["one", "two"],
+    } as never);
+    const wrapper = context.mount();
+    await flushPromises();
+    wrapper.findAllComponents(NSelect)[0]!.vm.$emit("update:value", "a");
+    await flushPromises();
+
+    const tags = wrapper.findAllComponents(NDynamicTags)[0]!;
+    expect(tags.props("max")).toBe(1);
+    expect(tags.props("value")).toEqual(["one"]);
+
+    tags.vm.$emit("update:value", ["one", "two"]);
+    await flushPromises();
+    const submitButton = wrapper.findAll("button").find((item) => item.text() === "提交审核")!;
+    await submitButton.trigger("click");
+    await flushPromises();
+
+    expect(wrapper.text()).toContain("标签最多 1 个");
+    expect(context.store.submitPlugin).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it("keeps at most 8 autofilled tags under the default site limit", async () => {
+    const context = setup();
+    vi.mocked(context.store.fetchPluginSubmissionMetadata).mockResolvedValue({
+      name: "astrbot_plugin_a",
+      tags: ["1", "2", "3", "4", "5", "6", "7", "8", "9"],
+    } as never);
+    const wrapper = context.mount();
+    await flushPromises();
+    wrapper.findAllComponents(NSelect)[0]!.vm.$emit("update:value", "a");
+    await flushPromises();
+
+    const tags = wrapper.findAllComponents(NDynamicTags)[0]!;
+    expect(tags.props("max")).toBe(8);
+    expect(tags.props("value")).toEqual(["1", "2", "3", "4", "5", "6", "7", "8"]);
+    wrapper.unmount();
+  });
 
   it("leaves every missing metadata field empty instead of using repository details", async () => {
     const context = setup();

@@ -1,5 +1,11 @@
 import { describe, expect, it, vi } from "vite-plus/test";
-import { parsePluginItem, parsePluginListResponse, parsePluginSearchResponse } from "./plugin";
+import {
+  parsePluginItem,
+  parsePluginListResponse,
+  parsePluginSearchResponse,
+  parsePluginSubmissionMetadataPreview,
+  parsePluginSubmissionReceipt,
+} from "./plugin";
 
 describe("plugin schemas", () => {
   it("rejects non-objects and records without a valid identifier", () => {
@@ -159,5 +165,57 @@ describe("plugin schemas", () => {
     expect(parsePluginSearchResponse([])).toBeNull();
     expect(parsePluginSearchResponse({ items: null })).toBeNull();
     expect(parsePluginSearchResponse({ items: [{ id: "p1" }, null] })).toBeNull();
+  });
+});
+
+describe("plugin submission responses", () => {
+  it("normalizes metadata previews and keeps extension fields", () => {
+    expect(
+      parsePluginSubmissionMetadataPreview({
+        repo: " https://github.com/alice/astrbot_plugin_demo ",
+        name: "astrbot_plugin_demo",
+        desc: "有效简介",
+        author: " Alice ",
+        category: "Productivity",
+        tags: ["a", "b", "a", " b ", ""],
+        stars: 12,
+      }),
+    ).toEqual({
+      repo: "https://github.com/alice/astrbot_plugin_demo",
+      name: "astrbot_plugin_demo",
+      desc: "有效简介",
+      author: "Alice",
+      category: "productivity",
+      tags: ["a", "b"],
+      stars: 12,
+    });
+    expect(parsePluginSubmissionMetadataPreview({ repo: "https://github.com/a/b" })).toEqual({
+      repo: "https://github.com/a/b",
+      tags: [],
+    });
+  });
+
+  it("rejects metadata previews without a repository address", () => {
+    expect(parsePluginSubmissionMetadataPreview({ name: "astrbot_plugin_demo" })).toBeNull();
+    expect(parsePluginSubmissionMetadataPreview({ repo: "   " })).toBeNull();
+    expect(parsePluginSubmissionMetadataPreview([])).toBeNull();
+    expect(parsePluginSubmissionMetadataPreview(null)).toBeNull();
+  });
+
+  it("requires a valid id in submission receipts and keeps the other fields", () => {
+    expect(parsePluginSubmissionReceipt({ id: 7, status: "listed", cdn_enabled: false })).toEqual({
+      id: 7,
+      status: "listed",
+      cdn_enabled: false,
+    });
+    expect(parsePluginSubmissionReceipt({ id: "sub-1", status: null })).toMatchObject({
+      id: "sub-1",
+      status: "",
+    });
+    expect(parsePluginSubmissionReceipt({ status: "listed" })).toBeNull();
+    expect(parsePluginSubmissionReceipt({ id: "" })).toBeNull();
+    expect(parsePluginSubmissionReceipt({ id: 0 })).toBeNull();
+    expect(parsePluginSubmissionReceipt(null)).toBeNull();
+    expect(parsePluginSubmissionReceipt([{ id: 1 }])).toBeNull();
   });
 });

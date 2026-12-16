@@ -503,7 +503,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         market_comments_enabled=_bool(merged.get("MARKET_COMMENTS_ENABLED"), default=True),
         market_likes_enabled=_bool(merged.get("MARKET_LIKES_ENABLED"), default=True),
         plugin_auto_approve_enabled=_bool(merged.get("PLUGIN_AUTO_APPROVE_ENABLED")),
-        max_plugin_tags=max(0, _int(merged.get("MAX_PLUGIN_TAGS"), 8)),
+        max_plugin_tags=_bounded_int(merged.get("MAX_PLUGIN_TAGS"), 8, 1, 50),
         email_provider=_email_provider(merged.get("EMAIL_PROVIDER", DEFAULT_EMAIL_PROVIDER)),
         smtp_host=merged.get("SMTP_HOST", ""),
         smtp_port=_int(merged.get("SMTP_PORT"), 587),

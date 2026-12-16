@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { Plugin, PluginCategory } from "@/types";
+import type { Plugin, PluginCategory, PluginSubmissionMetadataPreview } from "@/types";
 
 // 4.30 之前入库的分类 ID 仍可能出现在接口响应里，展示与筛选都按新分类处理。
 const LEGACY_PLUGIN_CATEGORIES: Record<string, PluginCategory> = {
@@ -193,4 +193,48 @@ export function parsePluginSearchResponse(raw: unknown): Map<string, number> | n
   }
   if (items.length > 0 && scores.size === 0) return null;
   return scores;
+}
+
+// 提交回执只要求带合法 id；status 仅用于提示文案，无法识别的值按空字符串处理。
+const submissionReceiptSchema = z
+  .object({
+    id: z.unknown().refine((value) => normalizePluginId(value) !== null),
+    status: pluginTextSchema.optional(),
+  })
+  .loose();
+
+const submissionPreviewSchema = z
+  .object({
+    repo: z.string().trim().min(1),
+    name: pluginTextSchema.optional(),
+    display_name: pluginTextSchema.optional(),
+    desc: pluginTextSchema.optional(),
+    short_desc: pluginTextSchema.optional(),
+    author: pluginTextSchema.optional(),
+    social_link: pluginTextSchema.optional(),
+    category: z
+      .unknown()
+      .optional()
+      .transform((value) => (value === undefined ? undefined : normalizePluginCategory(value))),
+    tags: z
+      .unknown()
+      .optional()
+      .transform((value) => normalizePluginTags(value)),
+  })
+  .loose();
+
+/** 解析提交回执；顶层不是对象或缺少合法 id 时返回 `null`。 */
+export function parsePluginSubmissionReceipt(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const parsed = submissionReceiptSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
+
+/** 解析元数据预取响应；顶层不是对象或缺少仓库地址时返回 `null`。 */
+export function parsePluginSubmissionMetadataPreview(
+  raw: unknown,
+): PluginSubmissionMetadataPreview | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const parsed = submissionPreviewSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
 }
