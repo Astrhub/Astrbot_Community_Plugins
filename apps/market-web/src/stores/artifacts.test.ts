@@ -4,6 +4,27 @@ import { createPinia, setActivePinia } from "pinia";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { useArtifactStore } from "./artifacts";
 
+function artifact(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "artifact-1",
+    plugin_id: "astrbot_plugin_demo",
+    version: "v1.0.0",
+    normalized_version: "1.0.0",
+    source_type: "github",
+    archive_sha256: "a".repeat(64),
+    size_bytes: 128,
+    review_status: "pending_review",
+    publication_status: "unpublished",
+    risk_level: "medium",
+    created_at: "2026-07-10T00:00:00Z",
+    updated_at: "2026-07-10T00:00:00Z",
+    ...overrides,
+  };
+}
+
+function detail(overrides: Record<string, unknown> = {}) {
+  return { artifact: artifact(overrides), runs: [], findings: [], decisions: [] };
+}
 function queuePage(items: unknown[], offset = 0) {
   return Response.json({ items, limit: 20, offset, has_more: false });
 }
@@ -21,9 +42,7 @@ describe("useArtifactStore", () => {
     let rejectLoad: (error: Error) => void = () => {};
     const fetchMock = vi
       .fn()
-      .mockResolvedValueOnce(
-        new Response(JSON.stringify({ artifact: { id: "artifact-a" } }), { status: 200 }),
-      )
+      .mockResolvedValueOnce(Response.json(detail({ id: "artifact-a" })))
       .mockImplementationOnce(
         () =>
           new Promise((_resolve, reject) => {
@@ -130,7 +149,7 @@ describe("useArtifactStore", () => {
   it("surfaces structured API errors and clears loading state", async () => {
     const fetchMock = vi.fn(
       async (_input: RequestInfo | URL, _init?: RequestInit) =>
-        new Response(JSON.stringify({ code: "repo_version_changed", message: "仓库版本已变化" }), {
+        new Response(JSON.stringify({ detail: { error: "仓库版本已变化" } }), {
           status: 409,
           headers: { "content-type": "application/json" },
         }),
@@ -248,7 +267,13 @@ describe("useArtifactStore", () => {
 
   it("keeps the latest group page and sends explicit status and risk filters", async () => {
     const older = Promise.withResolvers<Response>();
-    const latest = { plugin_id: "astrbot_plugin_current", first_artifact_id: "current-v1" };
+    const latest = {
+      plugin_id: "astrbot_plugin_current",
+      plugin_name: "",
+      plugin_repo: "",
+      version_count: 1,
+      first_artifact_id: "current-v1",
+    };
     const fetchMock = vi
       .fn()
       .mockReturnValueOnce(older.promise)
@@ -290,7 +315,7 @@ describe("useArtifactStore", () => {
       .fn()
       .mockResolvedValueOnce(queuePage([firstGroup, secondGroup]))
       .mockReturnValueOnce(staleGroup.promise)
-      .mockResolvedValueOnce(queuePage([{ id: "new" }], 20))
+      .mockResolvedValueOnce(queuePage([artifact({ id: "new" })], 20))
       .mockReturnValueOnce(stalePage.promise);
     vi.stubGlobal("fetch", fetchMock);
     const store = useArtifactStore();
@@ -298,10 +323,10 @@ describe("useArtifactStore", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const first = store.loadGroupVersions(firstGroup.plugin_id);
     await store.loadGroupVersions(secondGroup.plugin_id, 2);
-    staleGroup.resolve(queuePage([{ id: "old" }]));
+    staleGroup.resolve(queuePage([artifact({ id: "old" })]));
     await first;
     expect(store.groupVersions?.offset).toBe(20);
-    expect(store.groupVersions?.items).toEqual([{ id: "new" }]);
+    expect(store.groupVersions?.items).toEqual([artifact({ id: "new" })]);
     const url = new URL(fetchMock.mock.calls[2]![0], "https://market.example");
     expect(url.pathname).toBe("/v1/admin/artifact-groups/astrbot_plugin_two/versions");
     expect(Object.fromEntries(url.searchParams)).toEqual({
@@ -323,7 +348,17 @@ describe("useArtifactStore", () => {
     const rawPluginId = "two/plugin";
     const fetchMock = vi
       .fn()
-      .mockResolvedValueOnce(queuePage([{ plugin_id: rawPluginId }]))
+      .mockResolvedValueOnce(
+        queuePage([
+          {
+            plugin_id: rawPluginId,
+            plugin_name: "",
+            plugin_repo: "",
+            version_count: 1,
+            first_artifact_id: "v1",
+          },
+        ]),
+      )
       .mockResolvedValueOnce(queuePage([]));
     vi.stubGlobal("fetch", fetchMock);
     const store = useArtifactStore();
@@ -332,5 +367,45 @@ describe("useArtifactStore", () => {
 
     const url = new URL(fetchMock.mock.calls[1]![0], "https://market.example");
     expect(url.pathname).toBe("/v1/admin/artifact-groups/two%2Fplugin/versions");
+  });
+
+  it("rejects a damaged retry preview before retrying and keeps loaded state on damaged responses", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ items: [artifact()] }))
+      .mockResolvedValueOnce(Response.json({ archive_sha256: "a".repeat(64) }))
+      .mockResolvedValueOnce(Response.json({ items: [{ id: "broken" }] }))
+      .mockResolvedValueOnce(Response.json(detail()))
+      .mockResolvedValueOnce(Response.json({ artifact: { id: "artifact-1" }, runs: [] }))
+      .mockResolvedValueOnce(Response.json({ artifact: artifact(), decisions: [] }))
+      .mockResolvedValueOnce(Response.json({ artifact: artifact(), decisions: "none" }))
+      .mockResolvedValueOnce(Response.json({ artifact: { id: "artifact-1" } }));
+    vi.stubGlobal("fetch", fetchMock);
+    const store = useArtifactStore();
+
+    await store.loadMine();
+    await expect(store.reviewAction(store.items[0]!, "retry_review", "重跑原因")).rejects.toThrow(
+      "构件响应格式异常",
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    await expect(store.loadMine()).rejects.toThrow("构件响应格式异常");
+    expect(store.items.map((item) => item.id)).toEqual(["artifact-1"]);
+
+    const loadedDetail = await store.loadDetail("artifact-1");
+    await expect(store.loadDetail("artifact-1")).rejects.toThrow("构件响应格式异常");
+    expect(store.detail).toBe(loadedDetail);
+
+    await store.loadContext("artifact-1");
+    const context = store.reviewContext;
+    await expect(store.loadContext("artifact-1")).rejects.toThrow("构件响应格式异常");
+    expect(store.reviewContext).toBe(context);
+    expect(store.contextError).toBe("构件响应格式异常，请稍后重试");
+
+    await expect(store.reviewAction(store.items[0]!, "comment", "审查备注")).rejects.toThrow(
+      "构件响应格式异常",
+    );
+    expect(store.reviewContext).toBe(context);
+    expect(fetchMock).toHaveBeenCalledTimes(8);
   });
 });

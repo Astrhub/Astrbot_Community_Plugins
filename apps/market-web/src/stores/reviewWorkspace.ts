@@ -13,6 +13,16 @@ import type {
   StableRiskResponse,
 } from "@/types/artifacts";
 import { usePluginStore } from "./plugins";
+import {
+  parseArtifactDiffContentResponse,
+  parseArtifactDiffListResponse,
+  parseArtifactFileContentResponse,
+  parseArtifactFileListResponse,
+  parseReviewCommentEnvelope,
+  parseReviewCommentListResponse,
+  parseReviewHistoryResponse,
+  parseStableRiskResponse,
+} from "@/schemas/reviewWorkspace";
 
 type ReadResource = "files" | "fileContent" | "diffs" | "diffContent" | "comments" | "history";
 
@@ -38,6 +48,22 @@ export class WorkspaceApiError extends Error {
     this.status = status;
     this.code = code;
   }
+}
+
+interface ApiResponse {
+  status: number;
+  payload: unknown;
+}
+
+const INVALID_RESPONSE_MESSAGE = "工作台响应格式异常，请稍后重试";
+
+// 响应体经 schema 校验后才写入状态或缓存，校验失败按 invalid_response 报错。
+function parseOrThrow<T>(response: ApiResponse, parse: (raw: unknown) => T | null): T {
+  const parsed = parse(response.payload);
+  if (parsed === null) {
+    throw new WorkspaceApiError(INVALID_RESPONSE_MESSAGE, response.status, "invalid_response");
+  }
+  return parsed;
 }
 
 function recordValue(value: unknown): Record<string, unknown> {
@@ -140,30 +166,31 @@ export const useReviewWorkspaceStore = defineStore("review-workspace", () => {
     return usePluginStore().apiBaseUrl;
   }
 
-  async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  async function request(path: string, init: RequestInit = {}): Promise<ApiResponse> {
     const response = await fetch(`${apiBaseUrl()}${path}`, {
       credentials: "include",
       cache: "no-store",
       ...init,
     });
-    const payload = recordValue(await response.json().catch(() => ({})));
+    const payload: unknown = await response.json().catch(() => undefined);
     if (!response.ok) {
-      const detail = recordValue(payload.detail);
+      const data = recordValue(payload);
+      const detail = recordValue(data.detail);
       const message =
+        textValue(detail.error) ||
         textValue(detail.message) ||
-        textValue(payload.message) ||
-        textValue(payload.error) ||
-        textValue(payload.detail) ||
+        textValue(data.error) ||
+        textValue(data.message) ||
+        textValue(data.detail) ||
         `请求失败（HTTP ${response.status}）`;
       throw new WorkspaceApiError(
         message,
         response.status,
-        textValue(detail.code) || textValue(payload.code),
+        textValue(detail.code) || textValue(data.code),
       );
     }
-    return payload as T;
+    return { status: response.status, payload };
   }
-
   function resetForArtifact(artifactId: string): void {
     generation += 1;
     for (const controller of controllers.values()) controller.abort();
@@ -237,12 +264,14 @@ export const useReviewWorkspaceStore = defineStore("review-workspace", () => {
     resource: ReadResource,
     artifactId: string,
     path: string,
+    parse: (raw: unknown) => T | null,
     commit: (payload: T) => void,
   ): Promise<T | null> {
     const token = begin(resource, artifactId);
     try {
-      const payload = await request<T>(path, { signal: token.signal });
+      const response = await request(path, { signal: token.signal });
       if (!isCurrent(resource, token)) return null;
+      const payload = parseOrThrow(response, parse);
       commit(payload);
       return payload;
     } catch (error) {
@@ -263,6 +292,7 @@ export const useReviewWorkspaceStore = defineStore("review-workspace", () => {
       "files",
       artifactId,
       `/v1/artifacts/${encodeURIComponent(artifactId)}/files?${query}`,
+      parseArtifactFileListResponse,
       (payload) => {
         if (files.value && files.value.tree_sha256 !== payload.tree_sha256) contentCache.clear();
         files.value = payload;
@@ -291,6 +321,7 @@ export const useReviewWorkspaceStore = defineStore("review-workspace", () => {
       "fileContent",
       artifactId,
       `/v1/artifacts/${encodeURIComponent(artifactId)}/files/${encodeURIComponent(fileId)}/content?${query}`,
+      parseArtifactFileContentResponse,
       (payload) => {
         if (files.value && payload.tree_sha256 !== files.value.tree_sha256) {
           throw new WorkspaceApiError("文件树已变化，请刷新版本", 409, "artifact_tree_changed");
@@ -310,6 +341,7 @@ export const useReviewWorkspaceStore = defineStore("review-workspace", () => {
       "diffs",
       artifactId,
       `/v1/artifacts/${encodeURIComponent(artifactId)}/diff?${query}`,
+      parseArtifactDiffListResponse,
       (payload) => {
         if (diffs.value && diffs.value.tree_sha256 !== payload.tree_sha256) diffCache.clear();
         diffs.value = payload;
@@ -337,6 +369,7 @@ export const useReviewWorkspaceStore = defineStore("review-workspace", () => {
       "diffContent",
       artifactId,
       `/v1/artifacts/${encodeURIComponent(artifactId)}/diff/${encodeURIComponent(diffId)}${suffix}`,
+      parseArtifactDiffContentResponse,
       (payload) => {
         if (diffs.value && payload.tree_sha256 !== diffs.value.tree_sha256) {
           throw new WorkspaceApiError(
@@ -360,6 +393,7 @@ export const useReviewWorkspaceStore = defineStore("review-workspace", () => {
       "comments",
       artifactId,
       `/v1/artifacts/${encodeURIComponent(artifactId)}/comments?${query}`,
+      parseReviewCommentListResponse,
       (payload) => {
         comments.value = payload;
       },
@@ -371,12 +405,7 @@ export const useReviewWorkspaceStore = defineStore("review-workspace", () => {
     { reset = false, limit = 30 }: { reset?: boolean; limit?: number } = {},
   ): Promise<ReviewHistoryResponse | null> {
     prepareArtifact(artifactId);
-    if (reset) {
-      historyItems.value = [];
-      historyHasMore.value = false;
-      historyCursor.value = null;
-      historyLoaded.value = false;
-    } else if (loadingHistory.value || (historyItems.value.length && !historyHasMore.value)) {
+    if (!reset && (loadingHistory.value || (historyItems.value.length && !historyHasMore.value))) {
       return null;
     }
     const query = new URLSearchParams({ limit: String(limit) });
@@ -385,6 +414,7 @@ export const useReviewWorkspaceStore = defineStore("review-workspace", () => {
       "history",
       artifactId,
       `/v1/artifacts/${encodeURIComponent(artifactId)}/history?${query}`,
+      parseReviewHistoryResponse,
       (payload) => {
         const existing = reset ? [] : historyItems.value;
         const seen = new Set(existing.map((item) => `${item.type}:${item.id}`));
@@ -431,16 +461,17 @@ export const useReviewWorkspaceStore = defineStore("review-workspace", () => {
     const requestGeneration = generation;
     beginMutation();
     try {
-      const payload = await request<{ comment: ReviewComment }>(path, {
+      const response = await request(path, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body),
       });
+      const comment = parseOrThrow(response, parseReviewCommentEnvelope);
       if (activeArtifactId.value === artifactId && generation === requestGeneration) {
         useCached("comments");
-        upsertComment(payload.comment, isNew);
+        upsertComment(comment, isNew);
       }
-      return payload.comment;
+      return comment;
     } finally {
       endMutation();
     }
@@ -488,7 +519,7 @@ export const useReviewWorkspaceStore = defineStore("review-workspace", () => {
     prepareArtifact(artifactId);
     beginMutation();
     try {
-      return await request<StableRiskResponse>(
+      const response = await request(
         `/v1/admin/artifacts/${encodeURIComponent(artifactId)}/findings/${encodeURIComponent(findingId)}/stable-risk`,
         {
           method: "POST",
@@ -501,6 +532,7 @@ export const useReviewWorkspaceStore = defineStore("review-workspace", () => {
           }),
         },
       );
+      return parseOrThrow(response, parseStableRiskResponse);
     } finally {
       endMutation();
     }

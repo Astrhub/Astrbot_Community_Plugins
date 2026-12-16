@@ -1,17 +1,27 @@
 import { computed, shallowRef } from "vue";
 import { defineStore } from "pinia";
 import type {
-  ArtifactDecision,
   ArtifactDetail,
   ArtifactGroup,
   ArtifactGroupBoundary,
   ArtifactQueuePage,
   ArtifactQueueStatus,
   ArtifactRiskLevel,
+  ReviewContextResponse,
   AuthorRereviewResult,
   PluginArtifact,
 } from "@/types/artifacts";
 import { usePluginStore } from "./plugins";
+import {
+  parseArtifactDetail,
+  parseArtifactEnvelope,
+  parseArtifactGroupPage,
+  parseArtifactListResponse,
+  parseArtifactVersionPage,
+  parseAuthorRereviewResult,
+  parseRetryReviewPreview,
+  parseReviewContextResponse,
+} from "@/schemas/artifacts";
 
 const PAGE_SIZE = 20;
 
@@ -26,6 +36,18 @@ function errorText(value: unknown): string {
   return "";
 }
 
+function recordValue(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function parseOrThrow<T>(payload: unknown, parse: (raw: unknown) => T | null): T {
+  const parsed = parse(payload);
+  if (parsed === null) throw new Error("构件响应格式异常，请稍后重试");
+  return parsed;
+}
+
 export const useArtifactStore = defineStore("artifacts", () => {
   const items = shallowRef<PluginArtifact[]>([]);
   const groups = shallowRef<ArtifactQueuePage<ArtifactGroup> | null>(null);
@@ -36,10 +58,7 @@ export const useArtifactStore = defineStore("artifacts", () => {
   let groupQuery = "";
   let versionsRequest = 0;
   const detail = shallowRef<ArtifactDetail | null>(null);
-  const reviewContext = shallowRef<{
-    artifact: PluginArtifact;
-    decisions: ArtifactDecision[];
-  } | null>(null);
+  const reviewContext = shallowRef<ReviewContextResponse | null>(null);
   const contextError = shallowRef("");
   const loadingContext = shallowRef(false);
   let contextRequest = 0;
@@ -60,23 +79,25 @@ export const useArtifactStore = defineStore("artifacts", () => {
     return usePluginStore().apiBaseUrl;
   }
 
-  async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  async function request(path: string, init: RequestInit = {}): Promise<unknown> {
     const response = await fetch(`${apiBaseUrl()}${path}`, {
       credentials: "include",
       cache: "no-store",
       ...init,
     });
-    const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+    const payload: unknown = await response.json().catch(() => undefined);
     if (!response.ok) {
-      const detailValue = data.detail;
-      const detailMessage =
-        typeof detailValue === "object" && detailValue
-          ? errorText((detailValue as Record<string, unknown>).message)
-          : errorText(detailValue);
-      const message = detailMessage || errorText(data.error) || errorText(data.message);
+      const data = recordValue(payload);
+      const detail = recordValue(data.detail);
+      const message =
+        errorText(detail.error) ||
+        errorText(detail.message) ||
+        errorText(data.error) ||
+        errorText(data.message) ||
+        errorText(data.detail);
       throw new Error(message || `请求失败（HTTP ${response.status}）`);
     }
-    return data as T;
+    return payload;
   }
 
   async function loadMine(): Promise<PluginArtifact[]> {
@@ -84,8 +105,8 @@ export const useArtifactStore = defineStore("artifacts", () => {
     const requestId = ++listRequest;
     loadingList.value = true;
     try {
-      const payload = await request<{ items: PluginArtifact[] }>("/v1/me/artifacts");
-      const result = payload.items || [];
+      const response = await request("/v1/me/artifacts");
+      const result = parseOrThrow(response, parseArtifactListResponse).items;
       if (requestId === listRequest) items.value = result;
       return result;
     } finally {
@@ -123,9 +144,10 @@ export const useArtifactStore = defineStore("artifacts", () => {
     query.delete("before");
     query.set("offset", String((page - 1) * PAGE_SIZE));
     try {
-      const result = await request<ArtifactQueuePage<PluginArtifact>>(
+      const response = await request(
         `/v1/admin/artifact-groups/${encodeURIComponent(pluginId)}/versions?${query}`,
       );
+      const result = parseOrThrow(response, parseArtifactVersionPage);
       if (id !== versionsRequest) return null;
       groupVersions.value = result;
       return result;
@@ -169,9 +191,8 @@ export const useArtifactStore = defineStore("artifacts", () => {
     groupError.value = "";
     loadingList.value = true;
     try {
-      const result = await request<ArtifactQueuePage<ArtifactGroup>>(
-        `/v1/admin/artifact-groups?${query}`,
-      );
+      const response = await request(`/v1/admin/artifact-groups?${query}`);
+      const result = parseOrThrow(response, parseArtifactGroupPage);
       if (id !== listRequest) return null;
       if (display) groups.value = result;
       return result;
@@ -193,9 +214,8 @@ export const useArtifactStore = defineStore("artifacts", () => {
     if (detail.value?.artifact.id !== artifactId) detail.value = null;
     loadingDetail.value = true;
     try {
-      const payload = await request<ArtifactDetail>(
-        "/v1/artifacts/" + encodeURIComponent(artifactId),
-      );
+      const response = await request("/v1/artifacts/" + encodeURIComponent(artifactId));
+      const payload = parseOrThrow(response, parseArtifactDetail);
       if (requestId === detailRequest && detailTargetId === artifactId) detail.value = payload;
       return payload;
     } finally {
@@ -210,9 +230,10 @@ export const useArtifactStore = defineStore("artifacts", () => {
     contextError.value = "";
     loadingContext.value = true;
     try {
-      const payload = await request<{ artifact: PluginArtifact; decisions: ArtifactDecision[] }>(
+      const response = await request(
         `/v1/artifacts/${encodeURIComponent(artifactId)}/review-context`,
       );
+      const payload = parseOrThrow(response, parseReviewContextResponse);
       if (requestId === contextRequest) reviewContext.value = payload;
     } catch (error) {
       if (requestId === contextRequest)
@@ -227,7 +248,7 @@ export const useArtifactStore = defineStore("artifacts", () => {
     const key = `author-rereview:${artifactId}`;
     if (!actionKeys.has(key)) actionKeys.set(key, crypto.randomUUID());
     try {
-      const result = await request<AuthorRereviewResult>(
+      const response = await request(
         `/v1/artifacts/${encodeURIComponent(artifactId)}/author-rereview`,
         {
           method: "POST",
@@ -235,6 +256,7 @@ export const useArtifactStore = defineStore("artifacts", () => {
           body: JSON.stringify({ idempotency_key: actionKeys.get(key) }),
         },
       );
+      const result = parseOrThrow(response, parseAuthorRereviewResult);
       actionKeys.delete(key);
       return result;
     } catch (error) {
@@ -254,14 +276,15 @@ export const useArtifactStore = defineStore("artifacts", () => {
     deciding.value = true;
     try {
       if (action === "retry_review") {
-        const preview = await request<{ running: boolean; archive_sha256: string }>(
+        const previewResponse = await request(
           `/v1/admin/artifacts/${encodeURIComponent(artifact.id)}/retry-review-preview`,
         );
+        const preview = parseOrThrow(previewResponse, parseRetryReviewPreview);
         if (preview.running) throw new Error("仍有任务运行，请等待结束后重跑；人工放行不受此限制");
         if (preview.archive_sha256 !== artifact.archive_sha256)
           throw new Error("提交包已变化，请刷新");
       }
-      const payload = await request<{ artifact: PluginArtifact }>(
+      const response = await request(
         `/v1/admin/artifacts/${encodeURIComponent(artifact.id)}/review-action`,
         {
           method: "POST",
@@ -275,9 +298,10 @@ export const useArtifactStore = defineStore("artifacts", () => {
           }),
         },
       );
+      const updated = parseOrThrow(response, parseArtifactEnvelope);
       if (contextTargetId === artifact.id) {
         reviewContext.value = {
-          artifact: { ...artifact, ...payload.artifact },
+          artifact: { ...artifact, ...updated },
           decisions: reviewContext.value?.decisions || [],
         };
         await Promise.allSettled([loadContext(artifact.id), loadDetail(artifact.id)]);
@@ -297,11 +321,11 @@ export const useArtifactStore = defineStore("artifacts", () => {
       const body = new FormData();
       body.set("file", file);
       if (supersedesArtifactId) body.set("supersedes_artifact_id", supersedesArtifactId);
-      const payload = await request<{ artifact: PluginArtifact }>(
+      const response = await request(
         `/v1/plugins/${encodeURIComponent(pluginId)}/artifacts/upload`,
         { method: "POST", body },
       );
-      return payload.artifact;
+      return parseOrThrow(response, parseArtifactEnvelope);
     } finally {
       submitting.value = false;
     }
@@ -314,7 +338,7 @@ export const useArtifactStore = defineStore("artifacts", () => {
   ): Promise<PluginArtifact> {
     submitting.value = true;
     try {
-      const payload = await request<{ artifact: PluginArtifact }>(
+      const response = await request(
         `/v1/plugins/${encodeURIComponent(pluginId)}/artifacts/github`,
         {
           method: "POST",
@@ -325,7 +349,7 @@ export const useArtifactStore = defineStore("artifacts", () => {
           }),
         },
       );
-      return payload.artifact;
+      return parseOrThrow(response, parseArtifactEnvelope);
     } finally {
       submitting.value = false;
     }
@@ -350,7 +374,7 @@ export const useArtifactStore = defineStore("artifacts", () => {
   ): Promise<PluginArtifact> {
     deciding.value = true;
     try {
-      const payload = await request<{ artifact: PluginArtifact }>(
+      const response = await request(
         `/v1/admin/artifacts/${encodeURIComponent(artifactId)}/${action}`,
         {
           method: "POST",
@@ -358,8 +382,9 @@ export const useArtifactStore = defineStore("artifacts", () => {
           body: JSON.stringify({ reason }),
         },
       );
+      const result = parseOrThrow(response, parseArtifactEnvelope);
       if (!detailTargetId || detailTargetId === artifactId) await loadDetail(artifactId);
-      return payload.artifact;
+      return result;
     } finally {
       deciding.value = false;
     }
