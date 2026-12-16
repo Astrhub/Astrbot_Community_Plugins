@@ -625,6 +625,7 @@ import {
 import { PLUGIN_CATEGORY_LABELS, PLUGIN_CATEGORY_OPTIONS, usePluginStore } from "@/stores/plugins";
 import { useAuthStore } from "@/stores/auth";
 import { useSiteStore } from "@/stores/site";
+import { resolveMaxPluginTags } from "@/schemas/site";
 import type {
   AuthorOAuthProfile,
   OAuthProviderKey,
@@ -756,7 +757,7 @@ const canSubmitPlugin = computed(
     (isDeveloper.value || isAdminUser.value || Boolean(currentUser.value?.can_submit_plugin)),
 );
 
-const maxPluginTags = computed(() => Number(siteConfig.value.market?.max_plugin_tags || 8));
+const maxPluginTags = computed(() => resolveMaxPluginTags(siteConfig.value.market));
 
 const authorDisplayName = computed(() => {
   if (isOwnProfile.value && currentUser.value?.github_name) {

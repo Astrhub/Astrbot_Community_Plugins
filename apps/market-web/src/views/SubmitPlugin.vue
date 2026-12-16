@@ -802,6 +802,7 @@ import { ArrowBack, ChevronDownOutline } from "@vicons/ionicons5";
 import { PLUGIN_CATEGORY_OPTIONS, usePluginStore } from "@/stores/plugins";
 import { useAuthStore } from "@/stores/auth";
 import { useSiteStore } from "@/stores/site";
+import { resolveMaxPluginTags } from "@/schemas/site";
 import GitProviderIcon from "@/components/GitProviderIcon.vue";
 import ThemeModeButton from "@/components/ThemeModeButton.vue";
 import { useGithubAppCallback } from "@/composables/useGithubAppCallback";
@@ -962,7 +963,7 @@ const formRef = ref<FormInst | null>(null);
 const submitting = shallowRef(false);
 const metadataLoading = shallowRef(false);
 const lastPreviewRepo = shallowRef("");
-const maxPluginTags = computed(() => siteConfig.value.market?.max_plugin_tags || 8);
+const maxPluginTags = computed(() => resolveMaxPluginTags(siteConfig.value.market));
 const pluginCategoryOptions = PLUGIN_CATEGORY_OPTIONS;
 
 type SubmissionFormData = {

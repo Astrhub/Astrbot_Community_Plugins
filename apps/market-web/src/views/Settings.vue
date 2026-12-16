@@ -419,7 +419,7 @@
                     <n-form-item label="最多标签数" path="market.max_plugin_tags">
                       <n-input-number
                         v-model:value="formData.market.max_plugin_tags"
-                        :min="0"
+                        :min="1"
                         :max="50"
                       />
                     </n-form-item>
@@ -1350,7 +1350,7 @@ function applySettings(config = {}) {
 }
 
 function normalizeNumberFields() {
-  formData.market.max_plugin_tags = Number(formData.market.max_plugin_tags || 0);
+  formData.market.max_plugin_tags = Math.max(1, Number(formData.market.max_plugin_tags) || 8);
   formData.market.metadata_sync_interval_seconds = Number(
     formData.market.metadata_sync_interval_seconds || 3600,
   );

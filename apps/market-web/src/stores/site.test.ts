@@ -255,7 +255,7 @@ describe("loadSiteConfig validation and admin projection", () => {
             oauth_providers: oauthProviders,
             terms_revision: "rev-1",
           },
-          market: { max_plugin_tags: 0 },
+          market: { max_plugin_tags: 1 },
           setup_required: false,
         }),
       }),
@@ -266,7 +266,7 @@ describe("loadSiteConfig validation and admin projection", () => {
     expect(loaded.name).toBe("初始站点");
     expect(loaded.auth.oauth_providers).toHaveLength(5);
     expect(loaded.auth.terms_revision).toBe("rev-1");
-    expect(loaded.market.max_plugin_tags).toBe(0);
+    expect(loaded.market.max_plugin_tags).toBe(1);
     const initialConfig = JSON.parse(JSON.stringify(store.siteConfig));
     const cachedRaw = localStorage.getItem(SITE_CONFIG_CACHE_KEY);
     expect(cachedRaw).toBeTruthy();
@@ -310,7 +310,7 @@ describe("loadSiteConfig validation and admin projection", () => {
             public_login_enabled: false,
             oauth_providers: oauthProviders.slice(0, 1),
           },
-          market: { max_plugin_tags: 0, comments_enabled: false },
+          market: { max_plugin_tags: 1, comments_enabled: false },
         },
       }),
     );
@@ -402,7 +402,7 @@ describe("loadSiteConfig validation and admin projection", () => {
         ok: true,
         json: async () => ({
           auth: { github_app_slug: "", public_login_enabled: false, oauth_providers: [] },
-          market: { max_plugin_tags: 0 },
+          market: { max_plugin_tags: 1 },
         }),
       }),
     );
@@ -417,11 +417,11 @@ describe("loadSiteConfig validation and admin projection", () => {
       public_login_enabled: false,
       oauth_providers: [],
     });
-    expect(loaded.market.max_plugin_tags).toBe(0);
+    expect(loaded.market.max_plugin_tags).toBe(1);
     const cached = JSON.parse(localStorage.getItem(SITE_CONFIG_CACHE_KEY) || "{}");
     expect(cached.value).toMatchObject({
       auth: { github_app_slug: "", public_login_enabled: false, oauth_providers: [] },
-      market: { max_plugin_tags: 0 },
+      market: { max_plugin_tags: 1 },
     });
   });
 
@@ -435,7 +435,7 @@ describe("loadSiteConfig validation and admin projection", () => {
           name: "缓存站点",
           icon_url: "/logo.webp",
           auth: { github_login_enabled: true },
-          market: { max_plugin_tags: 0 },
+          market: { max_plugin_tags: 1 },
         },
       }),
     );
@@ -445,7 +445,7 @@ describe("loadSiteConfig validation and admin projection", () => {
 
     expect(store.siteConfig.name).toBe("缓存站点");
     expect(store.siteConfig.auth.github_login_enabled).toBe(true);
-    expect(store.siteConfig.market.max_plugin_tags).toBe(0);
+    expect(store.siteConfig.market.max_plugin_tags).toBe(1);
     expect(store.siteConfig.setup_required).toBeUndefined();
     const cachedRaw = localStorage.getItem(SITE_CONFIG_CACHE_KEY);
 
@@ -540,7 +540,7 @@ describe("loadSiteConfig validation and admin projection", () => {
             },
             market: {
               submissions_enabled: false,
-              max_plugin_tags: 0,
+              max_plugin_tags: 1,
               plugin_auto_approve_enabled: false,
               api_token: "secret-token",
               api_token_configured: true,
@@ -573,7 +573,7 @@ describe("loadSiteConfig validation and admin projection", () => {
     expect(store.siteConfig.auth.email_service_enabled).toBe(true);
     expect(store.siteConfig.auth).not.toHaveProperty("oauth_credential_key_configured");
     expect(store.siteConfig.market.submissions_enabled).toBe(false);
-    expect(store.siteConfig.market.max_plugin_tags).toBe(0);
+    expect(store.siteConfig.market.max_plugin_tags).toBe(1);
     expect(store.siteConfig.market.plugin_auto_approve_enabled).toBe(false);
     expect(store.siteConfig.market).not.toHaveProperty("api_token");
     expect(store.siteConfig.market).not.toHaveProperty("api_token_configured");

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { flushPromises, mount } from "@vue/test-utils";
 import { createTestingPinia } from "@pinia/testing";
-import { NInput, NSwitch } from "naive-ui";
+import { NFormItem, NInput, NInputNumber, NSwitch } from "naive-ui";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { usePluginStore } from "@/stores/plugins";
 import { useAuthStore } from "@/stores/auth";
@@ -211,6 +211,28 @@ describe("Settings GitHub App configuration", () => {
 
     expect(siteStore.saveSystemSettings).not.toHaveBeenCalled();
     expect(messages.error).toHaveBeenCalledWith("请完善设置项");
+    wrapper.unmount();
+  });
+
+  it("bounds the tag limit input to 1..50 and saves a cleared value as the default", async () => {
+    const { wrapper, siteStore } = await mountSettings();
+    await flushPromises();
+
+    const tagLimitItem = wrapper
+      .findAllComponents(NFormItem)
+      .find((item) => item.props("label") === "最多标签数")!;
+    const tagLimitInput = tagLimitItem.findComponent(NInputNumber);
+    expect(tagLimitInput.props("min")).toBe(1);
+    expect(tagLimitInput.props("max")).toBe(50);
+
+    tagLimitInput.vm.$emit("update:value", null);
+    await flushPromises();
+    const saveButton = wrapper.findAll("button").find((button) => button.text().trim() === "保存");
+    await saveButton!.trigger("click");
+    await flushPromises();
+
+    const payload = vi.mocked(siteStore.saveSystemSettings).mock.calls[0]![0];
+    expect(payload.market?.max_plugin_tags).toBe(8);
     wrapper.unmount();
   });
 });

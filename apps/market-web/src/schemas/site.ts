@@ -72,12 +72,19 @@ const publicMarketSchema = z.object({
   submissions_enabled: z.boolean().optional(),
   comments_enabled: z.boolean().optional(),
   likes_enabled: z.boolean().optional(),
-  max_plugin_tags: z.number().int().min(0).optional(),
+  max_plugin_tags: z.number().int().min(1).max(50).optional(),
   plugin_auto_approve_enabled: z.boolean().optional(),
 });
 
 /** 公开站点配置的 `market` 区块，字段全部可缺省。 */
 export type MarketConfigPatch = z.output<typeof publicMarketSchema>;
+
+export const DEFAULT_MAX_PLUGIN_TAGS = 8;
+
+/** 标签数量上限的生效值，`/v1/site` 没有返回该字段时取默认值 8。 */
+export function resolveMaxPluginTags(market: MarketConfigPatch | undefined): number {
+  return market?.max_plugin_tags ?? DEFAULT_MAX_PLUGIN_TAGS;
+}
 
 const storageModeSchema = z.enum(["local", "postgres"]);
 

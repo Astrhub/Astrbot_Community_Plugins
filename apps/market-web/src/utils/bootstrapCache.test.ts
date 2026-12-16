@@ -207,7 +207,7 @@ describe("bootstrap cache", () => {
         github_login_enabled: true,
         oauth_credential_key_configured: true,
       },
-      market: { max_plugin_tags: 0 },
+      market: { max_plugin_tags: 1 },
     };
     writeCachedSiteConfig(legacyInput);
 
@@ -219,7 +219,7 @@ describe("bootstrap cache", () => {
       contact_email: "",
       docs_url: "",
       auth: { github_login_enabled: true },
-      market: { max_plugin_tags: 0 },
+      market: { max_plugin_tags: 1 },
     });
   });
 

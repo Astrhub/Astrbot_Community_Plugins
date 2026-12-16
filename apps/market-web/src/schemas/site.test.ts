@@ -6,6 +6,7 @@ import {
   parseSetupStatus,
   parseSetupReceipt,
   parseSiteConfig,
+  resolveMaxPluginTags,
   type SiteFieldsPatch,
 } from "./site";
 
@@ -74,7 +75,7 @@ describe("site schemas", () => {
           oauth_credential_key_configured: true,
         },
         market: {
-          max_plugin_tags: 0,
+          max_plugin_tags: 1,
           plugin_auto_approve_enabled: true,
           api_token: "ignored",
         },
@@ -90,7 +91,7 @@ describe("site schemas", () => {
         email_service_enabled: true,
       },
       market: {
-        max_plugin_tags: 0,
+        max_plugin_tags: 1,
         plugin_auto_approve_enabled: true,
       },
     });
@@ -108,6 +109,22 @@ describe("site schemas", () => {
     expect(parseSiteConfig({ market: { max_plugin_tags: "8" } })).toBeNull();
     expect(parseSiteConfig({ market: { max_plugin_tags: -1 } })).toBeNull();
     expect(parseSiteConfig({ market: { max_plugin_tags: 1.5 } })).toBeNull();
+  });
+
+  it("accepts max_plugin_tags from 1 to 50 and resolves the effective tag limit", () => {
+    expect(
+      parseSiteConfig({ market: { max_plugin_tags: 1, plugin_auto_approve_enabled: true } }),
+    ).toEqual({ market: { max_plugin_tags: 1, plugin_auto_approve_enabled: true } });
+    expect(parseSiteConfig({ market: { max_plugin_tags: 50 } })).toEqual({
+      market: { max_plugin_tags: 50 },
+    });
+    expect(parseSiteConfig({ market: { max_plugin_tags: 0 } })).toBeNull();
+    expect(parseSiteConfig({ market: { max_plugin_tags: 51 } })).toBeNull();
+    expect(parseSiteConfig({ market: { plugin_auto_approve_enabled: "true" } })).toBeNull();
+
+    expect(resolveMaxPluginTags(undefined)).toBe(8);
+    expect(resolveMaxPluginTags({})).toBe(8);
+    expect(resolveMaxPluginTags({ max_plugin_tags: 1 })).toBe(1);
   });
 
   it("parses only boolean setup_required flags", () => {
@@ -217,7 +234,7 @@ describe("site schemas", () => {
         oauth_credential_key_configured: true,
       },
       market: {
-        max_plugin_tags: 0,
+        max_plugin_tags: 1,
         plugin_auto_approve_enabled: true,
         api_token: "secret",
       },
@@ -227,13 +244,13 @@ describe("site schemas", () => {
       name: "Admin",
       icon_url: "/icon.webp",
       auth: { github_login_enabled: false, github_app_enabled: true },
-      market: { max_plugin_tags: 0, plugin_auto_approve_enabled: true },
+      market: { max_plugin_tags: 1, plugin_auto_approve_enabled: true },
     });
     expect(parseAdminSiteSettings({ market: { plugin_auto_approve_enabled: false } })).toEqual({
       market: { plugin_auto_approve_enabled: false },
     });
-    expect(parseAdminSiteSettings({ market: { max_plugin_tags: 0 } })).toEqual({
-      market: { max_plugin_tags: 0 },
+    expect(parseAdminSiteSettings({ market: { max_plugin_tags: 1 } })).toEqual({
+      market: { max_plugin_tags: 1 },
     });
     expect(parseAdminSiteSettings({ market: { plugin_auto_approve_enabled: "true" } })).toBeNull();
     expect(parseAdminSiteSettings({ site: { name: 1 } })).toBeNull();
