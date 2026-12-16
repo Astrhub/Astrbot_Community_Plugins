@@ -16,6 +16,27 @@ import type {
 } from "@/schemas/site";
 
 import type { PluginReadmeResponse } from "@/schemas/pluginDetail";
+import type { PluginGrantScope } from "@/schemas/pluginGrant";
+
+export type { AdminUser } from "@/schemas/adminUser";
+export type { ApiKey, CreatedApiKey } from "@/schemas/apiKey";
+export type { GithubPluginRepository, PluginRepositoriesResponse } from "@/schemas/gitRepository";
+export type { Submission } from "@/schemas/plugin";
+export type {
+  GithubAppAccountType,
+  GithubAppInstallation,
+  GithubAppInstallationRepo,
+  GithubAppInstallationsResponse,
+  GithubAppInstallationStatus,
+} from "@/schemas/githubApp";
+export type {
+  DelegatedGrantRepositoriesResponse,
+  PluginGrantPluginSummary,
+  PluginGrantScope,
+  PluginGrantStatus,
+  PluginManagementGrant,
+  PluginManagementGrantsResponse,
+} from "@/schemas/pluginGrant";
 
 export type {
   Announcement,
@@ -80,56 +101,6 @@ export type PluginStatus = "pending" | "listed" | "unlisted";
 
 /** 当前用户对插件的管理身份。 */
 export type PluginManagementRole = "admin" | "owner" | "collaborator" | "none";
-
-/** 插件协作授权范围。 */
-export type PluginGrantScope = "selected" | "all_future";
-
-/** 插件协作授权状态。 */
-export type PluginGrantStatus = "pending" | "active" | "declined" | "revoked" | "left" | "expired";
-
-/** 协作授权覆盖的插件摘要。 */
-export interface PluginGrantPluginSummary {
-  id: string;
-  name: string;
-  display_name: string;
-  status: PluginStatus;
-  cdn_enabled: boolean;
-}
-
-/** 主号与协作者之间的插件管理授权记录。 */
-export interface PluginManagementGrant {
-  id: string;
-  owner_user_id: string;
-  owner_username: string;
-  owner_display_name: string;
-  owner_avatar_url: string;
-  grantee_user_id: string;
-  grantee_username: string;
-  grantee_display_name: string;
-  grantee_avatar_url: string;
-  scope: PluginGrantScope;
-  status: PluginGrantStatus;
-  note: string;
-  plugin_ids: string[];
-  plugins: PluginGrantPluginSummary[];
-  invited_at: string;
-  expires_at: string;
-  accepted_at?: string | null;
-  ended_at?: string | null;
-  updated_at: string;
-}
-
-/** `GET /v1/me/plugin-grants` 响应。 */
-export interface PluginManagementGrantsResponse {
-  outgoing: PluginManagementGrant[];
-  incoming: PluginManagementGrant[];
-}
-
-/** `GET /v1/me/plugin-grants/{grant_id}/repositories` 响应。 */
-export interface DelegatedGrantRepositoriesResponse {
-  items: GithubPluginRepository[];
-  has_github_app_installations: boolean;
-}
 
 /** metadata.yaml 同步后的贡献者联系方式。 */
 export interface PluginContributorContact {
@@ -232,69 +203,6 @@ export type PluginReadmeDocument = PluginReadmeResponse & { context: PluginReadm
 
 export type PluginDetailTab = "readme" | "changelog" | "versions" | "comments";
 
-export interface GithubPluginRepository {
-  id: string;
-  provider?: OAuthProviderKey;
-  name: string;
-  full_name: string;
-  repo: string;
-  owner: string;
-  owner_type: string;
-  description: string;
-  fork?: boolean;
-  submitted?: boolean;
-  auth_source?: "oauth" | "github_app";
-  installation_id?: string | null;
-}
-
-/** Git 平台仓库列表响应；`restricted_organizations` 仅 GitHub 在存在受限组织时返回。 */
-export interface PluginRepositoriesResponse {
-  items: GithubPluginRepository[];
-  next_page: number | null;
-  restricted_organizations?: string[];
-}
-
-export type GithubAppInstallationStatus = "active" | "suspended" | "deleted" | "revoked";
-
-export type GithubAppAccountType = "Organization" | "User";
-
-/** 当前账号关联的 GitHub App 安装记录。 */
-export interface GithubAppInstallation {
-  installation_id: string;
-  app_id: string;
-  account_id: string;
-  account_login: string;
-  account_type: GithubAppAccountType;
-  linked_user_id?: string;
-  installed_by_github_id?: string;
-  installed_by_github_login?: string;
-  repository_selection: "all" | "selected";
-  permissions?: Record<string, string>;
-  status: GithubAppInstallationStatus;
-  revoke_reason?: string;
-  synced_at?: string | null;
-  revoked_at?: string | null;
-  created_at?: string;
-  updated_at?: string;
-}
-
-/** GitHub App 安装授权下的公开插件仓库摘要。 */
-export interface GithubAppInstallationRepo {
-  installation_id: string;
-  repo_external_id: string;
-  normalized_repo: string;
-  repo_url: string;
-  full_name: string;
-  owner_id: string;
-  owner_login: string;
-}
-
-/** `GET /v1/me/github-app/installations` 响应。 */
-export interface GithubAppInstallationsResponse {
-  items: GithubAppInstallation[];
-  repositories: GithubAppInstallationRepo[];
-}
-
 /** 管理员设置中的 GitHub App 非敏感配置与环境密钥状态。 */
 export interface GithubAppConfig {
   enabled: boolean;
@@ -306,32 +214,6 @@ export interface GithubAppConfig {
   client_secret_configured: boolean;
   private_key_configured: boolean;
   webhook_secret_configured: boolean;
-}
-
-/** 个人 / 管理员 API Key。 */
-export interface ApiKey {
-  id: number | string;
-  name: string;
-  user_id?: number | string;
-  scopes?: string[];
-  key?: string;
-  preview?: string;
-  created_at?: string;
-  [key: string]: unknown;
-}
-
-/** 后台用户列表项。 */
-export type AdminUser = User;
-
-/** 插件提交记录。 */
-export interface Submission {
-  id: number | string;
-  plugin_id: number | string;
-  user_id?: number | string;
-  payload?: Partial<Plugin> & Record<string, unknown>;
-  status?: PluginStatus;
-  created_at?: string;
-  [key: string]: unknown;
 }
 
 /** GitHub 仓库预取出的提交表单候选数据。 */

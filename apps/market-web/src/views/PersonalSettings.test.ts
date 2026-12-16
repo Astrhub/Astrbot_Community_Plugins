@@ -27,9 +27,10 @@ vi.mock("naive-ui", async (importOriginal) => {
 
 import PersonalSettings from "./PersonalSettings.vue";
 import SessionDeviceManager from "@/components/settings/SessionDeviceManager.vue";
+import AccessKeyManager from "@/components/settings/AccessKeyManager.vue";
 import { usePluginStore } from "@/stores/plugins";
 import { useAuthStore } from "@/stores/auth";
-import type { User, UserSession } from "@/types";
+import type { CreatedApiKey, User, UserSession } from "@/types";
 
 const aliceUser: User = {
   id: "u-alice",
@@ -138,7 +139,7 @@ async function mountSettings(user: User | null = aliceUser, options: MountSettin
     disposePinia(pinia);
   });
   await flushPromises();
-  return { wrapper, store, router, unmount };
+  return { wrapper, store, router, unmount, pluginStore };
 }
 
 beforeEach(() => {
@@ -150,6 +151,52 @@ afterEach(() => {
   while (cleanups.length) cleanups.pop()?.();
   vi.clearAllMocks();
   dialogWarning.mockReset();
+});
+
+describe("PersonalSettings one-time access key", () => {
+  it("keeps the key out of the list and clears the notice on account change", async () => {
+    const { wrapper, store, pluginStore } = await mountSettings();
+    const manager = wrapper.getComponent(AccessKeyManager);
+    const metadata = {
+      id: "key-1",
+      name: "Demo",
+      scopes: ["market:read"],
+      created_at: "2026-12-11",
+    };
+    vi.mocked(pluginStore.createMyApiKey).mockResolvedValueOnce({ ...metadata, key: "test-key" });
+    manager.vm.$emit("create", { name: metadata.name, scopes: metadata.scopes });
+    await flushPromises();
+
+    expect(manager.props("newKey")).toBe("test-key");
+    expect(manager.props("keys")).toEqual([metadata]);
+    store.currentUser = bobUser;
+    await nextTick();
+    expect(manager.props("newKey")).toBe("");
+  });
+
+  it.each(["account switch", "unmount"])("ignores a key received after %s", async (event) => {
+    const { wrapper, store, pluginStore, unmount } = await mountSettings();
+    const manager = wrapper.getComponent(AccessKeyManager);
+    const pending = deferred<CreatedApiKey>();
+    vi.mocked(pluginStore.createMyApiKey).mockReturnValueOnce(pending.promise);
+    manager.vm.$emit("create", { name: "Demo", scopes: ["market:read"] });
+    if (event === "account switch") store.currentUser = bobUser;
+    else unmount();
+
+    pending.resolve({
+      id: "key-1",
+      name: "Demo",
+      scopes: ["market:read"],
+      created_at: "2026-12-11",
+      key: "test-key",
+    });
+    await flushPromises();
+    expect(messageSuccess).not.toHaveBeenCalled();
+    if (event === "account switch") {
+      expect(manager.props("newKey")).toBe("");
+      expect(manager.props("keys")).toEqual([]);
+    }
+  });
 });
 
 describe("PersonalSettings profile bio save flow", () => {

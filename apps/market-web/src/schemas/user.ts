@@ -159,6 +159,21 @@ export const emailChangeRequestResponseSchema = z.union([
 
 export type EmailChangeRequestResult = z.output<typeof emailChangeRequestResponseSchema>;
 
+const acceptedCodeSchema = z
+  .object({
+    accepted: z.literal(true),
+    expires_in: z.number().int().positive(),
+  })
+  .loose();
+
+export const emailRegisterCodeResponseSchema = acceptedCodeSchema.extend({
+  registration_id: z.string().min(1),
+});
+
+export const passwordResetCodeResponseSchema = acceptedCodeSchema.extend({
+  reset_id: z.string().min(1),
+});
+
 export const passwordResetVerifyResponseSchema = z
   .object({
     reset: z.literal(true),

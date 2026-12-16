@@ -61,6 +61,30 @@ describe("useArtifactStore", () => {
     expect(store.loadingDetail).toBe(false);
   });
 
+  it("checks publish and revoke receipts before reporting success", async () => {
+    const retry = { artifact: artifact({ publication_status: "publishing" }), job_id: "job-1" };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json(retry))
+      .mockResolvedValueOnce(Response.json(detail()))
+      .mockResolvedValueOnce(Response.json({ artifact: retry.artifact }))
+      .mockResolvedValueOnce(Response.json({ artifact: artifact({ id: "artifact-2" }) }))
+      .mockResolvedValueOnce(
+        Response.json({ artifact: artifact({ publication_status: "revoking" }) }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    const store = useArtifactStore();
+
+    await expect(store.retryPublish("artifact-1")).resolves.toBeUndefined();
+    expect(store.detail?.artifact.id).toBe("artifact-1");
+    await expect(store.retryPublish("artifact-1")).rejects.toBeInstanceOf(ArtifactReceiptError);
+    await expect(store.revokeRelease("artifact-1", "historical", "reason")).rejects.toBeInstanceOf(
+      ArtifactReceiptError,
+    );
+    await expect(store.revokeRelease("artifact-1", "current", "reason")).resolves.toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+  });
+
   it("loads the current author's artifact list and clears loading state", async () => {
     const fetchMock = vi.fn(
       async (_input: RequestInfo | URL, _init?: RequestInit) =>

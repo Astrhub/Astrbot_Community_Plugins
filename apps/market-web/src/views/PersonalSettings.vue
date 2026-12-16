@@ -401,17 +401,23 @@ function confirmRevokeOtherSessions() {
 }
 
 async function createAccessKey(payload: Record<string, unknown>) {
+  const epoch = authStore.authEpoch;
+  const accountId = currentIdentityId.value;
+  if (!componentActive || !accountId || creatingAccessKey.value) return;
+  const isCurrent = () =>
+    componentActive && accountId === currentIdentityId.value && epoch === authStore.authEpoch;
   creatingAccessKey.value = true;
   newAccessKey.value = "";
   try {
-    const apiKey = (await createMyApiKey(payload)) as ApiKey;
-    newAccessKey.value = apiKey.key || "";
-    accessKeys.value = [apiKey, ...accessKeys.value.filter((item) => item.id !== apiKey.id)];
+    const { key, ...metadata } = await createMyApiKey(payload);
+    if (!isCurrent()) return;
+    newAccessKey.value = key;
+    accessKeys.value = [metadata, ...accessKeys.value.filter((item) => item.id !== metadata.id)];
     message.success("访问密钥已生成");
   } catch (error) {
-    message.error(error instanceof Error ? error.message : "生成访问密钥失败");
+    if (isCurrent()) message.error(error instanceof Error ? error.message : "生成访问密钥失败");
   } finally {
-    creatingAccessKey.value = false;
+    if (isCurrent()) creatingAccessKey.value = false;
   }
 }
 
@@ -425,9 +431,10 @@ function deleteAccessKey(apiKey: ApiKey) {
       const keyId = String(apiKey.id);
       accessKeyBusyIds[keyId] = "delete";
       try {
-        await deleteMyApiKey(apiKey.id);
+        const { deleted } = await deleteMyApiKey(apiKey.id);
         accessKeys.value = accessKeys.value.filter((item) => item.id !== apiKey.id);
-        message.success("访问密钥已删除");
+        if (deleted === 1) message.success("访问密钥已删除");
+        else message.info("此访问密钥已不存在");
       } catch (error) {
         message.error(error instanceof Error ? error.message : "删除访问密钥失败");
       } finally {
@@ -675,12 +682,22 @@ watch(
   { immediate: true },
 );
 
+watch(
+  [currentIdentityId, () => authStore.authEpoch],
+  () => {
+    newAccessKey.value = "";
+    creatingAccessKey.value = false;
+  },
+  { flush: "sync" },
+);
+
 watch(activeTab, (tab) => {
   if (tab === "collaboration" && currentUser.value) void refreshCollaboration();
 });
 
 onBeforeUnmount(() => {
   componentActive = false;
+  newAccessKey.value = "";
   deviceTrackingActive = false;
   invalidateDeviceState();
   pendingCurrentLogouts.clear();

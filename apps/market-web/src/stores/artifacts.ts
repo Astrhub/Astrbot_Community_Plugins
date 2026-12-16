@@ -13,6 +13,7 @@ import type {
 } from "@/types/artifacts";
 import { usePluginStore } from "./plugins";
 import {
+  artifactEnvelopeSchema,
   parseArtifactDetail,
   parseArtifactEnvelope,
   parseArtifactGroupPage,
@@ -21,7 +22,9 @@ import {
   parseAuthorRereviewResult,
   parseRetryReviewPreview,
   parseReviewContextResponse,
+  retryPublicationResponseSchema,
 } from "@/schemas/artifacts";
+import { requireMarketResponse } from "@/schemas/plugin";
 
 const PAGE_SIZE = 20;
 
@@ -411,9 +414,15 @@ export const useArtifactStore = defineStore("artifacts", () => {
   async function retryPublish(artifactId: string): Promise<void> {
     deciding.value = true;
     try {
-      await request(`/v1/admin/artifacts/${encodeURIComponent(artifactId)}/retry-publish`, {
-        method: "POST",
-      });
+      const path = `/v1/admin/artifacts/${encodeURIComponent(artifactId)}/retry-publish`;
+      const response = await request(path, { method: "POST" });
+      requireMarketResponse(
+        retryPublicationResponseSchema.refine(({ artifact }) => artifact.id === artifactId, {
+          path: ["artifact", "id"],
+        }),
+        response,
+        new ArtifactReceiptError(),
+      );
       if (!detailTargetId || detailTargetId === artifactId) await loadDetail(artifactId);
     } finally {
       deciding.value = false;
@@ -427,11 +436,19 @@ export const useArtifactStore = defineStore("artifacts", () => {
   ): Promise<void> {
     deciding.value = true;
     try {
-      await request(`/v1/admin/artifacts/${encodeURIComponent(artifactId)}/revoke`, {
+      const path = `/v1/admin/artifacts/${encodeURIComponent(artifactId)}/revoke`;
+      const response = await request(path, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ reason, target }),
       });
+      requireMarketResponse(
+        artifactEnvelopeSchema.refine(({ artifact }) => artifact.id === artifactId, {
+          path: ["artifact", "id"],
+        }),
+        response,
+        new ArtifactReceiptError(),
+      );
     } finally {
       deciding.value = false;
     }

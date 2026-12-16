@@ -1033,6 +1033,9 @@ describe("SubmitPlugin repository selection", () => {
       owner_type: "Organization",
       description: "Next plugin",
       auth_source: "github_app" as const,
+      installation_id: "42",
+      fork: false,
+      submitted: false,
     };
     vi.mocked(context.store.loadMyPluginGrants).mockResolvedValue({
       outgoing: [],
@@ -1054,6 +1057,8 @@ describe("SubmitPlugin repository selection", () => {
           plugins: [],
           invited_at: "2026-12-11T00:00:00Z",
           expires_at: "2026-12-18T00:00:00Z",
+          accepted_at: "2026-12-11T00:00:00Z",
+          ended_at: null,
           updated_at: "2026-12-11T00:00:00Z",
         },
       ],
@@ -1139,6 +1144,9 @@ describe("SubmitPlugin repository selection", () => {
       owner_type: "Organization",
       description: "Owner App repo",
       auth_source: "github_app" as const,
+      installation_id: "42",
+      fork: false,
+      submitted: false,
     };
     vi.mocked(context.store.loadMyPluginGrants).mockResolvedValue({
       outgoing: [],
@@ -1160,6 +1168,8 @@ describe("SubmitPlugin repository selection", () => {
           plugins: [],
           invited_at: "2026-12-11T00:00:00Z",
           expires_at: "2026-12-18T00:00:00Z",
+          accepted_at: "2026-12-11T00:00:00Z",
+          ended_at: null,
           updated_at: "2026-12-11T00:00:00Z",
         },
       ],
@@ -1249,6 +1259,8 @@ describe("SubmitPlugin repository selection", () => {
           plugins: [],
           invited_at: "2026-12-11T00:00:00Z",
           expires_at: "2026-12-18T00:00:00Z",
+          accepted_at: "2026-12-11T00:00:00Z",
+          ended_at: null,
           updated_at: "2026-12-11T00:00:00Z",
         },
       ],

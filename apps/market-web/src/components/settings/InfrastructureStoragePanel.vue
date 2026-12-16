@@ -610,6 +610,7 @@ import {
   TrashOutline,
 } from "@vicons/ionicons5";
 import { usePluginStore } from "@/stores/plugins";
+import { requireMarketResponse } from "@/schemas/plugin";
 import {
   parseStorageBindingListResponse,
   parseStorageBindingUpdateResponse,
@@ -619,6 +620,9 @@ import {
   parseStorageProfileListResponse,
   parseStorageProfileTestResult,
   parseStorageProfileUpdatePayload,
+  storageBindingDeleteResponseSchema,
+  storageMigrationItemSchema,
+  storageProfileItemSchema,
 } from "@/schemas/storage";
 import type {
   LocalStorageMode,
@@ -1187,11 +1191,16 @@ function buildConfigAndSecret(): {
   return { config, secret };
 }
 
+const STORAGE_WRITE_UNCONFIRMED = "存储操作结果无法确认，请先刷新后核对";
+
 async function saveProfile() {
   busyAction.value = "save-profile";
   try {
     const { config, secret } = buildConfigAndSecret();
-    if (editingProfile.value) {
+    const editing = editingProfile.value;
+    const id = editing?.id ?? profileForm.id.trim();
+    let raw: unknown;
+    if (editing) {
       const payload: StorageProfileUpdatePayload = {
         name: profileForm.name.trim(),
         config,
@@ -1201,17 +1210,13 @@ async function saveProfile() {
         setFeedback("error", "存储配置无效，请检查名称与配置内容");
         return;
       }
-      await apiRequest(
-        `/v1/admin/storage/profiles/${encodeURIComponent(editingProfile.value.id)}`,
-        {
-          method: "PATCH",
-          body: JSON.stringify(payload),
-        },
-      );
-      setFeedback("success", `已更新存储配置 ${editingProfile.value.id}。`);
+      raw = await apiRequest(`/v1/admin/storage/profiles/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      });
     } else {
       const payload: StorageProfileCreatePayload = {
-        id: profileForm.id.trim(),
+        id,
         name: profileForm.name.trim(),
         backend: profileForm.backend,
         config,
@@ -1221,15 +1226,19 @@ async function saveProfile() {
         setFeedback("error", "存储配置无效，请检查配置 ID、名称与配置内容");
         return;
       }
-      await apiRequest("/v1/admin/storage/profiles", {
+      raw = await apiRequest("/v1/admin/storage/profiles", {
         method: "POST",
         body: JSON.stringify(payload),
       });
-      setFeedback("success", `已创建存储配置 ${payload.id}。`);
     }
     profileModalOpen.value = false;
-    // 保存成功后清掉表单里的明文凭据。
     resetProfileForm();
+    requireMarketResponse(
+      storageProfileItemSchema.refine((profile) => profile.id === id, { path: ["id"] }),
+      raw,
+      STORAGE_WRITE_UNCONFIRMED,
+    );
+    setFeedback("success", editing ? `已更新存储配置 ${id}。` : `已创建存储配置 ${id}。`);
     await loadAll();
   } catch (err) {
     setFeedback("error", err instanceof Error ? err.message : "保存存储配置失败");
@@ -1275,11 +1284,12 @@ async function confirmBindPurpose() {
   busyAction.value = `bind:${purpose}`;
   try {
     if (purpose === "comment-image" && targetProfileId === DEFAULT_AVATAR_FALLBACK_OPTION) {
-      await apiRequest(`/v1/admin/storage/bindings/${encodeURIComponent(purpose)}`, {
+      const raw = await apiRequest(`/v1/admin/storage/bindings/${encodeURIComponent(purpose)}`, {
         method: "DELETE",
       });
       bindConfirmOpen.value = false;
       pendingBindPurpose.value = null;
+      requireMarketResponse(storageBindingDeleteResponseSchema, raw, STORAGE_WRITE_UNCONFIRMED);
       setFeedback("success", "已将评论图片恢复为默认复用头像存储。");
     } else {
       const raw = await apiRequest(`/v1/admin/storage/bindings/${encodeURIComponent(purpose)}`, {
@@ -1320,19 +1330,28 @@ async function confirmDecommission() {
   const action = decommissionAction.value;
   busyAction.value = `${action}:${target.id}`;
   try {
-    if (action === "retire") {
-      await apiRequest(`/v1/admin/storage/profiles/${encodeURIComponent(target.id)}/retire`, {
-        method: "POST",
-      });
-      setFeedback("success", `存储配置 ${target.id} 已退役并撤销凭据。`);
-    } else {
-      await apiRequest(`/v1/admin/storage/profiles/${encodeURIComponent(target.id)}`, {
-        method: "DELETE",
-      });
-      setFeedback("success", `存储配置 ${target.id} 已移除并保留审计记录。`);
-    }
+    const path = `/v1/admin/storage/profiles/${encodeURIComponent(target.id)}`;
+    const retiring = action === "retire";
+    const raw = await apiRequest(retiring ? `${path}/retire` : path, {
+      method: retiring ? "POST" : "DELETE",
+    });
     decommissionConfirmOpen.value = false;
     decommissionTarget.value = null;
+    requireMarketResponse(
+      storageProfileItemSchema
+        .refine((profile) => profile.id === target.id, { path: ["id"] })
+        .refine((profile) => profile.status === (retiring ? "retired" : "removed"), {
+          path: ["status"],
+        }),
+      raw,
+      STORAGE_WRITE_UNCONFIRMED,
+    );
+    setFeedback(
+      "success",
+      retiring
+        ? `存储配置 ${target.id} 已退役并撤销凭据。`
+        : `存储配置 ${target.id} 已移除并保留审计记录。`,
+    );
     await loadAll();
   } catch (err) {
     setFeedback("error", err instanceof Error ? err.message : "下线存储配置失败");
@@ -1348,10 +1367,18 @@ async function runMigrationAction(
   const key = action === "retry-failed" ? `retry:${migrationId}` : `${action}:${migrationId}`;
   busyAction.value = key;
   try {
-    await apiRequest(`/v1/admin/storage/migrations/${encodeURIComponent(migrationId)}/${action}`, {
+    const path = `/v1/admin/storage/migrations/${encodeURIComponent(migrationId)}/${action}`;
+    const raw = await apiRequest(path, {
       method: "POST",
       ...(action === "import-unknown" ? { body: JSON.stringify({}) } : {}),
     });
+    requireMarketResponse(
+      storageMigrationItemSchema.refine((migration) => migration.id === migrationId, {
+        path: ["id"],
+      }),
+      raw,
+      STORAGE_WRITE_UNCONFIRMED,
+    );
     const labels = {
       pause: "已暂停迁移任务",
       resume: "已恢复迁移任务",

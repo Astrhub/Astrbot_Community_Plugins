@@ -5,13 +5,13 @@ import type {
   AnnouncementImageUpload,
   AdminUser,
   ApiKey,
+  CreatedApiKey,
   AppNotification,
   Comment,
   CommentImageUpload,
   DelegatedGrantRepositoriesResponse,
   GithubAppInstallation,
   GithubAppInstallationsResponse,
-  GithubPluginRepository,
   HelpSection,
   OAuthProviderKey,
   PageOptions,
@@ -36,6 +36,9 @@ import { API_BASE_URL, BASE_URL, apiErrorMessage, normalizeBaseUrl } from "@/uti
 import { useSiteStore } from "./site";
 import { useAuthStore } from "./auth";
 import {
+  adminPluginSubmissionSchema,
+  adminPluginSubmissionsResponseSchema,
+  matchesMarketId,
   normalizePluginCategory,
   normalizePluginTags,
   parsePluginItem,
@@ -43,7 +46,9 @@ import {
   parsePluginSearchResponse,
   parsePluginSubmissionMetadataPreview,
   parsePluginSubmissionReceipt,
+  pluginPortfolioResponseSchema,
   requireMarketResponse,
+  warnMarketResponse,
   PLUGIN_CATEGORY_VALUES,
 } from "@/schemas/plugin";
 import {
@@ -68,6 +73,22 @@ import {
   requirePluginDetail,
   requirePluginReceipt,
 } from "@/schemas/pluginDetail";
+import {
+  adminUserDeleteSchema,
+  adminUsersResponseSchema,
+  requireAdminUser,
+} from "@/schemas/adminUser";
+import { apiKeyDeleteSchema, apiKeysResponseSchema, createdApiKeySchema } from "@/schemas/apiKey";
+import { pluginRepositoriesResponseSchema } from "@/schemas/gitRepository";
+import {
+  githubAppInstallationsResponseSchema,
+  requireGithubAppInstallation,
+} from "@/schemas/githubApp";
+import {
+  delegatedGrantRepositoriesResponseSchema,
+  pluginManagementGrantsResponseSchema,
+  requirePluginManagementGrant,
+} from "@/schemas/pluginGrant";
 
 export { normalizePluginCategory, normalizePluginTags, PLUGIN_CATEGORY_VALUES };
 
@@ -428,12 +449,15 @@ export const usePluginStore = defineStore("plugins", () => {
     return filteredPlugins.value.slice(start, start + pageSize.value);
   });
 
-  function parsePluginItems(rawItems: unknown[]): Plugin[] {
+  function parsePluginItems(rawItems: unknown[], field: string, context: string): Plugin[] {
     const items: Plugin[] = [];
-    for (const rawItem of rawItems) {
+    const droppedPaths: string[] = [];
+    for (const [index, rawItem] of rawItems.entries()) {
       const parsed = parsePluginItem(rawItem, items.length);
       if (parsed) items.push(parsed);
+      else droppedPaths.push(`${field}.${index}`);
     }
+    if (droppedPaths.length) warnMarketResponse(context, droppedPaths);
     return items;
   }
 
@@ -512,34 +536,32 @@ export const usePluginStore = defineStore("plugins", () => {
       cache: "no-store",
     });
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || "加载插件审核列表失败");
-    if (!data || typeof data !== "object" || Array.isArray(data) || !Array.isArray(data.items)) {
-      throw new Error("插件审核列表响应异常");
-    }
-    const rawItems: unknown[] = Array.isArray(data.items) ? data.items : [];
+    if (!response.ok) throw new Error(data?.error || "加载插件审核列表失败");
+    const context = "插件审核列表响应异常";
+    const { items } = requireMarketResponse(adminPluginSubmissionsResponseSchema, data, context);
     const normalized: Plugin[] = [];
-    for (const rawItem of rawItems) {
-      if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) continue;
-      const submission = rawItem as Record<string, unknown>;
-      const rawPayload = submission.payload;
-      const payload =
-        rawPayload && typeof rawPayload === "object" && !Array.isArray(rawPayload)
-          ? (rawPayload as Record<string, unknown>)
-          : {};
+    const droppedPaths: string[] = [];
+    for (const [index, rawItem] of items.entries()) {
+      const submission = adminPluginSubmissionSchema.safeParse(rawItem);
+      if (!submission.success) {
+        droppedPaths.push(`items.${index}`);
+        continue;
+      }
+      const { payload, plugin_id, id, status } = submission.data;
       const parsed = parsePluginItem(
         {
           ...payload,
-          id: submission.plugin_id ?? payload.id,
-          submission_id: submission.id,
-          status: submission.status || "pending",
+          id: plugin_id ?? payload?.id,
+          submission_id: id,
+          status: status || "pending",
         },
         normalized.length,
       );
       if (parsed) normalized.push(parsed);
+      else droppedPaths.push(`items.${index}`);
     }
-    if (rawItems.length > 0 && normalized.length === 0) {
-      throw new Error("插件审核列表响应异常");
-    }
+    if (droppedPaths.length) warnMarketResponse(context, droppedPaths);
+    if (items.length > 0 && normalized.length === 0) throw new Error(context);
     return normalized;
   }
 
@@ -549,13 +571,11 @@ export const usePluginStore = defineStore("plugins", () => {
       cache: "no-store",
     });
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || "加载用户列表失败");
-    return data.items || [];
+    if (!response.ok) throw new Error(data?.error || "加载用户列表失败");
+    return requireMarketResponse(adminUsersResponseSchema, data, "用户列表响应异常").items;
   }
 
-  async function createInternalUser(
-    payload: Record<string, unknown>,
-  ): Promise<Record<string, unknown>> {
+  async function createInternalUser(payload: Record<string, unknown>): Promise<AdminUser> {
     const response = await fetch(`${apiBaseUrl}/v1/core/users`, {
       method: "POST",
       credentials: "include",
@@ -563,14 +583,11 @@ export const usePluginStore = defineStore("plugins", () => {
       body: JSON.stringify(payload),
     });
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || "创建用户失败");
-    return data;
+    if (!response.ok) throw new Error(data?.error || "创建用户失败");
+    return requireAdminUser(data);
   }
 
-  async function updateAdminUserRole(
-    userId: number | string,
-    role: string,
-  ): Promise<Record<string, unknown>> {
+  async function updateAdminUserRole(userId: number | string, role: string): Promise<AdminUser> {
     const response = await fetch(`${apiBaseUrl}/v1/core/admins/${userId}`, {
       method: "POST",
       credentials: "include",
@@ -578,14 +595,14 @@ export const usePluginStore = defineStore("plugins", () => {
       body: JSON.stringify({ role }),
     });
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || "更新用户角色失败");
-    return data;
+    if (!response.ok) throw new Error(data?.error || "更新用户角色失败");
+    return requireAdminUser(data, userId);
   }
 
   async function muteAdminUser(
     userId: number | string,
     payload: string | Record<string, unknown>,
-  ): Promise<Record<string, unknown>> {
+  ): Promise<AdminUser> {
     const body = typeof payload === "string" ? { muted_until: payload } : payload;
     const response = await fetch(`${apiBaseUrl}/v1/admin/users/${userId}/mute`, {
       method: "POST",
@@ -594,28 +611,39 @@ export const usePluginStore = defineStore("plugins", () => {
       body: JSON.stringify(body || {}),
     });
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || "封禁用户失败");
-    return data;
+    if (!response.ok) throw new Error(data?.error || "封禁用户失败");
+    return requireAdminUser(data, userId);
   }
 
-  async function unmuteAdminUser(userId: number | string): Promise<Record<string, unknown>> {
+  async function unmuteAdminUser(userId: number | string): Promise<AdminUser> {
     const response = await fetch(`${apiBaseUrl}/v1/admin/users/${userId}/unmute`, {
       method: "POST",
       credentials: "include",
     });
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || "解除封禁失败");
-    return data;
+    if (!response.ok) throw new Error(data?.error || "解除封禁失败");
+    return requireAdminUser(data, userId);
   }
 
-  async function deleteAdminUser(userId: number | string): Promise<Record<string, unknown>> {
+  async function deleteAdminUser(userId: number | string) {
     const response = await fetch(`${apiBaseUrl}/v1/core/users/${userId}`, {
       method: "DELETE",
       credentials: "include",
     });
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || "删除用户失败");
-    return data;
+    if (!response.ok) throw new Error(data?.error || "删除用户失败");
+    const message = "无法确认用户已删除，请刷新后核对";
+    const receipt = requireMarketResponse(
+      adminUserDeleteSchema
+        .refine(({ id }) => id === undefined || matchesMarketId(id, userId), { path: ["id"] })
+        .refine(({ user_id }) => user_id === undefined || matchesMarketId(user_id, userId), {
+          path: ["user_id"],
+        }),
+      data,
+      message,
+    );
+    if (!receipt.deleted) throw new Error(message);
+    return receipt;
   }
 
   async function loadMyPluginPortfolio(): Promise<{
@@ -627,27 +655,13 @@ export const usePluginStore = defineStore("plugins", () => {
       cache: "no-store",
     });
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || "加载我的插件失败");
-    if (!data || typeof data !== "object" || !Array.isArray(data.items)) {
-      throw new Error("我的插件列表响应异常");
-    }
-    if (
-      data.delegated_items !== undefined &&
-      data.delegated_items !== null &&
-      !Array.isArray(data.delegated_items)
-    ) {
-      throw new Error("我的插件列表响应异常");
-    }
-    const delegated: unknown[] = Array.isArray(data.delegated_items) ? data.delegated_items : [];
-    const normalizedItems = parsePluginItems(data.items);
-    if (data.items.length > 0 && normalizedItems.length === 0) {
-      throw new Error("我的插件列表响应异常");
-    }
-    const parsedDelegated = parsePluginItems(delegated);
-    if (delegated.length > 0 && parsedDelegated.length === 0 && import.meta.env.DEV) {
-      console.warn(`[plugin] 已丢弃 ${delegated.length} 条无法识别的委托插件记录`);
-    }
-    myDelegatedPlugins.value = parsedDelegated;
+    if (!response.ok) throw new Error(data?.error || "加载我的插件失败");
+    const context = "我的插件列表响应异常";
+    const portfolio = requireMarketResponse(pluginPortfolioResponseSchema, data, context);
+    const { items, delegated_items } = portfolio;
+    const normalizedItems = parsePluginItems(items, "items", context);
+    if (items.length > 0 && normalizedItems.length === 0) throw new Error(context);
+    myDelegatedPlugins.value = parsePluginItems(delegated_items ?? [], "delegated_items", context);
     return { items: normalizedItems, delegated_items: myDelegatedPlugins.value };
   }
 
@@ -663,10 +677,8 @@ export const usePluginStore = defineStore("plugins", () => {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(apiErrorMessage(data, "加载协作授权失败"));
-    return {
-      outgoing: Array.isArray(data.outgoing) ? data.outgoing : [],
-      incoming: Array.isArray(data.incoming) ? data.incoming : [],
-    };
+    const message = "协作授权列表响应异常";
+    return requireMarketResponse(pluginManagementGrantsResponseSchema, data, message);
   }
 
   async function createPluginGrant(payload: {
@@ -683,7 +695,7 @@ export const usePluginStore = defineStore("plugins", () => {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(apiErrorMessage(data, "发起协作邀请失败"));
-    return data as PluginManagementGrant;
+    return requirePluginManagementGrant(data);
   }
 
   async function updatePluginGrant(
@@ -701,7 +713,7 @@ export const usePluginStore = defineStore("plugins", () => {
     );
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(apiErrorMessage(data, "更新协作授权失败"));
-    return data as PluginManagementGrant;
+    return requirePluginManagementGrant(data, grantId);
   }
 
   async function revokePluginGrant(grantId: string): Promise<PluginManagementGrant> {
@@ -714,7 +726,7 @@ export const usePluginStore = defineStore("plugins", () => {
     );
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(apiErrorMessage(data, "撤销协作授权失败"));
-    return data as PluginManagementGrant;
+    return requirePluginManagementGrant(data, grantId);
   }
 
   async function mutatePluginGrant(
@@ -731,7 +743,7 @@ export const usePluginStore = defineStore("plugins", () => {
     );
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(apiErrorMessage(data, fallback));
-    return data as PluginManagementGrant;
+    return requirePluginManagementGrant(data, grantId);
   }
 
   async function acceptPluginGrant(grantId: string): Promise<PluginManagementGrant> {
@@ -758,26 +770,11 @@ export const usePluginStore = defineStore("plugins", () => {
     );
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(apiErrorMessage(data, "加载主号授权仓库失败"));
-    const items: unknown[] = Array.isArray(data.items) ? data.items : [];
-    return {
-      items: items.map((item) => {
-        const repo = item as Partial<GithubPluginRepository> & { repo_url?: string };
-        return {
-          id: String(repo.id ?? ""),
-          name: String(repo.name ?? ""),
-          full_name: String(repo.full_name ?? ""),
-          repo: String(repo.repo || repo.repo_url || ""),
-          owner: String(repo.owner ?? ""),
-          owner_type: String(repo.owner_type || "User"),
-          description: String(repo.description ?? ""),
-          fork: repo.fork === true,
-          submitted: repo.submitted === true,
-          auth_source: "github_app" as const,
-          installation_id: repo.installation_id ? String(repo.installation_id) : null,
-        };
-      }),
-      has_github_app_installations: data.has_github_app_installations === true,
-    };
+    return requireMarketResponse(
+      delegatedGrantRepositoriesResponseSchema,
+      data,
+      "主号授权仓库列表响应异常",
+    );
   }
 
   async function loadMyApiKeys(): Promise<ApiKey[]> {
@@ -786,32 +783,43 @@ export const usePluginStore = defineStore("plugins", () => {
       cache: "no-store",
     });
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || "加载访问密钥失败");
-    return data.items || [];
+    if (!response.ok) throw new Error(data?.error || "加载访问密钥失败");
+    return requireMarketResponse(apiKeysResponseSchema, data, "访问密钥列表响应异常").items;
   }
 
-  async function createMyApiKey(
-    payload: Record<string, unknown>,
-  ): Promise<Record<string, unknown>> {
+  async function createMyApiKey(payload: Record<string, unknown>): Promise<CreatedApiKey> {
     const response = await fetch(`${apiBaseUrl}/v1/me/api-keys`, {
       method: "POST",
       credentials: "include",
+      cache: "no-store",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(payload),
     });
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || "生成访问密钥失败");
-    return data;
+    if (!response.ok) throw new Error(data?.error || "生成访问密钥失败");
+    return requireMarketResponse(
+      createdApiKeySchema,
+      data,
+      "访问密钥生成结果无法确认，请刷新后核对",
+    );
   }
 
-  async function deleteMyApiKey(keyId: number | string): Promise<Record<string, unknown>> {
+  async function deleteMyApiKey(keyId: number | string) {
     const response = await fetch(`${apiBaseUrl}/v1/me/api-keys/${encodeURIComponent(keyId)}`, {
       method: "DELETE",
       credentials: "include",
     });
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || "删除访问密钥失败");
-    return data;
+    if (!response.ok) throw new Error(data?.error || "删除访问密钥失败");
+    return requireMarketResponse(
+      apiKeyDeleteSchema
+        .refine(({ id }) => id === undefined || matchesMarketId(id, keyId), { path: ["id"] })
+        .refine(({ api_key_id }) => matchesMarketId(api_key_id ?? keyId, keyId), {
+          path: ["api_key_id"],
+        }),
+      data,
+      "访问密钥删除结果无法确认，请刷新后核对",
+    );
   }
 
   function updatePluginInList(plugin: Plugin): void {
@@ -1332,10 +1340,11 @@ export const usePluginStore = defineStore("plugins", () => {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(apiErrorMessage(data, "加载 GitHub App 授权失败"));
-    return {
-      items: Array.isArray(data.items) ? data.items : [],
-      repositories: Array.isArray(data.repositories) ? data.repositories : [],
-    };
+    return requireMarketResponse(
+      githubAppInstallationsResponseSchema,
+      data,
+      "GitHub App 授权列表响应异常",
+    );
   }
 
   async function syncGithubAppInstallation(installationId: string): Promise<GithubAppInstallation> {
@@ -1348,7 +1357,7 @@ export const usePluginStore = defineStore("plugins", () => {
     );
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(apiErrorMessage(data, "同步 GitHub App 安装失败"));
-    return data.installation as GithubAppInstallation;
+    return requireGithubAppInstallation(data, installationId);
   }
 
   async function unlinkGithubAppInstallation(
@@ -1363,7 +1372,7 @@ export const usePluginStore = defineStore("plugins", () => {
     );
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(apiErrorMessage(data, "解除 GitHub App 绑定失败"));
-    return data.installation as GithubAppInstallation;
+    return requireGithubAppInstallation(data, installationId);
   }
 
   async function submitPlugin(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -1408,47 +1417,31 @@ export const usePluginStore = defineStore("plugins", () => {
   }
 
   async function loadGithubRepositories(page = 1): Promise<PluginRepositoriesResponse> {
-    const response = await fetch(`${apiBaseUrl}/v1/me/github/repositories?page=${page}`, {
-      credentials: "include",
-      cache: "no-store",
-    });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok)
-      throw Object.assign(new Error(apiErrorMessage(data, "仓库列表加载失败")), {
-        code: data.code,
-      });
-    return {
-      items: Array.isArray(data.items) ? data.items : [],
-      next_page: typeof data.next_page === "number" ? data.next_page : null,
-      restricted_organizations: Array.isArray(data.restricted_organizations)
-        ? data.restricted_organizations.map(String)
-        : [],
-    };
+    return loadProviderRepositories("github", page);
   }
 
   async function loadProviderRepositories(
     provider: OAuthProviderKey,
     page = 1,
   ): Promise<PluginRepositoriesResponse> {
-    if (provider === "github") {
-      return loadGithubRepositories(page);
-    }
-    const response = await fetch(
-      `${apiBaseUrl}/v1/me/git/${encodeURIComponent(provider)}/repositories?page=${page}`,
-      {
-        credentials: "include",
-        cache: "no-store",
-      },
-    );
+    const path = provider === "github" ? "github" : `git/${encodeURIComponent(provider)}`;
+    const response = await fetch(`${apiBaseUrl}/v1/me/${path}/repositories?page=${page}`, {
+      credentials: "include",
+      cache: "no-store",
+    });
     const data = await response.json().catch(() => ({}));
     if (!response.ok)
       throw Object.assign(new Error(apiErrorMessage(data, "仓库列表加载失败")), {
-        code: data.code,
+        code: data?.code,
       });
-    return {
-      items: Array.isArray(data.items) ? data.items : [],
-      next_page: typeof data.next_page === "number" ? data.next_page : null,
-    };
+    const result = requireMarketResponse(
+      pluginRepositoriesResponseSchema,
+      data,
+      "仓库列表响应异常",
+    );
+    return provider === "github"
+      ? { ...result, restricted_organizations: result.restricted_organizations ?? [] }
+      : result;
   }
 
   function setSearchQuery(query: string): void {
