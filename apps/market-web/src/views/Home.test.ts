@@ -66,10 +66,14 @@ describe("Home plugin list states", () => {
     expect(wrapper.text()).toContain("加载插件列表失败，请稍后重试");
     expect(wrapper.text()).not.toContain("当前没有可用的插件数据");
 
-    await wrapper.get(".retry-button").trigger("click");
+    const retryButton = wrapper.get(".retry-button");
+    expect(retryButton.attributes("disabled")).toBeUndefined();
+    void retryButton.trigger("click");
+    expect(usePluginStore(pinia).isLoading).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
     await flushPromises();
-
     expect(fetchMock.mock.calls[1]?.[1]).toEqual({ cache: "reload" });
+
     expect(wrapper.text()).toContain("当前没有可用的插件数据");
     expect(wrapper.find(".plugins-error-banner").exists()).toBe(false);
     wrapper.unmount();

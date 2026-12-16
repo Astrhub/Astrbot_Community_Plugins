@@ -121,27 +121,16 @@ export function parsePluginItem(raw: unknown, index: number): Plugin | null {
 
   const parsed = pluginItemSchema.safeParse(raw);
   if (!parsed.success) return null;
-  const item = parsed.data as Record<string, unknown>;
-  const normalizedName = typeof item.name === "string" ? item.name : "";
-  const name = normalizedName || (normalizedId !== null ? String(normalizedId) : "");
+  const item = parsed.data;
+  const name = item.name || (normalizedId !== null ? String(normalizedId) : "");
   if (!name) return null;
 
   return {
     ...item,
     id: normalizedId ?? name,
     name,
-    display_name: item.display_name as string,
-    version: item.version as string,
-    logo: item.logo as string,
-    tags: item.tags as string[],
-    category: item.category as PluginCategory,
-    stars: item.stars as number,
-    likes: item.likes as number,
-    comments_count: item.comments_count as number,
-    download_count: item.download_count as number,
-    cdn_whitelist: item.cdn_whitelist as boolean,
     list_index: index,
-  } as Plugin;
+  };
 }
 
 /** `/v1/plugins` 列表的解析结果。 */
@@ -202,5 +191,6 @@ export function parsePluginSearchResponse(raw: unknown): Map<string, number> | n
     if (typeof score !== "number" || !Number.isFinite(score)) continue;
     scores.set(id, score);
   }
+  if (items.length > 0 && scores.size === 0) return null;
   return scores;
 }

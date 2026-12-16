@@ -405,9 +405,15 @@ function normalizeQuery(query: Record<string, unknown>): Record<string, string> 
       </nav>
     </div>
 
-    <div v-if="pluginsError && plugins.length > 0" class="plugins-error-banner" role="alert">
+    <div
+      v-if="pluginsError && plugins.length > 0 && !isLoading"
+      class="plugins-error-banner"
+      role="alert"
+    >
       <span>{{ pluginsError }}</span>
-      <button type="button" class="retry-button" @click="retryLoadPlugins">重试</button>
+      <button type="button" class="retry-button" :disabled="isLoading" @click="retryLoadPlugins">
+        重试
+      </button>
     </div>
 
     <main :class="viewMode === 'waterfall' ? 'plugins-waterfall' : 'plugins-grid'">
@@ -421,7 +427,9 @@ function normalizeQuery(query: Record<string, unknown>): Record<string, string> 
         <n-icon size="40"><alert-circle-outline /></n-icon>
         <h2>插件列表加载失败</h2>
         <p>{{ pluginsError }}</p>
-        <button type="button" class="retry-button" @click="retryLoadPlugins">重试</button>
+        <button type="button" class="retry-button" :disabled="isLoading" @click="retryLoadPlugins">
+          重试
+        </button>
       </div>
 
       <div v-else-if="filteredPlugins.length === 0" class="empty-state">

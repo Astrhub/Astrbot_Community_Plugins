@@ -158,5 +158,6 @@ describe("plugin schemas", () => {
     expect(parsePluginSearchResponse(null)).toBeNull();
     expect(parsePluginSearchResponse([])).toBeNull();
     expect(parsePluginSearchResponse({ items: null })).toBeNull();
+    expect(parsePluginSearchResponse({ items: [{ id: "p1" }, null] })).toBeNull();
   });
 });

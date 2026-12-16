@@ -142,6 +142,13 @@ describe("plugin list response handling", () => {
 
     vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(jsonResponse({ items: "invalid" })));
     await expect(store.loadMyPluginPortfolio()).rejects.toThrow("我的插件列表响应异常");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(jsonResponse({ items: [null, {}] })));
+    await expect(store.loadMyPluginPortfolio()).rejects.toThrow("我的插件列表响应异常");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce(jsonResponse({ items: [], delegated_items: "invalid" })),
+    );
+    await expect(store.loadMyPluginPortfolio()).rejects.toThrow("我的插件列表响应异常");
   });
 
   it("skips damaged submissions when loading the admin plugin list", async () => {
@@ -173,7 +180,10 @@ describe("plugin list response handling", () => {
   it("surfaces malformed admin list responses instead of showing an empty list", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(jsonResponse({ items: "invalid" })));
     setActivePinia(createPinia());
-    const store = usePluginStore();
-    await expect(store.loadAdminPlugins()).rejects.toThrow("插件审核列表响应异常");
+    await expect(usePluginStore().loadAdminPlugins()).rejects.toThrow("插件审核列表响应异常");
+
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(jsonResponse({ items: [null] })));
+    setActivePinia(createPinia());
+    await expect(usePluginStore().loadAdminPlugins()).rejects.toThrow("插件审核列表响应异常");
   });
 });

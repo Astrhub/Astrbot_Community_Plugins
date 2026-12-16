@@ -487,10 +487,7 @@ export const usePluginStore = defineStore("plugins", () => {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "加载插件审核列表失败");
-    if (!data || typeof data !== "object") {
-      throw new Error("插件审核列表响应异常");
-    }
-    if (data.items !== undefined && data.items !== null && !Array.isArray(data.items)) {
+    if (!data || typeof data !== "object" || Array.isArray(data) || !Array.isArray(data.items)) {
       throw new Error("插件审核列表响应异常");
     }
     const rawItems: unknown[] = Array.isArray(data.items) ? data.items : [];
@@ -513,6 +510,9 @@ export const usePluginStore = defineStore("plugins", () => {
         normalized.length,
       );
       if (parsed) normalized.push(parsed);
+    }
+    if (rawItems.length > 0 && normalized.length === 0) {
+      throw new Error("插件审核列表响应异常");
     }
     return normalized;
   }
@@ -605,9 +605,23 @@ export const usePluginStore = defineStore("plugins", () => {
     if (!data || typeof data !== "object" || !Array.isArray(data.items)) {
       throw new Error("我的插件列表响应异常");
     }
+    if (
+      data.delegated_items !== undefined &&
+      data.delegated_items !== null &&
+      !Array.isArray(data.delegated_items)
+    ) {
+      throw new Error("我的插件列表响应异常");
+    }
     const delegated: unknown[] = Array.isArray(data.delegated_items) ? data.delegated_items : [];
     const normalizedItems = parsePluginItems(data.items);
-    myDelegatedPlugins.value = parsePluginItems(delegated);
+    const parsedDelegated = parsePluginItems(delegated);
+    if (
+      (data.items.length > 0 && normalizedItems.length === 0) ||
+      (delegated.length > 0 && parsedDelegated.length === 0)
+    ) {
+      throw new Error("我的插件列表响应异常");
+    }
+    myDelegatedPlugins.value = parsedDelegated;
     return { items: normalizedItems, delegated_items: myDelegatedPlugins.value };
   }
 
