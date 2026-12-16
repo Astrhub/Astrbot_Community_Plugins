@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
-import { submitPluginReport } from "./pluginReportApi";
+import { listPluginReports, resolvePluginReport, submitPluginReport } from "./pluginReportApi";
 import { checkReportText } from "./pluginReports";
 
 describe("plugin report text", () => {
@@ -40,5 +40,51 @@ describe("report submission errors", () => {
       message,
       code: "code" in payload ? payload.code : "",
     });
+  });
+});
+
+describe("plugin report response contracts", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("rejects a successful submission without a receipt ID", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        Response.json(
+          {
+            status: "pending",
+            created_at: "2026-12-05T00:00:00Z",
+          },
+          { status: 201 },
+        ),
+      ),
+    );
+    await expect(
+      submitPluginReport("/market", "p1", "other", "字".repeat(25)),
+    ).rejects.toMatchObject({ status: 201, code: "invalid_response" });
+  });
+
+  it("rejects a malformed pagination envelope", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(Response.json({ items: [], total: 0, limit: 20, offset: "0" })),
+    );
+    await expect(
+      listPluginReports("/market", "pending", 1, new AbortController().signal),
+    ).rejects.toMatchObject({ status: 200, code: "invalid_response" });
+  });
+
+  it.each([
+    [
+      { error: "该举报已经处理", code: "plugin_report_already_resolved" },
+      "plugin_report_already_resolved",
+    ],
+    [{ message: "该举报已经处理", code: "resolved" }, "resolved"],
+    ["该举报已经处理", ""],
+  ] as const)("preserves the message and code from HTTP detail %j", async (detail, code) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ detail }, { status: 409 })));
+    await expect(resolvePluginReport("/market", "r1", "dismissed", "已核查")).rejects.toMatchObject(
+      { status: 409, code, message: "该举报已经处理" },
+    );
   });
 });

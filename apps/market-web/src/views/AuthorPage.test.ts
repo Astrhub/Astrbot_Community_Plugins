@@ -127,6 +127,7 @@ async function mountAuthorPage(options: {
   username?: string;
   currentUser?: User | null;
   authorPayload?: Record<string, unknown>;
+  authorStatus?: number;
   myPlugins?: Plugin[];
   delegatedPlugins?: Plugin[];
   patchResponse?: { ok: boolean; body: Record<string, unknown> };
@@ -136,6 +137,7 @@ async function mountAuthorPage(options: {
   const authorPayload = options.authorPayload || {
     username: "Alice",
     display_name: "Alice Dev",
+    bio: "",
     avatar_url: "",
     github_url: "https://github.com/alice",
     oauth_profiles: [{ provider: "github", login: "alice", url: "https://github.com/alice" }],
@@ -150,7 +152,7 @@ async function mountAuthorPage(options: {
         : new Response("{}", { status: 401 });
     }
     if (url.includes(`/v1/authors/${encodeURIComponent(username)}/plugins`)) {
-      return new Response(JSON.stringify(authorPayload), { status: 200 });
+      return new Response(JSON.stringify(authorPayload), { status: options.authorStatus ?? 200 });
     }
     if (url.endsWith("/v1/me/plugins")) {
       return new Response(
@@ -228,12 +230,34 @@ describe("AuthorPage visitor vs owner views and external link aggregation", () =
     vi.unstubAllGlobals();
   });
 
+  it.each([
+    [200, "加载失败"],
+    [404, "作者不存在"],
+  ] as const)(
+    "keeps malformed HTTP %i author data out of the page",
+    async (authorStatus, heading) => {
+      const { wrapper } = await mountAuthorPage({
+        authorStatus,
+        authorPayload: { username: "wrong-author", items: [listedPlugin] },
+      });
+      try {
+        expect(wrapper.text()).toContain(heading);
+        expect(wrapper.get("h1").text()).toBe("Alice");
+        expect(wrapper.text()).not.toContain(listedPlugin.display_name);
+      } finally {
+        wrapper.unmount();
+      }
+    },
+  );
   it("renders visitor view with aggregated top links and external open confirmation", async () => {
     const { wrapper, fetchMock } = await mountAuthorPage({
       currentUser: null,
       authorPayload: {
         username: "Alice",
         display_name: "Alice Dev",
+        bio: "",
+        avatar_url: "",
+        github_url: "https://github.com/alice",
         oauth_profiles: [
           { provider: "github", login: "alice", url: "https://github.com/alice" },
           { provider: "gitlab", login: "alice_gl", url: "https://gitlab.com/alice_gl" },
@@ -272,6 +296,9 @@ describe("AuthorPage visitor vs owner views and external link aggregation", () =
       authorPayload: {
         username: "Alice",
         display_name: "Alice Dev",
+        bio: "",
+        avatar_url: "",
+        github_url: "https://github.com/alice",
         oauth_profiles: [{ provider: "github", login: "alice", url: "https://github.com/alice" }],
         items: [{ ...listedPlugin, social_link: "https://github.com/alice" }],
       },
@@ -350,6 +377,9 @@ describe("AuthorPage visitor vs owner views and external link aggregation", () =
       authorPayload: {
         username: "Alice",
         display_name: "Alice",
+        bio: "",
+        avatar_url: "",
+        github_url: "",
         oauth_profiles: [],
         items: [],
       },
@@ -399,6 +429,9 @@ describe("AuthorPage visitor vs owner views and external link aggregation", () =
           JSON.stringify({
             username: "Alice",
             display_name: "Alice Dev",
+            bio: "",
+            avatar_url: "",
+            github_url: "",
             oauth_profiles: [],
             items: [listedPlugin],
           }),
@@ -549,6 +582,9 @@ describe("AuthorPage visitor vs owner views and external link aggregation", () =
           JSON.stringify({
             username: "Alice",
             display_name: "Alice Dev",
+            bio: "",
+            avatar_url: "",
+            github_url: "",
             oauth_profiles: [],
             items: [listedPlugin],
           }),
@@ -670,6 +706,9 @@ describe("AuthorPage visitor vs owner views and external link aggregation", () =
           JSON.stringify({
             username: "Alice",
             display_name: "Alice Dev",
+            bio: "",
+            avatar_url: "",
+            github_url: "",
             oauth_profiles: [],
             items: [listedPlugin],
           }),
@@ -681,6 +720,9 @@ describe("AuthorPage visitor vs owner views and external link aggregation", () =
           JSON.stringify({
             username: "Bob",
             display_name: "Bob Dev",
+            bio: "",
+            avatar_url: "",
+            github_url: "",
             oauth_profiles: [],
             items: [bobPlugin],
           }),
@@ -777,6 +819,9 @@ describe("AuthorPage visitor vs owner views and external link aggregation", () =
       authorPayload: {
         username: "Alice",
         display_name: "Alice Dev",
+        bio: "",
+        avatar_url: "",
+        github_url: "",
         oauth_profiles: [],
         items: [listedPlugin],
       },
@@ -848,6 +893,9 @@ describe("AuthorPage visitor vs owner views and external link aggregation", () =
       authorPayload: {
         username: "Alice",
         display_name: "Alice",
+        bio: "",
+        avatar_url: "",
+        github_url: "",
         oauth_profiles: [],
         items: [],
       },
@@ -891,6 +939,9 @@ describe("AuthorPage visitor vs owner views and external link aggregation", () =
       authorPayload: {
         username: "Alice",
         display_name: "Alice",
+        bio: "",
+        avatar_url: "",
+        github_url: "",
         oauth_profiles: [],
         items: [],
       },
@@ -911,6 +962,8 @@ describe("AuthorPage visitor vs owner views and external link aggregation", () =
       authorPayload: {
         username: "Alice",
         display_name: "Alice Dev",
+        avatar_url: "",
+        github_url: "",
         bio: "维护 **AstrBot** 插件，查看 [我的站点](https://alice.dev) 或 [发邮件](mailto:alice@example.com) ![图](https://evil.example/x.png)",
         oauth_profiles: [],
         items: [listedPlugin],
@@ -951,6 +1004,8 @@ describe("AuthorPage visitor vs owner views and external link aggregation", () =
       authorPayload: {
         username: "Alice",
         display_name: "Alice Dev",
+        avatar_url: "",
+        github_url: "",
         bio: "",
         oauth_profiles: [],
         items: [],
@@ -974,6 +1029,8 @@ describe("AuthorPage visitor vs owner views and external link aggregation", () =
       authorPayload: {
         username: "Alice",
         display_name: "Alice Dev",
+        avatar_url: "",
+        github_url: "",
         bio: "旧简介",
         oauth_profiles: [],
         items: [],

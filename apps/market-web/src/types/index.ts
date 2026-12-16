@@ -3,7 +3,7 @@
  *
  * 这些接口描述市场 API 返回的核心实体形状，供 Pinia store 与组件共享。
  * 字段以后端 `/v1/*` 端点实际返回为准；可选字段按需标注。
- * 用户、会话与站点配置的类型由 `@/schemas` 中的 Zod schema 推导，这里只做透传。
+ * 有运行时校验的 API 类型由 `@/schemas` 中的 Zod schema 推导，这里只做透传。
  */
 import type { AccountTier, OAuthIdentity, User, UserRole, UserSession } from "@/schemas/user";
 import type {
@@ -15,6 +15,26 @@ import type {
   SiteFieldsPatch,
 } from "@/schemas/site";
 
+import type { PluginReadmeResponse } from "@/schemas/pluginDetail";
+
+export type {
+  Announcement,
+  AnnouncementImageUpload,
+  AppNotification,
+  AuthorOAuthProfile,
+  CommentImageUpload,
+} from "@/schemas/community";
+export type {
+  Comment,
+  PluginChangelogDocument,
+  PluginDetail,
+  PluginReadmeResponse,
+  PluginReleaseEntry,
+  PluginVersionCdnArtifact,
+  PluginVersionCurrentSummary,
+  PluginVersionItem,
+  PluginVersionsResponse,
+} from "@/schemas/pluginDetail";
 export type { AccountTier, OAuthIdentity, User, UserRole, UserSession };
 export type { OAuthProviderKey, PublicOAuthProviderInfo };
 
@@ -53,13 +73,6 @@ export interface OAuthProviderConfig {
   callback_url: string;
   scope: string;
   api_base_url?: string;
-}
-
-/** 作者公开页外链条目。 */
-export interface AuthorOAuthProfile {
-  provider: string;
-  login: string;
-  url: string;
 }
 
 /** 插件状态。 */
@@ -208,41 +221,6 @@ export interface Plugin {
 /** `/v1/plugins` 返回的原始插件对象（字段可缺失，由归一化补全）。 */
 export type RawPlugin = Partial<Plugin> & Record<string, unknown>;
 
-/** 评论节点（支持嵌套）。 */
-export interface Comment {
-  id: number | string;
-  plugin_id?: number | string;
-  user_id?: number | string;
-  parent_id?: number | string | null;
-  public_username?: string;
-  github_login?: string;
-  github_name?: string;
-  avatar_url?: string;
-  role?: UserRole;
-  floor?: number | null;
-  is_admin?: boolean;
-  is_plugin_author?: boolean;
-  can_delete?: boolean;
-  body: string;
-  likes?: number;
-  liked?: boolean;
-  muted?: boolean;
-  deleted?: boolean;
-  deleted_by?: number | string | null;
-  deleted_at?: string | null;
-  author?: Partial<User>;
-  replies?: Comment[];
-  created_at?: string;
-  [key: string]: unknown;
-}
-
-/** 插件详情（含评论树与点赞状态）。 */
-export interface PluginDetail extends Plugin {
-  comments?: Comment[];
-  liked?: boolean;
-  readme?: string;
-}
-
 export interface PluginReadmeContext {
   owner: string;
   repo: string;
@@ -250,99 +228,10 @@ export interface PluginReadmeContext {
   path: string;
 }
 
-export interface PluginReadmeDocument {
-  content: string;
-  source_url: string;
-  fetched_at: string;
-  cached: boolean;
-  context: PluginReadmeContext;
-}
+export type PluginReadmeDocument = PluginReadmeResponse & { context: PluginReadmeContext };
 
 export type PluginDetailTab = "readme" | "changelog" | "versions" | "comments";
 
-export interface PluginReleaseEntry {
-  tag_name: string;
-  name: string;
-  body: string;
-  prerelease: boolean;
-  published_at: string;
-  html_url: string;
-  commit_sha: string;
-  provider: string;
-}
-
-export interface PluginChangelogDocument {
-  source: "file" | "releases" | "none";
-  content: string;
-  source_url: string;
-  file_path: string;
-  repo_url: string;
-  fetched_at: string;
-  cached: boolean;
-  releases: PluginReleaseEntry[];
-  upstream_error?: string;
-}
-
-export interface PluginVersionCdnArtifact {
-  artifact_id: string;
-  version: string;
-  normalized_version: string;
-  published_at: string;
-  size_bytes: number;
-  archive_sha256: string;
-  source_ref: string;
-  source_commit_sha: string;
-  download_url: string;
-}
-
-export interface PluginVersionItem {
-  version: string;
-  title: string;
-  published_at: string;
-  prerelease: boolean;
-  is_current: boolean;
-  sources: Array<"cdn" | "release">;
-  cdn: PluginVersionCdnArtifact | null;
-  release_notes: string;
-  release_url: string;
-  commit_sha: string;
-}
-
-export interface PluginVersionCurrentSummary {
-  version: string;
-  repo_version: string;
-  published_version: string;
-  cdn_enabled: boolean;
-  cdn_synced: boolean;
-  download_url: string;
-  version_updated_at: string;
-  astrbot_version: string;
-  support_platforms: string[];
-}
-
-export interface PluginVersionsResponse {
-  current: PluginVersionCurrentSummary;
-  items: PluginVersionItem[];
-  total: number;
-  cached: boolean;
-  fetched_at: string;
-  releases_error?: string;
-}
-
-/** 通知项。 */
-export interface AppNotification {
-  id: number | string;
-  user_id?: number | string;
-  type?: string;
-  title?: string;
-  body?: string;
-  metadata?: Record<string, unknown>;
-  read?: boolean;
-  created_at?: string;
-  [key: string]: unknown;
-}
-
-/** 公告。 */
 export interface GithubPluginRepository {
   id: string;
   provider?: OAuthProviderKey;
@@ -417,33 +306,6 @@ export interface GithubAppConfig {
   client_secret_configured: boolean;
   private_key_configured: boolean;
   webhook_secret_configured: boolean;
-}
-
-export interface Announcement {
-  id: number | string;
-  title: string;
-  body?: string;
-  author_user_id?: number | string;
-  author?: Partial<User>;
-  created_at?: string;
-  updated_at?: string;
-  [key: string]: unknown;
-}
-
-export interface AnnouncementImageUpload {
-  url: string;
-  content_type: string;
-  size_bytes: number;
-  sha256: string;
-}
-
-export interface CommentImageUpload {
-  url: string;
-  content_type: string;
-  size_bytes: number;
-  sha256: string;
-  width: number;
-  height: number;
 }
 
 /** 个人 / 管理员 API Key。 */

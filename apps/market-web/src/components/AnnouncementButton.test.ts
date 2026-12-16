@@ -24,7 +24,14 @@ vi.mock("naive-ui", async (importOriginal) => {
   };
 });
 
-const announcement = { id: 1, title: "站点更新", body: "欢迎使用插件市场" };
+const announcement = {
+  id: 1,
+  title: "站点更新",
+  body: "欢迎使用插件市场",
+  author_user_id: "core-1",
+  created_at: "2026-11-26T10:00:00Z",
+  updated_at: "2026-11-26T10:00:00Z",
+};
 
 function setup() {
   const pinia = createTestingPinia({ createSpy: vi.fn });
