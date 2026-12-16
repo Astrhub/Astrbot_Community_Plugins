@@ -4,6 +4,7 @@ import { createTestingPinia } from "@pinia/testing";
 import { NDropdown, NModal, NSelect, NDynamicTags } from "naive-ui";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { usePluginStore } from "../stores/plugins";
+import { useSiteStore } from "../stores/site";
 import SubmitPlugin from "./SubmitPlugin.vue";
 
 const messages = vi.hoisted(() => ({
@@ -74,6 +75,7 @@ function setup() {
   routerReplace.mockResolvedValue(undefined);
   const pinia = createTestingPinia({ createSpy: vi.fn });
   const store = usePluginStore(pinia);
+  const siteStore = useSiteStore(pinia);
   store.currentUser = { id: "user-1", github_login: "alice" } as never;
   vi.mocked(store.loadCurrentUser).mockResolvedValue(undefined);
   vi.mocked(store.loadGithubRepositories).mockResolvedValue({
@@ -82,6 +84,7 @@ function setup() {
   });
   return {
     pinia,
+    siteStore,
     store,
     mount: () => mount(SubmitPlugin, { global: { plugins: [pinia] } }),
   };
@@ -231,7 +234,7 @@ describe("SubmitPlugin repository selection", () => {
     "submits the selected CDN choice and reports the server outcome: $label / $status",
     async (scenario) => {
       const context = setup();
-      context.store.siteConfig.market.plugin_auto_approve_enabled = scenario.auto;
+      context.siteStore.siteConfig.market.plugin_auto_approve_enabled = scenario.auto;
       vi.mocked(context.store.fetchPluginSubmissionMetadata).mockResolvedValue({
         name: "astrbot_plugin_a",
         desc: "有效简介",
@@ -455,8 +458,8 @@ describe("SubmitPlugin repository selection", () => {
 
   it("supports direct repository URL submission for admins in local storage mode", async () => {
     const context = setup();
-    context.store.siteConfig.storage_mode = "local";
-    context.store.siteConfig.market.plugin_auto_approve_enabled = true;
+    context.siteStore.siteConfig.storage_mode = "local";
+    context.siteStore.siteConfig.market.plugin_auto_approve_enabled = true;
     context.store.currentUser = {
       id: "admin-1",
       internal_username: "owner",
@@ -506,7 +509,7 @@ describe("SubmitPlugin repository selection", () => {
 
   it("prompts registered email users without OAuth binding to connect OAuth before submitting", async () => {
     const context = setup();
-    context.store.siteConfig.auth.github_login_enabled = true;
+    context.siteStore.siteConfig.auth.github_login_enabled = true;
     context.store.currentUser = {
       id: "email-user-1",
       public_username: "email_only",
@@ -527,8 +530,8 @@ describe("SubmitPlugin repository selection", () => {
 
   it("lets email-only developers with a GitHub App installation select and submit App repositories", async () => {
     const context = setup();
-    context.store.siteConfig.auth.github_app_enabled = true;
-    context.store.siteConfig.auth.github_app_configured = true;
+    context.siteStore.siteConfig.auth.github_app_enabled = true;
+    context.siteStore.siteConfig.auth.github_app_configured = true;
     context.store.currentUser = {
       id: "email-dev-1",
       public_username: "email_dev",
@@ -586,11 +589,11 @@ describe("SubmitPlugin repository selection", () => {
 
   it("keeps GitHub available and marked bound when only GitHub App and GitLab OAuth are enabled", async () => {
     const context = setup();
-    context.store.siteConfig.auth.github_login_enabled = false;
-    context.store.siteConfig.auth.gitlab_login_enabled = true;
-    context.store.siteConfig.auth.github_app_enabled = true;
-    context.store.siteConfig.auth.github_app_configured = true;
-    context.store.siteConfig.auth.oauth_providers = [
+    context.siteStore.siteConfig.auth.github_login_enabled = false;
+    context.siteStore.siteConfig.auth.gitlab_login_enabled = true;
+    context.siteStore.siteConfig.auth.github_app_enabled = true;
+    context.siteStore.siteConfig.auth.github_app_configured = true;
+    context.siteStore.siteConfig.auth.oauth_providers = [
       {
         provider: "github",
         label: "GitHub",
@@ -646,11 +649,11 @@ describe("SubmitPlugin repository selection", () => {
 
   it("hides the GitHub OAuth connect button when only GitHub App can authorize GitHub", async () => {
     const context = setup();
-    context.store.siteConfig.auth.github_login_enabled = false;
-    context.store.siteConfig.auth.gitlab_login_enabled = true;
-    context.store.siteConfig.auth.github_app_enabled = true;
-    context.store.siteConfig.auth.github_app_configured = true;
-    context.store.siteConfig.auth.oauth_providers = [
+    context.siteStore.siteConfig.auth.github_login_enabled = false;
+    context.siteStore.siteConfig.auth.gitlab_login_enabled = true;
+    context.siteStore.siteConfig.auth.github_app_enabled = true;
+    context.siteStore.siteConfig.auth.github_app_configured = true;
+    context.siteStore.siteConfig.auth.oauth_providers = [
       {
         provider: "gitlab",
         label: "GitLab",
@@ -754,9 +757,9 @@ describe("SubmitPlugin repository selection", () => {
 
   it("shows the GitHub App install entry when no authorization exists or GitHub needs reconnect", async () => {
     const context = setup();
-    context.store.siteConfig.auth.github_login_enabled = true;
-    context.store.siteConfig.auth.github_app_enabled = true;
-    context.store.siteConfig.auth.github_app_configured = true;
+    context.siteStore.siteConfig.auth.github_login_enabled = true;
+    context.siteStore.siteConfig.auth.github_app_enabled = true;
+    context.siteStore.siteConfig.auth.github_app_configured = true;
     context.store.currentUser = {
       id: "email-user-2",
       role: "user",
@@ -776,9 +779,9 @@ describe("SubmitPlugin repository selection", () => {
     wrapper.unmount();
 
     const reconnect = setup();
-    reconnect.store.siteConfig.auth.github_login_enabled = true;
-    reconnect.store.siteConfig.auth.github_app_enabled = true;
-    reconnect.store.siteConfig.auth.github_app_configured = true;
+    reconnect.siteStore.siteConfig.auth.github_login_enabled = true;
+    reconnect.siteStore.siteConfig.auth.github_app_enabled = true;
+    reconnect.siteStore.siteConfig.auth.github_app_configured = true;
     reconnect.store.currentUser = {
       id: "oauth-user-1",
       github_login: "alice",
@@ -816,9 +819,9 @@ describe("SubmitPlugin repository selection", () => {
 
   it("supports switching to third-party OAuth providers and shows AstrBot v4.27.0 direct-clone hint", async () => {
     const context = setup();
-    context.store.siteConfig.auth.github_login_enabled = true;
-    context.store.siteConfig.auth.gitlab_login_enabled = true;
-    context.store.siteConfig.auth.oauth_providers = [
+    context.siteStore.siteConfig.auth.github_login_enabled = true;
+    context.siteStore.siteConfig.auth.gitlab_login_enabled = true;
+    context.siteStore.siteConfig.auth.oauth_providers = [
       {
         provider: "github",
         label: "GitHub",
@@ -929,7 +932,7 @@ describe("SubmitPlugin repository selection", () => {
 
   it("accepts third-party allowlisted HTTPS URLs in local admin direct submit mode", async () => {
     const context = setup();
-    context.store.siteConfig.storage_mode = "local";
+    context.siteStore.siteConfig.storage_mode = "local";
     context.store.currentUser = {
       id: "admin-1",
       internal_username: "owner",
@@ -961,7 +964,7 @@ describe("SubmitPlugin repository selection", () => {
 
   it("lets a pure email all_future collaborator pick owner repos and submits with owner_user_id", async () => {
     const context = setup();
-    context.store.siteConfig.market.plugin_auto_approve_enabled = true;
+    context.siteStore.siteConfig.market.plugin_auto_approve_enabled = true;
     context.store.currentUser = {
       id: "email-bob",
       public_username: "bob",
@@ -1069,7 +1072,7 @@ describe("SubmitPlugin repository selection", () => {
 
   it("keeps owner GitHub App repositories when the collaborator personal OAuth request fails", async () => {
     const context = setup();
-    context.store.siteConfig.market.plugin_auto_approve_enabled = true;
+    context.siteStore.siteConfig.market.plugin_auto_approve_enabled = true;
     context.store.currentUser = {
       id: "gitlab-bob",
       public_username: "bob",

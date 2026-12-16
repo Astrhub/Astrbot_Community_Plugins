@@ -255,13 +255,15 @@ import {
 } from "naive-ui";
 import type { SetupSavedConfig } from "@/types";
 import { usePluginStore } from "@/stores/plugins";
+import { useSiteStore } from "../stores/site";
 import ThemeModeButton from "@/components/ThemeModeButton.vue";
 
 const message = useMessage();
 const router = useRouter();
 const store = usePluginStore();
-const { setupStatus, siteConfig } = storeToRefs(store);
-const { loadSetupStatus, saveSetupConfig } = store;
+const siteStore = useSiteStore();
+const { setupStatus, siteConfig } = storeToRefs(siteStore);
+const { loadSetupStatus, saveSetupConfig } = siteStore;
 
 const isLocalMode = computed(() => setupStatus.value.storage_mode === "local");
 const steps = computed(() =>

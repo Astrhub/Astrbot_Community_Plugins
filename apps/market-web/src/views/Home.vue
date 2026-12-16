@@ -12,10 +12,12 @@ import PluginMasonry from "../components/PluginMasonry.vue";
 import CategoryFilter from "../components/CategoryFilter.vue";
 import SearchToolbar from "../components/SearchToolbar.vue";
 import { normalizePluginCategory, usePluginStore } from "../stores/plugins";
+import { useSiteStore } from "../stores/site";
 import { useSeo, useSeoContext } from "../composables/useSeo";
 import { usePluginLogoPreload } from "../composables/usePluginLogoPreload";
 
 const store = usePluginStore();
+const siteStore = useSiteStore();
 const route = useRoute();
 const router = useRouter();
 const message = useMessage();
@@ -32,9 +34,9 @@ const {
   isServerSearching,
   filteredPlugins,
   randomSeed,
-  siteConfig,
   pageSize,
 } = storeToRefs(store);
+const { siteConfig } = storeToRefs(siteStore);
 
 const pluginCount = computed(() => filteredPlugins.value.length);
 const authorCount = computed(

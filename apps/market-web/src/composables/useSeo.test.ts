@@ -2,7 +2,7 @@
 
 import { createPinia, setActivePinia } from "pinia";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import { usePluginStore } from "../stores/plugins";
+import { useSiteStore } from "../stores/site";
 
 const { useHeadMock } = vi.hoisted(() => ({ useHeadMock: vi.fn() }));
 
@@ -17,7 +17,7 @@ describe("useSeo", () => {
   });
 
   it("derives canonical, brand title, og:image, and JSON-LD from dynamic siteConfig", () => {
-    const store = usePluginStore();
+    const store = useSiteStore();
     store.siteConfig = {
       ...store.siteConfig,
       name: "自托管市场",
@@ -70,7 +70,7 @@ describe("useSeo", () => {
   });
 
   it("falls back to window.location.origin when siteConfig.web_url is empty or invalid", () => {
-    const store = usePluginStore();
+    const store = useSiteStore();
     store.siteConfig = { ...store.siteConfig, web_url: "not-a-valid-url", name: "" };
 
     const { siteOrigin, brandName } = useSeoContext();

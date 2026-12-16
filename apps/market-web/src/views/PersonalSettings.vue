@@ -23,6 +23,7 @@ import PluginCollaborationSection, {
   type UpdateGrantPayload,
 } from "@/components/settings/PluginCollaborationSection.vue";
 import { usePluginStore } from "@/stores/plugins";
+import { useSiteStore } from "@/stores/site";
 import type {
   ApiKey,
   OAuthIdentity,
@@ -38,7 +39,9 @@ const router = useRouter();
 const message = useMessage();
 const dialog = useDialog();
 const store = usePluginStore();
-const { currentUser, siteConfig } = storeToRefs(store);
+const siteStore = useSiteStore();
+const { currentUser } = storeToRefs(store);
+const { siteConfig } = storeToRefs(siteStore);
 const currentIdentityId = computed(() => {
   const id = currentUser.value?.id;
   return id == null ? "" : String(id);

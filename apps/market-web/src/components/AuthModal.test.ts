@@ -6,6 +6,7 @@ import { NCheckbox, NMessageProvider } from "naive-ui";
 import { describe, expect, it, vi } from "vite-plus/test";
 import AuthModal from "./AuthModal.vue";
 import { usePluginStore } from "@/stores/plugins";
+import { useSiteStore } from "@/stores/site";
 
 vi.mock("naive-ui", async (importOriginal) => {
   const original = await importOriginal<typeof import("naive-ui")>();
@@ -23,15 +24,16 @@ vi.mock("naive-ui", async (importOriginal) => {
   };
 });
 
-function mountAuthModal(configure?: (store: ReturnType<typeof usePluginStore>) => void) {
+function mountAuthModal(configure?: (store: ReturnType<typeof useSiteStore>) => void) {
   const pinia = createPinia();
   setActivePinia(pinia);
   const store = usePluginStore();
-  store.siteConfig.auth.public_login_enabled = true;
-  store.siteConfig.auth.github_login_enabled = true;
-  store.siteConfig.auth.github_app_enabled = true;
-  store.siteConfig.auth.github_app_configured = true;
-  store.siteConfig.auth.oauth_providers = [
+  const siteStore = useSiteStore();
+  siteStore.siteConfig.auth.public_login_enabled = true;
+  siteStore.siteConfig.auth.github_login_enabled = true;
+  siteStore.siteConfig.auth.github_app_enabled = true;
+  siteStore.siteConfig.auth.github_app_configured = true;
+  siteStore.siteConfig.auth.oauth_providers = [
     {
       provider: "github",
       label: "GitHub",
@@ -42,7 +44,7 @@ function mountAuthModal(configure?: (store: ReturnType<typeof usePluginStore>) =
       login_path: "/v1/auth/github/login",
     },
   ];
-  configure?.(store);
+  configure?.(siteStore);
   const loginWithPasswordSpy = vi
     .spyOn(store, "loginWithPassword")
     .mockResolvedValue({ id: "u1", role: "user" });

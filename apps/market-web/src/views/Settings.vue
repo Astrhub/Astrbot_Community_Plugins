@@ -825,6 +825,7 @@ import {
 } from "naive-ui";
 import { ArrowBack, RefreshOutline } from "@vicons/ionicons5";
 import { usePluginStore } from "@/stores/plugins";
+import { useSiteStore } from "@/stores/site";
 import FieldHint from "@/components/FieldHint.vue";
 import GitProviderIcon from "@/components/GitProviderIcon.vue";
 import ThemeModeButton from "@/components/ThemeModeButton.vue";
@@ -858,15 +859,19 @@ const SettingSwitch = {
 const router = useRouter();
 const message = useMessage();
 const store = usePluginStore();
-const { currentUser, setupStatus } = storeToRefs(store);
+const siteStore = useSiteStore();
+const { currentUser } = storeToRefs(store);
+const { setupStatus } = storeToRefs(siteStore);
 const {
-  loadCurrentUser,
   loadAdminSetupStatus,
-  loadAdminUsers,
   loadSystemSettings,
   saveSystemSettings,
   verifySystemGithubToken,
   sendTestEmail,
+} = siteStore;
+const {
+  loadCurrentUser,
+  loadAdminUsers,
   createInternalUser,
   updateAdminUserRole,
   muteAdminUser,

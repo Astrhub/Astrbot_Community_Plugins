@@ -4,6 +4,7 @@ import { createTestingPinia } from "@pinia/testing";
 import { NInput, NSwitch } from "naive-ui";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { usePluginStore } from "@/stores/plugins";
+import { useSiteStore } from "@/stores/site";
 import type { SetupConfig } from "@/types";
 import Settings from "./Settings.vue";
 
@@ -122,12 +123,13 @@ function createAdminSettings(): SetupConfig {
 async function mountSettings() {
   const pinia = createTestingPinia({ createSpy: vi.fn });
   const store = usePluginStore(pinia);
+  const siteStore = useSiteStore(pinia);
   store.currentUser = { id: "admin-1", role: "core_admin" } as never;
   vi.mocked(store.loadCurrentUser).mockResolvedValue(undefined);
-  vi.mocked(store.loadAdminSetupStatus).mockResolvedValue(store.setupStatus);
-  vi.mocked(store.loadSystemSettings).mockResolvedValue(createAdminSettings());
+  vi.mocked(siteStore.loadAdminSetupStatus).mockResolvedValue(siteStore.setupStatus);
+  vi.mocked(siteStore.loadSystemSettings).mockResolvedValue(createAdminSettings());
   vi.mocked(store.loadAdminUsers).mockResolvedValue([]);
-  vi.mocked(store.saveSystemSettings).mockResolvedValue({ saved: true, settings: {} });
+  vi.mocked(siteStore.saveSystemSettings).mockResolvedValue({ saved: true, settings: {} });
 
   const wrapper = mount(Settings, {
     global: {
@@ -140,7 +142,7 @@ async function mountSettings() {
     },
   });
   await flushPromises();
-  return { wrapper, store };
+  return { wrapper, store, siteStore };
 }
 
 describe("Settings GitHub App configuration", () => {
@@ -172,15 +174,15 @@ describe("Settings GitHub App configuration", () => {
   });
 
   it("saves only writable github_app fields without read-only status flags", async () => {
-    const { wrapper, store } = await mountSettings();
+    const { wrapper, siteStore } = await mountSettings();
     await flushPromises();
 
     const saveButton = wrapper.findAll("button").find((button) => button.text().trim() === "保存");
     await saveButton!.trigger("click");
     await flushPromises();
 
-    expect(store.saveSystemSettings).toHaveBeenCalledTimes(1);
-    const payload = vi.mocked(store.saveSystemSettings).mock.calls[0]![0];
+    expect(siteStore.saveSystemSettings).toHaveBeenCalledTimes(1);
+    const payload = vi.mocked(siteStore.saveSystemSettings).mock.calls[0]![0];
     expect(payload.github_app).toEqual({
       enabled: true,
       app_id: "12345",
@@ -192,7 +194,7 @@ describe("Settings GitHub App configuration", () => {
   });
 
   it("blocks saving when GitHub App is enabled without required non-sensitive fields", async () => {
-    const { wrapper, store } = await mountSettings();
+    const { wrapper, siteStore } = await mountSettings();
     await flushPromises();
 
     const card = wrapper.get(".github-app-settings");
@@ -205,7 +207,7 @@ describe("Settings GitHub App configuration", () => {
     await saveButton!.trigger("click");
     await flushPromises();
 
-    expect(store.saveSystemSettings).not.toHaveBeenCalled();
+    expect(siteStore.saveSystemSettings).not.toHaveBeenCalled();
     expect(messages.error).toHaveBeenCalledWith("请完善设置项");
     wrapper.unmount();
   });

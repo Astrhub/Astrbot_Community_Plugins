@@ -623,6 +623,7 @@ import {
   truncatePlainText,
 } from "@/utils/userBioMarkdown";
 import { PLUGIN_CATEGORY_LABELS, PLUGIN_CATEGORY_OPTIONS, usePluginStore } from "@/stores/plugins";
+import { useSiteStore } from "@/stores/site";
 import type {
   AuthorOAuthProfile,
   OAuthProviderKey,
@@ -661,7 +662,9 @@ const message = useMessage();
 const dialog = useDialog();
 const { confirmExternalOpen } = useExternalOpenConfirm();
 const pluginStore = usePluginStore();
-const { currentUser, currentUserError, siteConfig } = storeToRefs(pluginStore);
+const siteStore = useSiteStore();
+const { currentUser, currentUserError } = storeToRefs(pluginStore);
+const { siteConfig } = storeToRefs(siteStore);
 const { brandName, absoluteSiteUrl } = useSeoContext();
 
 const username = computed(() => String(route.params.username || "").trim());

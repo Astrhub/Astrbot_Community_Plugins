@@ -14,6 +14,7 @@ import {
 import ThemeModeButton from "./ThemeModeButton.vue";
 import AnnouncementButton from "./AnnouncementButton.vue";
 import { usePluginStore } from "../stores/plugins";
+import { useSiteStore } from "../stores/site";
 import { avatarVariantUrl, resolveMyAvatarUrl } from "../utils/github";
 
 const AuthModal = defineAsyncComponent(() => import("./AuthModal.vue"));
@@ -23,7 +24,9 @@ const HOVER_CLOSE_DELAY_MS = 140;
 const router = useRouter();
 const message = useMessage();
 const store = usePluginStore();
-const { currentUser, currentUserPreview, siteConfig, unreadNotificationCount } = storeToRefs(store);
+const siteStore = useSiteStore();
+const { currentUser, currentUserPreview, unreadNotificationCount } = storeToRefs(store);
+const { siteConfig } = storeToRefs(siteStore);
 const { logout } = store;
 
 const isLoginModalOpen = shallowRef(false);

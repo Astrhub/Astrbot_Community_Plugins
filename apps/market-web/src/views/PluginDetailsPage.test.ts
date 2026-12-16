@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from "vite-plus/t
 import PluginDetailsPage from "./PluginDetailsPage.vue";
 import { useSeo } from "@/composables/useSeo";
 import { usePluginStore } from "@/stores/plugins";
+import { useSiteStore } from "@/stores/site";
 import type { PluginChangelogDocument, PluginDetail, PluginVersionsResponse, User } from "@/types";
 
 const confirmExternalOpenMock = vi.fn();
@@ -180,7 +181,8 @@ async function mountPluginDetailsPage(
   const pinia = createPinia();
   setActivePinia(pinia);
   const store = usePluginStore();
-  store.siteConfig.web_url = "https://market.example";
+  const siteStore = useSiteStore();
+  siteStore.siteConfig.web_url = "https://market.example";
   if (options.currentUser !== undefined) {
     store.currentUser = options.currentUser;
   }
@@ -240,7 +242,7 @@ async function mountPluginDetailsPage(
 
   await flushPromises();
   expect(requestedPaths).toContain(expectedPath);
-  return { wrapper, router, store, requestedPaths };
+  return { wrapper, router, store, siteStore, requestedPaths };
 }
 
 describe("PluginDetailsPage", () => {
@@ -366,9 +368,11 @@ describe("PluginDetailsPage", () => {
   });
 
   it("uses metadata instead of the publisher and drops the old install target during navigation", async () => {
-    const { wrapper, router, store } = await mountPluginDetailsPage({ author: "饰乐 +& Co" });
+    const { wrapper, router, siteStore } = await mountPluginDetailsPage({
+      author: "饰乐 +& Co",
+    });
     onTestFinished(() => wrapper.unmount());
-    store.siteConfig.web_url = "https://private-market.example:8443/team";
+    siteStore.siteConfig.web_url = "https://private-market.example:8443/team";
     const openInstall = async () => {
       const trigger = wrapper.get('.plugin-hero__actions button[aria-haspopup="dialog"]');
       expect(trigger.text()).toBe("安装到 AstrBot");
@@ -406,7 +410,7 @@ describe("PluginDetailsPage", () => {
     expect(launcher.searchParams.get("market_plugin_id")).toBe("Other Author/MiX+Case");
     expect(second.text()).not.toContain(`饰乐 +& Co/${basePlugin.name}`);
 
-    store.siteConfig.web_url = "http://private-market.example/team";
+    siteStore.siteConfig.web_url = "http://private-market.example/team";
     await flushPromises();
     expect(second.text()).toContain("请手动安装");
     expect(second.find('a[href^="astrbot"]').exists()).toBe(false);

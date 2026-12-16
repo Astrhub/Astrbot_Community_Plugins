@@ -3,6 +3,7 @@ import { flushPromises, mount } from "@vue/test-utils";
 import { createTestingPinia } from "@pinia/testing";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { usePluginStore } from "./stores/plugins";
+import { useSiteStore } from "./stores/site";
 import App from "./App.vue";
 
 const routerReplace = vi.hoisted(() => vi.fn());
@@ -34,9 +35,10 @@ describe("App boot initialization", () => {
     document.documentElement.classList.add("site-config-loading", "auth-session-loading");
     const pinia = createTestingPinia({ createSpy: vi.fn });
     const store = usePluginStore(pinia);
-    vi.mocked(store.loadSiteConfig).mockResolvedValue({ ...store.siteConfig });
-    const retryStatus = deferred<typeof store.setupStatus>();
-    vi.mocked(store.loadSetupStatus)
+    const siteStore = useSiteStore(pinia);
+    vi.mocked(siteStore.loadSiteConfig).mockResolvedValue({ ...siteStore.siteConfig });
+    const retryStatus = deferred<typeof siteStore.setupStatus>();
+    vi.mocked(siteStore.loadSetupStatus)
       .mockRejectedValueOnce(new Error("内部异常细节"))
       .mockReturnValueOnce(retryStatus.promise);
     vi.mocked(store.loadCurrentUser).mockResolvedValue(undefined);
@@ -64,17 +66,17 @@ describe("App boot initialization", () => {
     expect(wrapper.find(".app-boot-error").exists()).toBe(true);
     expect(wrapper.text()).toContain("加载安装状态失败，请稍后重试");
     expect(retryButton!.classes()).toContain("n-button--loading");
-    expect(store.loadSetupStatus).toHaveBeenCalledTimes(2);
+    expect(siteStore.loadSetupStatus).toHaveBeenCalledTimes(2);
     expect(store.loadCurrentUser).not.toHaveBeenCalled();
 
     await retryButton!.trigger("click");
     await flushPromises();
-    expect(store.loadSetupStatus).toHaveBeenCalledTimes(2);
+    expect(siteStore.loadSetupStatus).toHaveBeenCalledTimes(2);
 
-    retryStatus.resolve({ ...store.setupStatus, required: false });
+    retryStatus.resolve({ ...siteStore.setupStatus, required: false });
     await flushPromises();
 
-    expect(store.loadSetupStatus).toHaveBeenCalledTimes(2);
+    expect(siteStore.loadSetupStatus).toHaveBeenCalledTimes(2);
     expect(store.loadCurrentUser).toHaveBeenCalledTimes(1);
     expect(routerReplace).not.toHaveBeenCalled();
     expect(wrapper.text()).not.toContain("加载安装状态失败");
@@ -86,10 +88,11 @@ describe("App boot initialization", () => {
   it("clears the boot error after a successful retry redirects to setup", async () => {
     const pinia = createTestingPinia({ createSpy: vi.fn });
     const store = usePluginStore(pinia);
-    vi.mocked(store.loadSiteConfig).mockResolvedValue({ ...store.siteConfig });
-    vi.mocked(store.loadSetupStatus)
+    const siteStore = useSiteStore(pinia);
+    vi.mocked(siteStore.loadSiteConfig).mockResolvedValue({ ...siteStore.siteConfig });
+    vi.mocked(siteStore.loadSetupStatus)
       .mockRejectedValueOnce(new Error("首次失败"))
-      .mockResolvedValueOnce({ ...store.setupStatus, required: true });
+      .mockResolvedValueOnce({ ...siteStore.setupStatus, required: true });
     const wrapper = mount(App, {
       global: {
         plugins: [pinia],
@@ -114,9 +117,10 @@ describe("App boot initialization", () => {
     document.documentElement.classList.add("site-config-loading", "auth-session-loading");
     const pinia = createTestingPinia({ createSpy: vi.fn });
     const store = usePluginStore(pinia);
-    vi.mocked(store.loadSiteConfig).mockResolvedValue({ ...store.siteConfig });
-    vi.mocked(store.loadSetupStatus).mockResolvedValue({
-      ...store.setupStatus,
+    const siteStore = useSiteStore(pinia);
+    vi.mocked(siteStore.loadSiteConfig).mockResolvedValue({ ...siteStore.siteConfig });
+    vi.mocked(siteStore.loadSetupStatus).mockResolvedValue({
+      ...siteStore.setupStatus,
       required: true,
     });
     const wrapper = mount(App, {
@@ -138,11 +142,12 @@ describe("App boot initialization", () => {
   it("uses a valid setup_required flag from /v1/site without querying setup status", async () => {
     const pinia = createTestingPinia({ createSpy: vi.fn });
     const store = usePluginStore(pinia);
-    vi.mocked(store.loadSiteConfig).mockResolvedValue({
-      ...store.siteConfig,
+    const siteStore = useSiteStore(pinia);
+    vi.mocked(siteStore.loadSiteConfig).mockResolvedValue({
+      ...siteStore.siteConfig,
       setup_required: false,
     });
-    vi.mocked(store.loadSetupStatus).mockRejectedValue(new Error("should not be called"));
+    vi.mocked(siteStore.loadSetupStatus).mockRejectedValue(new Error("should not be called"));
     vi.mocked(store.loadCurrentUser).mockResolvedValue(undefined);
     const wrapper = mount(App, {
       global: {
@@ -153,7 +158,7 @@ describe("App boot initialization", () => {
 
     await flushPromises();
 
-    expect(store.loadSetupStatus).not.toHaveBeenCalled();
+    expect(siteStore.loadSetupStatus).not.toHaveBeenCalled();
     expect(store.loadCurrentUser).toHaveBeenCalledTimes(1);
     expect(routerReplace).not.toHaveBeenCalled();
     expect(wrapper.text()).not.toContain("should not be called");

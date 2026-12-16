@@ -15,10 +15,12 @@ import BackToTop from "./components/BackToTop.vue";
 import IrisMask from "./components/IrisMask.vue";
 import { darkThemeOverrides, lightThemeOverrides } from "./config/darkTheme";
 import { usePluginStore } from "./stores/plugins";
+import { useSiteStore } from "./stores/site";
 
 import type { SiteConfig } from "./types";
 
 const store = usePluginStore();
+const siteStore = useSiteStore();
 store.initTheme();
 const { irisMaskActive, irisMaskPosition, isDarkMode } = storeToRefs(store);
 const route = useRoute();
@@ -46,7 +48,7 @@ async function initializeApp(): Promise<void> {
   try {
     let loadedSite: SiteConfig | null = null;
     try {
-      loadedSite = await store.loadSiteConfig();
+      loadedSite = await siteStore.loadSiteConfig();
     } finally {
       document.documentElement.classList.remove("site-config-loading");
     }
@@ -55,7 +57,7 @@ async function initializeApp(): Promise<void> {
       setupRequired = loadedSite.setup_required;
     } else {
       try {
-        setupRequired = (await store.loadSetupStatus()).required;
+        setupRequired = (await siteStore.loadSetupStatus()).required;
       } catch {
         bootError.value = "加载安装状态失败，请稍后重试";
         return;

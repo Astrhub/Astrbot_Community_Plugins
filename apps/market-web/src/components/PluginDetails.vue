@@ -223,6 +223,7 @@ import {
 } from "naive-ui";
 import { storeToRefs } from "pinia";
 import { usePluginStore } from "../stores/plugins";
+import { useSiteStore } from "../stores/site";
 import PluginComment from "./PluginComment.vue";
 import FieldHint from "./FieldHint.vue";
 import GitProviderIcon from "./GitProviderIcon.vue";
@@ -286,11 +287,13 @@ const refreshForm = ref({
 const comments = computed(() => detail.value?.comments || []);
 
 const store = usePluginStore();
+const siteStore = useSiteStore();
 const message = useMessage();
 const dialog = useDialog();
 const { confirmExternalOpen } = useExternalOpenConfirm();
 const { document: readmeSource, load: loadPluginReadme } = usePluginReadme(() => props.plugin);
-const { siteConfig, currentUser, isDarkMode } = storeToRefs(store);
+const { currentUser, isDarkMode } = storeToRefs(store);
+const { siteConfig } = storeToRefs(siteStore);
 const {
   addPluginComment,
   deletePluginComment,

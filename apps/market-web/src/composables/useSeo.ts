@@ -1,6 +1,6 @@
 import { computed, toValue, type MaybeRefOrGetter } from "vue";
 import { useHead, type ReactiveHead } from "@unhead/vue";
-import { usePluginStore } from "../stores/plugins";
+import { useSiteStore } from "../stores/site";
 
 export const DEFAULT_BRAND_NAME = "Astrhub 插件市场";
 
@@ -46,7 +46,7 @@ function normalizeOrigin(rawUrl?: string): string {
 
 function activeSiteConfig() {
   try {
-    return usePluginStore().siteConfig;
+    return useSiteStore().siteConfig;
   } catch {
     return null;
   }
@@ -70,7 +70,7 @@ export function defaultOgImageUrl(webUrl?: string): string {
 }
 
 export function useSeoContext() {
-  const store = usePluginStore();
+  const store = useSiteStore();
   const siteOrigin = computed(() => normalizeOrigin(store.siteConfig.web_url));
   const brandName = computed(
     () => String(store.siteConfig.name || "").trim() || DEFAULT_BRAND_NAME,

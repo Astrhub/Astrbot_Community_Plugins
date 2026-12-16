@@ -27,6 +27,7 @@ import { Playground } from "vue-api-playground";
 import "vue-api-playground/styles";
 import ThemeModeButton from "../components/ThemeModeButton.vue";
 import { usePluginStore } from "../stores/plugins";
+import { useSiteStore } from "../stores/site";
 import { useSeo, useSeoContext } from "../composables/useSeo";
 
 const { brandName } = useSeoContext();
@@ -54,7 +55,8 @@ const METHOD_TAG_TYPES = {
 
 const message = useMessage();
 const store = usePluginStore();
-const { siteConfig } = storeToRefs(store);
+const siteStore = useSiteStore();
+const { siteConfig } = storeToRefs(siteStore);
 const siteIconUrl = computed(() => {
   const configuredUrl = String(siteConfig.value.icon_url || "").trim();
   return !configuredUrl || configuredUrl === "/logo.webp" ? "/logo.webp?v=20261212" : configuredUrl;
