@@ -9,51 +9,22 @@ import type {
 } from "@/types";
 import { readCachedSiteConfig, writeCachedSiteConfig } from "@/utils/bootstrapCache";
 import {
+  DEFAULT_SITE_CONFIG,
+  parseAdminSettingsResponse,
   parseAdminSiteSettings,
+  parseSaveSystemSettingsResponse,
+  parseSendTestEmailResponse,
   parseSetupRequiredFlag,
   parseSetupStatus,
   parseSiteConfig,
   parseSetupReceipt,
+  parseVerifyGithubTokenResponse,
+  type SaveSystemSettingsReceipt,
+  type SendTestEmailReceipt,
   type SetupStatusPayload,
   type SiteConfigPatch,
 } from "@/schemas/site";
-import { API_BASE_URL, BASE_URL, apiErrorMessage } from "@/utils/apiConfig";
-
-const DEFAULT_SITE_CONFIG: SiteConfig = Object.freeze({
-  name: "Astrhub 插件市场",
-  icon_url: "/logo.webp",
-  web_url: BASE_URL,
-  subtitle: "全新社区插件市场",
-  description: "发现、评价和提交 AstrBot 插件。",
-  contact_email: "",
-  docs_url: "https://docs.astrbot.app/dev/star/plugin-new.html",
-  auth: {
-    github_login_enabled: false,
-    gitlab_login_enabled: false,
-    gitee_login_enabled: false,
-    atomgit_login_enabled: false,
-    gitea_login_enabled: false,
-    github_app_enabled: false,
-    github_app_configured: false,
-    github_app_slug: "",
-    oauth_providers: [],
-    public_login_enabled: true,
-    email_registration_enabled: false,
-    email_verification_required: true,
-    email_service_enabled: false,
-    login_agreement_enabled: false,
-    login_agreement_text: "",
-    service_terms_enabled: false,
-    service_terms_text: "",
-    terms_revision: "",
-  },
-  market: {
-    submissions_enabled: true,
-    comments_enabled: true,
-    likes_enabled: true,
-    max_plugin_tags: 8,
-  },
-});
+import { API_BASE_URL, apiErrorMessage } from "@/utils/apiConfig";
 
 function normalizeSetupSiteFields(value: SiteConfigPatch = {}): SetupSavedConfig["site"] {
   return {
@@ -99,123 +70,6 @@ function oauthProvidersMatchLoginFlags(
     return listed ? listed.enabled === enabled : !enabled;
   });
 }
-
-const createDefaultSetupConfig = (): SetupConfig => ({
-  site: {
-    name: DEFAULT_SITE_CONFIG.name,
-    icon_url: DEFAULT_SITE_CONFIG.icon_url,
-    web_url: DEFAULT_SITE_CONFIG.web_url,
-    subtitle: DEFAULT_SITE_CONFIG.subtitle,
-    description: DEFAULT_SITE_CONFIG.description,
-    contact_email: DEFAULT_SITE_CONFIG.contact_email,
-    docs_url: DEFAULT_SITE_CONFIG.docs_url,
-  },
-  admin: {
-    username: "admin",
-    password: "",
-  },
-  auth: { ...DEFAULT_SITE_CONFIG.auth },
-  github: {
-    client_id: "",
-    client_secret: "",
-    callback_url: `${BASE_URL}/v1/auth/github/callback`,
-    scope: "read:user user:email read:org",
-    admin_org: "",
-  },
-  github_app: {
-    enabled: false,
-    app_id: "",
-    slug: "",
-    client_id: "",
-    callback_url: `${BASE_URL}/v1/auth/github-app/callback`,
-    configured: false,
-    client_secret_configured: false,
-    private_key_configured: false,
-    webhook_secret_configured: false,
-  },
-  gitlab: {
-    client_id: "",
-    client_secret: "",
-    client_secret_configured: false,
-    callback_url: `${BASE_URL}/v1/auth/oauth/gitlab/callback`,
-    scope: "read_user read_api",
-  },
-  gitee: {
-    client_id: "",
-    client_secret: "",
-    client_secret_configured: false,
-    callback_url: `${BASE_URL}/v1/auth/oauth/gitee/callback`,
-    scope: "user_info projects",
-  },
-  atomgit: {
-    client_id: "",
-    client_secret: "",
-    client_secret_configured: false,
-    callback_url: `${BASE_URL}/v1/auth/oauth/atomgit/callback`,
-    scope: "read_user read_repository",
-    api_base_url: "https://api.atomgit.com",
-  },
-  gitea: {
-    client_id: "",
-    client_secret: "",
-    client_secret_configured: false,
-    callback_url: `${BASE_URL}/v1/auth/oauth/gitea/callback`,
-    scope: "read:user read:repository read:organization",
-  },
-  market: {
-    submissions_enabled: true,
-    comments_enabled: true,
-    likes_enabled: true,
-    plugin_auto_approve_enabled: false,
-    max_plugin_tags: 8,
-    api_token: "",
-    api_token_configured: false,
-    api_token_previews: [],
-    api_token_statuses: [],
-    api_token_remove_indexes: [],
-    metadata_sync_enabled: true,
-    metadata_sync_interval_seconds: 3600,
-  },
-  email: {
-    provider: "disabled",
-    smtp: {
-      host: "",
-      port: 587,
-      username: "",
-      password: "",
-      from_address: "",
-      from_name: "Astrhub Plugins Market",
-      ssl: false,
-      encryption: "auto",
-      auth_method: "auto",
-      validate_certs: true,
-    },
-    cloudflare: {
-      account_id: "",
-      api_token: "",
-      from_address: "",
-      from_name: "Astrhub Plugins Market",
-    },
-    daily_limit: 0,
-    verification_daily_limit_per_user: 5,
-  },
-  postgres: {
-    host: "127.0.0.1",
-    port: 5432,
-    database: "",
-    username: "",
-    password: "",
-    ssl: false,
-  },
-  redis: {
-    host: "127.0.0.1",
-    port: 6379,
-    database: 0,
-    username: "",
-    password: "",
-    ssl: false,
-  },
-});
 
 const createDefaultSavedSetupConfig = (): SetupSavedConfig => ({
   site: normalizeSetupSiteFields(),
@@ -363,32 +217,6 @@ export const useSiteStore = defineStore("site", () => {
     return loaded;
   }
 
-  function mergeSetupConfig(value: Partial<SetupConfig> = {}, siteOverride?: unknown): SetupConfig {
-    const defaults = createDefaultSetupConfig();
-    const savedSite = parseSiteConfig(value.site) ?? {};
-    const overrideSite = parseSiteConfig(siteOverride) ?? {};
-    return {
-      site: normalizeSiteConfig({ ...savedSite, ...overrideSite }),
-      admin: { ...defaults.admin, ...value.admin },
-      auth: { ...defaults.auth, ...value.auth },
-      github: { ...defaults.github, ...value.github },
-      github_app: { ...defaults.github_app, ...value.github_app },
-      gitlab: { ...defaults.gitlab!, ...value.gitlab },
-      gitee: { ...defaults.gitee!, ...value.gitee },
-      atomgit: { ...defaults.atomgit!, ...value.atomgit },
-      gitea: { ...defaults.gitea!, ...value.gitea },
-      market: { ...defaults.market, ...value.market } as SetupConfig["market"],
-      email: {
-        ...defaults.email,
-        ...value.email,
-        smtp: { ...defaults.email.smtp, ...value.email?.smtp },
-        cloudflare: { ...defaults.email.cloudflare, ...value.email?.cloudflare },
-      },
-      postgres: { ...defaults.postgres, ...value.postgres },
-      redis: { ...defaults.redis, ...value.redis },
-    };
-  }
-
   async function saveSetupConfig(
     payload: SetupConfig | SetupSubmitPayload,
   ): Promise<Record<string, unknown>> {
@@ -414,12 +242,14 @@ export const useSiteStore = defineStore("site", () => {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "加载设置失败");
-    return mergeSetupConfig(data, data.site);
+    const settings = parseAdminSettingsResponse(data);
+    if (!settings) throw new Error("加载设置失败，响应格式异常");
+    return settings;
   }
 
   async function saveSystemSettings(
     payload: Partial<SetupConfig>,
-  ): Promise<Record<string, unknown>> {
+  ): Promise<SaveSystemSettingsReceipt> {
     const response = await fetch(`${API_BASE_URL}/v1/admin/settings`, {
       method: "PUT",
       credentials: "include",
@@ -428,7 +258,9 @@ export const useSiteStore = defineStore("site", () => {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(apiErrorMessage(data, "保存设置失败"));
-    const adminSiteSettings = parseAdminSiteSettings(data.settings);
+    const receipt = parseSaveSystemSettingsResponse(data);
+    if (!receipt) throw new Error("保存结果无法确认，请刷新页面核对");
+    const adminSiteSettings = parseAdminSiteSettings(receipt.settings);
     if (adminSiteSettings) {
       const currentAuth = siteConfig.value.auth;
       const nextAuth = { ...currentAuth, ...adminSiteSettings.auth };
@@ -438,14 +270,16 @@ export const useSiteStore = defineStore("site", () => {
       ) {
         nextAuth.oauth_providers = [];
       }
-      applySiteConfig({
+      // 保存后的站点配置同步写回缓存，凭据字段由 writeCachedSiteConfig 的白名单剥离。
+      const updated = applySiteConfig({
         ...siteConfig.value,
         ...adminSiteSettings,
         auth: nextAuth,
         market: { ...siteConfig.value.market, ...adminSiteSettings.market },
       });
+      writeCachedSiteConfig(updated);
     }
-    return data;
+    return receipt;
   }
 
   async function verifySystemGithubToken(index: number): Promise<SetupConfig["market"]> {
@@ -457,10 +291,12 @@ export const useSiteStore = defineStore("site", () => {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(apiErrorMessage(data, "验证 GitHub Token 失败"));
-    return data as SetupConfig["market"];
+    const market = parseVerifyGithubTokenResponse(data);
+    if (!market) throw new Error("验证 GitHub Token 失败，响应格式异常");
+    return market;
   }
 
-  async function sendTestEmail(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+  async function sendTestEmail(payload: Record<string, unknown>): Promise<SendTestEmailReceipt> {
     const response = await fetch(`${API_BASE_URL}/v1/admin/settings/email/test`, {
       method: "POST",
       credentials: "include",
@@ -469,7 +305,9 @@ export const useSiteStore = defineStore("site", () => {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(apiErrorMessage(data, "测试邮件发送失败"));
-    return data;
+    const receipt = parseSendTestEmailResponse(data);
+    if (!receipt) throw new Error("测试邮件发送结果无法确认，请刷新页面核对");
+    return receipt;
   }
 
   return {

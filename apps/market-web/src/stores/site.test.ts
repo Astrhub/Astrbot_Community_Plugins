@@ -102,7 +102,14 @@ describe("loadSiteConfig setup_required integration", () => {
       })
       .mockResolvedValueOnce({
         ok: true,
-        json: async () => ({ saved: true, settings: {} }),
+        json: async () => ({
+          saved: true,
+          settings: {
+            auth: { terms_revision: "rev-2" },
+            email: { provider: "smtp" },
+            market: { api_token: "secret" },
+          },
+        }),
       });
     vi.stubGlobal("fetch", fetchMock);
     setActivePinia(createPinia());
@@ -126,6 +133,32 @@ describe("loadSiteConfig setup_required integration", () => {
     expect(typeof init.body).toBe("string");
     const payload = JSON.parse(init.body as string);
     expect(payload.github_app).toEqual(settings.github_app);
+
+    expect(store.siteConfig.auth.terms_revision).toBe("rev-2");
+    expect(store.siteConfig.auth.email_service_enabled).toBe(true);
+    const cached = localStorage.getItem(SITE_CONFIG_CACHE_KEY) ?? "";
+    expect(JSON.parse(cached).value.auth.terms_revision).toBe("rev-2");
+    expect(cached).not.toContain("api_token");
+    expect(cached).not.toContain("client_secret");
+    expect(cached).not.toContain("password");
+    expect(cached).not.toContain("oauth_credential_key_configured");
+  });
+
+  it("rejects malformed admin settings responses and save receipts", async () => {
+    for (const json of [async () => "not-an-object", async () => []]) {
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json }));
+      setActivePinia(createPinia());
+      const store = useSiteStore();
+      await expect(store.loadSystemSettings()).rejects.toThrow("加载设置失败，响应格式异常");
+    }
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({ ok: true, json: async () => ({ saved: "yes" }) }),
+    );
+    setActivePinia(createPinia());
+    const store = useSiteStore();
+    await expect(store.saveSystemSettings({})).rejects.toThrow("保存结果无法确认，请刷新页面核对");
   });
 
   it("loads, syncs and unlinks GitHub App installations through session APIs", async () => {
@@ -554,7 +587,6 @@ describe("loadSiteConfig validation and admin projection", () => {
     setActivePinia(createPinia());
     const store = useSiteStore();
     await store.loadSiteConfig();
-    const cachedAfterLoad = localStorage.getItem(SITE_CONFIG_CACHE_KEY);
 
     await store.saveSystemSettings({});
 
@@ -569,7 +601,7 @@ describe("loadSiteConfig validation and admin projection", () => {
     expect(store.siteConfig.auth.github_app_configured).toBe(true);
     expect(store.siteConfig.auth.github_app_slug).toBe("app-slug");
     expect(store.siteConfig.auth.oauth_providers).toEqual([]);
-    expect(store.siteConfig.auth.terms_revision).toBe("rev-1");
+    expect(store.siteConfig.auth.terms_revision).toBe("changed");
     expect(store.siteConfig.auth.email_service_enabled).toBe(true);
     expect(store.siteConfig.auth).not.toHaveProperty("oauth_credential_key_configured");
     expect(store.siteConfig.market.submissions_enabled).toBe(false);
@@ -580,10 +612,14 @@ describe("loadSiteConfig validation and admin projection", () => {
     expect(store.siteConfig).not.toHaveProperty("github");
     expect(store.siteConfig).not.toHaveProperty("email");
     expect(JSON.stringify(store.siteConfig)).not.toContain("secret");
-    expect(localStorage.getItem(SITE_CONFIG_CACHE_KEY)).toBe(cachedAfterLoad);
-    expect(cachedAfterLoad ?? "").not.toContain("secret");
-    expect(cachedAfterLoad ?? "").not.toContain("oauth_credential_key_configured");
-    expect(cachedAfterLoad ?? "").not.toContain("api_token");
+    const cachedAfterSave = localStorage.getItem(SITE_CONFIG_CACHE_KEY) ?? "";
+    expect(JSON.parse(cachedAfterSave).value).toMatchObject({
+      name: "新站点",
+      auth: { terms_revision: "changed" },
+    });
+    expect(cachedAfterSave).not.toContain("secret");
+    expect(cachedAfterSave).not.toContain("oauth_credential_key_configured");
+    expect(cachedAfterSave).not.toContain("api_token");
   });
 
   it("leaves site state unchanged when admin settings response is malformed", async () => {
@@ -640,6 +676,10 @@ describe("loadSiteConfig validation and admin projection", () => {
 
   const saved = (settings: unknown) => ({ saved: true, settings });
 
+  // 读取缓存条目的 value，便于断言保存后的同步结果。
+  const cachedSiteValue = () =>
+    JSON.parse(localStorage.getItem(SITE_CONFIG_CACHE_KEY) || "{}").value;
+
   function createAdminSaveStore(...responses: unknown[]) {
     const queue = [...responses];
     const fetchMock = vi.fn(async () => {
@@ -652,7 +692,7 @@ describe("loadSiteConfig validation and admin projection", () => {
     return { store: useSiteStore(), fetchMock };
   }
 
-  it("syncs admin email and GitHub App display states without changing cache", async () => {
+  it("syncs admin email and GitHub App display states and refreshes the cache", async () => {
     const loginFlags = { ...oauthLoginFlags, public_login_enabled: true };
     const { store, fetchMock } = createAdminSaveStore(
       sitePayload(),
@@ -678,7 +718,6 @@ describe("loadSiteConfig validation and admin projection", () => {
       }),
     );
     await store.loadSiteConfig();
-    const cached = localStorage.getItem(SITE_CONFIG_CACHE_KEY);
 
     await store.saveSystemSettings({});
     expect(store.siteConfig.name).toBe("旧站点");
@@ -692,8 +731,19 @@ describe("loadSiteConfig validation and admin projection", () => {
     expect(store.siteConfig).not.toHaveProperty("email");
     expect(store.siteConfig).not.toHaveProperty("github_app");
     expect(JSON.stringify(store.siteConfig)).not.toContain("secret");
-    expect(localStorage.getItem(SITE_CONFIG_CACHE_KEY)).toBe(cached);
-    expect(cached ?? "").not.toContain("secret");
+    expect(cachedSiteValue()).toMatchObject({
+      name: "旧站点",
+      storage_mode: "local",
+      auth: {
+        github_app_enabled: true,
+        github_app_configured: true,
+        github_app_slug: "new-slug",
+        email_service_enabled: true,
+        oauth_providers: oauthProviders,
+        terms_revision: "rev-1",
+      },
+    });
+    expect(localStorage.getItem(SITE_CONFIG_CACHE_KEY) ?? "").not.toContain("secret");
 
     await store.saveSystemSettings({});
     expect(store.siteConfig.auth.github_app_enabled).toBe(false);
@@ -701,7 +751,13 @@ describe("loadSiteConfig validation and admin projection", () => {
     expect(store.siteConfig.auth.github_app_slug).toBe("");
     expect(store.siteConfig.auth.email_service_enabled).toBe(false);
     expect(store.siteConfig.auth.oauth_providers).toEqual(oauthProviders);
-    expect(localStorage.getItem(SITE_CONFIG_CACHE_KEY)).toBe(cached);
+    expect(cachedSiteValue().auth).toMatchObject({
+      github_app_enabled: false,
+      github_app_configured: false,
+      github_app_slug: "",
+      email_service_enabled: false,
+      oauth_providers: oauthProviders,
+    });
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
@@ -717,7 +773,6 @@ describe("loadSiteConfig validation and admin projection", () => {
       saved({ site: { name: "部分更新站点" } }),
     );
     await store.loadSiteConfig();
-    const cached = localStorage.getItem(SITE_CONFIG_CACHE_KEY);
 
     await store.saveSystemSettings({});
     expect(store.siteConfig.name).toBe("旧站点");
@@ -726,7 +781,16 @@ describe("loadSiteConfig validation and admin projection", () => {
     expect(store.siteConfig.auth.github_app_slug).toBe("old-slug");
     expect(store.siteConfig.auth.email_service_enabled).toBe(true);
     expect(store.siteConfig.auth.oauth_providers).toEqual(oauthProviders);
-    expect(localStorage.getItem(SITE_CONFIG_CACHE_KEY)).toBe(cached);
+    expect(cachedSiteValue()).toMatchObject({
+      name: "旧站点",
+      auth: {
+        github_app_enabled: false,
+        github_app_configured: true,
+        github_app_slug: "old-slug",
+        email_service_enabled: true,
+        oauth_providers: oauthProviders,
+      },
+    });
 
     await store.saveSystemSettings({});
     expect(store.siteConfig.name).toBe("部分更新站点");
@@ -736,7 +800,11 @@ describe("loadSiteConfig validation and admin projection", () => {
     expect(store.siteConfig.auth.email_service_enabled).toBe(true);
     expect(store.siteConfig.auth.oauth_providers).toEqual(oauthProviders);
     expect(store.siteConfig.market.max_plugin_tags).toBe(8);
-    expect(localStorage.getItem(SITE_CONFIG_CACHE_KEY)).toBe(cached);
+    expect(cachedSiteValue()).toMatchObject({
+      name: "部分更新站点",
+      auth: { github_app_enabled: false, github_app_slug: "old-slug", email_service_enabled: true },
+      market: { max_plugin_tags: 8 },
+    });
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
@@ -785,7 +853,6 @@ describe("loadSiteConfig validation and admin projection", () => {
   ])("$name", async ({ initial, next, expected }) => {
     const { store, fetchMock } = createAdminSaveStore(initial, saved({ auth: next }));
     await store.loadSiteConfig();
-    const cached = localStorage.getItem(SITE_CONFIG_CACHE_KEY);
 
     await store.saveSystemSettings({});
 
@@ -794,7 +861,11 @@ describe("loadSiteConfig validation and admin projection", () => {
       oauth_providers: [],
       terms_revision: "rev-1",
     });
-    expect(localStorage.getItem(SITE_CONFIG_CACHE_KEY)).toBe(cached);
+    expect(cachedSiteValue().auth).toMatchObject({
+      ...expected,
+      oauth_providers: [],
+      terms_revision: "rev-1",
+    });
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });

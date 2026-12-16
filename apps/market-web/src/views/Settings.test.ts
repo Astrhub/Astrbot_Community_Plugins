@@ -121,7 +121,7 @@ function createAdminSettings(): SetupConfig {
   };
 }
 
-async function mountSettings() {
+async function mountSettings(adminSettings = createAdminSettings()) {
   const pinia = createTestingPinia({ createSpy: vi.fn });
   const store = usePluginStore(pinia);
   const authStore = useAuthStore(pinia);
@@ -129,7 +129,7 @@ async function mountSettings() {
   authStore.currentUser = { id: "admin-1", role: "core_admin" } as never;
   vi.mocked(authStore.loadCurrentUser).mockResolvedValue(undefined);
   vi.mocked(siteStore.loadAdminSetupStatus).mockResolvedValue(siteStore.setupStatus);
-  vi.mocked(siteStore.loadSystemSettings).mockResolvedValue(createAdminSettings());
+  vi.mocked(siteStore.loadSystemSettings).mockResolvedValue(adminSettings);
   vi.mocked(store.loadAdminUsers).mockResolvedValue([]);
   vi.mocked(siteStore.saveSystemSettings).mockResolvedValue({ saved: true, settings: {} });
 
@@ -192,6 +192,52 @@ describe("Settings GitHub App configuration", () => {
       client_id: "Iv1.client123",
       callback_url: "https://market.example.com/v1/auth/github-app/callback",
     });
+    wrapper.unmount();
+  });
+
+  it("keeps masked secrets and read-only statuses out of the payload and password inputs", async () => {
+    const adminSettings = createAdminSettings();
+    adminSettings.auth = {
+      ...adminSettings.auth,
+      terms_revision: "rev-9",
+      oauth_credential_key_configured: true,
+    };
+    adminSettings.github = {
+      ...adminSettings.github,
+      client_secret: "********",
+      client_secret_configured: true,
+    };
+    adminSettings.market = {
+      ...adminSettings.market,
+      api_token: "********",
+      api_token_configured: true,
+      api_token_previews: ["s***n"],
+    };
+    adminSettings.email = {
+      ...adminSettings.email,
+      smtp: { ...adminSettings.email.smtp, password: "********", password_configured: true },
+    };
+    const { wrapper, siteStore } = await mountSettings(adminSettings);
+    await flushPromises();
+
+    const saveButton = wrapper.findAll("button").find((button) => button.text().trim() === "保存");
+    await saveButton!.trigger("click");
+    await flushPromises();
+
+    const payload = vi.mocked(siteStore.saveSystemSettings).mock.calls[0]![0];
+    expect(payload.auth).not.toHaveProperty("terms_revision");
+    expect(payload.auth).not.toHaveProperty("oauth_credential_key_configured");
+    expect(payload.github).not.toHaveProperty("client_secret");
+    expect(payload.market?.api_token).toBe("");
+    expect(payload.market).not.toHaveProperty("api_token_previews");
+    expect(payload.market).not.toHaveProperty("api_token_statuses");
+    expect(payload.market).not.toHaveProperty("api_token_configured");
+    expect(payload.email?.smtp.password).toBe("");
+    expect(payload.email?.smtp).not.toHaveProperty("password_configured");
+    const passwordValues = wrapper
+      .findAll('input[type="password"]')
+      .map((input) => (input.element as HTMLInputElement).value);
+    expect(passwordValues).not.toContain("********");
     wrapper.unmount();
   });
 
