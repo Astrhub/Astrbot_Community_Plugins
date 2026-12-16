@@ -342,12 +342,14 @@ create_app(settings, store)
 | 路由与 SEO | Vue Router 4（`createWebHistory`）、`@unhead/vue` 与后端运行时 HTML 注入（`apps/api/app/seo_render.py`） |
 | 状态管理 | Pinia 3：`stores/plugins.ts`（市场域）、`stores/auth.ts`（身份认证、会话与跨标签页同步）、`stores/site.ts`（站点配置、安装状态与系统设置）、`stores/artifacts.ts`（插件包）、`stores/reviewWorkspace.ts`（审查工作台）、`stores/reviewPolicy.ts`（策略管理） |
 | 网络请求 | 原生 `fetch`（统一携带 `credentials: "include"`） |
-| 运行时校验 | Zod 4（`src/schemas/site.ts`、`src/schemas/bootstrapCache.ts`、`src/schemas/user.ts` 校验站点配置、初始化状态、本地缓存、用户、会话与认证回执；`src/types/index.ts` 中的用户、会话与站点配置类型由这些 schema 推导） |
+| 运行时校验 | Zod 4（`src/schemas/site.ts`、`src/schemas/bootstrapCache.ts`、`src/schemas/user.ts`、`src/schemas/plugin.ts` 校验站点配置、初始化状态、本地缓存、用户、会话、认证回执以及插件列表与搜索响应；`src/types/index.ts` 中的用户、会话与站点配置类型由这些 schema 推导） |
 | Markdown 与文档 | `marked` + `marked-alert` + `DOMPurify` + `highlight.js`、`vue-api-playground` |
 
 前端按站点字段、`storage_mode`、`auth` 和 `market` 分块校验 `/v1/site` 响应，无法识别的分块被忽略，`oauth_providers` 中无法识别的条目逐项过滤，其余有效分块与当前配置按分块合并后更新站点状态和缓存，被忽略的分块保留当前值，开发环境下被忽略的分块会输出 `console.warn`；管理员设置响应按 `site`、`auth`、`market`、`email`、`github_app` 同样分块容错，邮件服务商去除首尾空白后非空即视为已启用。`setup_required` 不写入缓存；响应没有有效布尔标志时查询 `/v1/setup/status`，404 表示安装已完成，其他错误或无效响应提示重试。提交 `/v1/setup` 后，只有 `saved` 和 `activated` 均为 `true` 才标记安装完成并清空缺失项，否则提示刷新页面核对。站点配置缓存 `astrhub_site_config_v1` 和预览缓存在读取时只在 JSON 损坏、信封非法、条目过期或内容无法解析时清理该键；条目合法但含未知字段时直接返回按 schema 剥离后的值，不回写 `localStorage`，避免滚动发布期间新旧版本标签页互相触发 storage 事件循环重拉。
 
 登录、退出、`/v1/me`、资料、头像、密码、邮箱、OAuth 解绑、设备会话及注销其他设备的回执经 `src/schemas/user.ts` 校验后才写入当前用户；写请求的 HTTP 成功但回执无法识别时提示“服务器返回异常，请刷新页面确认结果”，并发出新的只读 `/v1/me` 取代在途确认，不重复提交写请求。store 用身份纪元判定在途请求与交错确认，旧纪元、被取代或失败的确认不写入当前用户、预览缓存或未读数，也不视为已登录或已退出；登录、注册、退出、撤销当前设备与注销其他设备共用同源 Web Locks 会话锁，退出与当前设备撤销在锁竞争时用 `ifAvailable` 立即拒绝并提示重试，后台登录页强制登出非核心管理员时等待锁释放，并在锁内以新的 `/v1/me` 核对仍是当前账号后再退出，已退出或已换号时不再发送退出请求，注销其他设备在锁内以新的 `/v1/me` 核对仍是原账号后才提交，不支持 Web Locks 时直接执行。个人设置按规范化后的当前用户 ID 处理身份交接，换号时清空旧账号设备列表、忙碌状态和单设备/批量确认弹窗，并忽略旧确认与迟到结果；页头仅在退出成功后提示并返回首页。
+
+插件列表与远程搜索响应经 `src/schemas/plugin.ts` 逐条校验：`/v1/plugins` 兼容 JSON 数组与 `{ items }` 两种顶层结构，缺少有效标识或无法识别的条目被丢弃，部分损坏时保留正常插件并在开发环境下输出 `console.warn`；顶层结构非法、请求失败或原列表非空但全部损坏视为响应异常，首页在没有可展示插件时显示错误与重试，刷新失败时保留已加载的列表并提示重试，合法的空列表正常展示空态。远程搜索响应缺少 `items` 数组时回退本地搜索；`/v1/me/plugins` 的个人与委托插件条目同样逐条过滤，`items` 缺失、非数组或原列表非空但全部损坏，以及 `delegated_items` 不是数组时按加载失败处理；委托插件原列表非空但全部损坏时按空委托列表处理，保留自己的插件。
 
 预览缓存 `astrhub_user_preview_v1` 的清理和写入在 Web Locks 内按缓存键串行执行，内容相同且保存时间未超过一天时不重写；另一标签页写入或清除该键时，本页重新读取预览并强制重拉 `/v1/me`。登录、退出或撤销当前设备成功后，若预览原始值未变化（含写入失败或键不存在），本页通过同源 `BroadcastChannel` 发送无数据变更信号，让其它标签页重新确认身份；缓存值实际变化时沿用 storage 事件，普通读取不广播。不支持 Web Locks 时退回同步的比较后写入，不支持 BroadcastChannel 时仅依赖预览 storage 事件。
 

@@ -28,17 +28,27 @@ import type {
   PluginSortBy,
   PluginSubmissionMetadataPreview,
   PluginVersionsResponse,
-  RawPlugin,
   SortDirection,
-  Submission,
   ThemeMode,
 } from "@/types";
 import { MAX_SEARCH_QUERY_LENGTH, quickSearchPlugins } from "@/utils/pluginSearch";
 import { API_BASE_URL, BASE_URL, apiErrorMessage, normalizeBaseUrl } from "@/utils/apiConfig";
 import { useSiteStore } from "./site";
 import { useAuthStore } from "./auth";
+import {
+  normalizePluginCategory,
+  normalizePluginTags,
+  parsePluginItem,
+  parsePluginListResponse,
+  parsePluginSearchResponse,
+  PLUGIN_CATEGORY_VALUES,
+} from "@/schemas/plugin";
+
+export { normalizePluginCategory, normalizePluginTags, PLUGIN_CATEGORY_VALUES };
 
 const COMMUNITY_REPO_URL = String(import.meta.env.VITE_COMMUNITY_REPO_URL || "");
+
+const PLUGINS_LOAD_ERROR = "加载插件列表失败，请稍后重试";
 
 export const PLUGIN_CATEGORY_LABELS = Object.freeze({
   utility: "实用工具",
@@ -53,68 +63,11 @@ export const PLUGIN_CATEGORY_LABELS = Object.freeze({
   other: "其他",
 }) as Record<PluginCategory, string>;
 
-// 4.30 之前入库的分类 ID 仍可能出现在接口响应里，展示与筛选都按新分类处理。
-const LEGACY_PLUGIN_CATEGORIES: Record<string, PluginCategory> = {
-  ai_tools: "ai_context",
-  integrations: "integration",
-  utilities: "utility",
-};
-
-export const PLUGIN_CATEGORY_VALUES = Object.freeze([
-  "utility",
-  "ai_context",
-  "entertainment",
-  "game",
-  "media",
-  "productivity",
-  "integration",
-  "platform_adapter",
-  "provider_adapter",
-]) as PluginCategory[];
-
 export const PLUGIN_CATEGORY_OPTIONS: { label: string; value: PluginCategory }[] =
   PLUGIN_CATEGORY_VALUES.map((value) => ({
     label: PLUGIN_CATEGORY_LABELS[value],
     value,
   }));
-
-export const normalizePluginCategory = (value: unknown): PluginCategory => {
-  const category =
-    typeof value === "string" || typeof value === "number" || typeof value === "boolean"
-      ? String(value)
-          .trim()
-          .toLowerCase()
-          .replace(/[\s-]+/g, "_")
-      : "";
-  if (!category) return "other";
-  const resolved = LEGACY_PLUGIN_CATEGORIES[category] || category;
-  return (PLUGIN_CATEGORY_VALUES as readonly string[]).includes(resolved)
-    ? (resolved as PluginCategory)
-    : "other";
-};
-
-export const normalizePluginTags = (value: unknown): string[] => {
-  const rawTags: unknown[] = Array.isArray(value)
-    ? value
-    : typeof value === "string"
-      ? value.split(/[,，、;\n]+/)
-      : [];
-  const tags = rawTags
-    .map((tag) =>
-      typeof tag === "string" || typeof tag === "number" || typeof tag === "boolean"
-        ? String(tag).trim()
-        : "",
-    )
-    .filter(Boolean);
-  return Array.from(new Set(tags));
-};
-
-const normalizePluginText = (value: unknown): string => {
-  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
-    return String(value).trim();
-  }
-  return "";
-};
 
 export const getPluginCategoryLabel = (value: unknown): string => {
   const category = normalizePluginCategory(value);
@@ -123,6 +76,7 @@ export const getPluginCategoryLabel = (value: unknown): string => {
 
 export const usePluginStore = defineStore("plugins", () => {
   const plugins = ref<Plugin[]>([]);
+  const pluginsError = shallowRef("");
   const myDelegatedPlugins = shallowRef<Plugin[]>([]);
   const announcements = ref<Announcement[]>([]);
   const unreadNotificationCount = shallowRef(0);
@@ -359,17 +313,11 @@ export const usePluginStore = defineStore("plugins", () => {
         if (requestSeq !== serverSearchSeq || activeQuery !== normalized) {
           return;
         }
-        const rawItems: unknown[] = Array.isArray(data?.items) ? data.items : [];
-        const nextScores = new Map<string, number>();
-        for (const item of rawItems) {
-          if (!item || typeof item !== "object") continue;
-          const record = item as { id?: unknown; score?: unknown };
-          const id =
-            typeof record.id === "string" || typeof record.id === "number"
-              ? String(record.id).trim()
-              : "";
-          if (!id) continue;
-          nextScores.set(id, Number(record.score || 0));
+        const nextScores = parsePluginSearchResponse(data);
+        if (!nextScores) {
+          serverSearchQuery.value = "";
+          serverSearchScores.value = null;
+          return;
         }
         serverSearchQuery.value = normalized;
         serverSearchScores.value = nextScores;
@@ -455,26 +403,19 @@ export const usePluginStore = defineStore("plugins", () => {
     return filteredPlugins.value.slice(start, start + pageSize.value);
   });
 
-  function normalizePluginItem(plugin: RawPlugin, index: number): Plugin {
-    const id = plugin.id || plugin.name || `plugin-${index}`;
-    const name = normalizePluginText(plugin.name) || String(id);
-    const displayName = normalizePluginText(plugin.display_name);
-    return {
-      ...plugin,
-      cdn_whitelist: plugin.cdn_whitelist === true,
-      id,
-      name,
-      display_name: displayName,
-      version: plugin.version || "1.0.0",
-      logo: plugin.logo || "",
-      tags: normalizePluginTags(plugin.tags),
-      category: normalizePluginCategory(plugin.category),
-      stars: Number(plugin.stars || 0),
-      likes: Number(plugin.likes || 0),
-      comments_count: Number(plugin.comments_count || 0),
-      download_count: Number(plugin.download_count || 0),
-      list_index: index,
-    };
+  function parsePluginItems(rawItems: unknown[]): Plugin[] {
+    const items: Plugin[] = [];
+    for (const rawItem of rawItems) {
+      const parsed = parsePluginItem(rawItem, items.length);
+      if (parsed) items.push(parsed);
+    }
+    return items;
+  }
+
+  function normalizePluginItem(plugin: unknown, index: number): Plugin {
+    const parsed = parsePluginItem(plugin, index);
+    if (!parsed) throw new Error("服务器返回的插件数据异常，请刷新后重试");
+    return parsed;
   }
 
   async function loadPlugins(options: { force?: boolean } = {}): Promise<Plugin[]> {
@@ -491,20 +432,19 @@ export const usePluginStore = defineStore("plugins", () => {
         );
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const data = await response.json();
-        const items: unknown[] = Array.isArray(data) ? data : data.items || [];
-        const normalized = items.map((plugin, index) =>
-          normalizePluginItem(plugin as RawPlugin, index),
-        );
+        const parsed = parsePluginListResponse(data);
+        if (!parsed) throw new Error("Invalid plugin list response");
         if (requestVersion === loadPluginsVersion) {
-          plugins.value = normalized;
+          plugins.value = parsed.items;
           pluginsLoaded = true;
+          pluginsError.value = "";
         }
         return plugins.value;
       } catch (error) {
         console.error("Error loading plugins:", error);
         if (requestVersion === loadPluginsVersion) {
-          plugins.value = [];
           pluginsLoaded = false;
+          pluginsError.value = PLUGINS_LOAD_ERROR;
         }
         return plugins.value;
       } finally {
@@ -547,19 +487,34 @@ export const usePluginStore = defineStore("plugins", () => {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "加载插件审核列表失败");
-    const items: Submission[] = data.items || [];
-    return items.map((submission) => {
-      const payload = submission.payload || {};
-      return normalizePluginItem(
+    if (!data || typeof data !== "object" || Array.isArray(data) || !Array.isArray(data.items)) {
+      throw new Error("插件审核列表响应异常");
+    }
+    const rawItems: unknown[] = Array.isArray(data.items) ? data.items : [];
+    const normalized: Plugin[] = [];
+    for (const rawItem of rawItems) {
+      if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) continue;
+      const submission = rawItem as Record<string, unknown>;
+      const rawPayload = submission.payload;
+      const payload =
+        rawPayload && typeof rawPayload === "object" && !Array.isArray(rawPayload)
+          ? (rawPayload as Record<string, unknown>)
+          : {};
+      const parsed = parsePluginItem(
         {
           ...payload,
-          id: submission.plugin_id,
+          id: submission.plugin_id ?? payload.id,
           submission_id: submission.id,
           status: submission.status || "pending",
         },
-        0,
+        normalized.length,
       );
-    });
+      if (parsed) normalized.push(parsed);
+    }
+    if (rawItems.length > 0 && normalized.length === 0) {
+      throw new Error("插件审核列表响应异常");
+    }
+    return normalized;
   }
 
   async function loadAdminUsers(): Promise<AdminUser[]> {
@@ -647,14 +602,26 @@ export const usePluginStore = defineStore("plugins", () => {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "加载我的插件失败");
-    const items: unknown[] = Array.isArray(data.items) ? data.items : [];
+    if (!data || typeof data !== "object" || !Array.isArray(data.items)) {
+      throw new Error("我的插件列表响应异常");
+    }
+    if (
+      data.delegated_items !== undefined &&
+      data.delegated_items !== null &&
+      !Array.isArray(data.delegated_items)
+    ) {
+      throw new Error("我的插件列表响应异常");
+    }
     const delegated: unknown[] = Array.isArray(data.delegated_items) ? data.delegated_items : [];
-    const normalizedItems = items.map((plugin, index) =>
-      normalizePluginItem(plugin as RawPlugin, index),
-    );
-    myDelegatedPlugins.value = delegated.map((plugin, index) =>
-      normalizePluginItem(plugin as RawPlugin, index),
-    );
+    const normalizedItems = parsePluginItems(data.items);
+    if (data.items.length > 0 && normalizedItems.length === 0) {
+      throw new Error("我的插件列表响应异常");
+    }
+    const parsedDelegated = parsePluginItems(delegated);
+    if (delegated.length > 0 && parsedDelegated.length === 0 && import.meta.env.DEV) {
+      console.warn(`[plugin] 已丢弃 ${delegated.length} 条无法识别的委托插件记录`);
+    }
+    myDelegatedPlugins.value = parsedDelegated;
     return { items: normalizedItems, delegated_items: myDelegatedPlugins.value };
   }
 
@@ -1496,6 +1463,7 @@ export const usePluginStore = defineStore("plugins", () => {
 
   return {
     plugins,
+    pluginsError,
     myDelegatedPlugins,
     announcements,
     unreadNotificationCount,
