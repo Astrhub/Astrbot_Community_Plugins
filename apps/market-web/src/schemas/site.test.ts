@@ -1,11 +1,16 @@
 import { describe, expect, expectTypeOf, it, vi } from "vite-plus/test";
 import type { SetupSavedConfig, SiteConfig } from "@/types";
 import {
+  createDefaultSetupConfig,
+  parseAdminSettingsResponse,
   parseAdminSiteSettings,
+  parseSaveSystemSettingsResponse,
+  parseSendTestEmailResponse,
   parseSetupRequiredFlag,
   parseSetupStatus,
   parseSetupReceipt,
   parseSiteConfig,
+  parseVerifyGithubTokenResponse,
   resolveMaxPluginTags,
   type SiteFieldsPatch,
 } from "./site";
@@ -219,6 +224,191 @@ describe("site schemas", () => {
     expect(JSON.stringify(parsed)).not.toContain("secret");
   });
 
+  it("fills defaults for admin settings responses and falls back per malformed block", () => {
+    const response = {
+      site: { name: "Admin" },
+      auth: {
+        github_login_enabled: true,
+        oauth_credential_key_configured: true,
+        terms_revision: "rev-3",
+      },
+      github: { client_id: "client-id", client_secret: "********", client_secret_configured: true },
+      github_app: {
+        enabled: true,
+        app_id: "12345",
+        slug: "astrhub-market",
+        client_id: "Iv1.client123",
+        callback_url: "https://market.example.com/v1/auth/github-app/callback",
+        configured: true,
+        client_secret_configured: true,
+        private_key_configured: true,
+        webhook_secret_configured: true,
+      },
+      gitlab: {
+        client_id: "gitlab-id",
+        client_secret: "********",
+        client_secret_configured: true,
+        callback_url: "https://market.example.com/v1/auth/oauth/gitlab/callback",
+        scope: "read_user",
+      },
+      atomgit: { client_id: "atomgit-id", api_base_url: "https://gitcode.com/api" },
+      market: {
+        max_plugin_tags: 3,
+        api_token: "********",
+        api_token_configured: true,
+        api_token_previews: ["s***n"],
+        api_token_statuses: [
+          {
+            token: "s***n",
+            disabled: true,
+            status: "rate_limited",
+            error_code: 403,
+            error_message: "rate limited",
+            retry_after_seconds: 60,
+            reset_at: "2026-01-01T00:00:00Z",
+            checked_at: "2026-01-01T00:00:00Z",
+          },
+        ],
+        metadata_sync_enabled: false,
+        metadata_sync_interval_seconds: 600,
+        api_token_remove_indexes: [0],
+      },
+      email: {
+        provider: "smtp",
+        daily_limit: 20,
+        verification_daily_limit_per_user: 2,
+        smtp: {
+          host: "smtp.example.com",
+          port: 465,
+          username: "user",
+          password: "********",
+          password_configured: true,
+          from_address: "noreply@example.com",
+          ssl: true,
+          encryption: "ssl_tls",
+          auth_method: "login",
+          validate_certs: false,
+        },
+        cloudflare: {
+          account_id: "cf-account",
+          api_token: "********",
+          api_token_configured: true,
+          api_token_previews: ["c***d"],
+          from_address: "noreply@example.com",
+        },
+      },
+      postgres: { host: "ignored" },
+    };
+    const defaults = createDefaultSetupConfig();
+    const settings = parseAdminSettingsResponse(response)!;
+    expect(settings.admin).toEqual(defaults.admin);
+    expect(settings.postgres).toEqual(defaults.postgres);
+    expect(settings.site).toMatchObject({ name: "Admin", docs_url: defaults.site.docs_url });
+    expect(settings.auth).toMatchObject({
+      github_login_enabled: true,
+      public_login_enabled: true,
+      oauth_credential_key_configured: true,
+      terms_revision: "rev-3",
+    });
+    expect(settings.github).toMatchObject({
+      client_id: "client-id",
+      client_secret: "********",
+      client_secret_configured: true,
+      callback_url: defaults.github.callback_url,
+    });
+    expect(settings.github_app).toMatchObject({
+      enabled: true,
+      configured: true,
+      webhook_secret_configured: true,
+    });
+    expect(settings.gitlab).toMatchObject({
+      client_id: "gitlab-id",
+      client_secret_configured: true,
+      callback_url: "https://market.example.com/v1/auth/oauth/gitlab/callback",
+      scope: "read_user",
+    });
+    expect(settings.gitee).toEqual(defaults.gitee);
+    expect(settings.atomgit).toMatchObject({
+      client_id: "atomgit-id",
+      api_base_url: "https://gitcode.com/api",
+    });
+    expect(settings.market).toMatchObject({
+      max_plugin_tags: 3,
+      api_token_configured: true,
+      api_token_previews: ["s***n"],
+      api_token_statuses: [{ token: "s***n", status: "rate_limited", error_code: 403 }],
+      metadata_sync_interval_seconds: 600,
+      api_token_remove_indexes: [],
+    });
+    expect(settings.email).toMatchObject({
+      provider: "smtp",
+      daily_limit: 20,
+      smtp: { host: "smtp.example.com", port: 465, password_configured: true },
+      cloudflare: { api_token_configured: true, api_token_previews: ["c***d"] },
+    });
+
+    const partial = parseAdminSettingsResponse({
+      site: { name: "Admin" },
+      auth: { github_login_enabled: "yes" },
+      github_app: [],
+      market: { max_plugin_tags: "8" },
+      email: {
+        provider: "smtp",
+        smtp: { port: "465" },
+        cloudflare: { api_token_configured: true },
+      },
+    })!;
+    expect(partial.site.name).toBe("Admin");
+    expect(partial.auth).toEqual(defaults.auth);
+    expect(partial.github).toEqual(defaults.github);
+    expect(partial.github_app).toEqual(defaults.github_app);
+    expect(partial.market).toEqual(defaults.market);
+    expect(partial.email).toMatchObject({
+      provider: "smtp",
+      smtp: { port: 587 },
+      cloudflare: { api_token_configured: true },
+    });
+    expect(parseAdminSettingsResponse("not-an-object")).toBeNull();
+    expect(parseAdminSettingsResponse([])).toBeNull();
+    expect(parseAdminSettingsResponse(null)).toBeNull();
+
+    // 公开配置解析只保留白名单字段，管理端凭据不会进入 SiteConfigPatch。
+    expect(parseSiteConfig(response)).toEqual({
+      auth: { github_login_enabled: true, terms_revision: "rev-3" },
+      market: { max_plugin_tags: 3 },
+    });
+    expect(JSON.stringify(parseSiteConfig(response))).not.toMatch(
+      /client_secret|api_token|password/,
+    );
+  });
+
+  it("validates the save, token verify and test email receipts", () => {
+    expect(
+      parseSaveSystemSettingsResponse({ saved: true, restart_required: false, settings: {} }),
+    ).toEqual({ saved: true, restart_required: false, settings: {} });
+    expect(parseSaveSystemSettingsResponse({ saved: "yes" })).toBeNull();
+    expect(parseSaveSystemSettingsResponse({ saved: true, restart_required: "no" })).toBeNull();
+    expect(parseSaveSystemSettingsResponse({ saved: true, settings: [] })).toBeNull();
+
+    expect(
+      parseVerifyGithubTokenResponse({ api_token: "********", api_token_previews: ["s***n"] }),
+    ).toMatchObject({
+      api_token: "********",
+      api_token_previews: ["s***n"],
+      api_token_configured: false,
+      api_token_remove_indexes: [],
+    });
+    expect(
+      parseVerifyGithubTokenResponse({ api_token: "********", max_plugin_tags: "8" }),
+    ).toBeNull();
+    expect(parseVerifyGithubTokenResponse("not-an-object")).toBeNull();
+
+    expect(parseSendTestEmailResponse({ sent: true })).toEqual({ sent: true });
+    expect(parseSendTestEmailResponse({ sent: "true" })).toBeNull();
+    expect(parseSendTestEmailResponse({})).toBeNull();
+    expect(parseSendTestEmailResponse(null)).toBeNull();
+  });
+
   it("projects only validated public fields from admin settings responses", () => {
     const adminSettings = parseAdminSiteSettings({
       site: {
@@ -243,9 +433,12 @@ describe("site schemas", () => {
     expect(adminSettings).toEqual({
       name: "Admin",
       icon_url: "/icon.webp",
-      auth: { github_login_enabled: false, github_app_enabled: true },
+      auth: { github_login_enabled: false, terms_revision: "rev-2", github_app_enabled: true },
       market: { max_plugin_tags: 1, plugin_auto_approve_enabled: true },
     });
+    expect(adminSettings?.auth).not.toHaveProperty("oauth_credential_key_configured");
+    expect(adminSettings?.auth).not.toHaveProperty("oauth_providers");
+    expect(adminSettings?.market).not.toHaveProperty("api_token");
     expect(parseAdminSiteSettings({ market: { plugin_auto_approve_enabled: false } })).toEqual({
       market: { plugin_auto_approve_enabled: false },
     });
@@ -294,6 +487,7 @@ describe("site schemas", () => {
         github_app_enabled: true,
         github_app_configured: true,
         github_app_slug: "astrhub-market",
+        terms_revision: "forged-rev",
       },
     });
     const projected = parseAdminSiteSettings({

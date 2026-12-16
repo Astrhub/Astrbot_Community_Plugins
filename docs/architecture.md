@@ -293,7 +293,7 @@ create_app(settings, store)
 ### 双层配置模型
 
 - **静态环境层**：`.env` 与系统环境变量承载基础设施连接（`DATABASE_URL`、`REDIS_URL`、`MARKET_STORAGE_MODE`、`LOCAL_DATA_PATH`）、密钥（如 `GITHUB_CLIENT_SECRET`）和启动期安全开关（`ENABLE_DEV_AUTH`、`COOKIE_SECURE`）。
-- **运行时配置层**：站点展示、GitHub OAuth 公开参数、市场功能开关与邮件参数保存在持久化配置表（`market_options` / 本地 `options`）中，由核心管理员通过 `/v1/admin/settings` 热更新，并通过 `runtime_settings_for_app()` 覆盖环境层同名项，无需重启进程。标签数量上限 `max_plugin_tags` 的有效范围是 1–50、默认 8，环境变量或已存配置中小于 1 的值按 1 生效、大于 50 的值按 50 生效，预览截断与提交、编辑校验使用同一个上限；`/v1/site` 的 `market` 同时公开该上限和 `plugin_auto_approve_enabled`。
+- **运行时配置层**：站点展示、GitHub OAuth 公开参数、市场功能开关与邮件参数保存在持久化配置表（`market_options` / 本地 `options`）中，由核心管理员通过 `/v1/admin/settings` 热更新，并通过 `runtime_settings_for_app()` 覆盖环境层同名项，无需重启进程。标签数量上限 `max_plugin_tags` 的有效范围是 1–50、默认 8，环境变量或已存配置中小于 1 的值按 1 生效、大于 50 的值按 50 生效，预览截断与提交、编辑校验使用同一个上限；`/v1/site` 的 `market` 同时公开该上限和 `plugin_auto_approve_enabled`；`auth.terms_revision` 是生效登录协议与服务条款的摘要，`/v1/site` 与 `GET/PUT /v1/admin/settings` 返回同一个值。
 
 ### 首次启动热切换
 
@@ -345,7 +345,7 @@ create_app(settings, store)
 | 运行时校验 | Zod 4（`src/schemas/site.ts`、`src/schemas/bootstrapCache.ts`、`src/schemas/user.ts`、`src/schemas/plugin.ts` 校验站点配置、初始化状态、本地缓存、用户、会话、认证回执以及插件列表、搜索、提交元数据预览与提交回执响应；`src/types/index.ts` 中的用户、会话与站点配置类型由这些 schema 推导） |
 | Markdown 与文档 | `marked` + `marked-alert` + `DOMPurify` + `highlight.js`、`vue-api-playground` |
 
-前端按站点字段、`storage_mode`、`auth` 和 `market` 分块校验 `/v1/site` 响应（`market.max_plugin_tags` 只接受 1–50 的整数，缺省时按 8 处理），无法识别的分块被忽略，`oauth_providers` 中无法识别的条目逐项过滤，其余有效分块与当前配置按分块合并后更新站点状态和缓存，被忽略的分块保留当前值，开发环境下被忽略的分块会输出 `console.warn`；管理员设置响应按 `site`、`auth`、`market`、`email`、`github_app` 同样分块容错，邮件服务商去除首尾空白后非空即视为已启用。`setup_required` 不写入缓存；响应没有有效布尔标志时查询 `/v1/setup/status`，404 表示安装已完成，其他错误或无效响应提示重试。提交 `/v1/setup` 后，只有 `saved` 和 `activated` 均为 `true` 才标记安装完成并清空缺失项，否则提示刷新页面核对。站点配置缓存 `astrhub_site_config_v1` 和预览缓存在读取时只在 JSON 损坏、信封非法、条目过期或内容无法解析时清理该键；条目合法但含未知字段时直接返回按 schema 剥离后的值，不回写 `localStorage`，避免滚动发布期间新旧版本标签页互相触发 storage 事件循环重拉。
+前端按站点字段、`storage_mode`、`auth` 和 `market` 分块校验 `/v1/site` 响应（`market.max_plugin_tags` 只接受 1–50 的整数，缺省时按 8 处理），无法识别的分块被忽略，`oauth_providers` 中无法识别的条目逐项过滤，其余有效分块与当前配置按分块合并后更新站点状态和缓存，被忽略的分块保留当前值，开发环境下被忽略的分块会输出 `console.warn`；管理员保存回执里的 `settings` 按 `site`、`auth`、`market`、`email`、`github_app` 同样分块容错，邮件服务商去除首尾空白后非空即视为已启用；管理端 `GET/PUT /v1/admin/settings` 的完整设置、GitHub Token 验证和测试邮件回执经 Zod 校验并用默认值补齐，结构非法时提示明确错误。`setup_required` 不写入缓存；响应没有有效布尔标志时查询 `/v1/setup/status`，404 表示安装已完成，其他错误或无效响应提示重试。提交 `/v1/setup` 后，只有 `saved` 和 `activated` 均为 `true` 才标记安装完成并清空缺失项，否则提示刷新页面核对。站点配置缓存 `astrhub_site_config_v1` 和预览缓存在读取时只在 JSON 损坏、信封非法、条目过期或内容无法解析时清理该键；条目合法但含未知字段时直接返回按 schema 剥离后的值，不回写 `localStorage`，避免滚动发布期间新旧版本标签页互相触发 storage 事件循环重拉。
 
 登录、退出、`/v1/me`、资料、头像、密码、邮箱、OAuth 解绑、设备会话及注销其他设备的回执经 `src/schemas/user.ts` 校验后才写入当前用户；写请求的 HTTP 成功但回执无法识别时提示“服务器返回异常，请刷新页面确认结果”，并发出新的只读 `/v1/me` 取代在途确认，不重复提交写请求。store 用身份纪元判定在途请求与交错确认，旧纪元、被取代或失败的确认不写入当前用户、预览缓存或未读数，也不视为已登录或已退出；登录、注册、退出、撤销当前设备与注销其他设备共用同源 Web Locks 会话锁，退出与当前设备撤销在锁竞争时用 `ifAvailable` 立即拒绝并提示重试，后台登录页强制登出非核心管理员时等待锁释放，并在锁内以新的 `/v1/me` 核对仍是当前账号后再退出，已退出或已换号时不再发送退出请求，注销其他设备在锁内以新的 `/v1/me` 核对仍是原账号后才提交，不支持 Web Locks 时直接执行。个人设置按规范化后的当前用户 ID 处理身份交接，换号时清空旧账号设备列表、忙碌状态和单设备/批量确认弹窗，并忽略旧确认与迟到结果；页头仅在退出成功后提示并返回首页。
 
@@ -353,7 +353,7 @@ create_app(settings, store)
 
 预览缓存 `astrhub_user_preview_v1` 的清理和写入在 Web Locks 内按缓存键串行执行，内容相同且保存时间未超过一天时不重写；另一标签页写入或清除该键时，本页重新读取预览并强制重拉 `/v1/me`。登录、退出或撤销当前设备成功后，若预览原始值未变化（含写入失败或键不存在），本页通过同源 `BroadcastChannel` 发送无数据变更信号，让其它标签页重新确认身份；缓存值实际变化时沿用 storage 事件，普通读取不广播。不支持 Web Locks 时退回同步的比较后写入，不支持 BroadcastChannel 时仅依赖预览 storage 事件。
 
-管理员保存系统设置后，前端同步更新站点信息、认证与市场开关，以及邮件服务、GitHub App 和 OAuth 登录方式的显示状态。
+管理员保存系统设置后，前端同步更新站点信息、认证与市场开关，以及邮件服务、GitHub App 和 OAuth 登录方式的显示状态，并刷新 `siteConfig` 与 `astrhub_site_config_v1` 缓存（含最新 `terms_revision`）；只读字段（`terms_revision`、`*_configured`、`api_token_previews`、`api_token_statuses`）不进入提交 payload，脱敏占位符不会回填到密码或 Token 输入框，凭据留空时后端保留已存值，管理端凭据不会进入公开配置和缓存。
 
 ### 路由与守卫
 

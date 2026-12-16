@@ -2271,6 +2271,7 @@ def test_core_admin_can_update_system_settings_and_preserve_masked_secrets(tmp_p
     saved = client.put("/v1/admin/settings", json=payload)
     assert saved.status_code == 200
     settings = saved.json()["settings"]
+    first_terms_revision = settings["auth"]["terms_revision"]
     assert settings["site"]["name"] == "AstrHub"
     assert settings["github"]["client_secret"] == main_module.MASKED_SECRET
     assert settings["github"]["client_secret_configured"] is True
@@ -2310,8 +2311,22 @@ def test_core_admin_can_update_system_settings_and_preserve_masked_secrets(tmp_p
     masked_payload["email"]["smtp"]["password"] = main_module.MASKED_SECRET
     masked_payload["email"]["cloudflare"]["api_token"] = main_module.MASKED_SECRET
     masked_payload["site"]["name"] = "AstrHub Updated"
+    masked_payload["auth"].update(
+        service_terms_enabled=True,
+        service_terms_text="Updated service terms",
+        terms_revision="stale-revision",
+    )
     preserved = client.put("/v1/admin/settings", json=masked_payload)
     assert preserved.status_code == 200
+    preserved_auth = preserved.json()["settings"]["auth"]
+    assert preserved_auth["terms_revision"] not in {first_terms_revision, "stale-revision"}
+    assert (
+        preserved_auth["terms_revision"] == client.get("/v1/site").json()["auth"]["terms_revision"]
+    )
+    assert (
+        preserved_auth["terms_revision"]
+        == client.get("/v1/admin/settings").json()["auth"]["terms_revision"]
+    )
     stored_options = client.app.state.store.list_options()
     assert "GITHUB_CLIENT_SECRET" not in stored_options
     assert stored_options["GITHUB_API_TOKEN"] == "system-github-token"

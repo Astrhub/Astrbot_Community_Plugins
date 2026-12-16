@@ -581,6 +581,7 @@ export interface SmtpConfig {
   port: number;
   username: string;
   password: string;
+  password_configured?: boolean;
   from_address: string;
   from_name: string;
   ssl: boolean;
@@ -592,6 +593,8 @@ export interface SmtpConfig {
 export interface CloudflareEmailConfig {
   account_id: string;
   api_token: string;
+  api_token_configured?: boolean;
+  api_token_previews?: string[];
   from_address: string;
   from_name: string;
 }

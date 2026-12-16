@@ -833,6 +833,7 @@ import ThemeModeButton from "@/components/ThemeModeButton.vue";
 import AdminUserManagement from "@/components/settings/AdminUserManagement.vue";
 import InfrastructureStoragePanel from "@/components/settings/InfrastructureStoragePanel.vue";
 import SiteAnnouncementPanel from "@/components/settings/SiteAnnouncementPanel.vue";
+import { AUTH_SETTINGS_KEYS } from "@/schemas/site";
 
 const SettingSwitch = {
   props: {
@@ -1345,6 +1346,10 @@ function applySettings(config = {}) {
   Object.assign(formData.email.smtp, config.email?.smtp || {});
   Object.assign(formData.email.cloudflare, config.email?.cloudflare || {});
   normalizeSmtpOptions();
+  // 脱敏占位符只用于显示状态，不能回填到密码输入框。
+  for (const key of ["github", "gitlab", "gitee", "atomgit", "gitea"]) {
+    formData[key].client_secret = "";
+  }
   formData.email.smtp.password = "";
   formData.email.cloudflare.api_token = "";
 }
@@ -1365,7 +1370,7 @@ function normalizeNumberFields() {
 function settingsPayload() {
   normalizeNumberFields();
   const payload = JSON.parse(JSON.stringify(formData));
-  delete payload.auth.oauth_credential_key_configured;
+  payload.auth = Object.fromEntries(AUTH_SETTINGS_KEYS.map((key) => [key, payload.auth[key]]));
   for (const key of ["github", "gitlab", "gitee", "atomgit", "gitea"]) {
     if (payload[key]) {
       delete payload[key].client_secret;
