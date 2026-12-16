@@ -71,8 +71,8 @@ import { useAuthStore } from "@/stores/auth";
 
 const router = useRouter();
 const message = useMessage();
-const store = useAuthStore();
-const { currentUser } = storeToRefs(store);
+const authStore = useAuthStore();
+const { currentUser } = storeToRefs(authStore);
 const { loadCurrentUser, loginWithPassword } = authStore;
 
 const isLoggingIn = ref(false);

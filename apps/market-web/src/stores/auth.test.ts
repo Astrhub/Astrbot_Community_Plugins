@@ -986,6 +986,25 @@ describe("auth write confirmation and cross-tab signals", () => {
     },
   );
 
+  it("refreshes the unread count when the plugin store is created after identity is confirmed", async () => {
+    let unreadRequests = 0;
+    installAuthRouter({
+      me: () => jsonResponse(userA),
+      unread: () => {
+        unreadRequests += 1;
+        return jsonResponse({ count: 4 });
+      },
+    });
+    const store = useAuthStore();
+
+    await store.loadCurrentUser();
+    expect(unreadRequests).toBe(0);
+
+    const pluginStore = usePluginStore();
+    await vi.waitFor(() => expect(pluginStore.unreadNotificationCount).toBe(4));
+    expect(unreadRequests).toBe(1);
+  });
+
   it("coalesces a normal forced read while still refetching after it settles", async () => {
     const pendingMe = deferred<ReturnType<typeof jsonResponse>>();
     let meRequests = 0;

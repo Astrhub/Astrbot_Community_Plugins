@@ -1293,16 +1293,18 @@ export const usePluginStore = defineStore("plugins", () => {
   }
 
   // 服务端确认身份或清除本地身份后刷新或清零未读数；同账号的资料更新不会触发请求。
+  // immediate 用于插件 store 晚于身份确认才创建的情况，例如路由守卫先于应用挂载完成登录确认。
   watch(
     () => authStore.identityConfirmationSeq,
-    () => {
+    (seq) => {
+      if (seq === 0) return;
       if (!authStore.currentUser) {
         unreadNotificationCount.value = 0;
         return;
       }
       refreshUnreadCount();
     },
-    { flush: "sync" },
+    { flush: "sync", immediate: true },
   );
 
   function installGithubApp(returnTo?: string): void {

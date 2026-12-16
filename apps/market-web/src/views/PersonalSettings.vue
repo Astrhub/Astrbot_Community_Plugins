@@ -50,11 +50,14 @@ const currentIdentityId = computed(() => {
 });
 const {
   acceptPluginGrant,
+  createMyApiKey,
   createPluginGrant,
   declinePluginGrant,
+  deleteMyApiKey,
   leavePluginGrant,
   loadMyApiKeys,
   loadMyPluginGrants,
+  loadMyPluginPortfolio,
   revokePluginGrant,
   updatePluginGrant,
 } = store;
