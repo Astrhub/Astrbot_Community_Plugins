@@ -351,6 +351,8 @@ create_app(settings, store)
 
 插件列表与远程搜索响应经 `src/schemas/plugin.ts` 逐条校验：`/v1/plugins` 兼容 JSON 数组与 `{ items }` 两种顶层结构，缺少有效标识或无法识别的条目被丢弃，部分损坏时保留正常插件并在开发环境下输出 `console.warn`；顶层结构非法、请求失败或原列表非空但全部损坏视为响应异常，首页在没有可展示插件时显示错误与重试，刷新失败时保留已加载的列表并提示重试，合法的空列表正常展示空态。远程搜索响应缺少 `items` 数组时回退本地搜索；`/v1/me/plugins` 的个人与委托插件条目同样逐条过滤，`items` 缺失、非数组或原列表非空但全部损坏，以及 `delegated_items` 不是数组时按加载失败处理；委托插件原列表非空但全部损坏时按空委托列表处理，保留自己的插件。元数据预取响应 `/v1/plugins/submissions/metadata-preview` 必须带去除首尾空白后非空的 `repo`，`name`、`display_name`、`desc`、`short_desc`、`author`、`social_link` 按安全字符串读取，`category` 与 `tags` 分别按分类和标签规则归一化，其余字段原样保留；`POST /v1/plugins/submissions` 的回执必须是带合法 `id` 的对象，`status` 按安全字符串读取，其余字段原样保留。两类响应无法识别时分别提示“服务器返回的元数据预览异常，请重试”和“服务器未返回提交结果，请刷新插件列表核对”。
 
+构件和审查工作台的写回执异常时提示核对结果，提交和评论只读刷新各自列表；结果未明时，作者重审与相同载荷的评论创建复用幂等键；历史首页刷新失败时保留原分页。
+
 预览缓存 `astrhub_user_preview_v1` 的清理和写入在 Web Locks 内按缓存键串行执行，内容相同且保存时间未超过一天时不重写；另一标签页写入或清除该键时，本页重新读取预览并强制重拉 `/v1/me`。登录、退出或撤销当前设备成功后，若预览原始值未变化（含写入失败或键不存在），本页通过同源 `BroadcastChannel` 发送无数据变更信号，让其它标签页重新确认身份；缓存值实际变化时沿用 storage 事件，普通读取不广播。不支持 Web Locks 时退回同步的比较后写入，不支持 BroadcastChannel 时仅依赖预览 storage 事件。
 
 管理员保存系统设置后，前端同步更新站点信息、认证与市场开关，以及邮件服务、GitHub App 和 OAuth 登录方式的显示状态，并刷新 `siteConfig` 与 `astrhub_site_config_v1` 缓存（含最新 `terms_revision`）；只读字段（`terms_revision`、`*_configured`、`api_token_previews`、`api_token_statuses`）不进入提交 payload，脱敏占位符不会回填到密码或 Token 输入框，凭据留空时后端保留已存值，管理端凭据不会进入公开配置和缓存。

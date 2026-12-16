@@ -4,10 +4,12 @@ import { flushPromises, mount } from "@vue/test-utils";
 import { createPinia, type Pinia } from "pinia";
 import { NMessageProvider } from "naive-ui";
 import { createMemoryHistory, createRouter, RouterView } from "vue-router";
+import ArtifactSubmissionPanel from "@/components/workbench/ArtifactSubmissionPanel.vue";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { usePluginStore } from "@/stores/plugins";
 import { useAuthStore } from "@/stores/auth";
 import { useArtifactStore } from "@/stores/artifacts";
+import { useReviewWorkspaceStore } from "@/stores/reviewWorkspace";
 import PluginWorkbench from "./PluginWorkbenchPage.vue";
 
 async function openWorkbench(pinia: Pinia, path: string) {
@@ -29,7 +31,8 @@ async function openWorkbench(pinia: Pinia, path: string) {
         plugins: [pinia, router],
         stubs: {
           PluginReviewWorkspace: {
-            template: '<div><slot name="header" /><slot name="sidebar" /></div>',
+            template:
+              '<div><slot name="header" /><slot name="sidebar" /><slot name="submission" /></div>',
           },
           ThemeModeButton: true,
         },
@@ -236,6 +239,137 @@ describe("workbench navigation", () => {
       expect(router.currentRoute.value.fullPath).toBe("/");
     } finally {
       pending.resolve();
+      wrapper.unmount();
+      router.options.history.destroy();
+    }
+  });
+
+  it.each(["upload", "github"] as const)(
+    "checks the list without resubmitting or selecting after a damaged %s receipt",
+    async (source) => {
+      const pinia = createPinia();
+      const auth = useAuthStore(pinia);
+      auth.currentUser = { id: "owner" };
+      vi.spyOn(auth, "loadCurrentUser").mockResolvedValue();
+      vi.spyOn(usePluginStore(pinia), "loadMyPlugins").mockResolvedValue([]);
+      const list =
+        source === "upload"
+          ? Response.json({ items: [artifact("submitted")] })
+          : Response.json({ detail: "暂时无法读取版本列表" }, { status: 503 });
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(Response.json({ items: [] }))
+        .mockResolvedValueOnce(Response.json({}, { status: 201 }))
+        .mockResolvedValueOnce(list);
+      vi.stubGlobal("fetch", fetchMock);
+      const { router, wrapper } = await openWorkbench(pinia, "/plugin-workbench");
+      try {
+        const panel = wrapper.getComponent(ArtifactSubmissionPanel);
+        const input = { pluginId: "astrbot_plugin_queue_1", supersedesArtifactId: "" };
+        if (source === "upload") {
+          panel.vm.$emit("upload", { ...input, file: new File(["zip"], "plugin.zip") });
+        } else {
+          panel.vm.$emit("github", { ...input, sourceRef: "main" });
+        }
+        await flushPromises();
+
+        expect(
+          fetchMock.mock.calls.map(([url, init]) => [
+            new URL(url, "https://market.example").pathname,
+            init.method ?? "GET",
+          ]),
+        ).toEqual([
+          ["/v1/me/artifacts", "GET"],
+          [`/v1/plugins/astrbot_plugin_queue_1/artifacts/${source}`, "POST"],
+          ["/v1/me/artifacts", "GET"],
+        ]);
+        if (source === "upload") {
+          expect(useArtifactStore(pinia).items.map((item) => item.id)).toEqual(["submitted"]);
+        } else {
+          expect(document.body.textContent).toContain("暂时无法读取版本列表");
+        }
+        expect(router.currentRoute.value.query.artifact).toBeUndefined();
+        expect(document.body.textContent).toContain("构件操作结果待确认");
+        expect(document.body.textContent).not.toContain("已进入隔离队列");
+      } finally {
+        wrapper.unmount();
+        router.options.history.destroy();
+      }
+    },
+  );
+
+  it("retries a failed history reset on tab return without dropping the loaded page", async () => {
+    const pinia = adminPinia();
+    const store = useReviewWorkspaceStore(pinia);
+    const page = (id: string, cursor: string | null = null) =>
+      Response.json({
+        artifact_id: "v1",
+        items: [
+          {
+            id,
+            type: "run",
+            occurred_at: "",
+            source: "system",
+            actor_nickname: "",
+            actor_role: "system",
+            idempotency_key: "",
+            policy_version_id: null,
+            payload: {},
+          },
+        ],
+        has_more: cursor !== null,
+        next_cursor: cursor,
+      });
+    const retry = Promise.withResolvers<Response>();
+    const history = vi
+      .fn()
+      .mockResolvedValueOnce(page("first", "next"))
+      .mockResolvedValueOnce(Response.json({}))
+      .mockResolvedValueOnce(page("more"))
+      .mockReturnValueOnce(retry.promise);
+    serveQueue(
+      () => queuePage([queueGroup(1)]),
+      (url) => (url.pathname === "/v1/artifacts/v1/history" ? history(url) : undefined),
+    );
+    const { router, wrapper } = await openWorkbench(
+      pinia,
+      "/plugin-workbench?artifact=v1&view=history",
+    );
+    const summary = "/plugin-workbench?artifact=v1";
+    const historyTab = summary + "&view=history";
+    try {
+      expect(store.historyLoaded).toBe(true);
+      await router.replace(summary);
+      await expect(store.loadHistory("v1", { reset: true })).rejects.toMatchObject({
+        code: "invalid_response",
+      });
+      expect(store.historyItems.map((item) => item.id)).toEqual(["first"]);
+      expect(store.historyCursor).toBe("next");
+      expect(store.historyHasMore).toBe(true);
+      expect(store.historyLoaded).toBe(true);
+
+      await store.loadHistory("v1");
+      expect(history.mock.calls[2]![0].searchParams.get("cursor")).toBe("next");
+      expect(store.historyNeedsRefresh).toBe(true);
+      await router.replace(historyTab);
+      await flushPromises();
+      expect(history).toHaveBeenCalledTimes(4);
+      expect(history.mock.calls[3]![0].searchParams.has("cursor")).toBe(false);
+      await router.replace(summary);
+      await router.replace(historyTab);
+      await flushPromises();
+      expect(history).toHaveBeenCalledTimes(4);
+
+      retry.resolve(page("refreshed"));
+      await flushPromises();
+      expect(store.historyItems.map((item) => item.id)).toEqual(["refreshed"]);
+      expect(store.historyNeedsRefresh).toBe(false);
+      await router.replace(summary);
+      await router.replace(historyTab);
+      await flushPromises();
+      expect(history).toHaveBeenCalledTimes(4);
+    } finally {
+      retry.resolve(page("refreshed"));
       wrapper.unmount();
       router.options.history.destroy();
     }

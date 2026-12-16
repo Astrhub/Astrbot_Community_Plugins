@@ -2,7 +2,7 @@
 
 import { createPinia, setActivePinia } from "pinia";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import { useArtifactStore } from "./artifacts";
+import { ArtifactReceiptError, useArtifactStore } from "./artifacts";
 
 function artifact(overrides: Record<string, unknown> = {}) {
   return {
@@ -369,6 +369,38 @@ describe("useArtifactStore", () => {
     expect(url.pathname).toBe("/v1/admin/artifact-groups/two%2Fplugin/versions");
   });
 
+  it("reuses the author rereview key after damaged receipts and network errors only", async () => {
+    const result = {
+      outcome: "rescanned",
+      artifact_id: "artifact-1",
+      previous_artifact_id: "artifact-1",
+      previous_normalized_version: "1.0.0",
+      normalized_version: "1.0.0",
+      source_commit_sha: "a".repeat(40),
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({}, { status: 202 }))
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValueOnce(Response.json(result))
+      .mockResolvedValueOnce(Response.json({ detail: "不能重审" }, { status: 409 }))
+      .mockResolvedValueOnce(Response.json(result));
+    vi.stubGlobal("fetch", fetchMock);
+    const store = useArtifactStore();
+    const rereview = () => store.authorRereview("artifact-1");
+
+    await expect(rereview()).rejects.toBeInstanceOf(ArtifactReceiptError);
+    await expect(rereview()).rejects.toBeInstanceOf(TypeError);
+    await expect(rereview()).resolves.toEqual(result);
+    await expect(rereview()).rejects.toThrow("不能重审");
+    await expect(rereview()).resolves.toEqual(result);
+
+    const keys = fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body).idempotency_key);
+    expect(keys[0]).toEqual(expect.any(String));
+    expect(keys.slice(0, 3)).toEqual([keys[0], keys[0], keys[0]]);
+    expect(new Set(keys).size).toBe(3);
+  });
+
   it("rejects a damaged retry preview before retrying and keeps loaded state on damaged responses", async () => {
     const fetchMock = vi
       .fn()
@@ -402,8 +434,8 @@ describe("useArtifactStore", () => {
     expect(store.reviewContext).toBe(context);
     expect(store.contextError).toBe("构件响应格式异常，请稍后重试");
 
-    await expect(store.reviewAction(store.items[0]!, "comment", "审查备注")).rejects.toThrow(
-      "构件响应格式异常",
+    await expect(store.reviewAction(store.items[0]!, "comment", "审查备注")).rejects.toBeInstanceOf(
+      ArtifactReceiptError,
     );
     expect(store.reviewContext).toBe(context);
     expect(fetchMock).toHaveBeenCalledTimes(8);

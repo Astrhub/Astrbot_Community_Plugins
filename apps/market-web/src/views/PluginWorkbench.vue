@@ -21,8 +21,12 @@ import {
   type ReviewSelection,
   type ReviewSelectionPatch,
 } from "@/composables/useReviewSelection";
-import { useArtifactStore } from "@/stores/artifacts";
-import { useReviewWorkspaceStore, WorkspaceApiError } from "@/stores/reviewWorkspace";
+import { ArtifactReceiptError, useArtifactStore } from "@/stores/artifacts";
+import {
+  useReviewWorkspaceStore,
+  WorkspaceApiError,
+  WorkspaceReceiptError,
+} from "@/stores/reviewWorkspace";
 import { usePluginStore } from "@/stores/plugins";
 import { useAuthStore } from "@/stores/auth";
 import { useReviewPolicyStore } from "@/stores/reviewPolicy";
@@ -73,6 +77,7 @@ const {
   historyItems,
   historyHasMore,
   historyLoaded,
+  historyNeedsRefresh,
   loadingFiles,
   loadingFileContent,
   loadingDiffs,
@@ -176,7 +181,7 @@ const selectedAnchor = computed<ReviewAnchor | null>(() => {
   };
 });
 
-async function refreshList(): Promise<void> {
+async function refreshList({ selectFirst = true }: { selectFirst?: boolean } = {}): Promise<void> {
   if (disposed || !currentUser.value || policyMode.value) return;
   try {
     if (isAdmin.value) {
@@ -194,7 +199,7 @@ async function refreshList(): Promise<void> {
     }
     await artifactStore.loadMine();
     const firstId = visibleItems.value[0]?.id;
-    if (firstId && initialized.value && !policyMode.value && !selectedId.value) {
+    if (selectFirst && firstId && initialized.value && !policyMode.value && !selectedId.value) {
       await reviewRoute.replace({ artifact: firstId });
     }
   } catch (error) {
@@ -346,7 +351,11 @@ async function ensureViewData(): Promise<void> {
     if (state.view === "comments" && !comments.value) {
       await workspaceStore.loadComments(artifactId);
     }
-    if (state.view === "history" && !historyLoaded.value) {
+    if (
+      state.view === "history" &&
+      !loadingHistory.value &&
+      (!historyLoaded.value || historyNeedsRefresh.value)
+    ) {
       await workspaceStore.loadHistory(artifactId, { reset: true });
     }
   } catch {
@@ -471,6 +480,13 @@ async function runCommentMutation(
       await workspaceStore.loadHistory(artifactId, { reset: true }).catch(() => null);
     }
   } catch (error) {
+    if (error instanceof WorkspaceReceiptError) {
+      message.warning(error.message);
+      if (!disposed && selectedId.value === artifactId && activeArtifactId.value === artifactId) {
+        await workspaceStore.loadComments(artifactId).catch(() => null);
+      }
+      return;
+    }
     if (error instanceof WorkspaceApiError && error.status === 409) {
       message.warning(error.message + "，已重新加载线程");
       if (selectedId.value === artifactId) {
@@ -556,6 +572,7 @@ async function submitUpload(payload: {
     if (!disposed) await reviewRoute.setArtifact(artifact.id);
   } catch (error) {
     message.error(errorMessage(error, "插件包上传失败"));
+    if (error instanceof ArtifactReceiptError) await refreshList({ selectFirst: false });
   }
 }
 
@@ -579,6 +596,7 @@ async function submitGithub(payload: {
     if (!disposed) await reviewRoute.setArtifact(artifact.id);
   } catch (error) {
     message.error(errorMessage(error, "GitHub 版本提交失败"));
+    if (error instanceof ArtifactReceiptError) await refreshList({ selectFirst: false });
   }
 }
 

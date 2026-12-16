@@ -421,6 +421,8 @@ describe("useReviewWorkspaceStore", () => {
     expect(store.historyItems.map((item) => item.id)).toEqual(["event-1"]);
     expect(store.historyCursor).toBe("cursor-1");
     expect(store.historyHasMore).toBe(true);
+    expect(store.historyLoaded).toBe(true);
+    expect(store.historyNeedsRefresh).toBe(true);
 
     await store.loadComments("artifact-1");
     await expect(
@@ -433,6 +435,105 @@ describe("useReviewWorkspaceStore", () => {
       }),
     ).rejects.toMatchObject({ code: "invalid_response" });
     expect(store.comments?.items.map((item) => item.id)).toEqual(["comment-1"]);
+  });
+
+  it.each([200, 503])("does not double-count a replay (GET %i)", async (status) => {
+    const comment = commentList().items[0]!;
+    const page = {
+      ...commentList(),
+      items: [{ ...comment, id: "comment-on-page" }],
+      limit: 1,
+      offset: 1,
+      total: 2,
+    };
+    const input = {
+      file_id: comment.file_id,
+      side: "current" as const,
+      line_start: 1,
+      line_end: 1,
+      body: comment.body,
+      diff_id: "diff-1",
+      hunk_id: "hunk-1",
+      source_thread_id: "source-1",
+    };
+    const write = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({}, 201))
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValueOnce(jsonResponse({ comment }))
+      .mockResolvedValueOnce(jsonResponse({ detail: "不能评论" }, 403))
+      .mockResolvedValueOnce(jsonResponse({ comment: { ...comment, id: "comment-2" } }));
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse(page))
+      .mockResolvedValueOnce(
+        status === 200 ? jsonResponse(page) : jsonResponse({ detail: "评论页读取失败" }, status),
+      );
+    vi.stubGlobal("fetch", (url: string, init: RequestInit) =>
+      init.method === "POST" ? write(init) : read(url),
+    );
+    const store = useReviewWorkspaceStore();
+    const create = () => store.createComment("artifact-1", input);
+
+    await expect(create()).rejects.toMatchObject({
+      code: "invalid_response",
+      status: 201,
+      message: "工作台操作结果待确认，请先刷新核对",
+    });
+    expect(store.comments).toBeNull();
+    const loadedPage = await store.loadComments("artifact-1", { limit: 1, offset: 1 });
+    await expect(create()).rejects.toBeInstanceOf(TypeError);
+    await expect(create()).resolves.toMatchObject({ id: "comment-1" });
+    expect(store.comments).toEqual(page);
+    expect(store.commentsError).toBe(status === 200 ? "" : "评论页读取失败");
+    if (status !== 200) expect(store.comments).toBe(loadedPage);
+
+    await expect(create()).rejects.toMatchObject({ status: 403 });
+    await expect(create()).resolves.toMatchObject({ id: "comment-2" });
+    expect(store.comments?.total).toBe(3);
+    expect(store.comments?.items.map((item) => item.id)).toEqual(["comment-on-page", "comment-2"]);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(read.mock.calls[1]).toEqual(read.mock.calls[0]);
+    expect(read.mock.calls[1]?.[0]).toContain("/v1/artifacts/artifact-1/comments?limit=1&offset=1");
+
+    const keys = write.mock.calls.map(([init]) => JSON.parse(init.body).idempotency_key);
+    expect(keys[0]).toEqual(expect.any(String));
+    expect(keys.slice(0, 3)).toEqual([keys[0], keys[0], keys[0]]);
+    expect(new Set(keys).size).toBe(3);
+  });
+
+  it("does not clear a newer comment create key when an older request settles", async () => {
+    const late = Promise.withResolvers<Response>();
+    const comment = commentList().items[0]!;
+    const write = vi
+      .fn()
+      .mockReturnValueOnce(late.promise)
+      .mockResolvedValueOnce(jsonResponse({ comment }))
+      .mockResolvedValueOnce(jsonResponse({}, 201))
+      .mockResolvedValueOnce(jsonResponse({ comment: { ...comment, id: "comment-2" } }));
+    vi.stubGlobal("fetch", (_url: string, init: RequestInit) =>
+      init.method === "POST" ? write(init) : Promise.resolve(jsonResponse(commentList())),
+    );
+    const store = useReviewWorkspaceStore();
+    const create = () =>
+      store.createComment("artifact-1", {
+        file_id: comment.file_id,
+        side: "current",
+        line_start: 1,
+        line_end: 1,
+        body: comment.body,
+      });
+
+    const first = create();
+    await create();
+    await expect(create()).rejects.toMatchObject({ code: "invalid_response" });
+    late.resolve(jsonResponse({ detail: "不能评论" }, 403));
+    await expect(first).rejects.toMatchObject({ status: 403 });
+    await expect(create()).resolves.toMatchObject({ id: "comment-2" });
+
+    const keys = write.mock.calls.map(([init]) => JSON.parse(init.body).idempotency_key);
+    expect(keys).toEqual([keys[0], keys[0], keys[2], keys[2]]);
+    expect(keys[2]).not.toBe(keys[0]);
   });
 
   it("keeps the active diff and refetches an invalid hunk page", async () => {

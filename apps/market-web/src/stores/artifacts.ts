@@ -42,9 +42,22 @@ function recordValue(value: unknown): Record<string, unknown> {
     : {};
 }
 
+export class ArtifactReceiptError extends Error {
+  constructor() {
+    super("构件操作结果待确认，请先核对版本列表和审查记录");
+    this.name = "ArtifactReceiptError";
+  }
+}
+
 function parseOrThrow<T>(payload: unknown, parse: (raw: unknown) => T | null): T {
   const parsed = parse(payload);
   if (parsed === null) throw new Error("构件响应格式异常，请稍后重试");
+  return parsed;
+}
+
+function parseReceipt<T>(payload: unknown, parse: (raw: unknown) => T | null): T {
+  const parsed = parse(payload);
+  if (parsed === null) throw new ArtifactReceiptError();
   return parsed;
 }
 
@@ -246,22 +259,27 @@ export const useArtifactStore = defineStore("artifacts", () => {
 
   async function authorRereview(artifactId: string): Promise<AuthorRereviewResult> {
     const key = `author-rereview:${artifactId}`;
-    if (!actionKeys.has(key)) actionKeys.set(key, crypto.randomUUID());
+    const idempotencyKey = actionKeys.get(key) ?? crypto.randomUUID();
+    actionKeys.set(key, idempotencyKey);
     try {
       const response = await request(
         `/v1/artifacts/${encodeURIComponent(artifactId)}/author-rereview`,
         {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ idempotency_key: actionKeys.get(key) }),
+          body: JSON.stringify({ idempotency_key: idempotencyKey }),
         },
       );
-      const result = parseOrThrow(response, parseAuthorRereviewResult);
-      actionKeys.delete(key);
+      const result = parseReceipt(response, parseAuthorRereviewResult);
+      if (actionKeys.get(key) === idempotencyKey) actionKeys.delete(key);
       return result;
     } catch (error) {
-      // Reuse the request key if the connection failed before the response arrived.
-      if (!(error instanceof TypeError)) actionKeys.delete(key);
+      if (
+        !(error instanceof TypeError || error instanceof ArtifactReceiptError) &&
+        actionKeys.get(key) === idempotencyKey
+      ) {
+        actionKeys.delete(key);
+      }
       throw error;
     }
   }
@@ -298,7 +316,7 @@ export const useArtifactStore = defineStore("artifacts", () => {
           }),
         },
       );
-      const updated = parseOrThrow(response, parseArtifactEnvelope);
+      const updated = parseReceipt(response, parseArtifactEnvelope);
       if (contextTargetId === artifact.id) {
         reviewContext.value = {
           artifact: { ...artifact, ...updated },
@@ -325,7 +343,7 @@ export const useArtifactStore = defineStore("artifacts", () => {
         `/v1/plugins/${encodeURIComponent(pluginId)}/artifacts/upload`,
         { method: "POST", body },
       );
-      return parseOrThrow(response, parseArtifactEnvelope);
+      return parseReceipt(response, parseArtifactEnvelope);
     } finally {
       submitting.value = false;
     }
@@ -349,7 +367,7 @@ export const useArtifactStore = defineStore("artifacts", () => {
           }),
         },
       );
-      return parseOrThrow(response, parseArtifactEnvelope);
+      return parseReceipt(response, parseArtifactEnvelope);
     } finally {
       submitting.value = false;
     }
@@ -382,7 +400,7 @@ export const useArtifactStore = defineStore("artifacts", () => {
           body: JSON.stringify({ reason }),
         },
       );
-      const result = parseOrThrow(response, parseArtifactEnvelope);
+      const result = parseReceipt(response, parseArtifactEnvelope);
       if (!detailTargetId || detailTargetId === artifactId) await loadDetail(artifactId);
       return result;
     } finally {
