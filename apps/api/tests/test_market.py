@@ -842,6 +842,9 @@ def test_public_site_config_uses_env_file_settings(tmp_path) -> None:
     assert overridden.market_submissions_enabled is True
     assert overridden.max_plugin_tags == 8
 
+    clamped = load_settings({"APP_ENV_FILE": str(env_file), "MAX_PLUGIN_TAGS": "0"})
+    assert clamped.max_plugin_tags == 1
+
 
 def test_public_site_config_uses_database_options_over_env_file(tmp_path) -> None:
     env_file = tmp_path / ".env"
@@ -861,6 +864,8 @@ def test_public_site_config_uses_database_options_over_env_file(tmp_path) -> Non
                 "SITE_NAME": "Database Site",
                 "GITHUB_LOGIN_ENABLED": "true",
                 "MARKET_SUBMISSIONS_ENABLED": "true",
+                "MAX_PLUGIN_TAGS": "0",
+                "PLUGIN_AUTO_APPROVE_ENABLED": "true",
             }
         }
     )
@@ -872,6 +877,8 @@ def test_public_site_config_uses_database_options_over_env_file(tmp_path) -> Non
     assert site_config["name"] == "Database Site"
     assert site_config["auth"]["github_login_enabled"] is True
     assert site_config["market"]["submissions_enabled"] is True
+    assert site_config["market"]["max_plugin_tags"] == 1
+    assert site_config["market"]["plugin_auto_approve_enabled"] is True
 
 
 def test_core_admin_can_manage_admins_while_normal_admin_moderates_plugins() -> None:
@@ -1849,6 +1856,7 @@ def test_plugin_auto_approve_and_max_tags_are_enforced() -> None:
     )
     client = TestClient(main_module.create_app(settings=settings, store=InMemoryMarketStore()))
     client.get("/v1/auth/debug-login?login=alice")
+    assert client.get("/v1/site").json()["market"]["plugin_auto_approve_enabled"] is True
 
     too_many_tags = client.post(
         "/v1/plugins/submissions",
@@ -2209,6 +2217,7 @@ def test_public_site_config_uses_settings() -> None:
             "submissions_enabled": False,
             "comments_enabled": False,
             "likes_enabled": False,
+            "plugin_auto_approve_enabled": False,
             "max_plugin_tags": 3,
         },
     }
@@ -2487,6 +2496,23 @@ def test_system_settings_reject_local_web_url_when_oauth_enabled(tmp_path) -> No
 
     assert response.status_code == 400
     assert response.json()["error"] == "Web URL must use a public host when GitHub login is enabled"
+
+
+def test_system_settings_reject_zero_max_plugin_tags(tmp_path) -> None:
+    client = make_setup_client(tmp_path)
+    client.post("/v1/setup", json=setup_payload())
+    client.post(
+        "/v1/auth/internal/login",
+        json={"username": "admin", "password": "password123"},
+    )
+    payload = system_settings_payload()
+    payload["market"]["max_plugin_tags"] = 0
+    before = client.get("/v1/site").json()["market"]["max_plugin_tags"]
+
+    response = client.put("/v1/admin/settings", json=payload)
+
+    assert response.status_code == 422
+    assert client.get("/v1/site").json()["market"]["max_plugin_tags"] == before
 
 
 def test_system_settings_require_core_admin(tmp_path) -> None:

@@ -492,7 +492,7 @@ class MarketSetupConfig(BaseModel):
     comments_enabled: bool = True
     likes_enabled: bool = True
     plugin_auto_approve_enabled: bool = False
-    max_plugin_tags: int = Field(default=8, ge=0, le=50)
+    max_plugin_tags: int = Field(default=8, ge=1, le=50)
     api_token: str = ""
     api_token_remove_indexes: list[int] = Field(default_factory=list)
     metadata_sync_enabled: bool = True

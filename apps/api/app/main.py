@@ -3764,7 +3764,9 @@ def settings_with_runtime_config(settings: Settings, runtime_config: dict[str, s
             runtime_config.get("PLUGIN_AUTO_APPROVE_ENABLED"),
             settings.plugin_auto_approve_enabled,
         ),
-        max_plugin_tags=parse_int(runtime_config.get("MAX_PLUGIN_TAGS"), settings.max_plugin_tags),
+        max_plugin_tags=clamp_max_plugin_tags(
+            parse_int(runtime_config.get("MAX_PLUGIN_TAGS"), settings.max_plugin_tags)
+        ),
         email_provider=normalize_email_provider(
             runtime_config.get("EMAIL_PROVIDER", settings.email_provider)
         ),
@@ -5021,9 +5023,19 @@ def has_market_category_override(plugin: Mapping[str, Any] | None) -> bool:
     return source == "user" and category != "other"
 
 
+def clamp_max_plugin_tags(value: int) -> int:
+    # Legacy values of 0 or below take effect as 1, the same floor the settings schema enforces.
+    return min(max(value, 1), 50)
+
+
+def effective_max_plugin_tags(settings: Settings | None = None) -> int:
+    return clamp_max_plugin_tags(settings.max_plugin_tags if settings else 8)
+
+
 def validate_plugin_tag_count(tags: list[str], settings: Settings | None = None) -> None:
-    if settings and settings.max_plugin_tags and len(tags) > settings.max_plugin_tags:
-        raise error(400, f"Plugin can have at most {settings.max_plugin_tags} tags")
+    max_tags = effective_max_plugin_tags(settings)
+    if len(tags) > max_tags:
+        raise error(400, f"Plugin can have at most {max_tags} tags")
 
 
 def has_ascii_control_chars(value: str) -> bool:
@@ -6776,13 +6788,10 @@ def build_plugin_submission_metadata_preview(
 
 
 def limit_plugin_tags(value: Any, settings: Settings | None = None) -> list[str]:
-    max_tags = settings.max_plugin_tags if settings else 8
-    if max_tags <= 0:
+    if not isinstance(value, list):
         return []
-    if isinstance(value, list):
-        tags = [str(tag).strip() for tag in value if str(tag).strip()]
-    else:
-        tags = []
+    max_tags = effective_max_plugin_tags(settings)
+    tags = [str(tag).strip() for tag in value if str(tag).strip()]
     return list(dict.fromkeys(tags))[:max_tags]
 
 
@@ -7317,12 +7326,14 @@ def get_public_market_config(
             "submissions_enabled": market["submissions_enabled"],
             "comments_enabled": market["comments_enabled"],
             "likes_enabled": market["likes_enabled"],
+            "plugin_auto_approve_enabled": market["plugin_auto_approve_enabled"],
             "max_plugin_tags": market["max_plugin_tags"],
         }
     return {
         "submissions_enabled": settings.market_submissions_enabled,
         "comments_enabled": settings.market_comments_enabled,
         "likes_enabled": settings.market_likes_enabled,
+        "plugin_auto_approve_enabled": settings.plugin_auto_approve_enabled,
         "max_plugin_tags": settings.max_plugin_tags,
     }
 
@@ -7718,9 +7729,8 @@ def build_market_settings(settings: Settings, runtime_config: dict[str, str]) ->
             runtime_config.get("PLUGIN_AUTO_APPROVE_ENABLED"),
             settings.plugin_auto_approve_enabled,
         ),
-        "max_plugin_tags": parse_int(
-            runtime_config.get("MAX_PLUGIN_TAGS"),
-            settings.max_plugin_tags,
+        "max_plugin_tags": clamp_max_plugin_tags(
+            parse_int(runtime_config.get("MAX_PLUGIN_TAGS"), settings.max_plugin_tags)
         ),
         "api_token": runtime_config.get("GITHUB_API_TOKEN", settings.github_api_token),
         "api_token_status": runtime_config.get("GITHUB_API_TOKEN_STATUS", ""),
