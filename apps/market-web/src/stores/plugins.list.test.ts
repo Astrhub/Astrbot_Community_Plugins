@@ -200,3 +200,61 @@ describe("plugin list response handling", () => {
     await expect(usePluginStore().loadAdminPlugins()).rejects.toThrow("插件审核列表响应异常");
   });
 });
+
+describe("plugin submission response handling", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("normalizes metadata previews and keeps extension fields", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        jsonResponse({
+          repo: "https://github.com/alice/astrbot_plugin_demo",
+          name: "astrbot_plugin_demo",
+          category: "Productivity",
+          tags: ["a", "a", " b "],
+          stars: 12,
+        }),
+      ),
+    );
+    setActivePinia(createPinia());
+    const store = usePluginStore();
+
+    await expect(
+      store.fetchPluginSubmissionMetadata("https://github.com/alice/astrbot_plugin_demo"),
+    ).resolves.toEqual({
+      repo: "https://github.com/alice/astrbot_plugin_demo",
+      name: "astrbot_plugin_demo",
+      category: "productivity",
+      tags: ["a", "b"],
+      stars: 12,
+    });
+  });
+
+  it("rejects malformed metadata previews and receipts without an id", async () => {
+    setActivePinia(createPinia());
+    const store = usePluginStore();
+    const repo = "https://github.com/alice/astrbot_plugin_demo";
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce(jsonResponse({ name: "astrbot_plugin_demo" })),
+    );
+    await expect(store.fetchPluginSubmissionMetadata(repo)).rejects.toThrow(
+      "服务器返回的元数据预览异常，请重试",
+    );
+
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(jsonResponse({ status: "listed" })));
+    await expect(store.submitPlugin({ repo })).rejects.toThrow(
+      "服务器未返回提交结果，请刷新插件列表核对",
+    );
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce(jsonResponse({ id: 7, status: "listed" })),
+    );
+    await expect(store.submitPlugin({ repo })).resolves.toMatchObject({ id: 7, status: "listed" });
+  });
+});

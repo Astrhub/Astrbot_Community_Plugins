@@ -41,6 +41,8 @@ import {
   parsePluginItem,
   parsePluginListResponse,
   parsePluginSearchResponse,
+  parsePluginSubmissionMetadataPreview,
+  parsePluginSubmissionReceipt,
   PLUGIN_CATEGORY_VALUES,
 } from "@/schemas/plugin";
 
@@ -1333,8 +1335,9 @@ export const usePluginStore = defineStore("plugins", () => {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw Object.assign(new Error(data.error || "提交失败"), { code: data.code });
-    if (data.id == null) throw new Error("服务器未返回提交结果，请刷新插件列表核对");
-    return data;
+    const receipt = parsePluginSubmissionReceipt(data);
+    if (!receipt) throw new Error("服务器未返回提交结果，请刷新插件列表核对");
+    return receipt;
   }
 
   async function fetchPluginSubmissionMetadata(
@@ -1359,7 +1362,9 @@ export const usePluginStore = defineStore("plugins", () => {
       throw Object.assign(new Error(apiErrorMessage(data, "仓库信息拉取失败")), {
         code: data.code,
       });
-    return data as PluginSubmissionMetadataPreview;
+    const preview = parsePluginSubmissionMetadataPreview(data);
+    if (!preview) throw new Error("服务器返回的元数据预览异常，请重试");
+    return preview;
   }
 
   async function loadGithubRepositories(page = 1): Promise<PluginRepositoriesResponse> {
