@@ -6,6 +6,13 @@ import type {
   ReviewPolicyDocument,
   ReviewPolicyRecord,
 } from "@/types/artifacts";
+import {
+  parseActiveReviewPolicyResponse,
+  parseReviewPolicyEnvelope,
+  parseReviewPolicyListResponse,
+  parseReviewOperationsResponse,
+  reviewPolicyDraftPayloadSchema,
+} from "@/schemas/reviewPolicy";
 import { usePluginStore } from "./plugins";
 
 export class ReviewPolicyApiError extends Error {
@@ -21,6 +28,24 @@ export class ReviewPolicyApiError extends Error {
 
 function text(value: unknown): string {
   return typeof value === "string" ? value : "";
+}
+
+const INVALID_RESPONSE_MESSAGE = "策略响应格式异常，请稍后重试";
+
+interface ApiResponse {
+  status: number;
+  payload: unknown;
+}
+
+function invalidResponse(status: number): ReviewPolicyApiError {
+  return new ReviewPolicyApiError(INVALID_RESPONSE_MESSAGE, status, "invalid_response");
+}
+
+// 响应体经 schema 校验后才交给调用方，校验失败按 invalid_response 报错。
+function parseOrThrow<T>(response: ApiResponse, parse: (raw: unknown) => T | null): T {
+  const parsed = parse(response.payload);
+  if (parsed === null) throw invalidResponse(response.status);
+  return parsed;
 }
 
 export const useReviewPolicyStore = defineStore("reviewPolicy", () => {
@@ -39,26 +64,25 @@ export const useReviewPolicyStore = defineStore("reviewPolicy", () => {
     return usePluginStore().apiBaseUrl;
   }
 
-  async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  async function request(path: string, init: RequestInit = {}): Promise<ApiResponse> {
     const response = await fetch(`${apiBaseUrl()}${path}`, {
       credentials: "include",
       cache: "no-store",
       ...init,
     });
-    const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+    const payload: unknown = await response.json().catch(() => ({}));
     if (!response.ok) {
-      const detail = payload.detail;
+      const body = (payload ?? {}) as Record<string, unknown>;
+      const detail = body.detail;
       const detailRecord =
         detail && typeof detail === "object" ? (detail as Record<string, unknown>) : null;
       throw new ReviewPolicyApiError(
-        text(detailRecord?.message) ||
-          text(payload.message) ||
-          `请求失败（HTTP ${response.status}）`,
+        text(detailRecord?.message) || text(body.message) || `请求失败（HTTP ${response.status}）`,
         response.status,
-        text(detailRecord?.code) || text(payload.code) || "request_failed",
+        text(detailRecord?.code) || text(body.code) || "request_failed",
       );
     }
-    return payload as T;
+    return { status: response.status, payload };
   }
 
   async function load(isCoreAdmin: boolean): Promise<void> {
@@ -68,19 +92,25 @@ export const useReviewPolicyStore = defineStore("reviewPolicy", () => {
     try {
       if (isCoreAdmin) {
         const [policyResult, healthResult] = await Promise.allSettled([
-          request<{ items: ReviewPolicyRecord[] }>("/v1/core-admin/review-policies?limit=100"),
-          request<ReviewOperationsResponse>("/v1/core-admin/review-tools/health"),
+          request("/v1/core-admin/review-policies?limit=100"),
+          request("/v1/core-admin/review-tools/health"),
         ]);
         if (policyResult.status === "rejected") throw policyResult.reason;
         if (requestId === generation) {
-          policies.value = policyResult.value.items || [];
-          operations.value = healthResult.status === "fulfilled" ? healthResult.value : null;
-          if (healthResult.status === "rejected") error.value = errorMessage(healthResult.reason);
+          policies.value = parseOrThrow(policyResult.value, parseReviewPolicyListResponse).items;
+          if (healthResult.status === "rejected") {
+            operations.value = null;
+            error.value = errorMessage(healthResult.reason);
+          } else {
+            // 健康响应非法时保留上一次的健康数据，只提示错误。
+            const health = parseReviewOperationsResponse(healthResult.value.payload);
+            if (health) operations.value = health;
+            else error.value = INVALID_RESPONSE_MESSAGE;
+          }
         }
       } else {
-        const payload = await request<{ policy: ReviewPolicyRecord | null }>(
-          "/v1/admin/review-policies/active",
-        );
+        const response = await request("/v1/admin/review-policies/active");
+        const payload = parseOrThrow(response, parseActiveReviewPolicyResponse);
         if (requestId === generation) {
           policies.value = payload.policy ? [payload.policy] : [];
           operations.value = null;
@@ -100,13 +130,24 @@ export const useReviewPolicyStore = defineStore("reviewPolicy", () => {
     reason: string;
     basePolicyId?: string;
   }): Promise<ReviewPolicyRecord> {
-    return mutate("/v1/core-admin/review-policies", {
+    const body = {
       version: input.version,
       policy: input.policy,
       reason: input.reason,
       base_policy_id: input.basePolicyId || undefined,
       idempotency_key: idempotencyKey("create"),
-    });
+    };
+    // 草稿内容先在前端校验，版本号或策略结构不合法时不发请求。
+    if (!reviewPolicyDraftPayloadSchema.safeParse(body).success) {
+      const invalid = new ReviewPolicyApiError(
+        "策略草稿无效，请检查版本号与策略内容",
+        400,
+        "invalid_payload",
+      );
+      error.value = invalid.message;
+      throw invalid;
+    }
+    return mutate("/v1/core-admin/review-policies", body);
   }
 
   async function validatePolicy(policyId: string, reason: string): Promise<ReviewPolicyRecord> {
@@ -131,11 +172,12 @@ export const useReviewPolicyStore = defineStore("reviewPolicy", () => {
     mutating.value = true;
     error.value = "";
     try {
-      const payload = await request<{ policy: ReviewPolicyRecord; diff: ReviewPolicyDiff }>(path, {
+      const response = await request(path, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body),
       });
+      const payload = parseOrThrow(response, parseReviewPolicyEnvelope);
       lastDiff.value = payload.diff;
       upsert(payload.policy);
       return payload.policy;

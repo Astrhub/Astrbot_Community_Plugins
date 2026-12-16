@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 import { createDefaultReviewPolicy } from "@/utils/reviewPolicy";
 import { ReviewPolicyApiError, useReviewPolicyStore } from "./reviewPolicy";
 
+const INVALID_RESPONSE_MESSAGE = "策略响应格式异常，请稍后重试";
+
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
     status,
@@ -43,6 +45,48 @@ function policy(status: "draft" | "active" | "retired" = "active") {
   };
 }
 
+function diff(afterSha256 = "a".repeat(64)) {
+  return {
+    redacted: true,
+    before_sha256: "",
+    after_sha256: afterSha256,
+    added_paths: [],
+    removed_paths: [],
+    changed_paths: [],
+    path_count: 0,
+    truncated: false,
+  };
+}
+
+function operations() {
+  return {
+    health: {
+      review: {
+        enabled: true,
+        configured: true,
+        ready: true,
+        degraded: false,
+        auto_approve_enabled: false,
+        policy_auto_approve_enabled: false,
+        auto_approve_effective: false,
+        components: {},
+      },
+      workers: [],
+      tools: [],
+    },
+    metrics: {
+      available: false,
+      window_started_at: "",
+      collected_at: "",
+      queue: [],
+      stages: [],
+      manual_wait: { waiting_count: 0, average_wait_seconds: 0, max_wait_seconds: 0 },
+      routing: [],
+      revoke: [],
+    },
+  };
+}
+
 describe("useReviewPolicyStore", () => {
   beforeEach(() => setActivePinia(createPinia()));
   afterEach(() => vi.unstubAllGlobals());
@@ -64,13 +108,27 @@ describe("useReviewPolicyStore", () => {
     expect(store.operations).toBeNull();
   });
 
+  it("treats a missing active policy as an empty list", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonResponse({ policy: null })),
+    );
+    const store = useReviewPolicyStore();
+
+    await store.load(false);
+
+    expect(store.policies).toEqual([]);
+    expect(store.activePolicy).toBeNull();
+    expect(store.error).toBe("");
+  });
+
   it("loads core policy versions and operations in parallel", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = requestUrl(input);
       if (url.includes("review-tools/health")) {
-        return jsonResponse({ health: { workers: [], tools: [] }, metrics: {} });
+        return jsonResponse(operations());
       }
-      return jsonResponse({ items: [policy()] });
+      return jsonResponse({ items: [policy()], limit: 100, offset: 0 });
     });
     vi.stubGlobal("fetch", fetchMock);
     const store = useReviewPolicyStore();
@@ -80,6 +138,87 @@ describe("useReviewPolicyStore", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(store.activePolicy?.id).toBe("policy-1");
     expect(store.operations).not.toBeNull();
+    expect(store.error).toBe("");
+  });
+
+  it("rejects an invalid policy list and keeps the previously loaded policies", async () => {
+    let listResponse: unknown = { items: [policy()], limit: 100, offset: 0 };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (requestUrl(input).includes("review-tools/health")) return jsonResponse(operations());
+        return jsonResponse(listResponse);
+      }),
+    );
+    const store = useReviewPolicyStore();
+    await store.load(true);
+
+    listResponse = { items: [{ version: "policy-v2" }], limit: 100, offset: 0 };
+    const caught = await store.load(true).catch((error: unknown) => error);
+
+    expect(caught).toBeInstanceOf(ReviewPolicyApiError);
+    expect(caught).toMatchObject({ status: 200, code: "invalid_response" });
+    expect(store.policies.map((item) => item.id)).toEqual(["policy-1"]);
+    expect(store.error).toBe(INVALID_RESPONSE_MESSAGE);
+  });
+
+  it("reports an invalid health response without dropping policies or earlier operations", async () => {
+    let healthResponse: unknown = operations();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (requestUrl(input).includes("review-tools/health")) return jsonResponse(healthResponse);
+        return jsonResponse({ items: [policy()], limit: 100, offset: 0 });
+      }),
+    );
+    const store = useReviewPolicyStore();
+    await store.load(true);
+    const earlierOperations = store.operations;
+
+    healthResponse = { health: { workers: [], tools: [] }, metrics: {} };
+    await store.load(true);
+
+    expect(store.error).toBe(INVALID_RESPONSE_MESSAGE);
+    expect(store.operations).toBe(earlierOperations);
+    expect(store.policies.map((item) => item.id)).toEqual(["policy-1"]);
+  });
+
+  it("rejects a mutation receipt without diff and keeps lastDiff and policies", async () => {
+    let receipt: unknown = { policy: policy("draft"), diff: diff() };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonResponse(receipt)),
+    );
+    const store = useReviewPolicyStore();
+    await store.validatePolicy("policy-1", "first check");
+
+    receipt = { policy: { ...policy("draft"), id: "policy-2" } };
+    const caught = await store
+      .validatePolicy("policy-1", "second check")
+      .catch((error: unknown) => error);
+
+    expect(caught).toBeInstanceOf(ReviewPolicyApiError);
+    expect(caught).toMatchObject({ code: "invalid_response" });
+    expect(store.lastDiff).toEqual(diff());
+    expect(store.policies.map((item) => item.id)).toEqual(["policy-1"]);
+  });
+
+  it("rejects an invalid draft version before sending the request", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const store = useReviewPolicyStore();
+
+    const caught = await store
+      .createDraft({
+        version: "policy v2!",
+        policy: createDefaultReviewPolicy(),
+        reason: "New policy",
+      })
+      .catch((error: unknown) => error);
+
+    expect(caught).toBeInstanceOf(ReviewPolicyApiError);
+    expect(caught).toMatchObject({ status: 400, code: "invalid_payload" });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("keeps structured policy conflicts for UI recovery", async () => {
@@ -116,16 +255,7 @@ describe("useReviewPolicyStore", () => {
         body = typeof init?.body === "string" ? init.body : "";
         return jsonResponse({
           policy: policy("draft"),
-          diff: {
-            redacted: true,
-            before_sha256: "",
-            after_sha256: "a".repeat(64),
-            added_paths: [],
-            removed_paths: [],
-            changed_paths: [],
-            path_count: 0,
-            truncated: false,
-          },
+          diff: diff(),
         });
       }),
     );
