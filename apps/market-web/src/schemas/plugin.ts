@@ -56,6 +56,41 @@ function normalizePluginNumber(value: unknown): number {
   return 0;
 }
 
+export const marketIdSchema = z.union([z.string().trim().min(1), z.number().int().positive()]);
+export const marketCountSchema = z.number().int().nonnegative();
+
+export function warnMarketResponse(context: string, paths: string[]): void {
+  if (import.meta.env.DEV) console.warn(`[${context}] 响应格式异常`, paths);
+}
+
+export function parseMarketResponse<S extends z.ZodType>(
+  schema: S,
+  raw: unknown,
+  context: string,
+): z.output<S> | null {
+  const parsed = schema.safeParse(raw);
+  if (parsed.success) return parsed.data;
+  warnMarketResponse(
+    context,
+    parsed.error.issues.map((issue) => issue.path.join(".") || "<root>"),
+  );
+  return null;
+}
+
+export function requireMarketResponse<S extends z.ZodType>(
+  schema: S,
+  raw: unknown,
+  message: string,
+): z.output<S> {
+  const parsed = parseMarketResponse(schema, raw, message);
+  if (parsed === null) throw new Error(message);
+  return parsed;
+}
+
+export function matchesMarketId(actual: string | number, expected?: string | number): boolean {
+  return expected === undefined || String(actual) === String(expected);
+}
+
 function normalizePluginId(value: unknown): string | number | null {
   if (typeof value === "string") {
     const trimmed = value.trim();
@@ -140,33 +175,29 @@ export interface PluginListParseResult {
   totalCount: number;
 }
 
-/** 解析插件列表响应；顶层非法或原列表非空但全部损坏时返回 `null`。 */
-export function parsePluginListResponse(raw: unknown): PluginListParseResult | null {
-  let rawItems: unknown[];
-  if (Array.isArray(raw)) {
-    rawItems = raw;
-  } else if (raw && typeof raw === "object" && Array.isArray((raw as { items?: unknown }).items)) {
-    rawItems = (raw as { items: unknown[] }).items;
-  } else {
-    return null;
-  }
+const pluginListResponseSchema = z.union([
+  z.array(z.unknown()),
+  z.object({ items: z.array(z.unknown()) }).loose(),
+]);
 
+/** 解析插件列表响应；顶层非法或原列表非空但全部损坏时返回 `null`。 */
+export function parsePluginListResponse(
+  raw: unknown,
+  context = "plugin",
+): PluginListParseResult | null {
+  const parsedList = parseMarketResponse(pluginListResponseSchema, raw, context);
+  if (!parsedList) return null;
+  const rawItems = Array.isArray(parsedList) ? parsedList : parsedList.items;
   const items: Plugin[] = [];
-  let droppedCount = 0;
-  for (const rawItem of rawItems) {
+  const droppedPaths: string[] = [];
+  for (const [index, rawItem] of rawItems.entries()) {
     const parsed = parsePluginItem(rawItem, items.length);
     if (parsed) items.push(parsed);
-    else droppedCount += 1;
+    else droppedPaths.push(`items.${index}`);
   }
-
-  if (droppedCount > 0 && import.meta.env.DEV) {
-    console.warn(`[plugin] 已丢弃 ${droppedCount} 条无法识别的插件记录`, {
-      totalCount: rawItems.length,
-      droppedCount,
-    });
-  }
+  if (droppedPaths.length) warnMarketResponse(context, droppedPaths);
   if (rawItems.length > 0 && items.length === 0) return null;
-  return { items, droppedCount, totalCount: rawItems.length };
+  return { items, droppedCount: droppedPaths.length, totalCount: rawItems.length };
 }
 
 /** 解析远程搜索响应；顶层非法时返回 `null` 以回退本地搜索。 */

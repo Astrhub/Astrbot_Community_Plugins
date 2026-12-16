@@ -23,7 +23,7 @@ import type {
   PluginGrantScope,
   PluginManagementGrant,
   PluginManagementGrantsResponse,
-  PluginReadmeDocument,
+  PluginReadmeResponse,
   PluginRepositoriesResponse,
   PluginSortBy,
   PluginSubmissionMetadataPreview,
@@ -43,8 +43,31 @@ import {
   parsePluginSearchResponse,
   parsePluginSubmissionMetadataPreview,
   parsePluginSubmissionReceipt,
+  requireMarketResponse,
   PLUGIN_CATEGORY_VALUES,
 } from "@/schemas/plugin";
+import {
+  announcementDeleteSchema,
+  announcementImageSchema,
+  announcementListSchema,
+  commentImageSchema,
+  notificationCountSchema,
+  notificationDeleteSchema,
+  notificationListSchema,
+  notificationReadSchema,
+  requireAnnouncement,
+} from "@/schemas/community";
+import {
+  pluginChangelogSchema,
+  pluginReadmeResponseSchema,
+  pluginVersionsSchema,
+  requireAddCommentReceipt,
+  requireAdminRefreshReceipt,
+  requireCommentLikeReceipt,
+  requireDeleteCommentReceipt,
+  requirePluginDetail,
+  requirePluginReceipt,
+} from "@/schemas/pluginDetail";
 
 export { normalizePluginCategory, normalizePluginTags, PLUGIN_CATEGORY_VALUES };
 
@@ -469,8 +492,9 @@ export const usePluginStore = defineStore("plugins", () => {
       const response = await fetch(`${apiBaseUrl}/v1/announcements`, { cache: "no-store" });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || "加载公告失败");
+      const { items } = requireMarketResponse(announcementListSchema, data, "公告列表响应异常");
       if (mutationVersion === announcementsMutationVersion) {
-        announcements.value = Array.isArray(data.items) ? data.items : [];
+        announcements.value = items;
       }
       announcementsLoaded = true;
       return announcements.value;
@@ -794,7 +818,9 @@ export const usePluginStore = defineStore("plugins", () => {
     const pluginId = plugin?.id;
     if (!pluginId) return;
     plugins.value = plugins.value.map((item) =>
-      item.id === pluginId ? { ...item, ...normalizePluginItem(plugin, item.list_index) } : item,
+      String(item.id) === String(pluginId)
+        ? { ...item, ...normalizePluginItem(plugin, item.list_index) }
+        : item,
     );
   }
 
@@ -813,8 +839,9 @@ export const usePluginStore = defineStore("plugins", () => {
     );
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "保存插件信息失败");
-    updatePluginInList(data);
-    return normalizePluginItem(data, 0);
+    const plugin = requirePluginReceipt(data, pluginId, "服务器返回的插件信息异常，请刷新后核对");
+    updatePluginInList(plugin);
+    return plugin;
   }
 
   async function updatePluginCdn(
@@ -833,12 +860,15 @@ export const usePluginStore = defineStore("plugins", () => {
     );
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "更新 CDN 设置失败");
-    if (data.id == null || String(data.id) !== String(pluginId)) {
-      throw new Error("服务器未返回该插件的 CDN 设置，请刷新后核对");
-    }
-    if (data.cdn_enabled === false) data.download_url = "";
-    updatePluginInList(data);
-    return normalizePluginItem(data, 0);
+    const plugin = requirePluginReceipt(
+      data,
+      pluginId,
+      "服务器未返回该插件的 CDN 设置，请刷新后核对",
+      true,
+    );
+    if (plugin.cdn_enabled === false) plugin.download_url = "";
+    updatePluginInList(plugin);
+    return plugin;
   }
 
   async function requestPluginListing(pluginId: number | string): Promise<Plugin> {
@@ -848,8 +878,13 @@ export const usePluginStore = defineStore("plugins", () => {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "申请上架失败");
-    updatePluginInList(data);
-    return normalizePluginItem(data, 0);
+    const plugin = requirePluginReceipt(
+      data,
+      pluginId,
+      "服务器返回的上架申请结果异常，请刷新后核对",
+    );
+    updatePluginInList(plugin);
+    return plugin;
   }
 
   async function unlistOwnPlugin(
@@ -867,8 +902,9 @@ export const usePluginStore = defineStore("plugins", () => {
     const response = await fetch(`${apiBaseUrl}/v1/plugins/${pluginId}/unlist`, options);
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "下架插件失败");
-    updatePluginInList(data);
-    return normalizePluginItem(data, 0);
+    const plugin = requirePluginReceipt(data, pluginId, "服务器返回的下架结果异常，请刷新后核对");
+    updatePluginInList(plugin);
+    return plugin;
   }
 
   function recordPluginView(pluginId: number | string): void {
@@ -890,7 +926,7 @@ export const usePluginStore = defineStore("plugins", () => {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "加载插件详情失败");
-    return data;
+    return requirePluginDetail(data, pluginId);
   }
 
   async function loadPluginByAuthor(username: string, name: string): Promise<PluginDetail> {
@@ -903,14 +939,14 @@ export const usePluginStore = defineStore("plugins", () => {
     );
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "加载插件详情失败");
-    return data;
+    return requirePluginDetail(data);
   }
 
   async function loadPluginReadme(
     pluginId: number | string,
     path = "",
     options: { refresh?: boolean } = {},
-  ): Promise<Omit<PluginReadmeDocument, "context">> {
+  ): Promise<PluginReadmeResponse> {
     const query = path ? `?path=${encodeURIComponent(path)}` : "";
     const suffix = options.refresh ? "/refresh" : "";
     const response = await fetch(
@@ -923,7 +959,7 @@ export const usePluginStore = defineStore("plugins", () => {
     );
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(apiErrorMessage(data, "加载 README 失败"));
-    return data as Omit<PluginReadmeDocument, "context">;
+    return requireMarketResponse(pluginReadmeResponseSchema, data, "README 响应异常");
   }
 
   async function loadPluginChangelog(
@@ -941,7 +977,7 @@ export const usePluginStore = defineStore("plugins", () => {
     );
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(apiErrorMessage(data, "加载更新日志失败"));
-    return data as PluginChangelogDocument;
+    return requireMarketResponse(pluginChangelogSchema, data, "更新日志响应异常");
   }
 
   async function loadPluginVersions(
@@ -959,27 +995,27 @@ export const usePluginStore = defineStore("plugins", () => {
     );
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(apiErrorMessage(data, "加载版本历史失败"));
-    return data as PluginVersionsResponse;
+    return requireMarketResponse(pluginVersionsSchema, data, "版本历史响应异常");
   }
 
-  async function likePlugin(pluginId: number | string): Promise<Record<string, unknown>> {
+  async function likePlugin(pluginId: number | string): Promise<PluginDetail> {
     const response = await fetch(`${apiBaseUrl}/v1/plugins/${pluginId}/like`, {
       method: "POST",
       credentials: "include",
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "点赞失败");
-    return data;
+    return requirePluginDetail(data, pluginId);
   }
 
-  async function unlikePlugin(pluginId: number | string): Promise<Record<string, unknown>> {
+  async function unlikePlugin(pluginId: number | string): Promise<PluginDetail> {
     const response = await fetch(`${apiBaseUrl}/v1/plugins/${pluginId}/unlike`, {
       method: "POST",
       credentials: "include",
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "取消点赞失败");
-    return data;
+    return requirePluginDetail(data, pluginId);
   }
 
   async function addPluginComment(
@@ -994,44 +1030,44 @@ export const usePluginStore = defineStore("plugins", () => {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "评论失败");
-    return data;
+    return requireAddCommentReceipt(data, pluginId);
   }
 
-  async function deletePluginComment(commentId: number | string): Promise<Record<string, unknown>> {
+  async function deletePluginComment(commentId: number | string): Promise<Comment> {
     const response = await fetch(`${apiBaseUrl}/v1/comments/${commentId}`, {
       method: "DELETE",
       credentials: "include",
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "删除评论失败");
-    return data;
+    return requireDeleteCommentReceipt(data, commentId);
   }
 
-  async function likePluginComment(commentId: number | string): Promise<Record<string, unknown>> {
+  async function likePluginComment(commentId: number | string) {
     const response = await fetch(`${apiBaseUrl}/v1/comments/${commentId}/like`, {
       method: "POST",
       credentials: "include",
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "点赞评论失败");
-    return data;
+    return requireCommentLikeReceipt(data, commentId);
   }
 
-  async function unlikePluginComment(commentId: number | string): Promise<Record<string, unknown>> {
+  async function unlikePluginComment(commentId: number | string) {
     const response = await fetch(`${apiBaseUrl}/v1/comments/${commentId}/unlike`, {
       method: "POST",
       credentials: "include",
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "取消评论点赞失败");
-    return data;
+    return requireCommentLikeReceipt(data, commentId);
   }
 
   async function updatePluginListing(
     pluginId: number | string,
     action: string,
     payload: Record<string, unknown> | null = null,
-  ): Promise<Record<string, unknown>> {
+  ): Promise<Plugin> {
     const options: RequestInit = {
       method: "POST",
       credentials: "include",
@@ -1043,13 +1079,13 @@ export const usePluginStore = defineStore("plugins", () => {
     const response = await fetch(`${apiBaseUrl}/v1/admin/plugins/${pluginId}/${action}`, options);
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "更新插件状态失败");
-    return data;
+    return requirePluginReceipt(data, pluginId, "服务器返回的插件状态异常，请刷新后核对");
   }
 
   async function refreshPluginGithubMetadata(
     pluginId: number | string,
     payload: Record<string, unknown> | null = null,
-  ): Promise<Record<string, unknown>> {
+  ): Promise<Plugin> {
     const options: RequestInit = {
       method: "POST",
       credentials: "include",
@@ -1061,13 +1097,13 @@ export const usePluginStore = defineStore("plugins", () => {
     const response = await fetch(`${apiBaseUrl}/v1/plugins/${pluginId}/refresh-github`, options);
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "刷新 GitHub 数据失败");
-    return data;
+    return requirePluginReceipt(data, pluginId, "服务器返回的插件元数据异常，请刷新后核对");
   }
 
   async function refreshAdminPluginGithubMetadata(
     pluginId: number | string,
     payload: Record<string, unknown> | null = null,
-  ): Promise<Record<string, unknown>> {
+  ) {
     const options: RequestInit = {
       method: "POST",
       credentials: "include",
@@ -1082,7 +1118,7 @@ export const usePluginStore = defineStore("plugins", () => {
     );
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "刷新 GitHub 数据失败");
-    return data;
+    return requireAdminRefreshReceipt(data, pluginId);
   }
 
   async function loadNotifications(
@@ -1094,25 +1130,17 @@ export const usePluginStore = defineStore("plugins", () => {
       limit: String(requestedPageSize),
       offset: String(Math.max(0, page - 1) * requestedPageSize),
     });
+    const epoch = authStore.authEpoch;
     const response = await fetch(`${apiBaseUrl}/v1/me/notifications?${params}`, {
       credentials: "include",
       cache: "no-store",
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "加载消息失败");
-    const items: AppNotification[] = data.items || [];
-    unreadNotificationCount.value = Number(
-      data.unread_count ?? items.filter((item) => !item.read).length,
-    );
-    return {
-      items,
-      total: Number(data.total || 0),
-      page,
-      page_size: Number(data.limit || requestedPageSize),
-      limit: Number(data.limit || requestedPageSize),
-      offset: Number(data.offset || 0),
-      unread_count: unreadNotificationCount.value,
-    };
+    const result = requireMarketResponse(notificationListSchema, data, "消息列表响应异常");
+    if (epoch !== authStore.authEpoch) throw new Error("登录状态已变化，请重新加载消息");
+    unreadNotificationCount.value = result.unread_count;
+    return { ...result, page, page_size: result.limit };
   }
 
   async function loadUnreadNotificationCount(): Promise<number> {
@@ -1123,36 +1151,39 @@ export const usePluginStore = defineStore("plugins", () => {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "加载未读消息失败");
-    const count = Number(data.count || 0);
+    const { count } = requireMarketResponse(notificationCountSchema, data, "未读消息数响应异常");
     if (epoch === authStore.authEpoch) unreadNotificationCount.value = count;
     return count;
   }
 
   async function markNotificationsRead(): Promise<number> {
+    const epoch = authStore.authEpoch;
     const response = await fetch(`${apiBaseUrl}/v1/me/notifications/read`, {
       method: "POST",
       credentials: "include",
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "标记消息已读失败");
-    unreadNotificationCount.value = 0;
-    return data.updated || 0;
+    const { updated } = requireMarketResponse(notificationReadSchema, data, "标记已读回执异常");
+    if (epoch === authStore.authEpoch) unreadNotificationCount.value = 0;
+    return updated;
   }
 
   async function deleteNotification(notificationId: number | string): Promise<number> {
+    const epoch = authStore.authEpoch;
     const response = await fetch(`${apiBaseUrl}/v1/me/notifications/${notificationId}`, {
       method: "DELETE",
       credentials: "include",
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "删除消息失败");
-    await loadUnreadNotificationCount().catch(() => {
-      unreadNotificationCount.value = 0;
-    });
-    return Number(data.deleted || 0);
+    const { deleted } = requireMarketResponse(notificationDeleteSchema, data, "删除消息回执异常");
+    if (epoch === authStore.authEpoch) await refreshUnreadCount("删除消息后刷新未读数失败");
+    return deleted;
   }
 
   async function deleteNotifications(notificationIds: Array<number | string>): Promise<number> {
+    const epoch = authStore.authEpoch;
     const response = await fetch(`${apiBaseUrl}/v1/me/notifications/delete`, {
       method: "POST",
       credentials: "include",
@@ -1161,21 +1192,22 @@ export const usePluginStore = defineStore("plugins", () => {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "删除消息失败");
-    await loadUnreadNotificationCount().catch(() => {
-      unreadNotificationCount.value = 0;
-    });
-    return Number(data.deleted || 0);
+    const { deleted } = requireMarketResponse(notificationDeleteSchema, data, "删除消息回执异常");
+    if (epoch === authStore.authEpoch) await refreshUnreadCount("删除消息后刷新未读数失败");
+    return deleted;
   }
 
   async function clearNotifications(): Promise<number> {
+    const epoch = authStore.authEpoch;
     const response = await fetch(`${apiBaseUrl}/v1/me/notifications`, {
       method: "DELETE",
       credentials: "include",
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "清空消息失败");
-    unreadNotificationCount.value = 0;
-    return Number(data.deleted || 0);
+    const { deleted } = requireMarketResponse(notificationDeleteSchema, data, "清空消息回执异常");
+    if (epoch === authStore.authEpoch) unreadNotificationCount.value = 0;
+    return deleted;
   }
 
   async function publishAnnouncement(
@@ -1189,10 +1221,11 @@ export const usePluginStore = defineStore("plugins", () => {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(apiErrorMessage(data, "发布公告失败"));
+    const item = requireAnnouncement(data);
     announcementsMutationVersion += 1;
-    announcements.value = [data, ...announcements.value];
+    announcements.value = [item, ...announcements.value];
     announcementsLoaded = true;
-    return data;
+    return item;
   }
 
   async function updateAnnouncement(
@@ -1207,12 +1240,13 @@ export const usePluginStore = defineStore("plugins", () => {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(apiErrorMessage(data, "更新公告失败"));
+    const updated = requireAnnouncement(data, id);
     announcementsMutationVersion += 1;
     const index = announcements.value.findIndex((item) => String(item.id) === String(id));
-    if (index >= 0) announcements.value.splice(index, 1, data);
-    else announcements.value.unshift(data);
+    if (index >= 0) announcements.value.splice(index, 1, updated);
+    else announcements.value.unshift(updated);
     announcementsLoaded = true;
-    return data;
+    return updated;
   }
 
   async function deleteAnnouncement(id: Announcement["id"]): Promise<void> {
@@ -1223,6 +1257,7 @@ export const usePluginStore = defineStore("plugins", () => {
     const data = await response.json().catch(() => ({}));
     if (!response.ok && response.status !== 404)
       throw new Error(apiErrorMessage(data, "删除公告失败"));
+    if (response.ok) requireMarketResponse(announcementDeleteSchema, data, "删除公告回执异常");
     announcementsMutationVersion += 1;
     announcements.value = announcements.value.filter((item) => String(item.id) !== String(id));
     announcementsLoaded = true;
@@ -1238,7 +1273,7 @@ export const usePluginStore = defineStore("plugins", () => {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(apiErrorMessage(data, "上传图片失败"));
-    return data as AnnouncementImageUpload;
+    return requireMarketResponse(announcementImageSchema, data, "公告图片上传回执异常");
   }
 
   async function uploadCommentImage(file: File): Promise<CommentImageUpload> {
@@ -1251,27 +1286,32 @@ export const usePluginStore = defineStore("plugins", () => {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(apiErrorMessage(data, "上传图片失败"));
-    return data as CommentImageUpload;
+    return requireMarketResponse(commentImageSchema, data, "评论图片上传回执异常");
   }
 
-  function refreshUnreadCount(): void {
+  async function refreshUnreadCount(message: string): Promise<void> {
     const epoch = authStore.authEpoch;
-    void loadUnreadNotificationCount().catch(() => {
-      if (epoch === authStore.authEpoch) unreadNotificationCount.value = 0;
-    });
+    try {
+      await loadUnreadNotificationCount();
+    } catch {
+      if (epoch === authStore.authEpoch) console.error(message);
+    }
   }
 
-  // 服务端确认身份或清除本地身份后刷新或清零未读数；同账号的资料更新不会触发请求。
-  // immediate 用于插件 store 晚于身份确认才创建的情况，例如路由守卫先于应用挂载完成登录确认。
+  let notificationUserId: string | null = null;
+
+  // 身份确认后刷新未读数，切换账号时先清除前一个账号的计数。
   watch(
     () => authStore.identityConfirmationSeq,
     (seq) => {
       if (seq === 0) return;
-      if (!authStore.currentUser) {
+      const user = authStore.currentUser;
+      const userId = user ? String(user.id) : null;
+      if (userId === null || userId !== notificationUserId) {
+        notificationUserId = userId;
         unreadNotificationCount.value = 0;
-        return;
       }
-      refreshUnreadCount();
+      if (user) void refreshUnreadCount("确认身份后刷新未读数失败");
     },
     { flush: "sync", immediate: true },
   );

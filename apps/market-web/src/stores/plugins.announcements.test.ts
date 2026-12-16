@@ -26,6 +26,7 @@ describe("plugin store announcement actions", () => {
       id: "announcement-1",
       title: "标题",
       body: "正文",
+      author_user_id: "core-1",
       created_at: "2026-11-26T10:00:00Z",
       updated_at: "2026-11-26T10:00:00Z",
     };
@@ -41,7 +42,7 @@ describe("plugin store announcement actions", () => {
             url: "/v1/storage/public/image-1",
             content_type: "image/png",
             size_bytes: 3,
-            sha256: "abc",
+            sha256: "a".repeat(64),
           },
           201,
         ),
@@ -79,11 +80,43 @@ describe("plugin store announcement actions", () => {
     expect((uploadInit.body as FormData).get("image")).toBe(image);
   });
 
+  it("keeps existing announcements on invalid lists and write receipts", async () => {
+    const existing = {
+      id: "announcement-1",
+      title: "保留标题",
+      body: "正文",
+      author_user_id: "core-1",
+      created_at: "2026-11-26T10:00:00Z",
+      updated_at: "2026-11-26T10:00:00Z",
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce(jsonResponse({ items: [existing] }))
+        .mockResolvedValueOnce(jsonResponse({ items: [{ ...existing, body: 42 }] }))
+        .mockResolvedValueOnce(jsonResponse({ ...existing, author_user_id: null }, 201))
+        .mockResolvedValueOnce(jsonResponse({ ...existing, id: "announcement-2" }))
+        .mockResolvedValueOnce(jsonResponse({ deleted: false })),
+    );
+    const store = usePluginStore();
+    await store.loadAnnouncements();
+    await expect(store.loadAnnouncements({ force: true })).rejects.toThrow("公告列表响应异常");
+    await expect(store.publishAnnouncement({ title: "新标题", body: "正文" })).rejects.toThrow(
+      "公告异常",
+    );
+    await expect(store.updateAnnouncement(existing.id, { title: "新标题" })).rejects.toThrow(
+      "公告异常",
+    );
+    await expect(store.deleteAnnouncement(existing.id)).rejects.toThrow("删除公告回执异常");
+    expect(store.announcements).toEqual([existing]);
+  });
   it("does not let stale loads overwrite newer edits or deletes", async () => {
     const created: Announcement = {
       id: "announcement-1",
       title: "旧标题",
       body: "正文",
+      author_user_id: "core-1",
       created_at: "2026-11-26T10:00:00Z",
       updated_at: "2026-11-26T10:00:00Z",
     };
@@ -128,6 +161,7 @@ describe("plugin store announcement actions", () => {
       id: "announcement-1",
       title: "标题",
       body: "正文",
+      author_user_id: "core-1",
       created_at: "2026-11-26T10:00:00Z",
       updated_at: "2026-11-26T10:00:00Z",
     };

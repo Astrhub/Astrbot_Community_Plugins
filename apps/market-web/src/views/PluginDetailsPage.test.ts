@@ -72,9 +72,24 @@ const basePlugin: PluginDetail = {
   download_count: 1024,
   list_index: 0,
   cdn_enabled: true,
+  status: "listed",
+  can_manage: false,
+  management_role: "none",
+  liked: false,
   comments: [
     {
       id: "c1",
+      plugin_id: "plugin-weather",
+      user_id: "u-bob",
+      parent_id: null,
+      likes: 0,
+      liked: false,
+      muted: false,
+      deleted: false,
+      floor: 1,
+      is_admin: false,
+      is_plugin_author: false,
+      can_delete: false,
       body: "非常实用",
       public_username: "bob",
       created_at: "2026-12-06T00:00:00Z",
@@ -464,7 +479,7 @@ describe("PluginDetailsPage", () => {
     guestView.wrapper.unmount();
 
     const ownerView = await mountPluginDetailsPage(
-      {},
+      { can_manage: true, management_role: "owner" },
       {
         currentUser: { id: "u-owner", public_username: "AlicePublic", role: "user" },
       },

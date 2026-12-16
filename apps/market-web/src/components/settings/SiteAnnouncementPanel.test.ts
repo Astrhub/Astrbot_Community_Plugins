@@ -10,6 +10,7 @@ import type { Announcement } from "@/types";
 
 const baseAnnouncement: Announcement = {
   id: "announcement-1",
+  author_user_id: "core-1",
   title: "原始标题",
   body: "原始正文",
   created_at: "2026-11-26T10:00:00Z",
@@ -109,7 +110,7 @@ describe("SiteAnnouncementPanel", () => {
       url: "/v1/storage/public/uploaded-image",
       content_type: "image/png",
       size_bytes: 3,
-      sha256: "abc",
+      sha256: "a".repeat(64),
     });
     await wrapper
       .find('input[placeholder="例如：11 月维护时间安排截图"]')

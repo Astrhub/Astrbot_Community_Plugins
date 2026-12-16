@@ -128,7 +128,7 @@ describe("plugin schemas", () => {
       vi.stubEnv("DEV", true);
       parsePluginListResponse([{ id: "p1", name: "astrbot_plugin_one" }, null]);
       expect(warn).toHaveBeenCalledTimes(1);
-      expect(warn.mock.calls[0]?.[0]).toContain("1");
+      expect(warn.mock.calls[0]?.[1]).toEqual(["items.1"]);
 
       vi.stubEnv("DEV", false);
       parsePluginListResponse([{ id: "p1", name: "astrbot_plugin_one" }, null]);

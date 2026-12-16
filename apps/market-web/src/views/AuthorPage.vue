@@ -625,6 +625,7 @@ import {
 import { PLUGIN_CATEGORY_LABELS, PLUGIN_CATEGORY_OPTIONS, usePluginStore } from "@/stores/plugins";
 import { useAuthStore } from "@/stores/auth";
 import { useSiteStore } from "@/stores/site";
+import { requireAuthorPage } from "@/schemas/community";
 import { resolveMaxPluginTags } from "@/schemas/site";
 import type {
   AuthorOAuthProfile,
@@ -1281,13 +1282,14 @@ async function loadAuthorPage(): Promise<void> {
       return;
     }
     if (!response.ok) throw new Error(data.detail || data.error || "作者插件加载失败");
-    canonicalUsername.value = String(data.username || username.value).trim();
-    displayName.value = String(data.display_name || "").trim();
-    bio.value = String(data.bio || "").trim();
-    avatarUrl.value = String(data.avatar_url || "").trim();
-    githubUrl.value = String(data.github_url || "").trim();
-    oauthProfiles.value = Array.isArray(data.oauth_profiles) ? data.oauth_profiles : [];
-    publicPlugins.value = data.items || [];
+    const author = requireAuthorPage(data);
+    canonicalUsername.value = author.username;
+    displayName.value = author.display_name.trim();
+    bio.value = author.bio.trim();
+    avatarUrl.value = author.avatar_url.trim();
+    githubUrl.value = author.github_url.trim();
+    oauthProfiles.value = author.oauth_profiles;
+    publicPlugins.value = author.items;
   } catch (error) {
     if (reqId !== authorRequestId) return;
     errorMessage.value = error instanceof Error ? error.message : "作者插件加载失败";

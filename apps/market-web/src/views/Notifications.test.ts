@@ -33,6 +33,8 @@ describe("Notifications", () => {
       items: [
         {
           id: "n1",
+          user_id: "u1",
+          type: "plugin_review",
           title: "插件版本需要修改",
           body: "请进入站内工作台查看审查意见。\n查看详情：https://plugins.eloina.cn/plugin-workbench?artifact=artifact-1",
           metadata: {
