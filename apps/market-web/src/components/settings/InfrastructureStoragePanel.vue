@@ -610,6 +610,16 @@ import {
   TrashOutline,
 } from "@vicons/ionicons5";
 import { usePluginStore } from "@/stores/plugins";
+import {
+  parseStorageBindingListResponse,
+  parseStorageBindingUpdateResponse,
+  parseStorageMigrationDetail,
+  parseStorageMigrationListResponse,
+  parseStorageProfileCreatePayload,
+  parseStorageProfileListResponse,
+  parseStorageProfileTestResult,
+  parseStorageProfileUpdatePayload,
+} from "@/schemas/storage";
 import type {
   LocalStorageMode,
   StorageBackend,
@@ -618,7 +628,6 @@ import type {
   StorageMigrationItem,
   StorageProfileCreatePayload,
   StorageProfileItem,
-  StorageProfileTestResult,
   StorageProfileUpdatePayload,
   StoragePurpose,
 } from "@/types/storage";
@@ -832,7 +841,26 @@ function setFeedback(type: "success" | "error" | "info" | "warning", message: st
   feedback.message = message;
 }
 
-async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
+function text(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+// 存储接口的错误体有 error、detail.error、detail.message 和字符串 detail 四种写法。
+function apiErrorMessage(payload: unknown, status: number): string {
+  const body = (payload ?? {}) as Record<string, unknown>;
+  const detail = body.detail;
+  const detailRecord =
+    detail && typeof detail === "object" ? (detail as Record<string, unknown>) : null;
+  return (
+    text(body.error) ||
+    text(detailRecord?.error) ||
+    text(detailRecord?.message) ||
+    text(detail) ||
+    `请求失败 (${status})`
+  );
+}
+
+async function apiRequest(path: string, init: RequestInit = {}): Promise<unknown> {
   const headers = new Headers(init.headers || {});
   if (init.body && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
@@ -843,28 +871,32 @@ async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
     ...init,
     headers,
   });
-  const payload = await response.json().catch(() => ({}));
+  const payload: unknown = await response.json().catch(() => ({}));
   if (!response.ok) {
-    const msg =
-      (payload as { error?: string; detail?: string }).error ||
-      (payload as { detail?: string }).detail ||
-      `请求失败 (${response.status})`;
-    throw new Error(msg);
+    throw new Error(apiErrorMessage(payload, response.status));
   }
-  return payload as T;
+  return payload;
 }
 
 async function loadAll() {
   loading.value = true;
   try {
     const [profileRes, bindingRes, migrationRes] = await Promise.all([
-      apiRequest<{ items: StorageProfileItem[] }>("/v1/admin/storage/profiles"),
-      apiRequest<{ items: StorageBindingItem[] }>("/v1/admin/storage/bindings"),
-      apiRequest<{ items: StorageMigrationItem[] }>("/v1/admin/storage/migrations"),
+      apiRequest("/v1/admin/storage/profiles"),
+      apiRequest("/v1/admin/storage/bindings"),
+      apiRequest("/v1/admin/storage/migrations"),
     ]);
-    profiles.value = profileRes.items || [];
-    bindings.value = bindingRes.items || [];
-    migrations.value = migrationRes.items || [];
+    const profileList = parseStorageProfileListResponse(profileRes);
+    const bindingList = parseStorageBindingListResponse(bindingRes);
+    const migrationList = parseStorageMigrationListResponse(migrationRes);
+    // 三个列表全部合法才一起覆盖，避免页面被部分更新或塞入损坏对象。
+    if (!profileList || !bindingList || !migrationList) {
+      setFeedback("error", "存储配置响应格式异常，请刷新重试");
+      return;
+    }
+    profiles.value = profileList.items;
+    bindings.value = bindingList.items;
+    migrations.value = migrationList.items;
     for (const binding of bindings.value) {
       bindingDrafts[binding.purpose] =
         binding.purpose === "comment-image"
@@ -1165,6 +1197,10 @@ async function saveProfile() {
         config,
         ...(Object.keys(secret).length > 0 ? { secret } : {}),
       };
+      if (!parseStorageProfileUpdatePayload(payload)) {
+        setFeedback("error", "存储配置无效，请检查名称与配置内容");
+        return;
+      }
       await apiRequest(
         `/v1/admin/storage/profiles/${encodeURIComponent(editingProfile.value.id)}`,
         {
@@ -1181,6 +1217,10 @@ async function saveProfile() {
         config,
         secret,
       };
+      if (!parseStorageProfileCreatePayload(payload)) {
+        setFeedback("error", "存储配置无效，请检查配置 ID、名称与配置内容");
+        return;
+      }
       await apiRequest("/v1/admin/storage/profiles", {
         method: "POST",
         body: JSON.stringify(payload),
@@ -1188,6 +1228,8 @@ async function saveProfile() {
       setFeedback("success", `已创建存储配置 ${payload.id}。`);
     }
     profileModalOpen.value = false;
+    // 保存成功后清掉表单里的明文凭据。
+    resetProfileForm();
     await loadAll();
   } catch (err) {
     setFeedback("error", err instanceof Error ? err.message : "保存存储配置失败");
@@ -1199,10 +1241,16 @@ async function saveProfile() {
 async function testProfile(profile: StorageProfileItem) {
   busyAction.value = `test:${profile.id}`;
   try {
-    const result = await apiRequest<StorageProfileTestResult>(
-      `/v1/admin/storage/profiles/${encodeURIComponent(profile.id)}/test`,
-      { method: "POST" },
+    const result = parseStorageProfileTestResult(
+      await apiRequest(`/v1/admin/storage/profiles/${encodeURIComponent(profile.id)}/test`, {
+        method: "POST",
+      }),
     );
+    if (!result) {
+      setFeedback("error", "存储连接测试响应格式异常，请刷新重试");
+      await loadAll();
+      return;
+    }
     setFeedback(
       result.ok ? "success" : "warning",
       `${profile.id} 测试${result.ok ? "通过" : "未通过"}：${result.health_message}`,
@@ -1234,16 +1282,16 @@ async function confirmBindPurpose() {
       pendingBindPurpose.value = null;
       setFeedback("success", "已将评论图片恢复为默认复用头像存储。");
     } else {
-      const result = await apiRequest<{
-        binding: StorageBindingItem;
-        migration: StorageMigrationItem | null;
-      }>(`/v1/admin/storage/bindings/${encodeURIComponent(purpose)}`, {
+      const raw = await apiRequest(`/v1/admin/storage/bindings/${encodeURIComponent(purpose)}`, {
         method: "PUT",
         body: JSON.stringify({ profile_id: targetProfileId }),
       });
       bindConfirmOpen.value = false;
       pendingBindPurpose.value = null;
-      if (result.migration) {
+      const result = parseStorageBindingUpdateResponse(raw);
+      if (!result) {
+        setFeedback("warning", "切换结果无法确认，已重新加载存储配置");
+      } else if (result.migration) {
         setFeedback(
           "success",
           `已切换 ${purposeLabel(purpose)} 到 ${targetProfileId}，并创建迁移任务 ${result.migration.id}。`,
@@ -1325,9 +1373,14 @@ async function runMigrationAction(
 async function fetchMigrationDetail(migrationId: string) {
   busyAction.value = `detail:${migrationId}`;
   try {
-    expandedMigrationDetail.value = await apiRequest<StorageMigrationDetail>(
-      `/v1/admin/storage/migrations/${encodeURIComponent(migrationId)}`,
+    const detail = parseStorageMigrationDetail(
+      await apiRequest(`/v1/admin/storage/migrations/${encodeURIComponent(migrationId)}`),
     );
+    if (!detail) {
+      setFeedback("error", "迁移详情响应格式异常，请刷新重试");
+      return;
+    }
+    expandedMigrationDetail.value = detail;
   } catch (err) {
     setFeedback("error", err instanceof Error ? err.message : "加载迁移详情失败");
   } finally {
@@ -1342,6 +1395,8 @@ async function toggleMigrationDetail(migrationId: string) {
     return;
   }
   expandedMigrationId.value = migrationId;
+  // 先清掉上一条迁移的详情，避免加载失败时显示别的任务条目。
+  expandedMigrationDetail.value = null;
   await fetchMigrationDetail(migrationId);
 }
 

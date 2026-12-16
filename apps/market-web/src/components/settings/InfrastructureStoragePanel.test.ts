@@ -628,4 +628,59 @@ describe("InfrastructureStoragePanel", () => {
     expect(wrapper.text()).toContain("当前生效：默认复用头像存储（local-fs-a）");
     wrapper.unmount();
   });
+
+  it("shows structured and plain-string error details as text", async () => {
+    fetchMock.mockImplementation(async () =>
+      jsonResponse(
+        { detail: { code: "storage_profile_not_found", error: "Unknown profile: r2-main" } },
+        404,
+      ),
+    );
+    const wrapper = mountPanel();
+    await flushPromises();
+
+    expect(wrapper.text()).toContain("Unknown profile: r2-main");
+    expect(wrapper.text()).not.toContain("[object Object]");
+    wrapper.unmount();
+
+    fetchMock.mockImplementation(async () =>
+      jsonResponse({ detail: "Only core admin can manage storage" }, 403),
+    );
+    const stringDetailWrapper = mountPanel();
+    await flushPromises();
+
+    expect(stringDetailWrapper.text()).toContain("Only core admin can manage storage");
+    stringDetailWrapper.unmount();
+  });
+
+  it("keeps the loaded profiles when a refresh returns an invalid profile list", async () => {
+    let profileResponse: unknown = { items: sampleProfiles() };
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method || "GET").toUpperCase();
+      if (url.endsWith("/v1/admin/storage/profiles") && method === "GET") {
+        return jsonResponse(profileResponse);
+      }
+      if (url.endsWith("/v1/admin/storage/bindings") && method === "GET") {
+        return jsonResponse({ items: sampleBindings() });
+      }
+      if (url.endsWith("/v1/admin/storage/migrations") && method === "GET") {
+        return jsonResponse({ items: sampleMigrations() });
+      }
+      return jsonResponse({ error: `Unhandled ${method} ${url}` }, 404);
+    });
+    const wrapper = mountPanel();
+    await flushPromises();
+    expect(wrapper.findAll(".profile-card")).toHaveLength(2);
+
+    profileResponse = { items: [{ name: "missing id" }] };
+    await (wrapper.vm as unknown as { loadAll: () => Promise<void> }).loadAll();
+    await flushPromises();
+
+    expect(wrapper.text()).toContain("存储配置响应格式异常，请刷新重试");
+    expect(wrapper.findAll(".profile-card")).toHaveLength(2);
+    expect(wrapper.text()).toContain("r2-main");
+    wrapper.unmount();
+  });
 });
