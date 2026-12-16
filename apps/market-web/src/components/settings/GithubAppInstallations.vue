@@ -13,6 +13,7 @@ import {
 import { useGithubAppCallback } from "@/composables/useGithubAppCallback";
 import { useExternalOpenConfirm } from "@/composables/useExternalOpenConfirm";
 import { usePluginStore } from "@/stores/plugins";
+import { useAuthStore } from "@/stores/auth";
 import { githubAppInstallationSettingsUrl } from "@/utils/github";
 import type {
   AuthConfig,
@@ -37,6 +38,7 @@ const props = withDefaults(
 );
 
 const store = usePluginStore();
+const authStore = useAuthStore();
 const message = useMessage();
 const dialog = useDialog();
 const { confirmExternalOpen } = useExternalOpenConfirm();
@@ -118,7 +120,7 @@ async function syncInstallation(installation: GithubAppInstallation): Promise<vo
   syncingId.value = installation.installation_id;
   try {
     await store.syncGithubAppInstallation(installation.installation_id);
-    await Promise.all([refresh(), store.loadCurrentUser({ force: true })]);
+    await Promise.all([refresh(), authStore.loadCurrentUser({ force: true })]);
     message.success(`已同步 @${installation.account_login} 的授权仓库`);
   } catch (error) {
     message.error(errorMessage(error, "同步 GitHub App 安装失败"));
@@ -132,7 +134,7 @@ async function unlinkInstallation(installation: GithubAppInstallation): Promise<
   unlinkingId.value = installation.installation_id;
   try {
     await store.unlinkGithubAppInstallation(installation.installation_id);
-    await Promise.all([refresh(), store.loadCurrentUser({ force: true })]);
+    await Promise.all([refresh(), authStore.loadCurrentUser({ force: true })]);
     message.success("已解除 GitHub App 绑定");
   } catch (error) {
     message.error(errorMessage(error, "解除 GitHub App 绑定失败"));
@@ -158,7 +160,7 @@ onMounted(async () => {
   try {
     await refresh();
     await handleGithubAppCallback(async () => {
-      await store.loadCurrentUser({ force: true });
+      await authStore.loadCurrentUser({ force: true });
       await refresh();
     });
   } catch (error) {

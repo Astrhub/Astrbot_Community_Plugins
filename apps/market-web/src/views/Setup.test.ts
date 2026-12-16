@@ -4,6 +4,7 @@ import { createTestingPinia } from "@pinia/testing";
 import { createPinia, setActivePinia } from "pinia";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { usePluginStore } from "../stores/plugins";
+import { useAuthStore } from "../stores/auth";
 import { useSiteStore } from "../stores/site";
 import Setup from "./Setup.vue";
 
@@ -31,6 +32,7 @@ function mountSetup(storageMode: "local" | "postgres") {
   routerReplace.mockClear();
   const pinia = createTestingPinia({ createSpy: vi.fn });
   const store = usePluginStore(pinia);
+  const authStore = useAuthStore(pinia);
   const siteStore = useSiteStore(pinia);
   const status = {
     required: true,
@@ -47,7 +49,7 @@ function mountSetup(storageMode: "local" | "postgres") {
   vi.mocked(siteStore.loadSetupStatus).mockResolvedValue(status);
   vi.mocked(siteStore.saveSetupConfig).mockResolvedValue({ saved: true, activated: true });
   vi.mocked(store.loadPlugins).mockResolvedValue([] as never);
-  vi.mocked(store.loadCurrentUser).mockResolvedValue(null as never);
+  vi.mocked(authStore.loadCurrentUser).mockResolvedValue(null as never);
   return {
     store,
     siteStore,

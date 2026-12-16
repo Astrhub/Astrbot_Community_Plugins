@@ -3,6 +3,7 @@ import { createPinia, disposePinia, setActivePinia } from "pinia";
 import { beforeEach, afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { USER_PREVIEW_CACHE_KEY, writeUserPreviewEntry } from "@/utils/bootstrapCache";
 import type { User } from "@/types";
+import { useAuthStore } from "@/stores/auth";
 import { usePluginStore } from "./plugins";
 
 const userA = {
@@ -324,7 +325,7 @@ describe("identity and session responses", () => {
       if (pathname === "/v1/me" && method === "GET") return meResponse.promise;
       throw new Error(`unexpected request ${method} ${pathname}`);
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     const pending = store.loadCurrentUser({ force: true });
@@ -350,7 +351,7 @@ describe("identity and session responses", () => {
       if (pathname === "/v1/me" && method === "GET") return meResponse.promise;
       throw new Error(`unexpected request ${method} ${pathname}`);
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     const pending = store.loadCurrentUser({ force: true });
@@ -376,7 +377,7 @@ describe("identity and session responses", () => {
       if (pathname === "/v1/me/profile" && method === "PATCH") return profileResponse.promise;
       throw new Error(`unexpected request ${method} ${pathname}`);
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     const pending = store.updateProfile({ bio: "A 改过的简介" });
@@ -403,7 +404,7 @@ describe("identity and session responses", () => {
       if (pathname === "/v1/me/avatar" && method === "POST") return avatarResponse.promise;
       throw new Error(`unexpected request ${method} ${pathname}`);
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     const pending = store.uploadMyAvatar(new File(["x"], "a.png", { type: "image/png" }));
@@ -433,7 +434,7 @@ describe("identity and session responses", () => {
       }
       throw new Error(`unexpected request ${method} ${pathname}`);
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     const pending = store.revokeMySession("sess-old");
@@ -459,7 +460,7 @@ describe("identity and session responses", () => {
       if (pathname === "/v1/auth/logout" && method === "POST") return logoutResponse.promise;
       throw new Error(`unexpected request ${method} ${pathname}`);
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     const pending = store.logout();
@@ -487,18 +488,19 @@ describe("identity and session responses", () => {
       }
       throw new Error(`unexpected request ${method} ${pathname}`);
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
+    const pluginStore = usePluginStore();
 
     await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     await flushMicrotasks();
-    const pending = store.loadUnreadNotificationCount();
+    const pending = pluginStore.loadUnreadNotificationCount();
     await store.logout();
     await store.loginWithPassword({ username: "bob", password: "Passw0rd!x" });
     await flushMicrotasks();
     lateUnread.resolve(jsonResponse({ count: 7 }));
     await pending;
 
-    expect(store.unreadNotificationCount).toBe(1);
+    expect(pluginStore.unreadNotificationCount).toBe(1);
   });
 
   it("login receipt without a user must reject and leave the store signed out", async () => {
@@ -507,7 +509,7 @@ describe("identity and session responses", () => {
       if (pathname === "/v1/auth/internal/login" && method === "POST") return jsonResponse({});
       throw new Error(`unexpected request ${method} ${pathname}`);
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await expect(
       store.loginWithPassword({ username: "alice", password: "Passw0rd!x" }),
@@ -524,7 +526,7 @@ describe("identity and session responses", () => {
       }
       throw new Error(`unexpected request ${method} ${pathname}`);
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await expect(
       store.loginWithPassword({ username: "alice", password: "Passw0rd!x" }),
@@ -547,7 +549,7 @@ describe("identity and session responses", () => {
       }
       throw new Error(`unexpected request ${method} ${pathname}`);
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await expect(
       store.loginWithPassword({ username: "alice", password: "Passw0rd!x" }),
@@ -562,7 +564,7 @@ describe("identity and session responses", () => {
       if (pathname === "/v1/auth/email/register" && method === "POST") return jsonResponse({});
       throw new Error(`unexpected request ${method} ${pathname}`);
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await expect(
       store.registerWithEmailDirect({
@@ -588,7 +590,7 @@ describe("identity and session responses", () => {
       }
       throw new Error(`unexpected request ${method} ${pathname}`);
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     await expect(store.revokeMySession("sess-1")).rejects.toThrow();
@@ -605,7 +607,7 @@ describe("identity and session responses", () => {
       }
       throw new Error(`unexpected request ${method} ${pathname}`);
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
     const payload = { reset_id: "r1", code: "123456", new_password: "Passw0rd!x" };
 
     await expect(store.verifyPasswordResetCode(payload)).resolves.toEqual({ reset: true });
@@ -628,7 +630,7 @@ describe("identity and session responses", () => {
       }
       throw new Error(`unexpected request ${method} ${pathname}`);
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await expect(store.loadMySessions()).rejects.toThrow();
   });
@@ -641,7 +643,7 @@ describe("identity and session responses", () => {
       }
       throw new Error(`unexpected request ${method} ${pathname}`);
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await expect(store.loadMySessions()).resolves.toEqual([sessionInfo]);
   });
@@ -670,7 +672,7 @@ describe("identity and session responses", () => {
       }
       throw new Error(`unexpected request ${method} ${pathname}`);
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await expect(store.loadMyOAuthIdentities()).rejects.toThrow();
     await expect(store.loadMyOAuthIdentities()).resolves.toEqual([validIdentity]);
@@ -703,7 +705,7 @@ describe("cross-tab preview sync", () => {
 
   it("preview removal from another tab signs this tab out", async () => {
     installCrossTabRouter(() => jsonResponse({}, 401));
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     localStorage.removeItem(USER_PREVIEW_CACHE_KEY);
@@ -715,7 +717,7 @@ describe("cross-tab preview sync", () => {
 
   it("preview written by another tab switches this tab to that account", async () => {
     installCrossTabRouter(() => jsonResponse(userB));
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     writeUserPreviewEntry(userB as User);
@@ -732,7 +734,7 @@ describe("cross-tab preview sync", () => {
       meRequests += 1;
       return jsonResponse(userA);
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     window.dispatchEvent(
@@ -755,7 +757,7 @@ describe("cross-tab preview sync", () => {
       meRequests += 1;
       return meRequests === 1 ? lateMeResponse.promise : jsonResponse(userB);
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     const pending = store.loadCurrentUser({ force: true });
@@ -785,7 +787,7 @@ describe("auth write confirmation and cross-tab signals", () => {
         return jsonResponse(verifiedUser);
       },
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     const pending = store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     writeUserPreviewEntry(userA as User);
@@ -824,7 +826,8 @@ describe("auth write confirmation and cross-tab signals", () => {
         return jsonResponse({ count: 0 });
       },
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
+    usePluginStore();
 
     const pending = store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     writeUserPreviewEntry(userA as User);
@@ -852,7 +855,7 @@ describe("auth write confirmation and cross-tab signals", () => {
       login: () => loginResponse.promise,
       me: () => jsonResponse({}, 401),
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     const pending = store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     writeUserPreviewEntry(userA as User);
@@ -881,7 +884,7 @@ describe("auth write confirmation and cross-tab signals", () => {
         return meRequests === 1 ? firstMe.promise : jsonResponse(userA);
       },
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     const staleLoad = store.loadCurrentUser();
     const loginPromise = store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
@@ -908,7 +911,7 @@ describe("auth write confirmation and cross-tab signals", () => {
       },
       me: () => jsonResponse(userB),
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     const aliceLogin = store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     await store.loginWithPassword({ username: "bob", password: "Passw0rd!x" });
@@ -941,10 +944,11 @@ describe("auth write confirmation and cross-tab signals", () => {
           return undefined;
         },
       });
-      const store = usePluginStore();
+      const store = useAuthStore();
+      const pluginStore = usePluginStore();
 
       await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
-      await vi.waitFor(() => expect(store.unreadNotificationCount).toBe(3));
+      await vi.waitFor(() => expect(pluginStore.unreadNotificationCount).toBe(3));
       const oldLoad = store.loadCurrentUser({ force: true });
       expect(meRequests).toBe(1);
       await expect(store.updateProfile({ bio: "新简介" })).rejects.toThrow("服务器返回异常");
@@ -976,11 +980,30 @@ describe("auth write confirmation and cross-tab signals", () => {
       expect(meRequests).toBe(2);
       expect(store.currentUser?.id).toBe("u-alice");
       expect(store.currentUserError).toBe("");
-      expect(store.unreadNotificationCount).toBe(3);
+      expect(pluginStore.unreadNotificationCount).toBe(3);
       const cached = JSON.parse(localStorage.getItem(USER_PREVIEW_CACHE_KEY)!);
       expect(cached.value.username).toBe("alice");
     },
   );
+
+  it("refreshes the unread count when the plugin store is created after identity is confirmed", async () => {
+    let unreadRequests = 0;
+    installAuthRouter({
+      me: () => jsonResponse(userA),
+      unread: () => {
+        unreadRequests += 1;
+        return jsonResponse({ count: 4 });
+      },
+    });
+    const store = useAuthStore();
+
+    await store.loadCurrentUser();
+    expect(unreadRequests).toBe(0);
+
+    const pluginStore = usePluginStore();
+    await vi.waitFor(() => expect(pluginStore.unreadNotificationCount).toBe(4));
+    expect(unreadRequests).toBe(1);
+  });
 
   it("coalesces a normal forced read while still refetching after it settles", async () => {
     const pendingMe = deferred<ReturnType<typeof jsonResponse>>();
@@ -991,7 +1014,7 @@ describe("auth write confirmation and cross-tab signals", () => {
         return meRequests === 1 ? pendingMe.promise : jsonResponse(userA);
       },
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     const first = store.loadCurrentUser({ force: true });
@@ -1017,7 +1040,7 @@ describe("auth write confirmation and cross-tab signals", () => {
           return jsonResponse({ error: "服务器拒绝退出" }, 500);
         },
       });
-      const store = usePluginStore();
+      const store = useAuthStore();
 
       await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
       const channel = FakeBroadcastChannel.instances[0];
@@ -1040,7 +1063,7 @@ describe("auth write confirmation and cross-tab signals", () => {
         return jsonResponse(userA);
       },
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     const channel = FakeBroadcastChannel.instances[0];
@@ -1065,7 +1088,7 @@ describe("auth write confirmation and cross-tab signals", () => {
         return jsonResponse(userB);
       },
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     const channel = FakeBroadcastChannel.instances[0];
@@ -1093,7 +1116,7 @@ describe("auth write confirmation and cross-tab signals", () => {
         return jsonResponse({}, 401);
       },
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     const channel = FakeBroadcastChannel.instances[0];
@@ -1125,7 +1148,7 @@ describe("auth write confirmation and cross-tab signals", () => {
         return undefined;
       },
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     const channel = FakeBroadcastChannel.instances[0];
@@ -1157,7 +1180,7 @@ describe("auth write confirmation and cross-tab signals", () => {
         return undefined;
       },
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     const channel = FakeBroadcastChannel.instances[0];
@@ -1189,7 +1212,7 @@ describe("auth write confirmation and cross-tab signals", () => {
         return undefined;
       },
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     const request = vi.fn((_name: string, options: unknown, task?: unknown) => {
@@ -1221,7 +1244,7 @@ describe("auth write confirmation and cross-tab signals", () => {
           return undefined;
         },
       });
-      const store = usePluginStore();
+      const store = useAuthStore();
 
       await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
       await expect(store.revokeOtherSessions()).resolves.toBeNull();
@@ -1251,7 +1274,7 @@ describe("auth write confirmation and cross-tab signals", () => {
           return undefined;
         },
       });
-      const store = usePluginStore();
+      const store = useAuthStore();
 
       await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
       await expect(store.revokeOtherSessions()).rejects.toThrow(message);
@@ -1272,7 +1295,7 @@ describe("auth write confirmation and cross-tab signals", () => {
         return undefined;
       },
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     const pending = store.revokeOtherSessions();
@@ -1300,7 +1323,7 @@ describe("auth write confirmation and cross-tab signals", () => {
           return undefined;
         },
       });
-      const store = usePluginStore();
+      const store = useAuthStore();
       await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
 
       const request = vi.fn((_name: string, options: unknown, task?: unknown) => {
@@ -1339,7 +1362,7 @@ describe("auth write confirmation and cross-tab signals", () => {
         return jsonResponse(userA);
       },
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
     await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     const release = deferred<void>();
     const holder = locks.request("astrhub_auth_session", () => release.promise);
@@ -1388,7 +1411,7 @@ describe("auth write confirmation and cross-tab signals", () => {
           return me();
         },
       });
-      const store = usePluginStore();
+      const store = useAuthStore();
       await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
       const release = deferred<void>();
       const holder = locks.request("astrhub_auth_session", () => release.promise);
@@ -1413,7 +1436,7 @@ describe("auth write confirmation and cross-tab signals", () => {
     writeUserPreviewEntry(userA as User);
     const before = localStorage.getItem(USER_PREVIEW_CACHE_KEY);
     installAuthRouter();
-    const store = usePluginStore();
+    const store = useAuthStore();
     const channel = FakeBroadcastChannel.instances[0];
 
     await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
@@ -1428,7 +1451,7 @@ describe("auth write confirmation and cross-tab signals", () => {
     });
     try {
       installAuthRouter();
-      const store = usePluginStore();
+      const store = useAuthStore();
       const channel = FakeBroadcastChannel.instances[0];
 
       await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
@@ -1441,7 +1464,7 @@ describe("auth write confirmation and cross-tab signals", () => {
   it("notifies other tabs on logout even when the preview cache key is absent", async () => {
     FakeBroadcastChannel.install();
     installAuthRouter();
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     const channel = FakeBroadcastChannel.instances[0];
@@ -1462,7 +1485,7 @@ describe("auth write confirmation and cross-tab signals", () => {
         return jsonResponse(userB);
       },
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     const channel = FakeBroadcastChannel.instances[0];
@@ -1484,7 +1507,7 @@ describe("auth write confirmation and cross-tab signals", () => {
         return meRequests === 1 ? oldMe.promise : jsonResponse(userB);
       },
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     const channel = FakeBroadcastChannel.instances[0];
@@ -1519,7 +1542,7 @@ describe("auth write confirmation and cross-tab signals", () => {
         return jsonResponse({}, 500);
       },
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     const pending = store.logout();
@@ -1548,7 +1571,7 @@ describe("auth write confirmation and cross-tab signals", () => {
         return undefined;
       },
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     const pending = store.revokeMySession("sess-old");
@@ -1574,7 +1597,7 @@ describe("auth write confirmation and cross-tab signals", () => {
         return meRequests === 1 ? oldConfirm.promise : jsonResponse(userB);
       },
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     const channel = FakeBroadcastChannel.instances[0];
@@ -1601,7 +1624,7 @@ describe("auth write confirmation and cross-tab signals", () => {
         return jsonResponse(userB);
       },
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     const channel = FakeBroadcastChannel.instances[0];
@@ -1652,7 +1675,7 @@ describe("auth write confirmation and cross-tab signals", () => {
           return undefined;
         },
       });
-      const store = usePluginStore();
+      const store = useAuthStore();
       await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
       const channel = FakeBroadcastChannel.instances[0];
       const locks = installQueuedSessionLock();
@@ -1710,7 +1733,7 @@ describe("auth write confirmation and cross-tab signals", () => {
           return undefined;
         },
       });
-      const store = usePluginStore();
+      const store = useAuthStore();
       await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
       const channel = FakeBroadcastChannel.instances[0];
       const locks = installQueuedSessionLock();
@@ -1751,7 +1774,7 @@ describe("auth write confirmation and cross-tab signals", () => {
         return jsonResponse(userA);
       },
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
     const channel = FakeBroadcastChannel.instances[0];
     const pending = store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
 
@@ -1784,7 +1807,7 @@ describe("auth write confirmation and cross-tab signals", () => {
         return jsonResponse(userB);
       },
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
     const channel = FakeBroadcastChannel.instances[0];
     const pending = store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
 
@@ -1819,7 +1842,7 @@ describe("auth write confirmation and cross-tab signals", () => {
         return jsonResponse(userA);
       },
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
     const channel = FakeBroadcastChannel.instances[0];
     const pending = store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
 
@@ -1857,7 +1880,7 @@ describe("auth write confirmation and cross-tab signals", () => {
         return jsonResponse(userB);
       },
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
     const channel = FakeBroadcastChannel.instances[0];
     const pending = store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
 
@@ -1895,7 +1918,7 @@ describe("auth write confirmation and cross-tab signals", () => {
         return jsonResponse({}, 401);
       },
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
 
     await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     const channel = FakeBroadcastChannel.instances[0];
@@ -1932,7 +1955,7 @@ describe("auth write confirmation and cross-tab signals", () => {
         return undefined;
       },
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
     await store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     const channel = FakeBroadcastChannel.instances[0];
     channel.messages.length = 0;
@@ -1948,7 +1971,7 @@ describe("auth write confirmation and cross-tab signals", () => {
   it("notifies other tabs when a stale preview from another tab makes this cache write fail", async () => {
     FakeBroadcastChannel.install();
     installAuthRouter();
-    const store = usePluginStore();
+    const store = useAuthStore();
     const channel = FakeBroadcastChannel.instances[0];
     const locks = installQueuedPreviewLock();
     const pending = store.loginWithPassword({ username: "bob", password: "Passw0rd!x" });
@@ -1993,7 +2016,7 @@ describe("auth write confirmation and cross-tab signals", () => {
         return jsonResponse(userA);
       },
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
     const channel = FakeBroadcastChannel.instances[0];
     const loginPromise = store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     try {
@@ -2034,7 +2057,7 @@ describe("auth write confirmation and cross-tab signals", () => {
         return jsonResponse(userA);
       },
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
     const channel = FakeBroadcastChannel.instances[0];
     const loginPromise = store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     try {
@@ -2078,7 +2101,7 @@ describe("auth write confirmation and cross-tab signals", () => {
         return jsonResponse(userA);
       },
     });
-    const store = usePluginStore();
+    const store = useAuthStore();
     const channel = FakeBroadcastChannel.instances[0];
     const loginPromise = store.loginWithPassword({ username: "alice", password: "Passw0rd!x" });
     try {

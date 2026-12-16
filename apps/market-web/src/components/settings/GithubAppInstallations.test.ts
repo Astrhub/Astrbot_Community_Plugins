@@ -3,6 +3,7 @@ import { flushPromises, mount } from "@vue/test-utils";
 import { createTestingPinia } from "@pinia/testing";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { usePluginStore } from "@/stores/plugins";
+import { useAuthStore } from "@/stores/auth";
 import GithubAppInstallations from "./GithubAppInstallations.vue";
 
 const dialogWarning = vi.hoisted(() => vi.fn());
@@ -74,6 +75,7 @@ function mountCard(
 ) {
   const pinia = createTestingPinia({ createSpy: vi.fn });
   const store = usePluginStore(pinia);
+  const authStore = useAuthStore(pinia);
   vi.mocked(store.loadGithubAppInstallations).mockResolvedValue({
     items: [orgInstallation, suspendedInstallation],
     repositories: [
@@ -81,7 +83,7 @@ function mountCard(
       makeRepo("701", "my-org/astrbot_plugin_beta"),
     ],
   });
-  vi.mocked(store.loadCurrentUser).mockResolvedValue(undefined);
+  vi.mocked(authStore.loadCurrentUser).mockResolvedValue(undefined);
   const wrapper = mount(GithubAppInstallations, {
     props: {
       authConfig: options.authConfig ?? enabledAuth,
@@ -89,7 +91,7 @@ function mountCard(
     },
     global: { plugins: [pinia] },
   });
-  return { wrapper, store };
+  return { wrapper, store, authStore };
 }
 
 describe("GithubAppInstallations", () => {
@@ -182,7 +184,7 @@ describe("GithubAppInstallations", () => {
     await flushPromises();
 
     expect(messages.success).toHaveBeenCalledWith("GitHub App 安装授权已连接");
-    expect(connected.store.loadCurrentUser).toHaveBeenCalledWith({ force: true });
+    expect(connected.authStore.loadCurrentUser).toHaveBeenCalledWith({ force: true });
     expect(routerReplace).toHaveBeenCalledWith({ query: { tab: "account" } });
     connected.wrapper.unmount();
 
@@ -194,7 +196,7 @@ describe("GithubAppInstallations", () => {
     expect(messages.info).toHaveBeenCalledWith(
       "GitHub App 安装申请已提交，待组织管理员审批通过后生效",
     );
-    expect(pending.store.loadCurrentUser).not.toHaveBeenCalledWith({ force: true });
+    expect(pending.authStore.loadCurrentUser).not.toHaveBeenCalledWith({ force: true });
     expect(routerReplace).toHaveBeenCalledWith({ query: {} });
     pending.wrapper.unmount();
   });

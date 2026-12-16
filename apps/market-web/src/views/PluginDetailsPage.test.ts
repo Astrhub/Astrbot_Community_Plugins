@@ -7,7 +7,7 @@ import { NConfigProvider, NDialogProvider, NMessageProvider } from "naive-ui";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 import PluginDetailsPage from "./PluginDetailsPage.vue";
 import { useSeo } from "@/composables/useSeo";
-import { usePluginStore } from "@/stores/plugins";
+import { useAuthStore } from "@/stores/auth";
 import { useSiteStore } from "@/stores/site";
 import type { PluginChangelogDocument, PluginDetail, PluginVersionsResponse, User } from "@/types";
 
@@ -180,7 +180,7 @@ async function mountPluginDetailsPage(
 
   const pinia = createPinia();
   setActivePinia(pinia);
-  const store = usePluginStore();
+  const store = useAuthStore();
   const siteStore = useSiteStore();
   siteStore.siteConfig.web_url = "https://market.example";
   if (options.currentUser !== undefined) {
@@ -714,7 +714,7 @@ describe("PluginDetailsPage", () => {
       ).toHaveLength(1);
 
       // Reloading detail state (e.g. after login change) does not resend the beacon.
-      const store = usePluginStore();
+      const store = useAuthStore();
       store.currentUser = {
         id: "u1",
         role: "user",

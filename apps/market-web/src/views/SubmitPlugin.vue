@@ -800,6 +800,7 @@ import {
 } from "naive-ui";
 import { ArrowBack, ChevronDownOutline } from "@vicons/ionicons5";
 import { PLUGIN_CATEGORY_OPTIONS, usePluginStore } from "@/stores/plugins";
+import { useAuthStore } from "@/stores/auth";
 import { useSiteStore } from "@/stores/site";
 import GitProviderIcon from "@/components/GitProviderIcon.vue";
 import ThemeModeButton from "@/components/ThemeModeButton.vue";
@@ -823,8 +824,9 @@ useSeo({
 const message = useMessage();
 const store = usePluginStore();
 const siteStore = useSiteStore();
+const authStore = useAuthStore();
 const { handleGithubAppCallback } = useGithubAppCallback();
-const { currentUser } = storeToRefs(store);
+const { currentUser } = storeToRefs(authStore);
 const { siteConfig } = storeToRefs(siteStore);
 const githubAppAvailable = computed(() =>
   Boolean(
@@ -948,10 +950,10 @@ const showNonGithubDirectCloneHint = computed(() => {
 
 function connectProvider(provider: OAuthProviderKey): void {
   if (provider === "github") {
-    store.loginWithGithub("/submit");
+    authStore.loginWithGithub("/submit");
     return;
   }
-  store.loginWithOAuth(provider, "/submit");
+  authStore.loginWithOAuth(provider, "/submit");
 }
 const connectSelectedProvider = () => connectProvider(selectedProvider.value);
 const installGithubApp = () => store.installGithubApp("/submit");
@@ -1088,14 +1090,14 @@ let repositoryRequestId = 0;
 let lastRepositoryRefreshAt = 0;
 let repositoryRefreshTimer: number | undefined;
 onMounted(() => {
-  void store.loadCurrentUser().then(async () => {
+  void authStore.loadCurrentUser().then(async () => {
     const previousOwnerKey = selectedOwnerKey.value;
     await loadDelegatedSubmissionGrants();
     if (selectedOwnerKey.value !== previousOwnerKey || selectedDelegatedGrant.value) {
       await loadRepositories(false);
     }
     await handleGithubAppCallback(async () => {
-      await store.loadCurrentUser({ force: true });
+      await authStore.loadCurrentUser({ force: true });
       await loadDelegatedSubmissionGrants();
       await loadRepositories(false);
     });

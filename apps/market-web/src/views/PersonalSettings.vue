@@ -23,6 +23,7 @@ import PluginCollaborationSection, {
   type UpdateGrantPayload,
 } from "@/components/settings/PluginCollaborationSection.vue";
 import { usePluginStore } from "@/stores/plugins";
+import { useAuthStore } from "@/stores/auth";
 import { useSiteStore } from "@/stores/site";
 import type {
   ApiKey,
@@ -40,7 +41,8 @@ const message = useMessage();
 const dialog = useDialog();
 const store = usePluginStore();
 const siteStore = useSiteStore();
-const { currentUser } = storeToRefs(store);
+const authStore = useAuthStore();
+const { currentUser } = storeToRefs(authStore);
 const { siteConfig } = storeToRefs(siteStore);
 const currentIdentityId = computed(() => {
   const id = currentUser.value?.id;
@@ -52,25 +54,27 @@ const {
   createPluginGrant,
   declinePluginGrant,
   deleteMyApiKey,
-  uploadMyAvatar,
-  deleteMyAvatar,
   leavePluginGrant,
-  loadCurrentUser,
   loadMyApiKeys,
   loadMyPluginGrants,
   loadMyPluginPortfolio,
+  revokePluginGrant,
+  updatePluginGrant,
+} = store;
+const {
+  deleteMyAvatar,
+  loadCurrentUser,
   loadMySessions,
   loginWithOAuth,
   requestEmailChange,
   revokeMySession,
   revokeOtherSessions,
-  revokePluginGrant,
   unbindMyOAuthIdentity,
   updateMyPassword,
-  updatePluginGrant,
   updateProfile,
+  uploadMyAvatar,
   verifyEmailChange,
-} = store;
+} = authStore;
 
 const activeTab = shallowRef("account");
 const loading = shallowRef(true);

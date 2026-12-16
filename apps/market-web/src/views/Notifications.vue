@@ -16,6 +16,7 @@ import {
 } from "naive-ui";
 import { ArrowBack, NotificationsOutline, RefreshOutline, TrashOutline } from "@vicons/ionicons5";
 import { usePluginStore } from "@/stores/plugins";
+import { useAuthStore } from "@/stores/auth";
 import { useSiteStore } from "@/stores/site";
 import type { AppNotification } from "@/types";
 import { extractNotificationActions } from "@/utils/siteLinks";
@@ -25,16 +26,18 @@ const message = useMessage();
 const dialog = useDialog();
 const store = usePluginStore();
 const siteStore = useSiteStore();
-const { currentUser, unreadNotificationCount } = storeToRefs(store);
+const authStore = useAuthStore();
+const { currentUser } = storeToRefs(authStore);
+const { unreadNotificationCount } = storeToRefs(store);
 const { siteConfig } = storeToRefs(siteStore);
 const {
   clearNotifications,
   deleteNotification,
   deleteNotifications,
-  loadCurrentUser,
   loadNotifications,
   markNotificationsRead,
 } = store;
+const { loadCurrentUser } = authStore;
 
 const loading = shallowRef(true);
 const deleting = shallowRef(false);

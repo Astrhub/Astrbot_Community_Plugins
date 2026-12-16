@@ -223,6 +223,7 @@ import {
 } from "naive-ui";
 import { storeToRefs } from "pinia";
 import { usePluginStore } from "../stores/plugins";
+import { useAuthStore } from "../stores/auth";
 import { useSiteStore } from "../stores/site";
 import PluginComment from "./PluginComment.vue";
 import FieldHint from "./FieldHint.vue";
@@ -288,24 +289,26 @@ const comments = computed(() => detail.value?.comments || []);
 
 const store = usePluginStore();
 const siteStore = useSiteStore();
+const authStore = useAuthStore();
 const message = useMessage();
 const dialog = useDialog();
 const { confirmExternalOpen } = useExternalOpenConfirm();
 const { document: readmeSource, load: loadPluginReadme } = usePluginReadme(() => props.plugin);
-const { currentUser, isDarkMode } = storeToRefs(store);
+const { currentUser } = storeToRefs(authStore);
+const { isDarkMode } = storeToRefs(store);
 const { siteConfig } = storeToRefs(siteStore);
 const {
   addPluginComment,
   deletePluginComment,
   likePlugin,
   loadPluginDetail,
-  loadCurrentUser,
   likePluginComment,
   refreshPluginGithubMetadata,
   updatePluginInList,
   unlikePluginComment,
   unlikePlugin,
 } = store;
+const { loadCurrentUser } = authStore;
 const MARKDOWN_FILE_EXTENSIONS = new Set([".md", ".markdown", ".mdown", ".mkd"]);
 marked.use(markedAlert());
 const IMAGE_FILE_EXTENSIONS = new Set([".avif", ".gif", ".jpeg", ".jpg", ".png", ".svg", ".webp"]);

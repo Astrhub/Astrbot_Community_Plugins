@@ -145,6 +145,7 @@ import {
 import { CreateOutline, ImageOutline, LinkOutline, TrashOutline } from "@vicons/ionicons5";
 import AnnouncementBody from "@/components/AnnouncementBody.vue";
 import { usePluginStore } from "@/stores/plugins";
+import { useAuthStore } from "@/stores/auth";
 import type { Announcement } from "@/types";
 import {
   hasOnlyDescriptiveImages,
@@ -153,6 +154,7 @@ import {
 } from "@/utils/announcement";
 
 const store = usePluginStore();
+const authStore = useAuthStore();
 const { announcements } = storeToRefs(store);
 const message = useMessage();
 const dialog = useDialog();
@@ -196,7 +198,7 @@ function startEdit(announcement: Announcement): void {
 }
 
 async function saveAnnouncement(): Promise<void> {
-  if (store.currentUser?.role !== "core_admin") {
+  if (authStore.currentUser?.role !== "core_admin") {
     message.warning("只有核心管理员可以管理公告");
     return;
   }

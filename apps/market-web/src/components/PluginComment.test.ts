@@ -119,6 +119,7 @@ vi.mock("md-editor-v3", async () => {
 
 import PluginComment from "./PluginComment.vue";
 import { usePluginStore } from "@/stores/plugins";
+import { useAuthStore } from "@/stores/auth";
 
 const RouterLinkStub = {
   props: ["to"],
@@ -167,6 +168,7 @@ function mountComments(props: Record<string, unknown> = {}, withUser = true, api
   const pinia = createPinia();
   setActivePinia(pinia);
   const store = usePluginStore(pinia);
+  const authStore = useAuthStore(pinia);
   if (apiBaseUrl) {
     Object.defineProperty(store, "apiBaseUrl", {
       value: apiBaseUrl,
@@ -174,7 +176,7 @@ function mountComments(props: Record<string, unknown> = {}, withUser = true, api
     });
   }
   if (withUser) {
-    store.currentUser = {
+    authStore.currentUser = {
       id: "u1",
       public_username: "alice",
       effective_avatar_url: "/v1/storage/public/stobj_alice?v=123456",

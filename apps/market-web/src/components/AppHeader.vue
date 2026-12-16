@@ -14,6 +14,7 @@ import {
 import ThemeModeButton from "./ThemeModeButton.vue";
 import AnnouncementButton from "./AnnouncementButton.vue";
 import { usePluginStore } from "../stores/plugins";
+import { useAuthStore } from "../stores/auth";
 import { useSiteStore } from "../stores/site";
 import { avatarVariantUrl, resolveMyAvatarUrl } from "../utils/github";
 
@@ -25,9 +26,11 @@ const router = useRouter();
 const message = useMessage();
 const store = usePluginStore();
 const siteStore = useSiteStore();
-const { currentUser, currentUserPreview, unreadNotificationCount } = storeToRefs(store);
+const authStore = useAuthStore();
+const { currentUser, currentUserPreview } = storeToRefs(authStore);
+const { unreadNotificationCount } = storeToRefs(store);
 const { siteConfig } = storeToRefs(siteStore);
-const { logout } = store;
+const { logout } = authStore;
 
 const isLoginModalOpen = shallowRef(false);
 const authModalLoaded = shallowRef(false);

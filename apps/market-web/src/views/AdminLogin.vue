@@ -67,13 +67,13 @@ import {
 } from "naive-ui";
 import { ArrowBack } from "@vicons/ionicons5";
 import ThemeModeButton from "@/components/ThemeModeButton.vue";
-import { usePluginStore } from "@/stores/plugins";
+import { useAuthStore } from "@/stores/auth";
 
 const router = useRouter();
 const message = useMessage();
-const store = usePluginStore();
-const { currentUser } = storeToRefs(store);
-const { loadCurrentUser, loginWithPassword } = store;
+const authStore = useAuthStore();
+const { currentUser } = storeToRefs(authStore);
+const { loadCurrentUser, loginWithPassword } = authStore;
 
 const isLoggingIn = ref(false);
 const loginForm = ref({ username: "admin", password: "", trustDevice: false });
@@ -91,7 +91,7 @@ async function submitInternalLogin() {
       trust_device: loginForm.value.trustDevice,
     });
     if (user.role !== "core_admin") {
-      await store.logout({ waitForLock: true });
+      await authStore.logout({ waitForLock: true });
       message.error("只有核心管理员可以登录后台");
       return;
     }

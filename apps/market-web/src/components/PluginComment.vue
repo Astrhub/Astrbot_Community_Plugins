@@ -14,7 +14,7 @@ import {
   TrashOutline,
 } from "@vicons/ionicons5";
 import CommentAvatar from "./comment/CommentAvatar.vue";
-import { usePluginStore } from "@/stores/plugins";
+import { useAuthStore } from "@/stores/auth";
 import type { Comment } from "@/types";
 
 export interface CommentSubmitPayload {
@@ -47,7 +47,7 @@ const emit = defineEmits<{
   like: [payload: { comment: Comment; liked: boolean }];
 }>();
 
-const store = usePluginStore();
+const store = useAuthStore();
 const { currentUser } = storeToRefs(store);
 const message = useMessage();
 

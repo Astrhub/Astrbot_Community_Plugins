@@ -825,6 +825,7 @@ import {
 } from "naive-ui";
 import { ArrowBack, RefreshOutline } from "@vicons/ionicons5";
 import { usePluginStore } from "@/stores/plugins";
+import { useAuthStore } from "@/stores/auth";
 import { useSiteStore } from "@/stores/site";
 import FieldHint from "@/components/FieldHint.vue";
 import GitProviderIcon from "@/components/GitProviderIcon.vue";
@@ -860,7 +861,8 @@ const router = useRouter();
 const message = useMessage();
 const store = usePluginStore();
 const siteStore = useSiteStore();
-const { currentUser } = storeToRefs(store);
+const authStore = useAuthStore();
+const { currentUser } = storeToRefs(authStore);
 const { setupStatus } = storeToRefs(siteStore);
 const {
   loadAdminSetupStatus,
@@ -870,7 +872,6 @@ const {
   sendTestEmail,
 } = siteStore;
 const {
-  loadCurrentUser,
   loadAdminUsers,
   createInternalUser,
   updateAdminUserRole,
@@ -878,6 +879,7 @@ const {
   unmuteAdminUser,
   deleteAdminUser,
 } = store;
+const { loadCurrentUser } = authStore;
 
 const formRef = ref(null);
 const loading = ref(true);

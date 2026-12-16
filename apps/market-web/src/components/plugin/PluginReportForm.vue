@@ -3,6 +3,7 @@ import { computed, shallowRef } from "vue";
 import { NAlert, NButton, NFormItem, NIcon, NInput, NModal, NSpace, useMessage } from "naive-ui";
 import { FlagOutline } from "@vicons/ionicons5";
 import { usePluginStore } from "@/stores/plugins";
+import { useAuthStore } from "@/stores/auth";
 import { checkReportText, reportCategories, type ReportCategory } from "@/utils/pluginReports";
 import {
   PluginReportApiError,
@@ -19,6 +20,7 @@ const props = withDefaults(
   { size: "medium" },
 );
 const store = usePluginStore();
+const authStore = useAuthStore();
 const message = useMessage();
 const open = shallowRef(false);
 const category = shallowRef<ReportCategory | null>(null);
@@ -29,7 +31,7 @@ const receiptId = shallowRef("");
 const text = computed(() => checkReportText(reason.value, "reason"));
 
 function showForm() {
-  if (!store.currentUser) {
+  if (!authStore.currentUser) {
     message.warning("请先登录后再举报插件。");
     return;
   }
@@ -38,7 +40,13 @@ function showForm() {
 }
 
 async function submit() {
-  if (!store.currentUser || busy.value || !category.value || text.value.error || receiptId.value)
+  if (
+    !authStore.currentUser ||
+    busy.value ||
+    !category.value ||
+    text.value.error ||
+    receiptId.value
+  )
     return;
   busy.value = true;
   error.value = "";

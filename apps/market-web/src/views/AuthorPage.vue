@@ -623,6 +623,7 @@ import {
   truncatePlainText,
 } from "@/utils/userBioMarkdown";
 import { PLUGIN_CATEGORY_LABELS, PLUGIN_CATEGORY_OPTIONS, usePluginStore } from "@/stores/plugins";
+import { useAuthStore } from "@/stores/auth";
 import { useSiteStore } from "@/stores/site";
 import type {
   AuthorOAuthProfile,
@@ -663,7 +664,8 @@ const dialog = useDialog();
 const { confirmExternalOpen } = useExternalOpenConfirm();
 const pluginStore = usePluginStore();
 const siteStore = useSiteStore();
-const { currentUser, currentUserError } = storeToRefs(pluginStore);
+const authStore = useAuthStore();
+const { currentUser, currentUserError } = storeToRefs(authStore);
 const { siteConfig } = storeToRefs(siteStore);
 const { brandName, absoluteSiteUrl } = useSeoContext();
 
@@ -1225,13 +1227,13 @@ async function requestListPlugin(plugin: Plugin): Promise<void> {
 }
 
 function handleConnectOAuth(provider: OAuthProviderKey): void {
-  pluginStore.loginWithOAuth(provider, authorPath.value);
+  authStore.loginWithOAuth(provider, authorPath.value);
 }
 
 async function retryCurrentUser(): Promise<void> {
   retryingAuth.value = true;
   try {
-    await pluginStore.loadCurrentUser({ force: true });
+    await authStore.loadCurrentUser({ force: true });
   } finally {
     retryingAuth.value = false;
   }
@@ -1263,7 +1265,7 @@ async function loadAuthorPage(): Promise<void> {
   oauthProfiles.value = [];
   publicPlugins.value = [];
   resetOwnerState();
-  void pluginStore.loadCurrentUser();
+  void authStore.loadCurrentUser();
 
   try {
     const response = await fetch(

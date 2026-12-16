@@ -15,6 +15,7 @@ import {
 } from "naive-ui";
 import FieldHint from "@/components/FieldHint.vue";
 import { usePluginStore } from "@/stores/plugins";
+import { useAuthStore } from "@/stores/auth";
 import type { PluginDetail } from "@/types";
 import { getGitProviderLabel, isGithubRepoUrl } from "@/utils/github";
 
@@ -29,7 +30,8 @@ const emit = defineEmits<{
 }>();
 
 const store = usePluginStore();
-const { currentUser } = storeToRefs(store);
+const authStore = useAuthStore();
+const { currentUser } = storeToRefs(authStore);
 const message = useMessage();
 
 const refreshing = ref(false);
@@ -67,7 +69,7 @@ async function confirmRefresh(): Promise<void> {
       payload,
     )) as PluginDetail;
     store.updatePluginInList(updated);
-    await store.loadCurrentUser();
+    await authStore.loadCurrentUser();
     emit("refreshed", updated);
     emit("update:show", false);
     message.success(`${providerLabel} 元数据已刷新`);

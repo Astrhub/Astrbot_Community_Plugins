@@ -28,6 +28,7 @@ vi.mock("naive-ui", async (importOriginal) => {
 import PersonalSettings from "./PersonalSettings.vue";
 import SessionDeviceManager from "@/components/settings/SessionDeviceManager.vue";
 import { usePluginStore } from "@/stores/plugins";
+import { useAuthStore } from "@/stores/auth";
 import type { User, UserSession } from "@/types";
 
 const aliceUser: User = {
@@ -92,15 +93,16 @@ function warningOptions(index = 0): TestDialogOptions {
 const cleanups: Array<() => void> = [];
 
 interface MountSettingsOptions {
-  beforeMount?: (store: ReturnType<typeof usePluginStore>) => void;
+  beforeMount?: (store: ReturnType<typeof useAuthStore>) => void;
 }
 
 async function mountSettings(user: User | null = aliceUser, options: MountSettingsOptions = {}) {
   const pinia = createTestingPinia({ createSpy: vi.fn });
-  const store = usePluginStore(pinia);
+  const pluginStore = usePluginStore(pinia);
+  const store = useAuthStore(pinia);
   if (user) store.currentUser = user;
   vi.mocked(store.loadCurrentUser).mockResolvedValue(undefined);
-  vi.mocked(store.loadMyApiKeys).mockResolvedValue([]);
+  vi.mocked(pluginStore.loadMyApiKeys).mockResolvedValue([]);
   vi.mocked(store.loadMySessions).mockResolvedValue([]);
   vi.mocked(store.updateProfile).mockImplementation(async (payload) => {
     const updated = { ...store.currentUser, ...payload } as User;

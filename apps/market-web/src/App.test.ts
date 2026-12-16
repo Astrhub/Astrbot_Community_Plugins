@@ -2,7 +2,7 @@
 import { flushPromises, mount } from "@vue/test-utils";
 import { createTestingPinia } from "@pinia/testing";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import { usePluginStore } from "./stores/plugins";
+import { useAuthStore } from "./stores/auth";
 import { useSiteStore } from "./stores/site";
 import App from "./App.vue";
 
@@ -34,7 +34,7 @@ describe("App boot initialization", () => {
   it("keeps the boot error visible with loading feedback during retry and prevents duplicate requests", async () => {
     document.documentElement.classList.add("site-config-loading", "auth-session-loading");
     const pinia = createTestingPinia({ createSpy: vi.fn });
-    const store = usePluginStore(pinia);
+    const store = useAuthStore(pinia);
     const siteStore = useSiteStore(pinia);
     vi.mocked(siteStore.loadSiteConfig).mockResolvedValue({ ...siteStore.siteConfig });
     const retryStatus = deferred<typeof siteStore.setupStatus>();
@@ -87,7 +87,7 @@ describe("App boot initialization", () => {
 
   it("clears the boot error after a successful retry redirects to setup", async () => {
     const pinia = createTestingPinia({ createSpy: vi.fn });
-    const store = usePluginStore(pinia);
+    const store = useAuthStore(pinia);
     const siteStore = useSiteStore(pinia);
     vi.mocked(siteStore.loadSiteConfig).mockResolvedValue({ ...siteStore.siteConfig });
     vi.mocked(siteStore.loadSetupStatus)
@@ -116,7 +116,7 @@ describe("App boot initialization", () => {
   it("falls back to setup status and redirects when setup is required", async () => {
     document.documentElement.classList.add("site-config-loading", "auth-session-loading");
     const pinia = createTestingPinia({ createSpy: vi.fn });
-    const store = usePluginStore(pinia);
+    const store = useAuthStore(pinia);
     const siteStore = useSiteStore(pinia);
     vi.mocked(siteStore.loadSiteConfig).mockResolvedValue({ ...siteStore.siteConfig });
     vi.mocked(siteStore.loadSetupStatus).mockResolvedValue({
@@ -141,7 +141,7 @@ describe("App boot initialization", () => {
 
   it("uses a valid setup_required flag from /v1/site without querying setup status", async () => {
     const pinia = createTestingPinia({ createSpy: vi.fn });
-    const store = usePluginStore(pinia);
+    const store = useAuthStore(pinia);
     const siteStore = useSiteStore(pinia);
     vi.mocked(siteStore.loadSiteConfig).mockResolvedValue({
       ...siteStore.siteConfig,
