@@ -69,6 +69,16 @@ export const storageBindingItemSchema = z
 
 export type StorageBindingItem = z.output<typeof storageBindingItemSchema>;
 
+export const storageBindingDeleteResponseSchema = z
+  .object({
+    binding: storageBindingItemSchema.extend({
+      purpose: z.literal("comment-image"),
+      profile_id: z.literal(""),
+    }),
+    fallback_purpose: z.literal("avatar"),
+  })
+  .loose();
+
 export const storageUnknownObjectSchema = z
   .object({
     namespace: z.string(),

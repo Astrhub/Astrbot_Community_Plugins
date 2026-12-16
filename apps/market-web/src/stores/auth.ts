@@ -17,12 +17,15 @@ import {
   parseEmailChangeVerifyResponse,
   parseEmailChangeRequestResponse,
   parsePasswordResetVerifyResponse,
+  emailRegisterCodeResponseSchema,
+  passwordResetCodeResponseSchema,
   parseOAuthIdentitiesResponse,
   parseSessionListResponse,
   parseSessionRevokeResponse,
   parseRevokeOthersResponse,
   type EmailChangeRequestResult,
 } from "@/schemas/user";
+import { requireMarketResponse } from "@/schemas/plugin";
 import { API_BASE_URL, apiErrorMessage } from "@/utils/apiConfig";
 
 const AUTH_SESSION_LOCK_NAME = "astrhub_auth_session";
@@ -520,7 +523,7 @@ export const useAuthStore = defineStore("auth", () => {
     username: string;
     email: string;
     password: string;
-  }): Promise<{ registration_id: string; expires_in: number }> {
+  }) {
     const response = await fetch(`${apiBaseUrl}/v1/auth/email/register/request`, {
       method: "POST",
       credentials: "include",
@@ -529,8 +532,9 @@ export const useAuthStore = defineStore("auth", () => {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok)
-      throw Object.assign(new Error(apiErrorMessage(data, "发送验证码失败")), { code: data.code });
-    return data;
+      throw Object.assign(new Error(apiErrorMessage(data, "发送验证码失败")), { code: data?.code });
+    const message = "注册验证码发送结果无法确认";
+    return requireMarketResponse(emailRegisterCodeResponseSchema, data, message);
   }
 
   async function verifyEmailRegisterCode(payload: {
@@ -555,9 +559,7 @@ export const useAuthStore = defineStore("auth", () => {
     });
   }
 
-  async function requestPasswordResetCode(payload: {
-    email: string;
-  }): Promise<{ reset_id: string; expires_in: number }> {
+  async function requestPasswordResetCode(payload: { email: string }) {
     const response = await fetch(`${apiBaseUrl}/v1/auth/email/password-reset/request`, {
       method: "POST",
       credentials: "include",
@@ -567,9 +569,10 @@ export const useAuthStore = defineStore("auth", () => {
     const data = await response.json().catch(() => ({}));
     if (!response.ok)
       throw Object.assign(new Error(apiErrorMessage(data, "发送重置验证码失败")), {
-        code: data.code,
+        code: data?.code,
       });
-    return data;
+    const message = "重置验证码发送结果无法确认";
+    return requireMarketResponse(passwordResetCodeResponseSchema, data, message);
   }
 
   async function verifyPasswordResetCode(payload: {

@@ -80,10 +80,11 @@ export function parseMarketResponse<S extends z.ZodType>(
 export function requireMarketResponse<S extends z.ZodType>(
   schema: S,
   raw: unknown,
-  message: string,
+  message: string | Error,
 ): z.output<S> {
-  const parsed = parseMarketResponse(schema, raw, message);
-  if (parsed === null) throw new Error(message);
+  const context = typeof message === "string" ? message : message.message;
+  const parsed = parseMarketResponse(schema, raw, context);
+  if (parsed === null) throw typeof message === "string" ? new Error(message) : message;
   return parsed;
 }
 
@@ -175,10 +176,8 @@ export interface PluginListParseResult {
   totalCount: number;
 }
 
-const pluginListResponseSchema = z.union([
-  z.array(z.unknown()),
-  z.object({ items: z.array(z.unknown()) }).loose(),
-]);
+const pluginItemsEnvelopeSchema = z.object({ items: z.array(z.unknown()) }).loose();
+const pluginListResponseSchema = z.union([z.array(z.unknown()), pluginItemsEnvelopeSchema]);
 
 /** 解析插件列表响应；顶层非法或原列表非空但全部损坏时返回 `null`。 */
 export function parsePluginListResponse(
@@ -200,31 +199,50 @@ export function parsePluginListResponse(
   return { items, droppedCount: droppedPaths.length, totalCount: rawItems.length };
 }
 
-/** 解析远程搜索响应；顶层非法时返回 `null` 以回退本地搜索。 */
+const pluginSearchItemSchema = z
+  .object({
+    id: z.union([z.string().trim().min(1), z.number()]).transform(String),
+    score: z.number(),
+  })
+  .loose();
+
+/** 解析远程搜索响应；顶层非法或非空列表全部损坏时回退本地搜索。 */
 export function parsePluginSearchResponse(raw: unknown): Map<string, number> | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const items = (raw as { items?: unknown }).items;
-  if (!Array.isArray(items)) return null;
+  const context = "远程插件搜索";
+  const data = parseMarketResponse(pluginItemsEnvelopeSchema, raw, context);
+  if (!data) return null;
 
   const scores = new Map<string, number>();
-  for (const item of items) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-    const record = item as Record<string, unknown>;
-    const rawId = record.id;
-    const id =
-      typeof rawId === "string"
-        ? rawId.trim()
-        : typeof rawId === "number" && Number.isFinite(rawId)
-          ? String(rawId)
-          : "";
-    if (!id) continue;
-    const score = record.score;
-    if (typeof score !== "number" || !Number.isFinite(score)) continue;
-    scores.set(id, score);
+  const droppedPaths: string[] = [];
+  for (const [index, rawItem] of data.items.entries()) {
+    const item = pluginSearchItemSchema.safeParse(rawItem);
+    if (item.success) scores.set(item.data.id, item.data.score);
+    else droppedPaths.push(`items.${index}`);
   }
-  if (items.length > 0 && scores.size === 0) return null;
+  if (droppedPaths.length) warnMarketResponse(context, droppedPaths);
+  if (data.items.length > 0 && scores.size === 0) return null;
   return scores;
 }
+
+export const adminPluginSubmissionsResponseSchema = pluginItemsEnvelopeSchema;
+
+export const adminPluginSubmissionSchema = z
+  .object({
+    id: marketIdSchema,
+    plugin_id: marketIdSchema.nullish(),
+    status: z.string().nullish(),
+    payload: z.object({}).loose().nullish().catch(undefined),
+  })
+  .loose();
+
+export type Submission = z.output<typeof adminPluginSubmissionSchema>;
+
+export const pluginPortfolioResponseSchema = z
+  .object({
+    items: z.array(z.unknown()),
+    delegated_items: z.array(z.unknown()).nullish(),
+  })
+  .loose();
 
 // 提交回执只要求带合法 id；status 仅用于提示文案，无法识别的值按空字符串处理。
 const submissionReceiptSchema = z

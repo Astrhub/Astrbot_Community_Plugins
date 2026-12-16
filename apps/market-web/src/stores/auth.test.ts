@@ -599,6 +599,34 @@ describe("identity and session responses", () => {
     expect(cached.value.username).toBe("alice");
   });
 
+  it("requires valid registration and reset challenges", async () => {
+    const store = useAuthStore();
+    const email = "alice@example.com";
+    const registration = { accepted: true, registration_id: "chg_register", expires_in: 600 };
+    const reset = { accepted: true, reset_id: "chg_reset", expires_in: 600 };
+    const requestRegistration = () =>
+      store.requestEmailRegisterCode({ username: "alice", email, password: "test-password" });
+    const requestReset = () => store.requestPasswordResetCode({ email });
+    let registrationReceipt: unknown = registration;
+    let resetReceipt: unknown = reset;
+    installFetchRouter((pathname, init) => {
+      if (init?.method === "POST") {
+        if (pathname === "/v1/auth/email/register/request") {
+          return jsonResponse(registrationReceipt);
+        }
+        if (pathname === "/v1/auth/email/password-reset/request") return jsonResponse(resetReceipt);
+      }
+      throw new Error(`unexpected request ${pathname}`);
+    });
+
+    await expect(requestRegistration()).resolves.toEqual(registration);
+    await expect(requestReset()).resolves.toEqual(reset);
+    registrationReceipt = { ...registration, accepted: false };
+    resetReceipt = { ...reset, expires_in: 0 };
+    await expect(requestRegistration()).rejects.toThrow("发送结果无法确认");
+    await expect(requestReset()).rejects.toThrow("发送结果无法确认");
+  });
+
   it("password reset verify receipt uses the real { reset: true } shape", async () => {
     installFetchRouter((pathname, init) => {
       const method = init?.method || "GET";

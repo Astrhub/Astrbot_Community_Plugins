@@ -65,6 +65,8 @@ function makeGrant(patch: Partial<PluginManagementGrant> = {}): PluginManagement
     ],
     invited_at: "2026-12-11T00:00:00Z",
     expires_at: "2026-12-18T00:00:00Z",
+    accepted_at: null,
+    ended_at: null,
     updated_at: "2026-12-11T00:00:00Z",
     ...patch,
   };

@@ -278,6 +278,10 @@ export const artifactListResponseSchema = z
 
 export const artifactEnvelopeSchema = z.object({ artifact: pluginArtifactSchema }).loose();
 
+export const retryPublicationResponseSchema = artifactEnvelopeSchema.extend({
+  job_id: z.string().regex(/\S/),
+});
+
 export const reviewContextResponseSchema = z
   .object({ artifact: pluginArtifactSchema, decisions: z.array(artifactDecisionSchema) })
   .loose();

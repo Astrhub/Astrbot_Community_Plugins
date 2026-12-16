@@ -154,7 +154,9 @@ describe("InfrastructureStoragePanel", () => {
     vi.unstubAllGlobals();
   });
 
-  function installDefaultFetch() {
+  function installDefaultFetch(
+    profileReceipt: unknown = { ...sampleProfiles()[1], name: "R2 更新名称" },
+  ) {
     fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url =
         typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -179,7 +181,7 @@ describe("InfrastructureStoragePanel", () => {
         });
       }
       if (url.endsWith("/v1/admin/storage/profiles/r2-main") && method === "PATCH") {
-        return jsonResponse({ ...sampleProfiles()[1], name: "R2 更新名称" });
+        return jsonResponse(profileReceipt);
       }
       if (url.endsWith("/v1/admin/storage/bindings/artifact-published") && method === "PUT") {
         return jsonResponse({
@@ -265,6 +267,30 @@ describe("InfrastructureStoragePanel", () => {
       "http://api.test/v1/admin/storage/migrations/stmig_demo_1/import-unknown",
       expect.objectContaining({ method: "POST" }),
     );
+    wrapper.unmount();
+  });
+
+  it("does not report or repeat a storage write when its successful HTTP response has no receipt", async () => {
+    installDefaultFetch({});
+    const wrapper = mountPanel();
+    await flushPromises();
+
+    const r2Card = wrapper.findAll(".profile-card").find((card) => card.text().includes("r2-main"));
+    const edit = r2Card!.findAll("button").find((button) => button.text().includes("编辑"));
+    await edit!.trigger("click");
+    await flushPromises();
+    const dialog = wrapper.get('[role="dialog"]');
+    const secretInput = 'input[placeholder*="现有 Secret Key"]';
+    await dialog.get(secretInput).setValue("test-storage-secret");
+    const save = dialog.findAll("button").find((button) => button.text().includes("保存修改"));
+    await save!.trigger("click");
+    await flushPromises();
+
+    expect(wrapper.text()).toContain("存储操作结果无法确认，请先刷新后核对");
+    expect(wrapper.text()).not.toContain("已更新存储配置");
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "PATCH")).toHaveLength(1);
+    await edit!.trigger("click");
+    expect((wrapper.get(secretInput).element as HTMLInputElement).value).toBe("");
     wrapper.unmount();
   });
 
