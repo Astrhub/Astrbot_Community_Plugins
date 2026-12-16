@@ -487,6 +487,12 @@ export const usePluginStore = defineStore("plugins", () => {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "加载插件审核列表失败");
+    if (!data || typeof data !== "object") {
+      throw new Error("插件审核列表响应异常");
+    }
+    if (data.items !== undefined && data.items !== null && !Array.isArray(data.items)) {
+      throw new Error("插件审核列表响应异常");
+    }
     const rawItems: unknown[] = Array.isArray(data.items) ? data.items : [];
     const normalized: Plugin[] = [];
     for (const rawItem of rawItems) {

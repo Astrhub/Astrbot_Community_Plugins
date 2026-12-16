@@ -169,4 +169,11 @@ describe("plugin list response handling", () => {
     expect(plugins.map((plugin) => plugin.id)).toEqual(["p1"]);
     expect(plugins[0]?.name).toBe("astrbot_plugin_ok");
   });
+
+  it("surfaces malformed admin list responses instead of showing an empty list", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(jsonResponse({ items: "invalid" })));
+    setActivePinia(createPinia());
+    const store = usePluginStore();
+    await expect(store.loadAdminPlugins()).rejects.toThrow("插件审核列表响应异常");
+  });
 });
