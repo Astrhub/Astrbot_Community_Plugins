@@ -7594,7 +7594,7 @@ def build_site_settings(settings: Settings, runtime_config: dict[str, str]) -> d
 
 
 def build_auth_settings(settings: Settings, runtime_config: dict[str, str]) -> dict[str, Any]:
-    return {
+    auth: dict[str, Any] = {
         "github_login_enabled": parse_bool(
             runtime_config.get("GITHUB_LOGIN_ENABLED"), settings.github_login_enabled
         ),
@@ -7640,6 +7640,14 @@ def build_auth_settings(settings: Settings, runtime_config: dict[str, str]) -> d
             settings.service_terms_text,
         ),
     }
+    effective_settings = settings.with_updates(
+        login_agreement_enabled=auth["login_agreement_enabled"],
+        login_agreement_text=auth["login_agreement_text"],
+        service_terms_enabled=auth["service_terms_enabled"],
+        service_terms_text=auth["service_terms_text"],
+    )
+    auth["terms_revision"] = digest_terms(effective_settings)
+    return auth
 
 
 def build_oauth_provider_settings(
