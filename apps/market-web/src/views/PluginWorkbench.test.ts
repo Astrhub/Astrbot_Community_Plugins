@@ -5,6 +5,7 @@ import { createPinia, type Pinia } from "pinia";
 import { NMessageProvider } from "naive-ui";
 import { createMemoryHistory, createRouter, RouterView } from "vue-router";
 import ArtifactSubmissionPanel from "@/components/workbench/ArtifactSubmissionPanel.vue";
+import ReviewCommentThread from "@/components/workbench/ReviewCommentThread.vue";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { usePluginStore } from "@/stores/plugins";
 import { useAuthStore } from "@/stores/auth";
@@ -12,7 +13,7 @@ import { useArtifactStore } from "@/stores/artifacts";
 import { useReviewWorkspaceStore } from "@/stores/reviewWorkspace";
 import PluginWorkbench from "./PluginWorkbenchPage.vue";
 
-async function openWorkbench(pinia: Pinia, path: string) {
+async function openWorkbench(pinia: Pinia, path: string, { renderEvidence = false } = {}) {
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [
@@ -30,10 +31,12 @@ async function openWorkbench(pinia: Pinia, path: string) {
       global: {
         plugins: [pinia, router],
         stubs: {
-          PluginReviewWorkspace: {
-            template:
-              '<div><slot name="header" /><slot name="sidebar" /><slot name="submission" /></div>',
-          },
+          PluginReviewWorkspace: renderEvidence
+            ? false
+            : {
+                template:
+                  '<div><slot name="header" /><slot name="sidebar" /><slot name="submission" /></div>',
+              },
           ThemeModeButton: true,
         },
       },
@@ -297,6 +300,68 @@ describe("workbench navigation", () => {
       }
     },
   );
+
+  it("reloads the current comment page and offers a history retry after a damaged receipt", async () => {
+    const pinia = adminPinia();
+    const store = useReviewWorkspaceStore(pinia);
+    const commentsPath = "/v1/artifacts/v1/comments";
+    const historyPath = "/v1/artifacts/v1/history";
+    const resolvePath = "/v1/admin/artifacts/v1/comments/thread/resolve";
+    const historyPage = () =>
+      Response.json({ artifact_id: "v1", items: [], has_more: false, next_cursor: null });
+    const history = vi
+      .fn()
+      .mockImplementationOnce(historyPage)
+      .mockResolvedValueOnce(Response.json({}))
+      .mockImplementationOnce(historyPage);
+    const requests = serveQueue(
+      () => queuePage([queueGroup(1)]),
+      (url) => {
+        if (url.pathname === historyPath) return history(url);
+        if (url.pathname === resolvePath) return Promise.resolve(Response.json({}));
+        if (url.pathname === commentsPath) {
+          return Promise.resolve(
+            Response.json({
+              artifact_id: "v1",
+              items: [],
+              total: 15,
+              limit: Number(url.searchParams.get("limit")),
+              offset: Number(url.searchParams.get("offset")),
+            }),
+          );
+        }
+      },
+    );
+    const { router, wrapper } = await openWorkbench(
+      pinia,
+      "/plugin-workbench?artifact=v1&view=history",
+      {
+        renderEvidence: true,
+      },
+    );
+    try {
+      await store.loadComments("v1", { limit: 10, offset: 10 });
+      const beforeMutation = requests.length;
+      wrapper
+        .getComponent(ReviewCommentThread)
+        .vm.$emit("resolve", { threadId: "thread", version: 1 });
+      await flushPromises();
+
+      expect(requests.slice(beforeMutation).map((url) => url.pathname + url.search)).toEqual([
+        resolvePath,
+        `${commentsPath}?limit=10&offset=10`,
+        `${historyPath}?limit=30`,
+      ]);
+      await wrapper.get("button.history-panel__retry").trigger("click");
+      await flushPromises();
+      expect(requests.slice(beforeMutation + 3).map((url) => url.pathname + url.search)).toEqual([
+        `${historyPath}?limit=30`,
+      ]);
+    } finally {
+      wrapper.unmount();
+      router.options.history.destroy();
+    }
+  });
 
   it("retries a failed history reset on tab return without dropping the loaded page", async () => {
     const pinia = adminPinia();

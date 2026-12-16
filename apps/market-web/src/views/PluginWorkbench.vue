@@ -466,6 +466,18 @@ function loadCommentPage(offset: number): void {
   if (selectedId.value) void workspaceStore.loadComments(selectedId.value, { offset });
 }
 
+function isCurrentArtifact(artifactId: string): boolean {
+  return !disposed && selectedId.value === artifactId && activeArtifactId.value === artifactId;
+}
+
+async function retryHistory(): Promise<void> {
+  const artifactId = selectedId.value;
+  if (!artifactId || !isCurrentArtifact(artifactId) || loadingHistory.value) return;
+  await workspaceStore
+    .loadHistory(artifactId, { reset: !historyLoaded.value || historyNeedsRefresh.value })
+    .catch(() => null);
+}
+
 async function runCommentMutation(
   action: () => Promise<unknown>,
   successMessage: string,
@@ -482,15 +494,21 @@ async function runCommentMutation(
   } catch (error) {
     if (error instanceof WorkspaceReceiptError) {
       message.warning(error.message);
-      if (!disposed && selectedId.value === artifactId && activeArtifactId.value === artifactId) {
-        await workspaceStore.loadComments(artifactId).catch(() => null);
+      if (isCurrentArtifact(artifactId)) {
+        const refreshHistory = historyLoaded.value;
+        await Promise.allSettled([
+          workspaceStore.loadComments(artifactId, comments.value ?? undefined),
+          refreshHistory ? workspaceStore.loadHistory(artifactId, { reset: true }) : undefined,
+        ]);
       }
       return;
     }
     if (error instanceof WorkspaceApiError && error.status === 409) {
-      message.warning(error.message + "，已重新加载线程");
-      if (selectedId.value === artifactId) {
-        await workspaceStore.loadComments(artifactId).catch(() => null);
+      message.warning(error.message);
+      if (isCurrentArtifact(artifactId)) {
+        await workspaceStore
+          .loadComments(artifactId, comments.value ?? undefined)
+          .catch(() => null);
       }
       return;
     }
@@ -571,8 +589,12 @@ async function submitUpload(payload: {
     await refreshList();
     if (!disposed) await reviewRoute.setArtifact(artifact.id);
   } catch (error) {
+    if (error instanceof ArtifactReceiptError) {
+      message.warning(error.message);
+      await refreshList({ selectFirst: false });
+      return;
+    }
     message.error(errorMessage(error, "插件包上传失败"));
-    if (error instanceof ArtifactReceiptError) await refreshList({ selectFirst: false });
   }
 }
 
@@ -595,8 +617,12 @@ async function submitGithub(payload: {
     await refreshList();
     if (!disposed) await reviewRoute.setArtifact(artifact.id);
   } catch (error) {
+    if (error instanceof ArtifactReceiptError) {
+      message.warning(error.message);
+      await refreshList({ selectFirst: false });
+      return;
+    }
     message.error(errorMessage(error, "GitHub 版本提交失败"));
-    if (error instanceof ArtifactReceiptError) await refreshList({ selectFirst: false });
   }
 }
 
@@ -945,6 +971,7 @@ onBeforeUnmount(() => {
           :has-more="historyHasMore"
           :error="historyError"
           @load-more="workspaceStore.loadHistory(selectedId)"
+          @retry="retryHistory"
         />
       </NTabPane>
       <NTabPane v-if="isAdmin" name="policy" tab="策略">

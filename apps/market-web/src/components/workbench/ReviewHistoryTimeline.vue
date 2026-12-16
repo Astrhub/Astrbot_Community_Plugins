@@ -13,6 +13,7 @@ defineProps<{
 
 defineEmits<{
   loadMore: [];
+  retry: [];
 }>();
 
 const EVENT_LABELS: Record<ReviewHistoryEvent["type"], string> = {
@@ -58,7 +59,17 @@ function payloadLines(event: ReviewHistoryEvent): string[] {
       </div>
       <span>{{ items.length }} 个事件</span>
     </header>
-    <NAlert v-if="error" type="error" :bordered="false">{{ error }}</NAlert>
+    <NAlert v-if="error" type="error" :bordered="false">
+      <div>{{ error }}</div>
+      <NButton
+        class="history-panel__retry"
+        size="small"
+        :disabled="loading"
+        @click="$emit('retry')"
+      >
+        重试加载历史
+      </NButton>
+    </NAlert>
     <NSpin :show="loading && !items.length">
       <ol v-if="items.length" class="history-list">
         <li v-for="item in items" :key="item.type + ':' + item.id">
@@ -185,6 +196,10 @@ function payloadLines(event: ReviewHistoryEvent): string[] {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 12px;
   overflow-wrap: anywhere;
+}
+
+.history-panel__retry {
+  margin-top: 8px;
 }
 
 .history-empty {
