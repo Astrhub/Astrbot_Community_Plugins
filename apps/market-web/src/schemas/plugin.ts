@@ -1,0 +1,206 @@
+import { z } from "zod";
+import type { Plugin, PluginCategory } from "@/types";
+
+// 4.30 之前入库的分类 ID 仍可能出现在接口响应里，展示与筛选都按新分类处理。
+const LEGACY_PLUGIN_CATEGORIES: Record<string, PluginCategory> = {
+  ai_tools: "ai_context",
+  integrations: "integration",
+  utilities: "utility",
+};
+
+export const PLUGIN_CATEGORY_VALUES = Object.freeze([
+  "utility",
+  "ai_context",
+  "entertainment",
+  "game",
+  "media",
+  "productivity",
+  "integration",
+  "platform_adapter",
+  "provider_adapter",
+]) as PluginCategory[];
+
+export const normalizePluginCategory = (value: unknown): PluginCategory => {
+  const category =
+    typeof value === "string" || typeof value === "number" || typeof value === "boolean"
+      ? String(value)
+          .trim()
+          .toLowerCase()
+          .replace(/[\s-]+/g, "_")
+      : "";
+  if (!category) return "other";
+  const resolved = LEGACY_PLUGIN_CATEGORIES[category] || category;
+  return (PLUGIN_CATEGORY_VALUES as readonly string[]).includes(resolved)
+    ? (resolved as PluginCategory)
+    : "other";
+};
+
+export const normalizePluginTags = (value: unknown): string[] => {
+  const rawTags: unknown[] = Array.isArray(value)
+    ? value
+    : typeof value === "string"
+      ? value.split(/[,，、;\n]+/)
+      : [];
+  const tags = rawTags.map((tag) => (typeof tag === "string" ? tag.trim() : "")).filter(Boolean);
+  return Array.from(new Set(tags));
+};
+
+function normalizePluginNumber(value: unknown): number {
+  if (typeof value === "number") {
+    return Number.isFinite(value) && value >= 0 ? value : 0;
+  }
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+  }
+  return 0;
+}
+
+function normalizePluginId(value: unknown): string | number | null {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed ? trimmed : null;
+  }
+  if (typeof value === "number" && Number.isInteger(value) && value > 0) {
+    return value;
+  }
+  return null;
+}
+
+const pluginTextSchema = z
+  .union([z.string(), z.number(), z.boolean()])
+  .transform((value) => String(value).trim())
+  .catch("");
+
+const pluginItemSchema = z
+  .object({
+    id: z.unknown().optional(),
+    name: pluginTextSchema,
+    display_name: pluginTextSchema,
+    version: pluginTextSchema.transform((value) => value || "1.0.0"),
+    logo: pluginTextSchema,
+    tags: z
+      .unknown()
+      .optional()
+      .transform((value) => normalizePluginTags(value)),
+    category: z
+      .unknown()
+      .optional()
+      .transform((value) => normalizePluginCategory(value)),
+    stars: z
+      .unknown()
+      .optional()
+      .transform((value) => normalizePluginNumber(value)),
+    likes: z
+      .unknown()
+      .optional()
+      .transform((value) => normalizePluginNumber(value)),
+    comments_count: z
+      .unknown()
+      .optional()
+      .transform((value) => normalizePluginNumber(value)),
+    download_count: z
+      .unknown()
+      .optional()
+      .transform((value) => normalizePluginNumber(value)),
+    cdn_whitelist: z
+      .unknown()
+      .optional()
+      .transform((value) => value === true),
+  })
+  .loose();
+
+/** 解析单条插件记录；缺少有效标识或不是对象时返回 `null`。 */
+export function parsePluginItem(raw: unknown, index: number): Plugin | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  const normalizedId = normalizePluginId(record.id);
+  const rawName = record.name;
+  const hasName = typeof rawName === "string" && rawName.trim() !== "";
+  if (normalizedId === null && !hasName) return null;
+
+  const parsed = pluginItemSchema.safeParse(raw);
+  if (!parsed.success) return null;
+  const item = parsed.data as Record<string, unknown>;
+  const normalizedName = typeof item.name === "string" ? item.name : "";
+  const name = normalizedName || (normalizedId !== null ? String(normalizedId) : "");
+  if (!name) return null;
+
+  return {
+    ...item,
+    id: normalizedId ?? name,
+    name,
+    display_name: item.display_name as string,
+    version: item.version as string,
+    logo: item.logo as string,
+    tags: item.tags as string[],
+    category: item.category as PluginCategory,
+    stars: item.stars as number,
+    likes: item.likes as number,
+    comments_count: item.comments_count as number,
+    download_count: item.download_count as number,
+    cdn_whitelist: item.cdn_whitelist as boolean,
+    list_index: index,
+  } as Plugin;
+}
+
+/** `/v1/plugins` 列表的解析结果。 */
+export interface PluginListParseResult {
+  items: Plugin[];
+  droppedCount: number;
+  totalCount: number;
+}
+
+/** 解析插件列表响应；顶层非法或原列表非空但全部损坏时返回 `null`。 */
+export function parsePluginListResponse(raw: unknown): PluginListParseResult | null {
+  let rawItems: unknown[];
+  if (Array.isArray(raw)) {
+    rawItems = raw;
+  } else if (raw && typeof raw === "object" && Array.isArray((raw as { items?: unknown }).items)) {
+    rawItems = (raw as { items: unknown[] }).items;
+  } else {
+    return null;
+  }
+
+  const items: Plugin[] = [];
+  let droppedCount = 0;
+  for (const rawItem of rawItems) {
+    const parsed = parsePluginItem(rawItem, items.length);
+    if (parsed) items.push(parsed);
+    else droppedCount += 1;
+  }
+
+  if (droppedCount > 0 && import.meta.env.DEV) {
+    console.warn(`[plugin] 已丢弃 ${droppedCount} 条无法识别的插件记录`, {
+      totalCount: rawItems.length,
+      droppedCount,
+    });
+  }
+  if (rawItems.length > 0 && items.length === 0) return null;
+  return { items, droppedCount, totalCount: rawItems.length };
+}
+
+/** 解析远程搜索响应；顶层非法时返回 `null` 以回退本地搜索。 */
+export function parsePluginSearchResponse(raw: unknown): Map<string, number> | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const items = (raw as { items?: unknown }).items;
+  if (!Array.isArray(items)) return null;
+
+  const scores = new Map<string, number>();
+  for (const item of items) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const record = item as Record<string, unknown>;
+    const rawId = record.id;
+    const id =
+      typeof rawId === "string"
+        ? rawId.trim()
+        : typeof rawId === "number" && Number.isFinite(rawId)
+          ? String(rawId)
+          : "";
+    if (!id) continue;
+    const score = record.score;
+    if (typeof score !== "number" || !Number.isFinite(score)) continue;
+    scores.set(id, score);
+  }
+  return scores;
+}

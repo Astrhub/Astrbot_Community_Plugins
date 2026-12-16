@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } fr
 import { useRoute, useRouter } from "vue-router";
 import { storeToRefs } from "pinia";
 import { NIcon, useMessage } from "naive-ui";
-import { CopyOutline, SearchOutline } from "@vicons/ionicons5";
+import { AlertCircleOutline, CopyOutline, SearchOutline } from "@vicons/ionicons5";
 import AppFooter from "../components/AppFooter.vue";
 import AppHeader from "../components/AppHeader.vue";
 import AppPagination from "../components/AppPagination.vue";
@@ -35,6 +35,8 @@ const {
   filteredPlugins,
   randomSeed,
   pageSize,
+  plugins,
+  pluginsError,
 } = storeToRefs(store);
 const { siteConfig } = storeToRefs(siteStore);
 
@@ -228,6 +230,10 @@ onUnmounted(() => {
   preloadObserver?.disconnect();
 });
 
+function retryLoadPlugins(): void {
+  void store.loadPlugins({ force: true });
+}
+
 async function copyPluginSource(): Promise<void> {
   const value = store.pluginSourceUrl;
   try {
@@ -399,11 +405,23 @@ function normalizeQuery(query: Record<string, unknown>): Record<string, string> 
       </nav>
     </div>
 
+    <div v-if="pluginsError && plugins.length > 0" class="plugins-error-banner" role="alert">
+      <span>{{ pluginsError }}</span>
+      <button type="button" class="retry-button" @click="retryLoadPlugins">重试</button>
+    </div>
+
     <main :class="viewMode === 'waterfall' ? 'plugins-waterfall' : 'plugins-grid'">
       <div v-if="isLoading" class="loading-container">
         <div class="loading-dots" aria-label="正在加载插件数据">
           <span></span><span></span><span></span>
         </div>
+      </div>
+
+      <div v-else-if="pluginsError && plugins.length === 0" class="empty-state" role="alert">
+        <n-icon size="40"><alert-circle-outline /></n-icon>
+        <h2>插件列表加载失败</h2>
+        <p>{{ pluginsError }}</p>
+        <button type="button" class="retry-button" @click="retryLoadPlugins">重试</button>
       </div>
 
       <div v-else-if="filteredPlugins.length === 0" class="empty-state">
@@ -457,7 +475,8 @@ function normalizeQuery(query: Record<string, unknown>): Record<string, string> 
 .plugins-grid,
 .plugins-waterfall,
 .market-categories,
-.browse-toolbar {
+.browse-toolbar,
+.plugins-error-banner {
   width: min(1824px, calc(100% - 96px));
   margin-right: auto;
   margin-left: auto;
@@ -685,6 +704,43 @@ function normalizeQuery(query: Record<string, unknown>): Record<string, string> 
   font-size: 13px;
 }
 
+.retry-button {
+  margin-top: 14px;
+  padding: 7px 18px;
+  color: var(--primary-color);
+  background: var(--bg-card);
+  border: 1px solid var(--border-base);
+  border-radius: 7px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.retry-button:hover,
+.retry-button:focus-visible {
+  background: var(--bg-hover);
+  outline: 0;
+}
+
+.plugins-error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+  padding: 10px 16px;
+  color: var(--error-color);
+  background: var(--bg-card);
+  border: 1px solid var(--border-base);
+  border-radius: 8px;
+  font-size: 13px;
+}
+
+.plugins-error-banner .retry-button {
+  margin-top: 0;
+  padding: 4px 12px;
+  flex: 0 0 auto;
+}
+
 .bottom-pagination-wrapper {
   min-height: 68px;
   display: flex;
@@ -698,7 +754,8 @@ function normalizeQuery(query: Record<string, unknown>): Record<string, string> 
   .plugins-grid,
   .plugins-waterfall,
   .market-categories,
-  .browse-toolbar {
+  .browse-toolbar,
+  .plugins-error-banner {
     width: min(100% - 48px, 1824px);
   }
 
@@ -745,7 +802,8 @@ function normalizeQuery(query: Record<string, unknown>): Record<string, string> 
   }
 
   .plugins-waterfall,
-  .browse-toolbar {
+  .browse-toolbar,
+  .plugins-error-banner {
     width: calc(100% - 28px);
   }
 
