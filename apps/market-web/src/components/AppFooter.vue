@@ -2,10 +2,12 @@
 import { computed } from "vue";
 import { storeToRefs } from "pinia";
 import { usePluginStore } from "../stores/plugins";
+import { useSiteStore } from "../stores/site";
 
 const DEFAULT_COMMUNITY_REPO_URL = "https://github.com/Astrhub/Astrbot_Community_Plugins";
 const store = usePluginStore();
-const { siteConfig } = storeToRefs(store);
+const siteStore = useSiteStore();
+const { siteConfig } = storeToRefs(siteStore);
 const currentYear = new Date().getFullYear();
 const siteName = computed(() => siteConfig.value.name || "Astrhub Plugins Market");
 const communityRepoUrl = computed(() =>

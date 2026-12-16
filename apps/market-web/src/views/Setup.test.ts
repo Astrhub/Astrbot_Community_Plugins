@@ -4,6 +4,7 @@ import { createTestingPinia } from "@pinia/testing";
 import { createPinia, setActivePinia } from "pinia";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { usePluginStore } from "../stores/plugins";
+import { useSiteStore } from "../stores/site";
 import Setup from "./Setup.vue";
 
 const messages = vi.hoisted(() => ({ success: vi.fn(), warning: vi.fn(), error: vi.fn() }));
@@ -30,6 +31,7 @@ function mountSetup(storageMode: "local" | "postgres") {
   routerReplace.mockClear();
   const pinia = createTestingPinia({ createSpy: vi.fn });
   const store = usePluginStore(pinia);
+  const siteStore = useSiteStore(pinia);
   const status = {
     required: true,
     missing: storageMode === "local" ? ["core_admin"] : ["database_url", "redis_url"],
@@ -38,23 +40,24 @@ function mountSetup(storageMode: "local" | "postgres") {
       storageMode === "local" ? "/var/lib/astrbot-market/data/market-state.json" : undefined,
     database_configured: false,
     redis_configured: false,
-    saved_setup: store.setupStatus.saved_setup,
+    saved_setup: siteStore.setupStatus.saved_setup,
     restart_required: false,
   };
-  store.setupStatus = status;
-  vi.mocked(store.loadSetupStatus).mockResolvedValue(status);
-  vi.mocked(store.saveSetupConfig).mockResolvedValue({ saved: true, activated: true });
+  siteStore.setupStatus = status;
+  vi.mocked(siteStore.loadSetupStatus).mockResolvedValue(status);
+  vi.mocked(siteStore.saveSetupConfig).mockResolvedValue({ saved: true, activated: true });
   vi.mocked(store.loadPlugins).mockResolvedValue([] as never);
   vi.mocked(store.loadCurrentUser).mockResolvedValue(null as never);
   return {
     store,
+    siteStore,
     wrapper: mount(Setup, { global: { plugins: [pinia] } }),
   };
 }
 
 describe("Setup wizard modes", () => {
   it("shows only site, admin, and review steps in local mode and submits without postgres or redis", async () => {
-    const { store, wrapper } = mountSetup("local");
+    const { siteStore, wrapper } = mountSetup("local");
     await flushPromises();
 
     expect(wrapper.text()).toContain("本地单进程模式");
@@ -79,7 +82,7 @@ describe("Setup wizard modes", () => {
     await saveButton!.trigger("click");
     await flushPromises();
 
-    expect(store.saveSetupConfig).toHaveBeenCalledWith({
+    expect(siteStore.saveSetupConfig).toHaveBeenCalledWith({
       site: expect.objectContaining({ icon_url: "/logo.webp" }),
       admin: { username: "admin", password: "password123" },
     });
@@ -151,16 +154,16 @@ describe("Setup wizard modes", () => {
     messages.error.mockClear();
     routerReplace.mockClear();
     const pinia = createTestingPinia({ createSpy: vi.fn });
-    const store = usePluginStore(pinia);
+    const siteStore = useSiteStore(pinia);
     const status = {
       required: false,
       missing: [],
       database_configured: true,
       redis_configured: true,
-      saved_setup: store.setupStatus.saved_setup,
+      saved_setup: siteStore.setupStatus.saved_setup,
       restart_required: false,
     };
-    vi.mocked(store.loadSetupStatus).mockResolvedValue(status);
+    vi.mocked(siteStore.loadSetupStatus).mockResolvedValue(status);
     const wrapper = mount(Setup, { global: { plugins: [pinia] } });
     await flushPromises();
 
@@ -195,7 +198,7 @@ describe("Setup wizard modes", () => {
     vi.stubGlobal("fetch", fetchMock);
     const pinia = createPinia();
     setActivePinia(pinia);
-    const store = usePluginStore();
+    const siteStore = useSiteStore();
     const wrapper = mount(Setup, { global: { plugins: [pinia] } });
     await flushPromises();
 
@@ -214,8 +217,8 @@ describe("Setup wizard modes", () => {
     expect(fetchMock.mock.calls[1][1]).toMatchObject({ method: "POST" });
     expect(messages.error).toHaveBeenCalledWith("安装结果无法确认，请刷新页面核对");
     expect(messages.success).not.toHaveBeenCalled();
-    expect(store.setupStatus.required).toBe(true);
-    expect(store.setupStatus.missing).toEqual(["core_admin"]);
+    expect(siteStore.setupStatus.required).toBe(true);
+    expect(siteStore.setupStatus.missing).toEqual(["core_admin"]);
     expect(routerReplace).not.toHaveBeenCalled();
     wrapper.unmount();
   });

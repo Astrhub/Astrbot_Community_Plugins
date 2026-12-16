@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 import type { SetupSubmitPayload } from "@/types";
 import { SITE_CONFIG_CACHE_KEY } from "@/utils/bootstrapCache";
 import { usePluginStore } from "./plugins";
+import { useSiteStore } from "./site";
 
 beforeEach(() => {
   localStorage.clear();
@@ -28,7 +29,7 @@ describe("loadSiteConfig setup_required integration", () => {
       }),
     );
     setActivePinia(createPinia());
-    const store = usePluginStore();
+    const store = useSiteStore();
 
     const loaded = await store.loadSiteConfig();
 
@@ -50,7 +51,7 @@ describe("loadSiteConfig setup_required integration", () => {
       }),
     );
     setActivePinia(createPinia());
-    const store = usePluginStore();
+    const store = useSiteStore();
 
     const loaded = await store.loadSiteConfig();
 
@@ -73,7 +74,7 @@ describe("loadSiteConfig setup_required integration", () => {
       }),
     );
     setActivePinia(createPinia());
-    const store = usePluginStore();
+    const store = useSiteStore();
 
     const loaded = await store.loadSiteConfig();
 
@@ -105,7 +106,7 @@ describe("loadSiteConfig setup_required integration", () => {
       });
     vi.stubGlobal("fetch", fetchMock);
     setActivePinia(createPinia());
-    const store = usePluginStore();
+    const store = useSiteStore();
 
     const settings = await store.loadSystemSettings();
 
@@ -260,7 +261,7 @@ describe("loadSiteConfig validation and admin projection", () => {
       }),
     );
     setActivePinia(createPinia());
-    const store = usePluginStore();
+    const store = useSiteStore();
     const loaded = await store.loadSiteConfig();
     expect(loaded.name).toBe("初始站点");
     expect(loaded.auth.oauth_providers).toHaveLength(5);
@@ -325,7 +326,7 @@ describe("loadSiteConfig validation and admin projection", () => {
       }),
     );
     setActivePinia(createPinia());
-    const store = usePluginStore();
+    const store = useSiteStore();
 
     const firstLoad = await store.loadSiteConfig();
 
@@ -406,7 +407,7 @@ describe("loadSiteConfig validation and admin projection", () => {
       }),
     );
     setActivePinia(createPinia());
-    const store = usePluginStore();
+    const store = useSiteStore();
 
     const loaded = await store.loadSiteConfig();
 
@@ -440,7 +441,7 @@ describe("loadSiteConfig validation and admin projection", () => {
     );
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));
     setActivePinia(createPinia());
-    const store = usePluginStore();
+    const store = useSiteStore();
 
     expect(store.siteConfig.name).toBe("缓存站点");
     expect(store.siteConfig.auth.github_login_enabled).toBe(true);
@@ -463,7 +464,7 @@ describe("loadSiteConfig validation and admin projection", () => {
       }),
     );
     setActivePinia(createPinia());
-    const store = usePluginStore();
+    const store = useSiteStore();
     const loaded = await store.loadSiteConfig();
     expect(loaded.setup_required).toBe(true);
     expect(store.setupStatus.required).toBe(true);
@@ -480,7 +481,7 @@ describe("loadSiteConfig validation and admin projection", () => {
       }),
     );
     setActivePinia(createPinia());
-    const store = usePluginStore();
+    const store = useSiteStore();
     const loaded = await store.loadSiteConfig();
     expect(loaded.setup_required).toBeUndefined();
     expect(store.setupStatus.required).toBe(false);
@@ -551,7 +552,7 @@ describe("loadSiteConfig validation and admin projection", () => {
       });
     vi.stubGlobal("fetch", fetchMock);
     setActivePinia(createPinia());
-    const store = usePluginStore();
+    const store = useSiteStore();
     await store.loadSiteConfig();
     const cachedAfterLoad = localStorage.getItem(SITE_CONFIG_CACHE_KEY);
 
@@ -601,7 +602,7 @@ describe("loadSiteConfig validation and admin projection", () => {
       });
     vi.stubGlobal("fetch", fetchMock);
     setActivePinia(createPinia());
-    const store = usePluginStore();
+    const store = useSiteStore();
     await store.loadSiteConfig();
     const before = JSON.parse(JSON.stringify(store.siteConfig));
     await store.saveSystemSettings({});
@@ -648,7 +649,7 @@ describe("loadSiteConfig validation and admin projection", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
     setActivePinia(createPinia());
-    return { store: usePluginStore(), fetchMock };
+    return { store: useSiteStore(), fetchMock };
   }
 
   it("syncs admin email and GitHub App display states without changing cache", async () => {
@@ -817,7 +818,7 @@ describe("loadSetupStatus validation", () => {
       }),
     );
     setActivePinia(createPinia());
-    const store = usePluginStore();
+    const store = useSiteStore();
     const status = await store.loadSetupStatus();
     expect(status.required).toBe(true);
     expect(status.missing).toEqual(["core_admin"]);
@@ -835,7 +836,7 @@ describe("loadSetupStatus validation", () => {
       vi.fn().mockResolvedValue({ ok: true, json: async () => ({ required: false }) }),
     );
     setActivePinia(createPinia());
-    const store = usePluginStore();
+    const store = useSiteStore();
     const status = await store.loadSetupStatus();
     expect(status.required).toBe(false);
     expect(status.missing).toEqual([]);
@@ -845,7 +846,7 @@ describe("loadSetupStatus validation", () => {
 
   it("rejects malformed setup status responses without marking setup complete", async () => {
     setActivePinia(createPinia());
-    const store = usePluginStore();
+    const store = useSiteStore();
     store.setupStatus = {
       ...store.setupStatus,
       required: true,
@@ -881,7 +882,7 @@ describe("loadSetupStatus validation", () => {
 
   it("treats only the public setup status 404 as completed", async () => {
     setActivePinia(createPinia());
-    const store = usePluginStore();
+    const store = useSiteStore();
     store.setupStatus = { ...store.setupStatus, required: true, missing: ["core_admin"] };
 
     vi.stubGlobal(
@@ -934,7 +935,7 @@ describe("loadSetupStatus validation", () => {
         }),
       }),
     );
-    const store = usePluginStore();
+    const store = useSiteStore();
     const status = await store.loadSetupStatus();
 
     expect(status.saved_setup.site.name).toBe("顶层站点");
@@ -988,7 +989,7 @@ describe("loadSetupStatus validation", () => {
         }),
       }),
     );
-    const store = usePluginStore();
+    const store = useSiteStore();
     const status = await store.loadSetupStatus();
 
     expect(status.saved_setup.site.name).toBe("顶层站点");
@@ -1059,7 +1060,7 @@ describe("saveSetupConfig receipt handling", () => {
       });
       vi.stubGlobal("fetch", fetchMock);
       setActivePinia(createPinia());
-      const store = usePluginStore();
+      const store = useSiteStore();
       store.setupStatus = {
         ...store.setupStatus,
         required: true,
@@ -1097,7 +1098,7 @@ describe("saveSetupConfig receipt handling", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
     setActivePinia(createPinia());
-    const store = usePluginStore();
+    const store = useSiteStore();
     store.setupStatus = {
       ...store.setupStatus,
       required: true,
@@ -1133,7 +1134,7 @@ describe("saveSetupConfig receipt handling", () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json });
     vi.stubGlobal("fetch", fetchMock);
     setActivePinia(createPinia());
-    const store = usePluginStore();
+    const store = useSiteStore();
     store.setupStatus = {
       ...store.setupStatus,
       required: true,

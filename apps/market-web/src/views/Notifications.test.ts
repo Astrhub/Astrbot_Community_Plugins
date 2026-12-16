@@ -8,20 +8,22 @@ import { NConfigProvider, NDialogProvider, NMessageProvider } from "naive-ui";
 import { describe, expect, it } from "vite-plus/test";
 import Notifications from "./Notifications.vue";
 import { usePluginStore } from "@/stores/plugins";
+import { useSiteStore } from "@/stores/site";
 
 describe("Notifications", () => {
   it("renders a module button and hides the site URL", async () => {
     const pinia = createPinia();
     setActivePinia(pinia);
     const store = usePluginStore();
+    const siteStore = useSiteStore();
     store.currentUser = {
       id: "u1",
       public_username: "alice",
       github_login: "alice",
       role: "user",
     };
-    store.siteConfig = {
-      ...store.siteConfig,
+    siteStore.siteConfig = {
+      ...siteStore.siteConfig,
       web_url: "https://plugins.eloina.cn",
     };
     store.loadCurrentUser = async () => undefined;

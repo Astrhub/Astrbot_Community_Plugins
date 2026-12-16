@@ -7,6 +7,7 @@ import { NConfigProvider, NDialogProvider, NMessageProvider, NSelect } from "nai
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import AuthorPage from "./AuthorPage.vue";
 import { usePluginStore } from "@/stores/plugins";
+import { useSiteStore } from "@/stores/site";
 import type { Plugin, User } from "@/types";
 
 vi.mock("naive-ui", async (importOriginal) => {
@@ -174,7 +175,8 @@ async function mountAuthorPage(options: {
   const pinia = createPinia();
   setActivePinia(pinia);
   const store = usePluginStore();
-  store.siteConfig.web_url = "https://market.example";
+  const siteStore = useSiteStore();
+  siteStore.siteConfig.web_url = "https://market.example";
 
   const router = createRouter({
     history: createMemoryHistory(),
@@ -218,7 +220,7 @@ async function mountAuthorPage(options: {
 
   await flushPromises();
   await nextTick();
-  return { wrapper, fetchMock, store, router };
+  return { wrapper, fetchMock, store, siteStore, router };
 }
 
 describe("AuthorPage visitor vs owner views and external link aggregation", () => {
@@ -338,7 +340,7 @@ describe("AuthorPage visitor vs owner views and external link aggregation", () =
   });
 
   it("skips /v1/me/plugins for non-developer owners and returns OAuth bind to author page", async () => {
-    const { wrapper, fetchMock, store } = await mountAuthorPage({
+    const { wrapper, fetchMock, store, siteStore } = await mountAuthorPage({
       currentUser: {
         id: "u2",
         public_username: "Alice",
@@ -352,7 +354,7 @@ describe("AuthorPage visitor vs owner views and external link aggregation", () =
         items: [],
       },
     });
-    store.siteConfig.auth.github_login_enabled = true;
+    siteStore.siteConfig.auth.github_login_enabled = true;
     const oauthSpy = vi.spyOn(store, "loginWithOAuth").mockImplementation(() => undefined);
     await nextTick();
 

@@ -43,6 +43,7 @@ import {
   StarSharp,
 } from "@vicons/ionicons5";
 import { PLUGIN_CATEGORY_LABELS, usePluginStore } from "../stores/plugins";
+import { useSiteStore } from "../stores/site";
 import type {
   Comment,
   PluginChangelogDocument,
@@ -85,7 +86,9 @@ const VALID_TABS = new Set<PluginDetailTab>(["readme", "changelog", "versions", 
 const route = useRoute();
 const router = useRouter();
 const store = usePluginStore();
-const { currentUser, siteConfig } = storeToRefs(store);
+const siteStore = useSiteStore();
+const { currentUser } = storeToRefs(store);
+const { siteConfig } = storeToRefs(siteStore);
 const message = useMessage();
 const dialog = useDialog();
 const { confirmExternalOpen } = useExternalOpenConfirm();

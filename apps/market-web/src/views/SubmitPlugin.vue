@@ -800,6 +800,7 @@ import {
 } from "naive-ui";
 import { ArrowBack, ChevronDownOutline } from "@vicons/ionicons5";
 import { PLUGIN_CATEGORY_OPTIONS, usePluginStore } from "@/stores/plugins";
+import { useSiteStore } from "@/stores/site";
 import GitProviderIcon from "@/components/GitProviderIcon.vue";
 import ThemeModeButton from "@/components/ThemeModeButton.vue";
 import { useGithubAppCallback } from "@/composables/useGithubAppCallback";
@@ -821,8 +822,10 @@ useSeo({
 });
 const message = useMessage();
 const store = usePluginStore();
+const siteStore = useSiteStore();
 const { handleGithubAppCallback } = useGithubAppCallback();
-const { currentUser, siteConfig } = storeToRefs(store);
+const { currentUser } = storeToRefs(store);
+const { siteConfig } = storeToRefs(siteStore);
 const githubAppAvailable = computed(() =>
   Boolean(
     siteConfig.value.auth?.github_app_enabled && siteConfig.value.auth?.github_app_configured,
