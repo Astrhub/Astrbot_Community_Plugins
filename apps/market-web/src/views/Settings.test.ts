@@ -4,6 +4,7 @@ import { createTestingPinia } from "@pinia/testing";
 import { NInput, NSwitch } from "naive-ui";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { usePluginStore } from "@/stores/plugins";
+import { useAuthStore } from "@/stores/auth";
 import { useSiteStore } from "@/stores/site";
 import type { SetupConfig } from "@/types";
 import Settings from "./Settings.vue";
@@ -123,9 +124,10 @@ function createAdminSettings(): SetupConfig {
 async function mountSettings() {
   const pinia = createTestingPinia({ createSpy: vi.fn });
   const store = usePluginStore(pinia);
+  const authStore = useAuthStore(pinia);
   const siteStore = useSiteStore(pinia);
-  store.currentUser = { id: "admin-1", role: "core_admin" } as never;
-  vi.mocked(store.loadCurrentUser).mockResolvedValue(undefined);
+  authStore.currentUser = { id: "admin-1", role: "core_admin" } as never;
+  vi.mocked(authStore.loadCurrentUser).mockResolvedValue(undefined);
   vi.mocked(siteStore.loadAdminSetupStatus).mockResolvedValue(siteStore.setupStatus);
   vi.mocked(siteStore.loadSystemSettings).mockResolvedValue(createAdminSettings());
   vi.mocked(store.loadAdminUsers).mockResolvedValue([]);

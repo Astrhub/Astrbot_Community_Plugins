@@ -2,12 +2,12 @@
 import { computed } from "vue";
 import { useRoute } from "vue-router";
 import { NResult } from "naive-ui";
-import { usePluginStore } from "@/stores/plugins";
+import { useAuthStore } from "@/stores/auth";
 import PluginReportQueue from "@/components/workbench/PluginReportQueue.vue";
 import PluginWorkbench from "./PluginWorkbench.vue";
 
 const route = useRoute();
-const store = usePluginStore();
+const store = useAuthStore();
 const isAdmin = computed(
   () => store.currentUser?.role === "admin" || store.currentUser?.role === "core_admin",
 );

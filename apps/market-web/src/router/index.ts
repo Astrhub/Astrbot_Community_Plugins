@@ -1,7 +1,7 @@
 import type { RouteRecordRaw } from "vue-router";
 import { createRouter, createWebHistory } from "vue-router";
 import Home from "../views/Home.vue";
-import { usePluginStore } from "../stores/plugins";
+import { useAuthStore } from "../stores/auth";
 
 const SubmitPlugin = () => import("../views/SubmitPlugin.vue");
 const Setup = () => import("../views/Setup.vue");
@@ -115,7 +115,7 @@ const router = createRouter({
 
 router.beforeEach(async (to) => {
   if (!to.meta.requiresAuth) return true;
-  const store = usePluginStore();
+  const store = useAuthStore();
   await store.loadCurrentUser();
   if (store.currentUser) return true;
   return { name: "Home", query: { login: "required", redirect: to.fullPath } };

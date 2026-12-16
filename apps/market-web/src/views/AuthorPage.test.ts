@@ -6,7 +6,7 @@ import { createMemoryHistory, createRouter } from "vue-router";
 import { NConfigProvider, NDialogProvider, NMessageProvider, NSelect } from "naive-ui";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import AuthorPage from "./AuthorPage.vue";
-import { usePluginStore } from "@/stores/plugins";
+import { useAuthStore } from "@/stores/auth";
 import { useSiteStore } from "@/stores/site";
 import type { Plugin, User } from "@/types";
 
@@ -174,7 +174,7 @@ async function mountAuthorPage(options: {
 
   const pinia = createPinia();
   setActivePinia(pinia);
-  const store = usePluginStore();
+  const store = useAuthStore();
   const siteStore = useSiteStore();
   siteStore.siteConfig.web_url = "https://market.example";
 

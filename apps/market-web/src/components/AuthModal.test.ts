@@ -5,7 +5,7 @@ import { createPinia, setActivePinia } from "pinia";
 import { NCheckbox, NMessageProvider } from "naive-ui";
 import { describe, expect, it, vi } from "vite-plus/test";
 import AuthModal from "./AuthModal.vue";
-import { usePluginStore } from "@/stores/plugins";
+import { useAuthStore } from "@/stores/auth";
 import { useSiteStore } from "@/stores/site";
 
 vi.mock("naive-ui", async (importOriginal) => {
@@ -27,7 +27,7 @@ vi.mock("naive-ui", async (importOriginal) => {
 function mountAuthModal(configure?: (store: ReturnType<typeof useSiteStore>) => void) {
   const pinia = createPinia();
   setActivePinia(pinia);
-  const store = usePluginStore();
+  const store = useAuthStore();
   const siteStore = useSiteStore();
   siteStore.siteConfig.auth.public_login_enabled = true;
   siteStore.siteConfig.auth.github_login_enabled = true;

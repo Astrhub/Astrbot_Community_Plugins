@@ -43,6 +43,7 @@ import {
   StarSharp,
 } from "@vicons/ionicons5";
 import { PLUGIN_CATEGORY_LABELS, usePluginStore } from "../stores/plugins";
+import { useAuthStore } from "../stores/auth";
 import { useSiteStore } from "../stores/site";
 import type {
   Comment,
@@ -87,7 +88,8 @@ const route = useRoute();
 const router = useRouter();
 const store = usePluginStore();
 const siteStore = useSiteStore();
-const { currentUser } = storeToRefs(store);
+const authStore = useAuthStore();
+const { currentUser } = storeToRefs(authStore);
 const { siteConfig } = storeToRefs(siteStore);
 const message = useMessage();
 const dialog = useDialog();

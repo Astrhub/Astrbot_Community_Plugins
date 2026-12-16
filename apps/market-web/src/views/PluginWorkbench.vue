@@ -24,6 +24,7 @@ import {
 import { useArtifactStore } from "@/stores/artifacts";
 import { useReviewWorkspaceStore, WorkspaceApiError } from "@/stores/reviewWorkspace";
 import { usePluginStore } from "@/stores/plugins";
+import { useAuthStore } from "@/stores/auth";
 import { useReviewPolicyStore } from "@/stores/reviewPolicy";
 import type { Plugin } from "@/types";
 import type {
@@ -42,12 +43,13 @@ const route = useRoute();
 const router = useRouter();
 const message = useMessage();
 const pluginStore = usePluginStore();
+const authStore = useAuthStore();
 const artifactStore = useArtifactStore();
 const workspaceStore = useReviewWorkspaceStore();
 const policyStore = useReviewPolicyStore();
 const reviewRoute = useReviewSelection(route, router);
 
-const { currentUser } = storeToRefs(pluginStore);
+const { currentUser } = storeToRefs(authStore);
 const {
   items,
   groups,
@@ -790,7 +792,7 @@ watch(
 );
 
 onMounted(async () => {
-  await pluginStore.loadCurrentUser();
+  await authStore.loadCurrentUser();
   if (disposed || !currentUser.value) return;
   if (selection.value.view === "policy" && !isAdmin.value) {
     await reviewRoute.setView("summary");

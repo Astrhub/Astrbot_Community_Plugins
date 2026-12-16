@@ -14,6 +14,7 @@ import {
 } from "@vicons/ionicons5";
 import type { Plugin } from "@/types";
 import { usePluginStore } from "@/stores/plugins";
+import { useAuthStore } from "@/stores/auth";
 import { resolvePluginLogoUrl, setDefaultPluginLogo } from "@/utils/github";
 import { isNewPlugin } from "@/utils/pluginFreshness";
 import { pluginDetailPath } from "@/utils/pluginRoute";
@@ -40,7 +41,8 @@ const props = withDefaults(
 );
 
 const store = usePluginStore();
-const { currentUser } = storeToRefs(store);
+const authStore = useAuthStore();
+const { currentUser } = storeToRefs(authStore);
 const { loadPlugins, setCurrentPage, setSearchQuery, updatePluginListing } = store;
 const message = useMessage();
 const dialog = useDialog();

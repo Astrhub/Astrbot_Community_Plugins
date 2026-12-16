@@ -6,6 +6,7 @@ import { NSelect } from "naive-ui";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import PersonalSettings from "@/views/PersonalSettings.vue";
 import { usePluginStore } from "@/stores/plugins";
+import { useAuthStore } from "@/stores/auth";
 import type { Plugin, PluginManagementGrant, User } from "@/types";
 import PluginCollaborationSection from "./PluginCollaborationSection.vue";
 
@@ -208,10 +209,11 @@ describe("PersonalSettings collaboration deep link", () => {
     };
     const pinia = createTestingPinia({ createSpy: vi.fn });
     const store = usePluginStore(pinia);
-    store.currentUser = user;
-    vi.mocked(store.loadCurrentUser).mockResolvedValue(undefined);
+    const authStore = useAuthStore(pinia);
+    authStore.currentUser = user;
+    vi.mocked(authStore.loadCurrentUser).mockResolvedValue(undefined);
     vi.mocked(store.loadMyApiKeys).mockResolvedValue([]);
-    vi.mocked(store.loadMySessions).mockResolvedValue([]);
+    vi.mocked(authStore.loadMySessions).mockResolvedValue([]);
     vi.mocked(store.loadMyPluginGrants).mockResolvedValue({ outgoing: [], incoming: [grant] });
     vi.mocked(store.acceptPluginGrant).mockResolvedValue({ ...grant, status: "active" });
 
@@ -242,7 +244,7 @@ describe("PersonalSettings collaboration deep link", () => {
     await flushPromises();
 
     expect(store.acceptPluginGrant).toHaveBeenCalledWith("grant_1");
-    expect(store.loadCurrentUser).toHaveBeenCalledWith({ force: true });
+    expect(authStore.loadCurrentUser).toHaveBeenCalledWith({ force: true });
     wrapper.unmount();
   });
 
@@ -250,10 +252,16 @@ describe("PersonalSettings collaboration deep link", () => {
     const grant = makeGrant({ status: "active" });
     const pinia = createTestingPinia({ createSpy: vi.fn });
     const store = usePluginStore(pinia);
-    store.currentUser = { id: "bob", public_username: "bob", role: "user", is_developer: false };
-    vi.mocked(store.loadCurrentUser).mockResolvedValue(undefined);
+    const authStore = useAuthStore(pinia);
+    authStore.currentUser = {
+      id: "bob",
+      public_username: "bob",
+      role: "user",
+      is_developer: false,
+    };
+    vi.mocked(authStore.loadCurrentUser).mockResolvedValue(undefined);
     vi.mocked(store.loadMyApiKeys).mockResolvedValue([]);
-    vi.mocked(store.loadMySessions).mockResolvedValue([]);
+    vi.mocked(authStore.loadMySessions).mockResolvedValue([]);
     vi.mocked(store.loadMyPluginGrants).mockResolvedValue({ outgoing: [], incoming: [grant] });
     vi.mocked(store.leavePluginGrant).mockResolvedValue({ ...grant, status: "left" });
 
@@ -280,7 +288,7 @@ describe("PersonalSettings collaboration deep link", () => {
     await flushPromises();
 
     expect(store.leavePluginGrant).toHaveBeenCalledWith("grant_1");
-    expect(store.loadCurrentUser).toHaveBeenCalledWith({ force: true });
+    expect(authStore.loadCurrentUser).toHaveBeenCalledWith({ force: true });
     wrapper.unmount();
   });
 });

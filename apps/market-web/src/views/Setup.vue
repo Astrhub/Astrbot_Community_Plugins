@@ -255,6 +255,7 @@ import {
 } from "naive-ui";
 import type { SetupSavedConfig } from "@/types";
 import { usePluginStore } from "@/stores/plugins";
+import { useAuthStore } from "@/stores/auth";
 import { useSiteStore } from "../stores/site";
 import ThemeModeButton from "@/components/ThemeModeButton.vue";
 
@@ -262,6 +263,7 @@ const message = useMessage();
 const router = useRouter();
 const store = usePluginStore();
 const siteStore = useSiteStore();
+const authStore = useAuthStore();
 const { setupStatus, siteConfig } = storeToRefs(siteStore);
 const { loadSetupStatus, saveSetupConfig } = siteStore;
 
@@ -439,7 +441,7 @@ async function save() {
     activated.value = true;
     message.success("配置已保存并已启用");
     await store.loadPlugins({ force: true });
-    await store.loadCurrentUser();
+    await authStore.loadCurrentUser();
     window.setTimeout(() => {
       window.location.assign("/");
     }, 600);

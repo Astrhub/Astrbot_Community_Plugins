@@ -6,7 +6,7 @@ import { createMemoryHistory, createRouter } from "vue-router";
 import { NConfigProvider, NDialogProvider, NMessageProvider } from "naive-ui";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import AppHeader from "./AppHeader.vue";
-import { usePluginStore } from "@/stores/plugins";
+import { useAuthStore } from "@/stores/auth";
 import type { User } from "@/types";
 
 const messageSuccess = vi.fn();
@@ -77,11 +77,11 @@ vi.mock("naive-ui", async (importOriginal) => {
 
 async function createTestApp(
   userOverride?: User,
-  configureStore?: (store: ReturnType<typeof usePluginStore>) => void,
+  configureStore?: (store: ReturnType<typeof useAuthStore>) => void,
 ) {
   const pinia = createPinia();
   setActivePinia(pinia);
-  const store = usePluginStore();
+  const store = useAuthStore();
   store.currentUser = userOverride || {
     id: "u1",
     public_username: "AlicePublic",

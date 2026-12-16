@@ -24,6 +24,8 @@ function mountPanel(announcements: Announcement[] = []) {
     initialState: {
       plugins: {
         announcements,
+      },
+      auth: {
         currentUser: { id: "core-1", role: "core_admin" },
       },
     },

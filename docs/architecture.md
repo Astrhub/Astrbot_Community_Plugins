@@ -340,7 +340,7 @@ create_app(settings, store)
 | 构建与校验 | Vite+（`vp dev` / `vp build` / `vp check` / `vp test --run`），配置见 `apps/market-web/vite.config.ts` |
 | UI 组件 | Naive UI 2.43 与 `@vicons/ionicons5` 图标 |
 | 路由与 SEO | Vue Router 4（`createWebHistory`）、`@unhead/vue` 与后端运行时 HTML 注入（`apps/api/app/seo_render.py`） |
-| 状态管理 | Pinia 3：`stores/plugins.ts`（市场域）、`stores/site.ts`（站点配置、安装状态与系统设置）、`stores/artifacts.ts`（插件包）、`stores/reviewWorkspace.ts`（审查工作台）、`stores/reviewPolicy.ts`（策略管理） |
+| 状态管理 | Pinia 3：`stores/plugins.ts`（市场域）、`stores/auth.ts`（身份认证、会话与跨标签页同步）、`stores/site.ts`（站点配置、安装状态与系统设置）、`stores/artifacts.ts`（插件包）、`stores/reviewWorkspace.ts`（审查工作台）、`stores/reviewPolicy.ts`（策略管理） |
 | 网络请求 | 原生 `fetch`（统一携带 `credentials: "include"`） |
 | 运行时校验 | Zod 4（`src/schemas/site.ts`、`src/schemas/bootstrapCache.ts`、`src/schemas/user.ts` 校验站点配置、初始化状态、本地缓存、用户、会话与认证回执；`src/types/index.ts` 中的用户、会话与站点配置类型由这些 schema 推导） |
 | Markdown 与文档 | `marked` + `marked-alert` + `DOMPurify` + `highlight.js`、`vue-api-playground` |
@@ -370,7 +370,7 @@ create_app(settings, store)
 | `/docs/rest` | `RestDocs.vue` | REST API 文档与在线试用页 |
 | `/:pathMatch(.*)*` | `NotFound.vue` | 404 页面（`noindex,nofollow`） |
 
-`/plugin-workbench` 通过 `meta.requiresAuth` 与异步 `beforeEach` 守卫拦截未登录访问；`App.vue` 负责在初始化未完成时跳转到 `/setup`。所有权限判断最终由后端逐端点强制校验。API 基础地址由 `utils/apiConfig.ts` 统一解析，其他 Pinia store 通过 `usePluginStore().apiBaseUrl` 复用。
+`/plugin-workbench` 通过 `meta.requiresAuth` 与异步 `beforeEach` 守卫拦截未登录访问；`App.vue` 负责在初始化未完成时跳转到 `/setup`。所有权限判断最终由后端逐端点强制校验。API 基础地址由 `utils/apiConfig.ts` 统一解析，`stores/artifacts.ts`、`stores/reviewWorkspace.ts` 与 `stores/reviewPolicy.ts` 通过 `usePluginStore().apiBaseUrl` 复用，`stores/auth.ts` 直接使用 `API_BASE_URL`。
 
 ### 关键组件
 

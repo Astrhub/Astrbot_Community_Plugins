@@ -15,12 +15,14 @@ import BackToTop from "./components/BackToTop.vue";
 import IrisMask from "./components/IrisMask.vue";
 import { darkThemeOverrides, lightThemeOverrides } from "./config/darkTheme";
 import { usePluginStore } from "./stores/plugins";
+import { useAuthStore } from "./stores/auth";
 import { useSiteStore } from "./stores/site";
 
 import type { SiteConfig } from "./types";
 
 const store = usePluginStore();
 const siteStore = useSiteStore();
+const authStore = useAuthStore();
 store.initTheme();
 const { irisMaskActive, irisMaskPosition, isDarkMode } = storeToRefs(store);
 const route = useRoute();
@@ -68,7 +70,7 @@ async function initializeApp(): Promise<void> {
       bootError.value = "";
       return;
     }
-    await store.loadCurrentUser();
+    await authStore.loadCurrentUser();
     bootError.value = "";
   } catch {
     bootError.value = "加载站点状态失败，请稍后重试";

@@ -6,6 +6,7 @@ import { NMessageProvider } from "naive-ui";
 import { createMemoryHistory, createRouter, RouterView } from "vue-router";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { usePluginStore } from "@/stores/plugins";
+import { useAuthStore } from "@/stores/auth";
 import { useArtifactStore } from "@/stores/artifacts";
 import PluginWorkbench from "./PluginWorkbenchPage.vue";
 
@@ -58,9 +59,9 @@ function queuePage(items: unknown[], offset = 0, hasMore = false) {
 
 function adminPinia() {
   const pinia = createPinia();
-  const plugins = usePluginStore(pinia);
-  plugins.currentUser = { id: "reviewer", role: "admin" };
-  vi.spyOn(plugins, "loadCurrentUser").mockResolvedValue();
+  const auth = useAuthStore(pinia);
+  auth.currentUser = { id: "reviewer", role: "admin" };
+  vi.spyOn(auth, "loadCurrentUser").mockResolvedValue();
   return pinia;
 }
 
@@ -95,11 +96,12 @@ describe("workbench navigation", () => {
   it.each(["identity", "author plugins"])("stops after leaving during %s", async (phase) => {
     const pinia = createPinia();
     const plugins = usePluginStore(pinia);
+    const auth = useAuthStore(pinia);
     const artifacts = useArtifactStore(pinia);
     const pending = Promise.withResolvers<void>();
-    vi.spyOn(plugins, "loadCurrentUser").mockImplementation(async () => {
+    vi.spyOn(auth, "loadCurrentUser").mockImplementation(async () => {
       if (phase === "identity") await pending.promise;
-      plugins.currentUser = { id: "owner" };
+      auth.currentUser = { id: "owner" };
     });
     const myPlugins = vi.spyOn(plugins, "loadMyPlugins").mockImplementation(async () => {
       if (phase === "author plugins") await pending.promise;
@@ -128,9 +130,9 @@ describe("workbench navigation", () => {
 
   it.each(["files", "diff"])("keeps a pending %s selection across queue changes", async (view) => {
     const pinia = createPinia();
-    const plugins = usePluginStore(pinia);
-    plugins.currentUser = { id: "reviewer", role: "admin" };
-    vi.spyOn(plugins, "loadCurrentUser").mockResolvedValue();
+    const auth = useAuthStore(pinia);
+    auth.currentUser = { id: "reviewer", role: "admin" };
+    vi.spyOn(auth, "loadCurrentUser").mockResolvedValue();
     const pending = Promise.withResolvers<Response>();
     const empty = { items: [], limit: 20, offset: 0, has_more: false, tree_sha256: "tree" };
     let reads = 0;
@@ -405,7 +407,7 @@ describe("plugin report workbench", () => {
     "opens from an empty version queue as %s and restores a filtered page",
     async (role) => {
       const pinia = adminPinia();
-      usePluginStore(pinia).currentUser = { id: "reviewer", role };
+      useAuthStore(pinia).currentUser = { id: "reviewer", role };
       const requests = serveQueue(
         () => queuePage([]),
         async (url) => {
@@ -492,8 +494,9 @@ describe("plugin report workbench", () => {
   it.each([false, true])("denies non-admin access (author: %s)", async (author) => {
     const pinia = createPinia();
     const store = usePluginStore(pinia);
-    store.currentUser = { id: "member", role: "user", is_developer: author };
-    vi.spyOn(store, "loadCurrentUser").mockResolvedValue();
+    const auth = useAuthStore(pinia);
+    auth.currentUser = { id: "member", role: "user", is_developer: author };
+    vi.spyOn(auth, "loadCurrentUser").mockResolvedValue();
     vi.spyOn(store, "loadMyPlugins").mockResolvedValue([]);
     vi.spyOn(useArtifactStore(pinia), "loadMine").mockResolvedValue([]);
     const fetch = vi.fn();

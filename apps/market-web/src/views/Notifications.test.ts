@@ -8,6 +8,7 @@ import { NConfigProvider, NDialogProvider, NMessageProvider } from "naive-ui";
 import { describe, expect, it } from "vite-plus/test";
 import Notifications from "./Notifications.vue";
 import { usePluginStore } from "@/stores/plugins";
+import { useAuthStore } from "@/stores/auth";
 import { useSiteStore } from "@/stores/site";
 
 describe("Notifications", () => {
@@ -15,8 +16,9 @@ describe("Notifications", () => {
     const pinia = createPinia();
     setActivePinia(pinia);
     const store = usePluginStore();
+    const authStore = useAuthStore();
     const siteStore = useSiteStore();
-    store.currentUser = {
+    authStore.currentUser = {
       id: "u1",
       public_username: "alice",
       github_login: "alice",
@@ -26,7 +28,7 @@ describe("Notifications", () => {
       ...siteStore.siteConfig,
       web_url: "https://plugins.eloina.cn",
     };
-    store.loadCurrentUser = async () => undefined;
+    authStore.loadCurrentUser = async () => undefined;
     store.loadNotifications = async () => ({
       items: [
         {

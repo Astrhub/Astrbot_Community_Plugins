@@ -1,4 +1,4 @@
-import { ref, shallowRef, computed, watch, toRef } from "vue";
+import { ref, shallowRef, computed, watch } from "vue";
 import { defineStore } from "pinia";
 import type {
   Announcement,
@@ -1589,32 +1589,6 @@ export const usePluginStore = defineStore("plugins", () => {
     setThemeMode,
     refreshRandomOrder,
     triggerIrisAnimation,
-
-    // 临时透传：调用方切换到 useAuthStore 后删除。
-    currentUser: toRef(authStore, "currentUser"),
-    currentUserPreview: toRef(authStore, "currentUserPreview"),
-    currentUserError: toRef(authStore, "currentUserError"),
-    loadCurrentUser: authStore.loadCurrentUser,
-    loginWithGithub: authStore.loginWithGithub,
-    loginWithOAuth: authStore.loginWithOAuth,
-    loginWithPassword: authStore.loginWithPassword,
-    registerWithEmailDirect: authStore.registerWithEmailDirect,
-    requestEmailRegisterCode: authStore.requestEmailRegisterCode,
-    verifyEmailRegisterCode: authStore.verifyEmailRegisterCode,
-    requestPasswordResetCode: authStore.requestPasswordResetCode,
-    verifyPasswordResetCode: authStore.verifyPasswordResetCode,
-    updateMyPassword: authStore.updateMyPassword,
-    requestEmailChange: authStore.requestEmailChange,
-    verifyEmailChange: authStore.verifyEmailChange,
-    loadMyOAuthIdentities: authStore.loadMyOAuthIdentities,
-    unbindMyOAuthIdentity: authStore.unbindMyOAuthIdentity,
-    loadMySessions: authStore.loadMySessions,
-    revokeMySession: authStore.revokeMySession,
-    revokeOtherSessions: authStore.revokeOtherSessions,
-    logout: authStore.logout,
-    updateProfile: authStore.updateProfile,
-    uploadMyAvatar: authStore.uploadMyAvatar,
-    deleteMyAvatar: authStore.deleteMyAvatar,
   };
 });
 

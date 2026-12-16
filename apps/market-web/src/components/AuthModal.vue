@@ -15,7 +15,7 @@ import {
   useMessage,
 } from "naive-ui";
 import GitProviderIcon from "./GitProviderIcon.vue";
-import { usePluginStore } from "../stores/plugins";
+import { useAuthStore } from "../stores/auth";
 import { useSiteStore } from "../stores/site";
 import { getGitProviderLabel } from "../utils/github";
 import type { OAuthProviderKey, PublicOAuthProviderInfo } from "../types";
@@ -29,7 +29,7 @@ const emit = defineEmits<{
 }>();
 
 const message = useMessage();
-const store = usePluginStore();
+const store = useAuthStore();
 const siteStore = useSiteStore();
 const { siteConfig } = storeToRefs(siteStore);
 const {

@@ -4,6 +4,7 @@ import { createTestingPinia } from "@pinia/testing";
 import { NDropdown, NModal, NSelect, NDynamicTags } from "naive-ui";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { usePluginStore } from "../stores/plugins";
+import { useAuthStore } from "../stores/auth";
 import { useSiteStore } from "../stores/site";
 import SubmitPlugin from "./SubmitPlugin.vue";
 
@@ -75,9 +76,10 @@ function setup() {
   routerReplace.mockResolvedValue(undefined);
   const pinia = createTestingPinia({ createSpy: vi.fn });
   const store = usePluginStore(pinia);
+  const authStore = useAuthStore(pinia);
   const siteStore = useSiteStore(pinia);
-  store.currentUser = { id: "user-1", github_login: "alice" } as never;
-  vi.mocked(store.loadCurrentUser).mockResolvedValue(undefined);
+  authStore.currentUser = { id: "user-1", github_login: "alice" } as never;
+  vi.mocked(authStore.loadCurrentUser).mockResolvedValue(undefined);
   vi.mocked(store.loadGithubRepositories).mockResolvedValue({
     items: repositories,
     next_page: null,
@@ -86,6 +88,7 @@ function setup() {
     pinia,
     siteStore,
     store,
+    authStore,
     mount: () => mount(SubmitPlugin, { global: { plugins: [pinia] } }),
   };
 }
@@ -174,8 +177,8 @@ it("persistently shows GitHub one-click batch import before selecting a repo and
 });
 
 it("starts batch whitelist off independently and shows each server result", async () => {
-  const { store, pinia } = setup();
-  store.currentUser = { id: "admin", github_login: "alice", role: "admin" } as never;
+  const { store, authStore, pinia } = setup();
+  authStore.currentUser = { id: "admin", github_login: "alice", role: "admin" } as never;
   vi.mocked(store.fetchPluginSubmissionMetadata).mockImplementation(
     async (_repo, id) =>
       ({
@@ -384,7 +387,7 @@ describe("SubmitPlugin repository selection", () => {
     const button = wrapper.findAll("button").find((item) => item.text() === "连接 GitHub");
     expect(button).toBeDefined();
     await button!.trigger("click");
-    expect(context.store.loginWithGithub).toHaveBeenCalledWith("/submit");
+    expect(context.authStore.loginWithGithub).toHaveBeenCalledWith("/submit");
     expect(wrapper.find('input[type="password"]').exists()).toBe(false);
     wrapper.unmount();
   });
@@ -460,7 +463,7 @@ describe("SubmitPlugin repository selection", () => {
     const context = setup();
     context.siteStore.siteConfig.storage_mode = "local";
     context.siteStore.siteConfig.market.plugin_auto_approve_enabled = true;
-    context.store.currentUser = {
+    context.authStore.currentUser = {
       id: "admin-1",
       internal_username: "owner",
       role: "core_admin",
@@ -510,7 +513,7 @@ describe("SubmitPlugin repository selection", () => {
   it("prompts registered email users without OAuth binding to connect OAuth before submitting", async () => {
     const context = setup();
     context.siteStore.siteConfig.auth.github_login_enabled = true;
-    context.store.currentUser = {
+    context.authStore.currentUser = {
       id: "email-user-1",
       public_username: "email_only",
       role: "user",
@@ -532,7 +535,7 @@ describe("SubmitPlugin repository selection", () => {
     const context = setup();
     context.siteStore.siteConfig.auth.github_app_enabled = true;
     context.siteStore.siteConfig.auth.github_app_configured = true;
-    context.store.currentUser = {
+    context.authStore.currentUser = {
       id: "email-dev-1",
       public_username: "email_dev",
       role: "user",
@@ -613,7 +616,7 @@ describe("SubmitPlugin repository selection", () => {
         login_path: "/v1/auth/oauth/gitlab/login",
       },
     ];
-    context.store.currentUser = {
+    context.authStore.currentUser = {
       id: "email-dev-app",
       public_username: "email_dev",
       role: "user",
@@ -664,7 +667,7 @@ describe("SubmitPlugin repository selection", () => {
         login_path: "/v1/auth/oauth/gitlab/login",
       },
     ];
-    context.store.currentUser = {
+    context.authStore.currentUser = {
       id: "gitlab-user",
       public_username: "gitlab_user",
       role: "developer",
@@ -760,7 +763,7 @@ describe("SubmitPlugin repository selection", () => {
     context.siteStore.siteConfig.auth.github_login_enabled = true;
     context.siteStore.siteConfig.auth.github_app_enabled = true;
     context.siteStore.siteConfig.auth.github_app_configured = true;
-    context.store.currentUser = {
+    context.authStore.currentUser = {
       id: "email-user-2",
       role: "user",
       has_oauth_binding: false,
@@ -782,7 +785,7 @@ describe("SubmitPlugin repository selection", () => {
     reconnect.siteStore.siteConfig.auth.github_login_enabled = true;
     reconnect.siteStore.siteConfig.auth.github_app_enabled = true;
     reconnect.siteStore.siteConfig.auth.github_app_configured = true;
-    reconnect.store.currentUser = {
+    reconnect.authStore.currentUser = {
       id: "oauth-user-1",
       github_login: "alice",
       has_oauth_binding: true,
@@ -811,7 +814,7 @@ describe("SubmitPlugin repository selection", () => {
     await flushPromises();
 
     expect(messages.success).toHaveBeenCalledWith("GitHub App 安装授权已连接");
-    expect(context.store.loadCurrentUser).toHaveBeenCalledWith({ force: true });
+    expect(context.authStore.loadCurrentUser).toHaveBeenCalledWith({ force: true });
     expect(context.store.loadGithubRepositories).toHaveBeenCalled();
     expect(routerReplace).toHaveBeenCalledWith({ query: {} });
     wrapper.unmount();
@@ -876,7 +879,7 @@ describe("SubmitPlugin repository selection", () => {
 
   it("shows admin-only CDN whitelist option and submits cdn_whitelist for admin users", async () => {
     const context = setup();
-    context.store.currentUser = {
+    context.authStore.currentUser = {
       id: "admin-user-1",
       github_login: "alice_admin",
       role: "admin",
@@ -933,7 +936,7 @@ describe("SubmitPlugin repository selection", () => {
   it("accepts third-party allowlisted HTTPS URLs in local admin direct submit mode", async () => {
     const context = setup();
     context.siteStore.siteConfig.storage_mode = "local";
-    context.store.currentUser = {
+    context.authStore.currentUser = {
       id: "admin-1",
       internal_username: "owner",
       role: "core_admin",
@@ -965,7 +968,7 @@ describe("SubmitPlugin repository selection", () => {
   it("lets a pure email all_future collaborator pick owner repos and submits with owner_user_id", async () => {
     const context = setup();
     context.siteStore.siteConfig.market.plugin_auto_approve_enabled = true;
-    context.store.currentUser = {
+    context.authStore.currentUser = {
       id: "email-bob",
       public_username: "bob",
       role: "user",
@@ -1073,7 +1076,7 @@ describe("SubmitPlugin repository selection", () => {
   it("keeps owner GitHub App repositories when the collaborator personal OAuth request fails", async () => {
     const context = setup();
     context.siteStore.siteConfig.market.plugin_auto_approve_enabled = true;
-    context.store.currentUser = {
+    context.authStore.currentUser = {
       id: "gitlab-bob",
       public_username: "bob",
       role: "user",
@@ -1173,7 +1176,7 @@ describe("SubmitPlugin repository selection", () => {
 
   it("hides admin whitelist switch when submitting on behalf of an owner", async () => {
     const context = setup();
-    context.store.currentUser = {
+    context.authStore.currentUser = {
       id: "admin-bob",
       github_login: "bob",
       role: "admin",
