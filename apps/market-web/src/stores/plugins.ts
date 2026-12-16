@@ -614,12 +614,12 @@ export const usePluginStore = defineStore("plugins", () => {
     }
     const delegated: unknown[] = Array.isArray(data.delegated_items) ? data.delegated_items : [];
     const normalizedItems = parsePluginItems(data.items);
-    const parsedDelegated = parsePluginItems(delegated);
-    if (
-      (data.items.length > 0 && normalizedItems.length === 0) ||
-      (delegated.length > 0 && parsedDelegated.length === 0)
-    ) {
+    if (data.items.length > 0 && normalizedItems.length === 0) {
       throw new Error("我的插件列表响应异常");
+    }
+    const parsedDelegated = parsePluginItems(delegated);
+    if (delegated.length > 0 && parsedDelegated.length === 0 && import.meta.env.DEV) {
+      console.warn(`[plugin] 已丢弃 ${delegated.length} 条无法识别的委托插件记录`);
     }
     myDelegatedPlugins.value = parsedDelegated;
     return { items: normalizedItems, delegated_items: myDelegatedPlugins.value };

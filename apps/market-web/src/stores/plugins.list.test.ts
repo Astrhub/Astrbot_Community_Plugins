@@ -149,6 +149,19 @@ describe("plugin list response handling", () => {
       vi.fn().mockResolvedValueOnce(jsonResponse({ items: [], delegated_items: "invalid" })),
     );
     await expect(store.loadMyPluginPortfolio()).rejects.toThrow("我的插件列表响应异常");
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce(
+        jsonResponse({
+          items: [{ id: "mine", name: "astrbot_plugin_mine" }],
+          delegated_items: [null],
+        }),
+      ),
+    );
+    const degraded = await store.loadMyPluginPortfolio();
+    expect(degraded.items.map((plugin) => plugin.id)).toEqual(["mine"]);
+    expect(degraded.delegated_items).toEqual([]);
   });
 
   it("skips damaged submissions when loading the admin plugin list", async () => {
