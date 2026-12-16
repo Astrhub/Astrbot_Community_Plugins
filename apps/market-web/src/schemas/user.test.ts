@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vite-plus/test";
-import type { User } from "@/types";
+import { describe, expect, expectTypeOf, it } from "vite-plus/test";
+import type { OAuthIdentity, User, UserSession } from "@/types";
 import {
   parseAvatarResponse,
   parseEmailChangeRequestResponse,
@@ -98,6 +98,20 @@ describe("user schemas", () => {
     expect(parsed.oauth_identities).toHaveLength(2);
     const compatible: User = parsed;
     expect(compatible.id).toBe("u-1");
+  });
+
+  it("exposes User, UserSession and OAuthIdentity as the exact schema output types", () => {
+    const parsed = parseUser(fullUser);
+    if (!parsed) throw new Error("expected user to parse");
+    expectTypeOf(parsed).toEqualTypeOf<User>();
+
+    const sessions = parseSessionListResponse({ items: [session] });
+    if (!sessions) throw new Error("expected sessions to parse");
+    expectTypeOf(sessions.items).toEqualTypeOf<UserSession[]>();
+
+    const identities = parseOAuthIdentitiesResponse({ items: [oauthIdentity] });
+    if (!identities) throw new Error("expected identities to parse");
+    expectTypeOf(identities.items).toEqualTypeOf<OAuthIdentity[]>();
   });
 
   it("requires a non-empty string or positive integer user id", () => {

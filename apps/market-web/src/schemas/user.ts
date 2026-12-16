@@ -4,7 +4,13 @@ export const userIdSchema = z.union([z.string().min(1), z.number().int().positiv
 
 export const userRoleSchema = z.enum(["core_admin", "admin", "user"]);
 
+/** 用户管理角色（数据库存储值）。 */
+export type UserRole = z.output<typeof userRoleSchema>;
+
 export const accountTierSchema = z.enum(["guest", "user", "developer", "admin", "core_admin"]);
+
+/** 五级账号分层（实时推导：guest < user < developer < admin < core_admin）。 */
+export type AccountTier = z.output<typeof accountTierSchema>;
 
 export const oauthIdentitySchema = z
   .object({
@@ -24,7 +30,8 @@ export const oauthIdentitySchema = z
   })
   .loose();
 
-export type OAuthIdentityRecord = z.infer<typeof oauthIdentitySchema>;
+/** 已绑定的 OAuth 身份记录。 */
+export type OAuthIdentity = z.output<typeof oauthIdentitySchema>;
 
 export const sessionSchema = z
   .object({
@@ -39,7 +46,8 @@ export const sessionSchema = z
   })
   .loose();
 
-export type SessionInfo = z.infer<typeof sessionSchema>;
+/** 个人账号活跃登录设备 / 信任设备会话。 */
+export type UserSession = z.output<typeof sessionSchema>;
 
 export const userSchema = z
   .object({
@@ -47,6 +55,7 @@ export const userSchema = z
     username: z.string().optional(),
     public_username: z.string().optional(),
     internal_username: z.string().optional(),
+    login: z.string().optional(),
     github_login: z.string().optional(),
     github_name: z.string().optional(),
     bio: z.string().optional(),
@@ -91,7 +100,8 @@ export const userSchema = z
   })
   .loose();
 
-export type UserRecord = z.output<typeof userSchema>;
+/** 当前登录用户。 */
+export type User = z.output<typeof userSchema>;
 
 export const loginResponseSchema = z
   .object({
@@ -182,7 +192,7 @@ export const revokeOthersResponseSchema = z
   })
   .loose();
 
-export function parseUser(raw: unknown): UserRecord | null {
+export function parseUser(raw: unknown): User | null {
   const parsed = userSchema.safeParse(raw);
   return parsed.success ? parsed.data : null;
 }
