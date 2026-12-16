@@ -53,6 +53,41 @@ function fileContent(artifactId: string, fileId: string, text: string) {
   };
 }
 
+function commentList() {
+  return {
+    artifact_id: "artifact-1",
+    items: [
+      {
+        id: "comment-1",
+        artifact_id: "artifact-1",
+        source_thread_id: null,
+        file_id: "file-1",
+        file_path: "main.py",
+        file_sha256: "b".repeat(64),
+        side: "current",
+        line_start: 1,
+        line_end: 1,
+        body: "评论",
+        reviewer_nickname: "admin",
+        reviewer_role: "admin",
+        resolved: false,
+        resolved_by_nickname: "",
+        locked_at: null,
+        version: 1,
+        created_at: "",
+        updated_at: "",
+        resolved_at: null,
+        event_count: 0,
+        events_truncated: false,
+        events: [],
+      },
+    ],
+    total: 1,
+    limit: 20,
+    offset: 0,
+  };
+}
+
 describe("useReviewWorkspaceStore", () => {
   beforeEach(() => {
     setActivePinia(createPinia());
@@ -240,7 +275,20 @@ describe("useReviewWorkspaceStore", () => {
           stable_artifact_id: "artifact-stable",
           finding_id: "finding-1",
         },
-        stable_artifact: {},
+        stable_artifact: {
+          id: "artifact-stable",
+          plugin_id: "astrbot_plugin_demo",
+          version: "v1.0.0",
+          normalized_version: "1.0.0",
+          source_type: "github",
+          archive_sha256: "a".repeat(64),
+          size_bytes: 128,
+          review_status: "approved",
+          publication_status: "published",
+          risk_level: "none",
+          created_at: "2026-07-10T00:00:00Z",
+          updated_at: "2026-07-10T00:00:00Z",
+        },
       });
     });
     vi.stubGlobal("fetch", fetchMock);
@@ -308,5 +356,248 @@ describe("useReviewWorkspaceStore", () => {
 
     expect(store.comments?.items.map((item) => item.id)).toEqual(["thread-1"]);
     expect(store.comments?.items[0]?.version).toBe(2);
+  });
+
+  it("rejects damaged content, history and comment receipts without touching loaded state", async () => {
+    const historyEvent = {
+      id: "event-1",
+      type: "run",
+      occurred_at: "",
+      source: "system",
+      actor_nickname: "",
+      actor_role: "system",
+      idempotency_key: "",
+      policy_version_id: null,
+      payload: {},
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse(fileList("artifact-1", "file-1")))
+      .mockResolvedValueOnce(jsonResponse(fileContent("artifact-1", "file-1", "print(1)")))
+      .mockResolvedValueOnce(
+        jsonResponse({ ...fileContent("artifact-1", "file-1", ""), lines: "bad" }),
+      )
+      .mockResolvedValueOnce(jsonResponse(fileContent("artifact-1", "file-1", "print(2)")))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          artifact_id: "artifact-1",
+          items: [historyEvent],
+          has_more: true,
+          next_cursor: "cursor-1",
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({ artifact_id: "artifact-1", items: "bad", has_more: false }),
+      )
+      .mockResolvedValueOnce(jsonResponse({ artifact_id: "artifact-1", items: [] }))
+      .mockResolvedValueOnce(jsonResponse(commentList()))
+      .mockResolvedValueOnce(jsonResponse({}));
+    vi.stubGlobal("fetch", fetchMock);
+    const store = useReviewWorkspaceStore();
+
+    await store.loadFiles("artifact-1");
+    const loadedContent = await store.loadFileContent("artifact-1", "file-1");
+    await expect(
+      store.loadFileContent("artifact-1", "file-1", { startLine: 2 }),
+    ).rejects.toMatchObject({ code: "invalid_response" });
+    expect(store.fileContent).toBe(loadedContent);
+    expect(store.fileContentError).toBe("工作台响应格式异常，请稍后重试");
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    await expect(
+      store.loadFileContent("artifact-1", "file-1", { startLine: 2 }),
+    ).resolves.toMatchObject({
+      lines: [{ number: 1, text: "print(2)" }],
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+
+    await store.loadHistory("artifact-1", { reset: true });
+    await expect(store.loadHistory("artifact-1")).rejects.toMatchObject({
+      code: "invalid_response",
+    });
+    expect(String(fetchMock.mock.calls[5]?.[0])).toContain("cursor=cursor-1");
+    await expect(store.loadHistory("artifact-1", { reset: true })).rejects.toMatchObject({
+      code: "invalid_response",
+    });
+    expect(store.historyItems.map((item) => item.id)).toEqual(["event-1"]);
+    expect(store.historyCursor).toBe("cursor-1");
+    expect(store.historyHasMore).toBe(true);
+    expect(store.historyLoaded).toBe(true);
+    expect(store.historyNeedsRefresh).toBe(true);
+
+    await store.loadComments("artifact-1");
+    await expect(
+      store.createComment("artifact-1", {
+        file_id: "file-1",
+        side: "current",
+        line_start: 1,
+        line_end: 1,
+        body: "评论",
+      }),
+    ).rejects.toMatchObject({ code: "invalid_response" });
+    expect(store.comments?.items.map((item) => item.id)).toEqual(["comment-1"]);
+  });
+
+  it.each([200, 503])("does not double-count a replay (GET %i)", async (status) => {
+    const comment = commentList().items[0]!;
+    const page = {
+      ...commentList(),
+      items: [{ ...comment, id: "comment-on-page" }],
+      limit: 1,
+      offset: 1,
+      total: 2,
+    };
+    const input = {
+      file_id: comment.file_id,
+      side: "current" as const,
+      line_start: 1,
+      line_end: 1,
+      body: comment.body,
+      diff_id: "diff-1",
+      hunk_id: "hunk-1",
+      source_thread_id: "source-1",
+    };
+    const write = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({}, 201))
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValueOnce(jsonResponse({ comment }))
+      .mockResolvedValueOnce(jsonResponse({ detail: "不能评论" }, 403))
+      .mockResolvedValueOnce(jsonResponse({ comment: { ...comment, id: "comment-2" } }));
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse(page))
+      .mockResolvedValueOnce(
+        status === 200 ? jsonResponse(page) : jsonResponse({ detail: "评论页读取失败" }, status),
+      );
+    vi.stubGlobal("fetch", (url: string, init: RequestInit) =>
+      init.method === "POST" ? write(init) : read(url),
+    );
+    const store = useReviewWorkspaceStore();
+    const create = () => store.createComment("artifact-1", input);
+
+    await expect(create()).rejects.toMatchObject({
+      code: "invalid_response",
+      status: 201,
+      message: "工作台操作结果待确认，请先刷新核对",
+    });
+    expect(store.comments).toBeNull();
+    const loadedPage = await store.loadComments("artifact-1", { limit: 1, offset: 1 });
+    await expect(create()).rejects.toBeInstanceOf(TypeError);
+    await expect(create()).resolves.toMatchObject({ id: "comment-1" });
+    expect(store.comments).toEqual(page);
+    expect(store.commentsError).toBe(status === 200 ? "" : "评论页读取失败");
+    if (status !== 200) expect(store.comments).toBe(loadedPage);
+
+    await expect(create()).rejects.toMatchObject({ status: 403 });
+    await expect(create()).resolves.toMatchObject({ id: "comment-2" });
+    expect(store.comments?.total).toBe(3);
+    expect(store.comments?.items.map((item) => item.id)).toEqual(["comment-on-page", "comment-2"]);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(read.mock.calls[1]).toEqual(read.mock.calls[0]);
+    expect(read.mock.calls[1]?.[0]).toContain("/v1/artifacts/artifact-1/comments?limit=1&offset=1");
+
+    const keys = write.mock.calls.map(([init]) => JSON.parse(init.body).idempotency_key);
+    expect(keys[0]).toEqual(expect.any(String));
+    expect(keys.slice(0, 3)).toEqual([keys[0], keys[0], keys[0]]);
+    expect(new Set(keys).size).toBe(3);
+  });
+
+  it("does not clear a newer comment create key when an older request settles", async () => {
+    const late = Promise.withResolvers<Response>();
+    const comment = commentList().items[0]!;
+    const write = vi
+      .fn()
+      .mockReturnValueOnce(late.promise)
+      .mockResolvedValueOnce(jsonResponse({ comment }))
+      .mockResolvedValueOnce(jsonResponse({}, 201))
+      .mockResolvedValueOnce(jsonResponse({ comment: { ...comment, id: "comment-2" } }));
+    vi.stubGlobal("fetch", (_url: string, init: RequestInit) =>
+      init.method === "POST" ? write(init) : Promise.resolve(jsonResponse(commentList())),
+    );
+    const store = useReviewWorkspaceStore();
+    const create = () =>
+      store.createComment("artifact-1", {
+        file_id: comment.file_id,
+        side: "current",
+        line_start: 1,
+        line_end: 1,
+        body: comment.body,
+      });
+
+    const first = create();
+    await create();
+    await expect(create()).rejects.toMatchObject({ code: "invalid_response" });
+    late.resolve(jsonResponse({ detail: "不能评论" }, 403));
+    await expect(first).rejects.toMatchObject({ status: 403 });
+    await expect(create()).resolves.toMatchObject({ id: "comment-2" });
+
+    const keys = write.mock.calls.map(([init]) => JSON.parse(init.body).idempotency_key);
+    expect(keys).toEqual([keys[0], keys[0], keys[2], keys[2]]);
+    expect(keys[2]).not.toBe(keys[0]);
+  });
+
+  it("keeps the active diff and refetches an invalid hunk page", async () => {
+    const diff = {
+      id: "diff-1",
+      artifact_id: "artifact-1",
+      base_artifact_id: null,
+      base_file_id: null,
+      current_file_id: "file-1",
+      path: "main.py",
+      base_path: "",
+      change_type: "added",
+      base_sha256: null,
+      current_sha256: "b".repeat(64),
+      base_tree_sha256: null,
+      current_tree_sha256: "a".repeat(64),
+      stats: {
+        base_size_bytes: null,
+        current_size_bytes: 10,
+        base_line_count: null,
+        current_line_count: 1,
+        forced_review: false,
+        binary: false,
+        added_lines: 1,
+        deleted_lines: 0,
+        hunk_count: 0,
+        hunks_complete: true,
+        hunks_omitted: 0,
+        hunks_omitted_reason: "",
+        hunks_truncated: false,
+      },
+      has_hunks: false,
+      created_at: null,
+    };
+    const content = {
+      artifact_id: "artifact-1",
+      tree_sha256: diff.current_tree_sha256,
+      diff,
+      hunks_available: false,
+      unavailable_reason: "",
+      schema_version: "",
+      tool_version: "",
+      context_lines: 0,
+      truncated: false,
+      omitted_hunks: 0,
+      hunks: [],
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse(content))
+      .mockResolvedValueOnce(jsonResponse({ ...content, hunks: [null] }))
+      .mockResolvedValueOnce(jsonResponse(content));
+    vi.stubGlobal("fetch", fetchMock);
+    const store = useReviewWorkspaceStore();
+    await store.loadDiffContent("artifact-1", "diff-1");
+    const loaded = store.diffContent;
+
+    const error = await store
+      .loadDiffContent("artifact-1", "diff-1", "hunk-1")
+      .catch((error: unknown) => error);
+    expect(error).toBeInstanceOf(WorkspaceApiError);
+    expect(error).toMatchObject({ status: 200, code: "invalid_response" });
+    expect(store.diffContent).toBe(loaded);
+    await expect(store.loadDiffContent("artifact-1", "diff-1", "hunk-1")).resolves.toEqual(content);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 });

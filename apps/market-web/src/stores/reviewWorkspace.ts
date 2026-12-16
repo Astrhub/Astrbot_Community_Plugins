@@ -13,6 +13,16 @@ import type {
   StableRiskResponse,
 } from "@/types/artifacts";
 import { usePluginStore } from "./plugins";
+import {
+  parseArtifactDiffContentResponse,
+  parseArtifactDiffListResponse,
+  parseArtifactFileContentResponse,
+  parseArtifactFileListResponse,
+  parseReviewCommentEnvelope,
+  parseReviewCommentListResponse,
+  parseReviewHistoryResponse,
+  parseStableRiskResponse,
+} from "@/schemas/reviewWorkspace";
 
 type ReadResource = "files" | "fileContent" | "diffs" | "diffContent" | "comments" | "history";
 
@@ -38,6 +48,34 @@ export class WorkspaceApiError extends Error {
     this.status = status;
     this.code = code;
   }
+}
+
+export class WorkspaceReceiptError extends WorkspaceApiError {
+  constructor(status: number) {
+    super("工作台操作结果待确认，请先刷新核对", status, "invalid_response");
+  }
+}
+
+interface ApiResponse {
+  status: number;
+  payload: unknown;
+}
+
+const INVALID_RESPONSE_MESSAGE = "工作台响应格式异常，请稍后重试";
+
+// 响应体经 schema 校验后才写入状态或缓存，校验失败按 invalid_response 报错。
+function parseOrThrow<T>(response: ApiResponse, parse: (raw: unknown) => T | null): T {
+  const parsed = parse(response.payload);
+  if (parsed === null) {
+    throw new WorkspaceApiError(INVALID_RESPONSE_MESSAGE, response.status, "invalid_response");
+  }
+  return parsed;
+}
+
+function parseReceipt<T>(response: ApiResponse, parse: (raw: unknown) => T | null): T {
+  const parsed = parse(response.payload);
+  if (parsed === null) throw new WorkspaceReceiptError(response.status);
+  return parsed;
 }
 
 function recordValue(value: unknown): Record<string, unknown> {
@@ -90,6 +128,7 @@ export const useReviewWorkspaceStore = defineStore("review-workspace", () => {
   const historyHasMore = shallowRef(false);
   const historyCursor = shallowRef<string | null>(null);
   const historyLoaded = shallowRef(false);
+  const historyNeedsRefresh = shallowRef(false);
 
   const loadingFiles = shallowRef(false);
   const loadingFileContent = shallowRef(false);
@@ -133,6 +172,7 @@ export const useReviewWorkspaceStore = defineStore("review-workspace", () => {
   const controllers = new Map<ReadResource, AbortController>();
   const contentCache = new Map<string, ArtifactFileContentResponse>();
   const diffCache = new Map<string, ArtifactDiffContentResponse>();
+  const commentCreateKeys = new Map<string, string>();
   let generation = 0;
   let pendingMutations = 0;
 
@@ -140,30 +180,31 @@ export const useReviewWorkspaceStore = defineStore("review-workspace", () => {
     return usePluginStore().apiBaseUrl;
   }
 
-  async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  async function request(path: string, init: RequestInit = {}): Promise<ApiResponse> {
     const response = await fetch(`${apiBaseUrl()}${path}`, {
       credentials: "include",
       cache: "no-store",
       ...init,
     });
-    const payload = recordValue(await response.json().catch(() => ({})));
+    const payload: unknown = await response.json().catch(() => undefined);
     if (!response.ok) {
-      const detail = recordValue(payload.detail);
+      const data = recordValue(payload);
+      const detail = recordValue(data.detail);
       const message =
+        textValue(detail.error) ||
         textValue(detail.message) ||
-        textValue(payload.message) ||
-        textValue(payload.error) ||
-        textValue(payload.detail) ||
+        textValue(data.error) ||
+        textValue(data.message) ||
+        textValue(data.detail) ||
         `请求失败（HTTP ${response.status}）`;
       throw new WorkspaceApiError(
         message,
         response.status,
-        textValue(detail.code) || textValue(payload.code),
+        textValue(detail.code) || textValue(data.code),
       );
     }
-    return payload as T;
+    return { status: response.status, payload };
   }
-
   function resetForArtifact(artifactId: string): void {
     generation += 1;
     for (const controller of controllers.values()) controller.abort();
@@ -179,6 +220,7 @@ export const useReviewWorkspaceStore = defineStore("review-workspace", () => {
     historyHasMore.value = false;
     historyCursor.value = null;
     historyLoaded.value = false;
+    historyNeedsRefresh.value = false;
     contentCache.clear();
     diffCache.clear();
     for (const key of Object.keys(loadingRefs) as ReadResource[]) {
@@ -237,12 +279,14 @@ export const useReviewWorkspaceStore = defineStore("review-workspace", () => {
     resource: ReadResource,
     artifactId: string,
     path: string,
+    parse: (raw: unknown) => T | null,
     commit: (payload: T) => void,
   ): Promise<T | null> {
     const token = begin(resource, artifactId);
     try {
-      const payload = await request<T>(path, { signal: token.signal });
+      const response = await request(path, { signal: token.signal });
       if (!isCurrent(resource, token)) return null;
+      const payload = parseOrThrow(response, parse);
       commit(payload);
       return payload;
     } catch (error) {
@@ -263,6 +307,7 @@ export const useReviewWorkspaceStore = defineStore("review-workspace", () => {
       "files",
       artifactId,
       `/v1/artifacts/${encodeURIComponent(artifactId)}/files?${query}`,
+      parseArtifactFileListResponse,
       (payload) => {
         if (files.value && files.value.tree_sha256 !== payload.tree_sha256) contentCache.clear();
         files.value = payload;
@@ -291,6 +336,7 @@ export const useReviewWorkspaceStore = defineStore("review-workspace", () => {
       "fileContent",
       artifactId,
       `/v1/artifacts/${encodeURIComponent(artifactId)}/files/${encodeURIComponent(fileId)}/content?${query}`,
+      parseArtifactFileContentResponse,
       (payload) => {
         if (files.value && payload.tree_sha256 !== files.value.tree_sha256) {
           throw new WorkspaceApiError("文件树已变化，请刷新版本", 409, "artifact_tree_changed");
@@ -310,6 +356,7 @@ export const useReviewWorkspaceStore = defineStore("review-workspace", () => {
       "diffs",
       artifactId,
       `/v1/artifacts/${encodeURIComponent(artifactId)}/diff?${query}`,
+      parseArtifactDiffListResponse,
       (payload) => {
         if (diffs.value && diffs.value.tree_sha256 !== payload.tree_sha256) diffCache.clear();
         diffs.value = payload;
@@ -337,6 +384,7 @@ export const useReviewWorkspaceStore = defineStore("review-workspace", () => {
       "diffContent",
       artifactId,
       `/v1/artifacts/${encodeURIComponent(artifactId)}/diff/${encodeURIComponent(diffId)}${suffix}`,
+      parseArtifactDiffContentResponse,
       (payload) => {
         if (diffs.value && payload.tree_sha256 !== diffs.value.tree_sha256) {
           throw new WorkspaceApiError(
@@ -360,6 +408,7 @@ export const useReviewWorkspaceStore = defineStore("review-workspace", () => {
       "comments",
       artifactId,
       `/v1/artifacts/${encodeURIComponent(artifactId)}/comments?${query}`,
+      parseReviewCommentListResponse,
       (payload) => {
         comments.value = payload;
       },
@@ -371,20 +420,17 @@ export const useReviewWorkspaceStore = defineStore("review-workspace", () => {
     { reset = false, limit = 30 }: { reset?: boolean; limit?: number } = {},
   ): Promise<ReviewHistoryResponse | null> {
     prepareArtifact(artifactId);
-    if (reset) {
-      historyItems.value = [];
-      historyHasMore.value = false;
-      historyCursor.value = null;
-      historyLoaded.value = false;
-    } else if (loadingHistory.value || (historyItems.value.length && !historyHasMore.value)) {
+    if (!reset && (loadingHistory.value || (historyItems.value.length && !historyHasMore.value))) {
       return null;
     }
+    if (reset) historyNeedsRefresh.value = true;
     const query = new URLSearchParams({ limit: String(limit) });
     if (!reset && historyCursor.value) query.set("cursor", historyCursor.value);
     return runRead<ReviewHistoryResponse>(
       "history",
       artifactId,
       `/v1/artifacts/${encodeURIComponent(artifactId)}/history?${query}`,
+      parseReviewHistoryResponse,
       (payload) => {
         const existing = reset ? [] : historyItems.value;
         const seen = new Set(existing.map((item) => `${item.type}:${item.id}`));
@@ -395,6 +441,7 @@ export const useReviewWorkspaceStore = defineStore("review-workspace", () => {
         historyHasMore.value = payload.has_more;
         historyCursor.value = payload.next_cursor;
         historyLoaded.value = true;
+        if (reset) historyNeedsRefresh.value = false;
       },
     );
   }
@@ -425,37 +472,68 @@ export const useReviewWorkspaceStore = defineStore("review-workspace", () => {
     artifactId: string,
     path: string,
     body: Record<string, unknown>,
-    isNew = false,
+    mode: "update" | "create" | "replay" = "update",
   ): Promise<ReviewComment> {
     prepareArtifact(artifactId);
     const requestGeneration = generation;
     beginMutation();
     try {
-      const payload = await request<{ comment: ReviewComment }>(path, {
+      const response = await request(path, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body),
       });
+      const comment = parseReceipt(response, parseReviewCommentEnvelope);
       if (activeArtifactId.value === artifactId && generation === requestGeneration) {
-        useCached("comments");
-        upsertComment(payload.comment, isNew);
+        if (mode === "replay") {
+          await loadComments(artifactId, comments.value ?? undefined).catch(() => null);
+        } else {
+          useCached("comments");
+          upsertComment(comment, mode === "create");
+        }
       }
-      return payload.comment;
+      return comment;
     } finally {
       endMutation();
     }
   }
 
-  function createComment(
+  async function createComment(
     artifactId: string,
     input: ReviewCommentCreateInput,
   ): Promise<ReviewComment> {
-    return commentRequest(
+    const key = JSON.stringify([
       artifactId,
-      `/v1/admin/artifacts/${encodeURIComponent(artifactId)}/comments`,
-      { ...input, idempotency_key: requestKey("review-comment") },
-      true,
-    );
+      input.file_id,
+      input.side,
+      input.line_start,
+      input.line_end,
+      input.body,
+      input.diff_id,
+      input.hunk_id,
+      input.source_thread_id,
+    ]);
+    const existingKey = commentCreateKeys.get(key);
+    const idempotencyKey = existingKey ?? requestKey("review-comment");
+    commentCreateKeys.set(key, idempotencyKey);
+    try {
+      const comment = await commentRequest(
+        artifactId,
+        `/v1/admin/artifacts/${encodeURIComponent(artifactId)}/comments`,
+        { ...input, idempotency_key: idempotencyKey },
+        existingKey ? "replay" : "create",
+      );
+      if (commentCreateKeys.get(key) === idempotencyKey) commentCreateKeys.delete(key);
+      return comment;
+    } catch (error) {
+      if (
+        !(error instanceof TypeError || error instanceof WorkspaceReceiptError) &&
+        commentCreateKeys.get(key) === idempotencyKey
+      ) {
+        commentCreateKeys.delete(key);
+      }
+      throw error;
+    }
   }
 
   function mutateComment(
@@ -488,7 +566,7 @@ export const useReviewWorkspaceStore = defineStore("review-workspace", () => {
     prepareArtifact(artifactId);
     beginMutation();
     try {
-      return await request<StableRiskResponse>(
+      const response = await request(
         `/v1/admin/artifacts/${encodeURIComponent(artifactId)}/findings/${encodeURIComponent(findingId)}/stable-risk`,
         {
           method: "POST",
@@ -501,6 +579,7 @@ export const useReviewWorkspaceStore = defineStore("review-workspace", () => {
           }),
         },
       );
+      return parseReceipt(response, parseStableRiskResponse);
     } finally {
       endMutation();
     }
@@ -517,6 +596,7 @@ export const useReviewWorkspaceStore = defineStore("review-workspace", () => {
     historyHasMore,
     historyCursor,
     historyLoaded,
+    historyNeedsRefresh,
     loadingFiles,
     loadingFileContent,
     loadingDiffs,

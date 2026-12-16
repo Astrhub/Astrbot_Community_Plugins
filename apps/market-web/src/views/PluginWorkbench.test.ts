@@ -4,13 +4,16 @@ import { flushPromises, mount } from "@vue/test-utils";
 import { createPinia, type Pinia } from "pinia";
 import { NMessageProvider } from "naive-ui";
 import { createMemoryHistory, createRouter, RouterView } from "vue-router";
+import ArtifactSubmissionPanel from "@/components/workbench/ArtifactSubmissionPanel.vue";
+import ReviewCommentThread from "@/components/workbench/ReviewCommentThread.vue";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { usePluginStore } from "@/stores/plugins";
 import { useAuthStore } from "@/stores/auth";
 import { useArtifactStore } from "@/stores/artifacts";
+import { useReviewWorkspaceStore } from "@/stores/reviewWorkspace";
 import PluginWorkbench from "./PluginWorkbenchPage.vue";
 
-async function openWorkbench(pinia: Pinia, path: string) {
+async function openWorkbench(pinia: Pinia, path: string, { renderEvidence = false } = {}) {
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [
@@ -28,9 +31,12 @@ async function openWorkbench(pinia: Pinia, path: string) {
       global: {
         plugins: [pinia, router],
         stubs: {
-          PluginReviewWorkspace: {
-            template: '<div><slot name="header" /><slot name="sidebar" /></div>',
-          },
+          PluginReviewWorkspace: renderEvidence
+            ? false
+            : {
+                template:
+                  '<div><slot name="header" /><slot name="sidebar" /><slot name="submission" /></div>',
+              },
           ThemeModeButton: true,
         },
       },
@@ -57,6 +63,88 @@ function queuePage(items: unknown[], offset = 0, hasMore = false) {
   return Response.json({ items, offset, limit: 20, has_more: hasMore });
 }
 
+function artifact(id: string, pluginId = "astrbot_plugin_queue_1") {
+  return {
+    id,
+    plugin_id: pluginId,
+    version: "1.0.0",
+    normalized_version: "1.0.0",
+    source_type: "upload",
+    archive_sha256: "a".repeat(64),
+    size_bytes: 128,
+    review_status: "pending_review",
+    publication_status: "unpublished",
+    risk_level: "none",
+    created_at: "2026-07-10T00:00:00Z",
+    updated_at: "2026-07-10T00:00:00Z",
+  };
+}
+
+const treeSha = "b".repeat(64);
+
+function file(artifactId: string, id: string) {
+  return {
+    id,
+    artifact_id: artifactId,
+    path: "main.py",
+    language: "python",
+    mime_type: "text/x-python",
+    sha256: "c".repeat(64),
+    size_bytes: 10,
+    line_count: 1,
+    is_text: true,
+    is_entrypoint: true,
+    is_reachable: true,
+    graph_status: "complete",
+    content_available: true,
+  };
+}
+
+function diff(artifactId: string, id: string) {
+  return {
+    id,
+    artifact_id: artifactId,
+    base_artifact_id: null,
+    base_file_id: null,
+    current_file_id: "file",
+    path: "main.py",
+    base_path: "",
+    change_type: "added",
+    base_sha256: null,
+    current_sha256: "c".repeat(64),
+    base_tree_sha256: null,
+    current_tree_sha256: treeSha,
+    stats: {
+      base_size_bytes: null,
+      current_size_bytes: 10,
+      base_line_count: null,
+      current_line_count: 1,
+      forced_review: false,
+      binary: false,
+      added_lines: 1,
+      deleted_lines: 0,
+      hunk_count: 0,
+      hunks_complete: true,
+      hunks_omitted: 0,
+      hunks_omitted_reason: "",
+      hunks_truncated: false,
+    },
+    has_hunks: false,
+    created_at: null,
+  };
+}
+
+function evidencePage(artifactId: string, items: unknown[] = []) {
+  return Response.json({
+    artifact_id: artifactId,
+    tree_sha256: treeSha,
+    items,
+    total: items.length,
+    limit: 20,
+    offset: 0,
+  });
+}
+
 function adminPinia() {
   const pinia = createPinia();
   const auth = useAuthStore(pinia);
@@ -76,18 +164,49 @@ function serveQueue(
     if (url.pathname.startsWith(groupsPath)) return handle(url);
     const pending = evidence?.(url);
     if (pending) return pending;
-    const artifact = url.pathname.match(/^\/v1\/artifacts\/([^/]+)(?:\/review-context)?$/);
-    if (artifact) {
-      return Response.json({
-        artifact: { id: artifact[1] },
-        runs: [],
-        findings: [],
-        decisions: [],
-      });
-    }
-    return queuePage([]);
+    return artifactResponse(url.pathname);
   });
   return requests;
+}
+
+function artifactResponse(pathname: string): Response {
+  const match = pathname.match(/^\/v1\/artifacts\/([^/]+)(?:\/(.+))?$/);
+  if (!match) return queuePage([]);
+  const [, id = "", resource = ""] = match;
+  if (resource === "files" || resource === "diff") return evidencePage(id);
+  if (resource === "comments") {
+    return Response.json({ artifact_id: id, items: [], total: 0, limit: 20, offset: 0 });
+  }
+  if (resource.startsWith("files/")) {
+    const fileId = resource.split("/")[1]!;
+    return Response.json({
+      artifact_id: id,
+      tree_sha256: treeSha,
+      file: file(id, fileId),
+      encoding: "utf-8",
+      start_line: 1,
+      end_line: 1,
+      total_lines: 1,
+      truncated: false,
+      lines: [{ number: 1, text: "pass" }],
+    });
+  }
+  if (resource.startsWith("diff/")) {
+    return Response.json({
+      artifact_id: id,
+      tree_sha256: treeSha,
+      diff: diff(id, resource.slice("diff/".length)),
+      hunks_available: false,
+      unavailable_reason: "",
+      schema_version: "",
+      tool_version: "",
+      context_lines: 0,
+      truncated: false,
+      omitted_hunks: 0,
+      hunks: [],
+    });
+  }
+  return Response.json({ artifact: artifact(id), runs: [], findings: [], decisions: [] });
 }
 
 afterEach(() => vi.unstubAllGlobals());
@@ -128,13 +247,205 @@ describe("workbench navigation", () => {
     }
   });
 
+  it.each(["upload", "github"] as const)(
+    "checks the list without resubmitting or selecting after a damaged %s receipt",
+    async (source) => {
+      const pinia = createPinia();
+      const auth = useAuthStore(pinia);
+      auth.currentUser = { id: "owner" };
+      vi.spyOn(auth, "loadCurrentUser").mockResolvedValue();
+      vi.spyOn(usePluginStore(pinia), "loadMyPlugins").mockResolvedValue([]);
+      const list =
+        source === "upload"
+          ? Response.json({ items: [artifact("submitted")] })
+          : Response.json({ detail: "暂时无法读取版本列表" }, { status: 503 });
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(Response.json({ items: [] }))
+        .mockResolvedValueOnce(Response.json({}, { status: 201 }))
+        .mockResolvedValueOnce(list);
+      vi.stubGlobal("fetch", fetchMock);
+      const { router, wrapper } = await openWorkbench(pinia, "/plugin-workbench");
+      try {
+        const panel = wrapper.getComponent(ArtifactSubmissionPanel);
+        const input = { pluginId: "astrbot_plugin_queue_1", supersedesArtifactId: "" };
+        if (source === "upload") {
+          panel.vm.$emit("upload", { ...input, file: new File(["zip"], "plugin.zip") });
+        } else {
+          panel.vm.$emit("github", { ...input, sourceRef: "main" });
+        }
+        await flushPromises();
+
+        expect(
+          fetchMock.mock.calls.map(([url, init]) => [
+            new URL(url, "https://market.example").pathname,
+            init.method ?? "GET",
+          ]),
+        ).toEqual([
+          ["/v1/me/artifacts", "GET"],
+          [`/v1/plugins/astrbot_plugin_queue_1/artifacts/${source}`, "POST"],
+          ["/v1/me/artifacts", "GET"],
+        ]);
+        if (source === "upload") {
+          expect(useArtifactStore(pinia).items.map((item) => item.id)).toEqual(["submitted"]);
+        } else {
+          expect(document.body.textContent).toContain("暂时无法读取版本列表");
+        }
+        expect(router.currentRoute.value.query.artifact).toBeUndefined();
+        expect(document.body.textContent).toContain("构件操作结果待确认");
+        expect(document.body.textContent).not.toContain("已进入隔离队列");
+      } finally {
+        wrapper.unmount();
+        router.options.history.destroy();
+      }
+    },
+  );
+
+  it("reloads the current comment page and offers a history retry after a damaged receipt", async () => {
+    const pinia = adminPinia();
+    const store = useReviewWorkspaceStore(pinia);
+    const commentsPath = "/v1/artifacts/v1/comments";
+    const historyPath = "/v1/artifacts/v1/history";
+    const resolvePath = "/v1/admin/artifacts/v1/comments/thread/resolve";
+    const historyPage = () =>
+      Response.json({ artifact_id: "v1", items: [], has_more: false, next_cursor: null });
+    const history = vi
+      .fn()
+      .mockImplementationOnce(historyPage)
+      .mockResolvedValueOnce(Response.json({}))
+      .mockImplementationOnce(historyPage);
+    const requests = serveQueue(
+      () => queuePage([queueGroup(1)]),
+      (url) => {
+        if (url.pathname === historyPath) return history(url);
+        if (url.pathname === resolvePath) return Promise.resolve(Response.json({}));
+        if (url.pathname === commentsPath) {
+          return Promise.resolve(
+            Response.json({
+              artifact_id: "v1",
+              items: [],
+              total: 15,
+              limit: Number(url.searchParams.get("limit")),
+              offset: Number(url.searchParams.get("offset")),
+            }),
+          );
+        }
+      },
+    );
+    const { router, wrapper } = await openWorkbench(
+      pinia,
+      "/plugin-workbench?artifact=v1&view=history",
+      {
+        renderEvidence: true,
+      },
+    );
+    try {
+      await store.loadComments("v1", { limit: 10, offset: 10 });
+      const beforeMutation = requests.length;
+      wrapper
+        .getComponent(ReviewCommentThread)
+        .vm.$emit("resolve", { threadId: "thread", version: 1 });
+      await flushPromises();
+
+      expect(requests.slice(beforeMutation).map((url) => url.pathname + url.search)).toEqual([
+        resolvePath,
+        `${commentsPath}?limit=10&offset=10`,
+        `${historyPath}?limit=30`,
+      ]);
+      await wrapper.get("button.history-panel__retry").trigger("click");
+      await flushPromises();
+      expect(requests.slice(beforeMutation + 3).map((url) => url.pathname + url.search)).toEqual([
+        `${historyPath}?limit=30`,
+      ]);
+    } finally {
+      wrapper.unmount();
+      router.options.history.destroy();
+    }
+  });
+
+  it("retries a failed history reset on tab return without dropping the loaded page", async () => {
+    const pinia = adminPinia();
+    const store = useReviewWorkspaceStore(pinia);
+    const page = (id: string, cursor: string | null = null) =>
+      Response.json({
+        artifact_id: "v1",
+        items: [
+          {
+            id,
+            type: "run",
+            occurred_at: "",
+            source: "system",
+            actor_nickname: "",
+            actor_role: "system",
+            idempotency_key: "",
+            policy_version_id: null,
+            payload: {},
+          },
+        ],
+        has_more: cursor !== null,
+        next_cursor: cursor,
+      });
+    const retry = Promise.withResolvers<Response>();
+    const history = vi
+      .fn()
+      .mockResolvedValueOnce(page("first", "next"))
+      .mockResolvedValueOnce(Response.json({}))
+      .mockResolvedValueOnce(page("more"))
+      .mockReturnValueOnce(retry.promise);
+    serveQueue(
+      () => queuePage([queueGroup(1)]),
+      (url) => (url.pathname === "/v1/artifacts/v1/history" ? history(url) : undefined),
+    );
+    const { router, wrapper } = await openWorkbench(
+      pinia,
+      "/plugin-workbench?artifact=v1&view=history",
+    );
+    const summary = "/plugin-workbench?artifact=v1";
+    const historyTab = summary + "&view=history";
+    try {
+      expect(store.historyLoaded).toBe(true);
+      await router.replace(summary);
+      await expect(store.loadHistory("v1", { reset: true })).rejects.toMatchObject({
+        code: "invalid_response",
+      });
+      expect(store.historyItems.map((item) => item.id)).toEqual(["first"]);
+      expect(store.historyCursor).toBe("next");
+      expect(store.historyHasMore).toBe(true);
+      expect(store.historyLoaded).toBe(true);
+
+      await store.loadHistory("v1");
+      expect(history.mock.calls[2]![0].searchParams.get("cursor")).toBe("next");
+      expect(store.historyNeedsRefresh).toBe(true);
+      await router.replace(historyTab);
+      await flushPromises();
+      expect(history).toHaveBeenCalledTimes(4);
+      expect(history.mock.calls[3]![0].searchParams.has("cursor")).toBe(false);
+      await router.replace(summary);
+      await router.replace(historyTab);
+      await flushPromises();
+      expect(history).toHaveBeenCalledTimes(4);
+
+      retry.resolve(page("refreshed"));
+      await flushPromises();
+      expect(store.historyItems.map((item) => item.id)).toEqual(["refreshed"]);
+      expect(store.historyNeedsRefresh).toBe(false);
+      await router.replace(summary);
+      await router.replace(historyTab);
+      await flushPromises();
+      expect(history).toHaveBeenCalledTimes(4);
+    } finally {
+      retry.resolve(page("refreshed"));
+      wrapper.unmount();
+      router.options.history.destroy();
+    }
+  });
+
   it.each(["files", "diff"])("keeps a pending %s selection across queue changes", async (view) => {
     const pinia = createPinia();
     const auth = useAuthStore(pinia);
     auth.currentUser = { id: "reviewer", role: "admin" };
     vi.spyOn(auth, "loadCurrentUser").mockResolvedValue();
     const pending = Promise.withResolvers<Response>();
-    const empty = { items: [], limit: 20, offset: 0, has_more: false, tree_sha256: "tree" };
     let reads = 0;
     vi.stubGlobal("fetch", async (input: string) => {
       const { pathname, searchParams } = new URL(input, "https://market.example");
@@ -148,10 +459,7 @@ describe("workbench navigation", () => {
         if (++reads === 1) return Response.json({ message: "索引暂不可用" }, { status: 503 });
         return pending.promise;
       }
-      if (pathname === "/v1/artifacts/v" || pathname.endsWith("/review-context")) {
-        return Response.json({ artifact: { id: "v" }, runs: [], findings: [], decisions: [] });
-      }
-      return Response.json(empty);
+      return artifactResponse(pathname);
     });
     const { router, wrapper } = await openWorkbench(pinia, "/plugin-workbench?artifact=v");
     try {
@@ -161,7 +469,7 @@ describe("workbench navigation", () => {
       await router.replace({ query: { artifact: "v", view, status: "all", page: "2" } });
       await flushPromises();
       pending.resolve(
-        Response.json({ ...empty, items: [{ id: "target", current_file_id: "file" }] }),
+        evidencePage("v", [view === "files" ? file("v", "target") : diff("v", "target")]),
       );
       await flushPromises();
       expect(reads).toBe(2);
@@ -190,7 +498,11 @@ describe("workbench navigation", () => {
       }
       expect(searchParams.has("after") || searchParams.has("before")).toBe(false);
       const offset = Number(searchParams.get("offset"));
-      return queuePage([{ id: offset === 20 ? "last" : "v21" }], offset, offset === 0);
+      return queuePage(
+        [artifact(offset === 20 ? "last" : "v21", tail.plugin_id)],
+        offset,
+        offset === 0,
+      );
     });
     const evidence = { artifact: "history", view: "diff", file: "f", diff: "d" };
     const { wrapper, router } = await openWorkbench(
@@ -291,7 +603,7 @@ describe("workbench navigation", () => {
         group.version_count = 21;
         return queuePage([], offset);
       }
-      return queuePage([{ id: "last" }], offset);
+      return queuePage([artifact("last", group.plugin_id)], offset);
     });
     const { router, wrapper } = await openWorkbench(
       adminPinia(),
@@ -335,7 +647,7 @@ describe("workbench navigation", () => {
       tail.resolve(queuePage([]));
       await flushPromises();
       expect(correcting).toBe(true);
-      files.resolve(Response.json({ items: [{ id: "first-file" }] }));
+      files.resolve(evidencePage("h", [file("h", "first-file")]));
       await flushPromises();
       correction.resolve();
       await flushPromises();
