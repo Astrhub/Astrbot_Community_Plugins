@@ -1,0 +1,470 @@
+{
+  "schema_version": "1.2",
+  "request_id": "xrv_01JC8Z3K7Q4M2X9B6T5W8R1V7E",
+  "attempt": 1,
+  "artifact_id": "artifact_01JC8Z3K7Q4M2X9B6T5W8R1V7E",
+  "policy_version_id": "policy_2026_12_external_v1",
+  "archive_sha256": "aef217199c1b0be784fa72f1a38f87b2d3096d910459855780fe6aa948a018b1",
+  "sequence": 3,
+  "status": "completed",
+  "engine": {
+    "name": "astrbot-external-reviewer",
+    "version": "1.2.0",
+    "snapshot": {
+      "meta": {
+        "image": "reviewer-1.2.0",
+        "build": "20261219"
+      }
+    }
+  },
+  "started_at": "2026-12-19T03:04:10+00:00",
+  "completed_at": "2026-12-19T03:06:05+00:00",
+  "source_verification": {
+    "archive_sha256": "aef217199c1b0be784fa72f1a38f87b2d3096d910459855780fe6aa948a018b1",
+    "tree_sha256": "e6fce3888557906819cf2300146a6e9aadbaa27d6b48e9bb26f282d6c3a29262",
+    "archive_size_bytes": 823,
+    "base_archive_sha256": "60fb613d4c547f417c47255174fe49c93cb2a305245f58cd89ff791a8f78cac0",
+    "base_tree_sha256": "ff218cb0a11a1472a2d0b5b493a66d9a016fb9398430b776ee31ba4a59b491dd",
+    "scope": "incremental"
+  },
+  "checks": [
+    {
+      "status": "completed",
+      "duration_ms": 180,
+      "version": "archive-verify-1.0.0",
+      "reason": "",
+      "id": "archive_verify",
+      "meta": {},
+      "scope": "incremental",
+      "archive_sha256": "aef217199c1b0be784fa72f1a38f87b2d3096d910459855780fe6aa948a018b1",
+      "tree_sha256": "e6fce3888557906819cf2300146a6e9aadbaa27d6b48e9bb26f282d6c3a29262",
+      "archive_size_bytes": 823,
+      "base_archive_sha256": "60fb613d4c547f417c47255174fe49c93cb2a305245f58cd89ff791a8f78cac0",
+      "base_tree_sha256": "ff218cb0a11a1472a2d0b5b493a66d9a016fb9398430b776ee31ba4a59b491dd",
+      "changed_path_count": 1,
+      "changed_paths": [
+        "main.py"
+      ]
+    },
+    {
+      "status": "completed",
+      "duration_ms": 950,
+      "version": "static-rules-v3",
+      "reason": "",
+      "id": "static_ast_graph",
+      "meta": {},
+      "static": {
+        "ruleset_version": "py-rules-v3",
+        "scanned_file_count": 4,
+        "finding_count": 1,
+        "entrypoints": [
+          "main.py"
+        ]
+      },
+      "import_graph": {
+        "tool_version": "import-graph-v2",
+        "complete": true,
+        "node_count": 6,
+        "edge_count": 5,
+        "reachable_path_count": 2,
+        "unreachable_path_count": 0,
+        "entrypoints": [
+          "main.py"
+        ]
+      }
+    },
+    {
+      "status": "completed",
+      "duration_ms": 320,
+      "version": "yara-4.5.4",
+      "reason": "",
+      "id": "yara_offline",
+      "meta": {},
+      "ruleset_version": "astrbot-2026.12",
+      "ruleset_sha256": "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a",
+      "ruleset_activated_at": "2026-12-01T00:00:00Z",
+      "scanned_file_count": 4,
+      "match_count": 0
+    },
+    {
+      "status": "completed",
+      "duration_ms": 95000,
+      "version": "probe-1.4.0",
+      "reason": "",
+      "id": "runtime",
+      "meta": {
+        "worker": "sandbox-a"
+      },
+      "target": {
+        "name": "runtime:4.26.6:python-3.12",
+        "role": "fixed",
+        "astrbot": "4.26.6",
+        "python": "3.12",
+        "image_digest": "",
+        "astrbot_commit": "5d10e0d428b41308cc63215db00359c61ee17195"
+      },
+      "astrbot_version": "4.26.6",
+      "python_version": "3.12",
+      "resolved_python_version": "3.12.3",
+      "container_image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+      "astrbot_commit": "5d10e0d428b41308cc63215db00359c61ee17195",
+      "install": "passed",
+      "smoke": "passed",
+      "network": "passed",
+      "install_profile": "pypi-only-v1",
+      "smoke_profile": "none",
+      "violation_count": 0,
+      "install_message": "",
+      "smoke_message": "",
+      "sbom_sha256": "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c"
+    },
+    {
+      "status": "completed",
+      "duration_ms": 95000,
+      "version": "probe-1.4.0",
+      "reason": "",
+      "id": "runtime",
+      "meta": {
+        "worker": "sandbox-a"
+      },
+      "target": {
+        "name": "runtime:minimum",
+        "role": "minimum",
+        "astrbot": "4.27.1",
+        "python": "3.12",
+        "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+        "astrbot_commit": ""
+      },
+      "astrbot_version": "4.27.1",
+      "python_version": "3.12",
+      "resolved_python_version": "3.12.3",
+      "container_image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+      "astrbot_commit": "",
+      "install": "passed",
+      "smoke": "passed",
+      "network": "passed",
+      "install_profile": "pypi-only-v1",
+      "smoke_profile": "none",
+      "violation_count": 0,
+      "install_message": "",
+      "smoke_message": "",
+      "sbom_sha256": "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c"
+    },
+    {
+      "status": "completed",
+      "duration_ms": 95000,
+      "version": "probe-1.4.0",
+      "reason": "",
+      "id": "runtime",
+      "meta": {
+        "worker": "sandbox-a"
+      },
+      "target": {
+        "name": "runtime:shadow",
+        "role": "shadow",
+        "astrbot": "4.27.1",
+        "python": "3.12",
+        "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+        "astrbot_commit": ""
+      },
+      "astrbot_version": "4.27.1",
+      "python_version": "3.12",
+      "resolved_python_version": "3.12.3",
+      "container_image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+      "astrbot_commit": "",
+      "install": "passed",
+      "smoke": "passed",
+      "network": "passed",
+      "install_profile": "pypi-only-v1",
+      "smoke_profile": "none",
+      "violation_count": 0,
+      "install_message": "",
+      "smoke_message": "",
+      "sbom_sha256": "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c"
+    },
+    {
+      "status": "completed",
+      "duration_ms": 4200,
+      "version": "osv-audit-0.9.2",
+      "reason": "",
+      "id": "osv_dependency",
+      "meta": {},
+      "target": {
+        "name": "runtime:4.26.6:python-3.12",
+        "role": "fixed",
+        "astrbot": "4.26.6",
+        "python": "3.12",
+        "image_digest": "",
+        "astrbot_commit": "5d10e0d428b41308cc63215db00359c61ee17195"
+      },
+      "astrbot_version": "4.26.6",
+      "python_version": "3.12",
+      "advisory_source": "osv-ecosystems-2026-12-19",
+      "advisory_generated_at": "2026-12-19T02:00:00Z",
+      "advisory_sha256": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+      "sbom_sha256": "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c",
+      "package_count": 212,
+      "vulnerability_count": 0,
+      "denied_license_count": 0,
+      "dependency_conflict_count": 0,
+      "direct_url_count": 0,
+      "vcs_count": 0
+    },
+    {
+      "status": "completed",
+      "duration_ms": 4200,
+      "version": "osv-audit-0.9.2",
+      "reason": "",
+      "id": "osv_dependency",
+      "meta": {},
+      "target": {
+        "name": "runtime:minimum",
+        "role": "minimum",
+        "astrbot": "4.27.1",
+        "python": "3.12",
+        "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+        "astrbot_commit": ""
+      },
+      "astrbot_version": "4.27.1",
+      "python_version": "3.12",
+      "advisory_source": "osv-ecosystems-2026-12-19",
+      "advisory_generated_at": "2026-12-19T02:00:00Z",
+      "advisory_sha256": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+      "sbom_sha256": "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c",
+      "package_count": 212,
+      "vulnerability_count": 0,
+      "denied_license_count": 0,
+      "dependency_conflict_count": 0,
+      "direct_url_count": 0,
+      "vcs_count": 0
+    },
+    {
+      "status": "completed",
+      "duration_ms": 4200,
+      "version": "osv-audit-0.9.2",
+      "reason": "",
+      "id": "osv_dependency",
+      "meta": {},
+      "target": {
+        "name": "runtime:shadow",
+        "role": "shadow",
+        "astrbot": "4.27.1",
+        "python": "3.12",
+        "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+        "astrbot_commit": ""
+      },
+      "astrbot_version": "4.27.1",
+      "python_version": "3.12",
+      "advisory_source": "osv-ecosystems-2026-12-19",
+      "advisory_generated_at": "2026-12-19T02:00:00Z",
+      "advisory_sha256": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+      "sbom_sha256": "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c",
+      "package_count": 212,
+      "vulnerability_count": 0,
+      "denied_license_count": 0,
+      "dependency_conflict_count": 0,
+      "direct_url_count": 0,
+      "vcs_count": 0
+    },
+    {
+      "status": "completed",
+      "duration_ms": 2100,
+      "version": "netobserve-0.3.1",
+      "reason": "",
+      "id": "egress_observation",
+      "meta": {},
+      "install_profile": "pypi-only-v1",
+      "observed_domain_count": 2,
+      "violation_count": 0,
+      "event_count": 2,
+      "events": [
+        {
+          "event_id": "evt_01",
+          "phase": "install",
+          "host": "pypi.org",
+          "port": 443,
+          "protocol": "tcp",
+          "allowed": true,
+          "observed_at": "2026-12-19T03:04:10Z"
+        },
+        {
+          "event_id": "evt_02",
+          "phase": "install",
+          "host": "files.pythonhosted.org",
+          "port": 443,
+          "protocol": "tcp",
+          "allowed": true,
+          "observed_at": "2026-12-19T03:04:10Z"
+        }
+      ]
+    },
+    {
+      "status": "completed",
+      "duration_ms": 5400,
+      "version": "triage-v2",
+      "reason": "",
+      "id": "triage_small_llm",
+      "meta": {},
+      "model": "small-review-model",
+      "prompt_version": "triage-prompt-v2",
+      "deterministic": false,
+      "input_tokens": 4120,
+      "output_tokens": 310,
+      "cost_microusd": 120,
+      "truncated": false
+    },
+    {
+      "status": "skipped",
+      "duration_ms": 0,
+      "version": "ocr-v1",
+      "reason": "ocr_not_warranted",
+      "id": "ocr_deep_review",
+      "meta": {},
+      "model": "",
+      "prompt_version": "",
+      "deterministic": false,
+      "image_count": 0,
+      "page_count": 0,
+      "cost_microusd": 0,
+      "budget_exhausted": false
+    }
+  ],
+  "coverage": {
+    "required_checks": [
+      "archive_verify",
+      "static_ast_graph",
+      "yara_offline",
+      "runtime",
+      "osv_dependency",
+      "egress_observation",
+      "triage_small_llm"
+    ],
+    "completed": [
+      "archive_verify",
+      "static_ast_graph",
+      "yara_offline",
+      "runtime",
+      "osv_dependency",
+      "egress_observation",
+      "triage_small_llm"
+    ],
+    "blocked": [],
+    "skipped": [
+      "ocr_deep_review"
+    ],
+    "degraded": [],
+    "failed": [],
+    "complete": true,
+    "targets": [
+      {
+        "target": {
+          "name": "runtime:4.26.6:python-3.12",
+          "role": "fixed",
+          "astrbot": "4.26.6",
+          "python": "3.12",
+          "image_digest": "",
+          "astrbot_commit": "5d10e0d428b41308cc63215db00359c61ee17195"
+        },
+        "checks": {
+          "runtime": "completed",
+          "osv_dependency": "completed"
+        }
+      },
+      {
+        "target": {
+          "name": "runtime:minimum",
+          "role": "minimum",
+          "astrbot": "4.27.1",
+          "python": "3.12",
+          "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+          "astrbot_commit": ""
+        },
+        "checks": {
+          "runtime": "completed",
+          "osv_dependency": "completed"
+        }
+      },
+      {
+        "target": {
+          "name": "runtime:shadow",
+          "role": "shadow",
+          "astrbot": "4.27.1",
+          "python": "3.12",
+          "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+          "astrbot_commit": ""
+        },
+        "checks": {
+          "runtime": "completed",
+          "osv_dependency": "completed"
+        }
+      }
+    ]
+  },
+  "findings": [
+    {
+      "check_id": "static_ast_graph",
+      "rule_id": "PY006",
+      "severity": "low",
+      "category": "dynamic_execution",
+      "message": "Version lookup reads a remote resource (co-occurrence only).",
+      "suggestion": "",
+      "path": "main.py",
+      "line_start": 1,
+      "line_end": 1,
+      "file_sha256": "8a2383078179921f0d75b7f9e76231b07eb18335443f1984a2a495988dd4c542",
+      "evidence_excerpt": "from astrbot.api.star import Context",
+      "deterministic": true,
+      "confidence": null,
+      "event_id": null,
+      "advisory_id": null,
+      "package_name": null,
+      "package_version": null
+    },
+    {
+      "check_id": "egress_observation",
+      "rule_id": "EGRESS001",
+      "severity": "info",
+      "category": "network",
+      "message": "Package index access during install.",
+      "suggestion": "",
+      "path": null,
+      "line_start": null,
+      "line_end": null,
+      "file_sha256": null,
+      "evidence_excerpt": "pypi.org:443",
+      "deterministic": true,
+      "confidence": null,
+      "event_id": "evt_01",
+      "advisory_id": null,
+      "package_name": null,
+      "package_version": null
+    },
+    {
+      "check_id": "triage_small_llm",
+      "rule_id": "LLM_TRIAGE",
+      "severity": "info",
+      "category": "summary",
+      "message": "No risky behavior beyond the static finding.",
+      "suggestion": "",
+      "path": null,
+      "line_start": null,
+      "line_end": null,
+      "file_sha256": null,
+      "evidence_excerpt": "import astrbot.api.star only",
+      "deterministic": true,
+      "confidence": 0.93,
+      "event_id": null,
+      "advisory_id": null,
+      "package_name": null,
+      "package_version": null
+    }
+  ],
+  "suggested_category": "utility",
+  "risk_level": "low",
+  "recommendation": "manual_review",
+  "summary": "One low static finding needs a human decision.",
+  "key_points": [
+    "Only main.py changed.",
+    "No malware or dependency findings."
+  ]
+}

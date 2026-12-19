@@ -207,6 +207,12 @@ function statusLabel(status: ReviewPolicyRecord["status"]): string {
   return { draft: "草稿", active: "生效", retired: "已退役" }[status];
 }
 
+function workerLabel(kind: string): string {
+  if (kind === "artifact_worker") return "Artifact Worker";
+  if (kind === "external_reviewer") return "External Reviewer";
+  return "Runtime Runner";
+}
+
 function statusType(status: ReviewPolicyRecord["status"]): "default" | "success" | "warning" {
   return status === "active" ? "success" : status === "draft" ? "warning" : "default";
 }
@@ -269,10 +275,9 @@ function formatDuration(milliseconds: number): string {
           <div class="worker-grid">
             <div v-for="worker in operations.health.workers" :key="worker.kind" class="worker-row">
               <div>
-                <strong>{{
-                  worker.kind === "artifact_worker" ? "Artifact Worker" : "Runtime Runner"
-                }}</strong>
+                <strong>{{ workerLabel(worker.kind) }}</strong>
                 <span>{{ worker.active_count }} / {{ worker.capacity }} 活跃</span>
+                <span v-if="worker.queue_length > 0">{{ worker.queue_length }} 排队</span>
               </div>
               <div class="worker-row__state">
                 <NTag size="small" :type="healthType(worker.status)" :bordered="false">

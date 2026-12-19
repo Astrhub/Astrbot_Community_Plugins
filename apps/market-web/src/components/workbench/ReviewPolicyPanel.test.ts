@@ -58,6 +58,20 @@ function operations(): ReviewOperationsResponse {
           stale_instances: 0,
           capacity: 4,
           active_count: 1,
+          queue_length: 0,
+          last_observed_at: "2026-07-17T00:00:00Z",
+          reasons: [],
+        },
+        {
+          kind: "external_reviewer",
+          status: "ready",
+          ready: true,
+          degraded: false,
+          live_instances: 1,
+          stale_instances: 0,
+          capacity: 1,
+          active_count: 1,
+          queue_length: 3,
           last_observed_at: "2026-07-17T00:00:00Z",
           reasons: [],
         },
@@ -70,6 +84,7 @@ function operations(): ReviewOperationsResponse {
           stale_instances: 0,
           capacity: 0,
           active_count: 0,
+          queue_length: 0,
           last_observed_at: null,
           reasons: ["runtime_runner_heartbeat_missing"],
         },
@@ -182,7 +197,9 @@ describe("ReviewPolicyPanel", () => {
     await flushPromises();
 
     expect(wrapper.text()).toContain("Artifact Worker");
+    expect(wrapper.text()).toContain("External Reviewer");
     expect(wrapper.text()).toContain("Runtime Runner");
+    expect(wrapper.text()).toContain("3 排队");
     expect(wrapper.text()).toContain("24 小时指标");
     expect(wrapper.text()).toContain("static");
     expect(wrapper.text()).not.toContain("worker_id");

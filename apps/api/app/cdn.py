@@ -20,6 +20,7 @@ from .artifacts.archive import (
     resolved_github_repo_url,
 )
 from .artifacts.github_source import GithubSourceError
+from .artifacts.maintenance import review_maintenance_enabled
 from .artifacts.review_source import ReviewSource, pinned_review_version, matches_review_source
 from .artifacts.storage import ArtifactStorageError
 from .auth import can_configure_plugin_cdn_async, is_admin
@@ -1002,6 +1003,11 @@ async def process_cdn_reviews(
 
     runtime = app.state.artifact_runtime
     if not runtime.available or runtime.service is None:
+        return 0
+    # Claiming is the point where a queued CDN request turns into a new review batch. During
+    # review maintenance the requests stay queued with their leases untouched and are claimed by
+    # the same identity once maintenance ends.
+    if review_maintenance_enabled(runtime):
         return 0
     settings = await runtime_github_app_settings(app)
     subscriptions = CdnSubscriptions(app.state.store)

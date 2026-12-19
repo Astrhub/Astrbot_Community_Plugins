@@ -45,6 +45,12 @@ from .announcement_upload import (
 )
 from .artifacts import build_artifact_runtime
 from .artifacts.archive import PrecheckError, parse_plugin_metadata_bytes, resolved_github_repo_url
+from .artifacts.maintenance import (
+    MAINTENANCE_CODE,
+    MAINTENANCE_MESSAGE,
+    RETRY_AFTER_SECONDS,
+    review_maintenance_enabled,
+)
 from .artifacts.policy import PluginCategory, resolve_plugin_category
 from .artifacts.routes import build_artifact_router
 from .downloads import normalize_publication_download_url
@@ -2009,6 +2015,9 @@ def register_routes(app: FastAPI) -> None:
                 {"code": "cdn_whitelist_admin_only", "error": "CDN 白名单直发仅限管理员使用"},
             )
         validate_plugin_submission(data, settings)
+        artifact_runtime = request.app.state.artifact_runtime
+        if data["cdn_enabled"] and review_maintenance_enabled(artifact_runtime):
+            raise review_maintenance_error()
         explicit_category_submitted = "category" in payload.model_fields_set and bool(
             data.get("category")
         )
@@ -2093,7 +2102,6 @@ def register_routes(app: FastAPI) -> None:
             fetched_metadata["category_explicit"] = False
         data.update(fetched_metadata)
         source_target = data.pop("_review_source", None)
-        artifact_runtime = request.app.state.artifact_runtime
         if data["cdn_enabled"]:
             if not artifact_runtime.available or artifact_runtime.service is None:
                 raise HTTPException(
@@ -2171,6 +2179,8 @@ def register_routes(app: FastAPI) -> None:
         )
         if cdn_enabled(plugin) == payload.enabled and existing_sub and whitelist_unchanged:
             return plugin
+        if payload.enabled and review_maintenance_enabled(request.app.state.artifact_runtime):
+            raise review_maintenance_error()
         if payload.whitelist is True:
             if access.role == "collaborator" or not is_admin(user):
                 raise HTTPException(
@@ -9191,6 +9201,14 @@ def public_api_key(key: ApiKey | dict[str, Any], include_key: bool = False) -> d
 
 def error(status_code: int, message: str) -> HTTPException:
     return HTTPException(status_code=status_code, detail=message)
+
+
+def review_maintenance_error() -> HTTPException:
+    return HTTPException(
+        status_code=503,
+        detail={"code": MAINTENANCE_CODE, "message": MAINTENANCE_MESSAGE},
+        headers={"Retry-After": str(RETRY_AFTER_SECONDS)},
+    )
 
 
 def parse_iso_datetime(value: str | None) -> datetime | None:

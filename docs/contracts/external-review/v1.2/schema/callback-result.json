@@ -1,0 +1,59 @@
+{
+  "$id": "urn:astrhub:external-review:1.2:callback-result",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Response of the callback endpoint; applied=false reasons end or defer processing.",
+  "properties": {
+    "applied": {
+      "title": "Applied",
+      "type": "boolean"
+    },
+    "last_applied_sequence": {
+      "anyOf": [
+        {
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Last Applied Sequence"
+    },
+    "reason": {
+      "default": "",
+      "enum": [
+        "",
+        "duplicate",
+        "out_of_order",
+        "stale_request",
+        "manual_decided",
+        "duplicate_in_progress",
+        "already_terminal",
+        "superseded"
+      ],
+      "title": "Reason",
+      "type": "string"
+    },
+    "retry_after_seconds": {
+      "anyOf": [
+        {
+          "maximum": 3600,
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Retry After Seconds"
+    }
+  },
+  "required": [
+    "applied"
+  ],
+  "title": "CallbackResult",
+  "type": "object"
+}

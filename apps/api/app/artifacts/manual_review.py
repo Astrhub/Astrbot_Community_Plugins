@@ -27,6 +27,8 @@ REVIEW_JOB_TYPES = frozenset(
         "llm_file",
         "llm_summary",
         "route_review",
+        "external_review_dispatch",
+        "external_review_reconcile",
     }
 )
 

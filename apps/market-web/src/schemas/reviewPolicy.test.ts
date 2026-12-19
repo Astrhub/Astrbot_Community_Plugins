@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { createDefaultReviewPolicy } from "@/utils/reviewPolicy";
 import {
   parseActiveReviewPolicyResponse,
+  parseReviewOperationsResponse,
   parseReviewPolicyListResponse,
   parseReviewPolicyEnvelope,
   reviewPolicyRecordSchema,
@@ -55,5 +56,74 @@ describe("reviewPolicy schemas", () => {
 
   it("requires both policy and diff in a mutation receipt", () => {
     expect(parseReviewPolicyEnvelope({ policy: record })).toBeNull();
+  });
+
+  it("accepts the external reviewer kind, queue length and remote tool names", () => {
+    const worker = {
+      kind: "external_reviewer",
+      status: "ready",
+      ready: true,
+      degraded: false,
+      live_instances: 1,
+      stale_instances: 0,
+      capacity: 1,
+      active_count: 1,
+      queue_length: 3,
+      last_observed_at: "2026-12-19T03:05:40Z",
+      reasons: [],
+    };
+    const tool = {
+      name: "archive_verify",
+      enabled: false,
+      configured: false,
+      ready: false,
+      degraded: false,
+      status: "disabled",
+      reasons: [],
+      version: "",
+      data_updated_at: null,
+      freshness: "not_applicable",
+      observed_at: null,
+    };
+    const response = {
+      health: {
+        review: {
+          enabled: true,
+          configured: false,
+          ready: false,
+          degraded: true,
+          auto_approve_enabled: false,
+          policy_auto_approve_enabled: false,
+          auto_approve_effective: false,
+          components: {},
+        },
+        workers: [worker],
+        tools: [tool],
+      },
+      metrics: {
+        available: false,
+        window_started_at: "",
+        collected_at: "",
+        queue: [{ job_type: "external_review_reconcile", status: "queued", count: 1 }],
+        stages: [],
+        manual_wait: { waiting_count: 0, average_wait_seconds: 0, max_wait_seconds: 0 },
+        routing: [],
+        revoke: [],
+      },
+    };
+
+    expect(parseReviewOperationsResponse(response)).toEqual(response);
+    expect(
+      parseReviewOperationsResponse({
+        ...response,
+        health: { ...response.health, workers: [{ ...worker, kind: "unknown_worker" }] },
+      }),
+    ).toBeNull();
+    expect(
+      parseReviewOperationsResponse({
+        ...response,
+        health: { ...response.health, workers: [{ ...worker, queue_length: undefined }] },
+      }),
+    ).toBeNull();
   });
 });

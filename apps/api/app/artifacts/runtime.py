@@ -794,12 +794,48 @@ def _health_component(
 
 
 _TOOL_HEARTBEAT_SOURCE = {
-    "runtime": ("runtime_runner", "runtime"),
-    "llm": ("artifact_worker", "llm"),
-    "clamav": ("artifact_worker", "clamav"),
-    "yara": ("artifact_worker", "yara"),
-    "dependency": ("artifact_worker", "dependency"),
+    "runtime": (("external_reviewer", "runtime"), ("runtime_runner", "runtime")),
+    "llm": (("artifact_worker", "llm"),),
+    "clamav": (("artifact_worker", "clamav"),),
+    "yara": (("artifact_worker", "yara"),),
+    "dependency": (("artifact_worker", "dependency"),),
+    "archive_verify": (("external_reviewer", "archive_verify"),),
+    "static_ast_graph": (("external_reviewer", "static_ast_graph"),),
+    "yara_offline": (("external_reviewer", "yara_offline"),),
+    "osv_dependency": (("external_reviewer", "osv_dependency"),),
+    "egress_observation": (("external_reviewer", "egress_observation"),),
+    "triage_small_llm": (("external_reviewer", "triage_small_llm"),),
+    "ocr_deep_review": (("external_reviewer", "ocr_deep_review"),),
 }
+_REMOTE_TOOL_NAMES = (
+    "archive_verify",
+    "static_ast_graph",
+    "yara_offline",
+    "osv_dependency",
+    "egress_observation",
+    "triage_small_llm",
+    "ocr_deep_review",
+)
+_REMOTE_TOOL_RUN_TYPES = {
+    "runtime": {"runtime"},
+    "archive_verify": {"archive_verify"},
+    "static_ast_graph": {"static", "import_graph"},
+    "yara_offline": {"yara"},
+    "osv_dependency": {"dependency"},
+    "egress_observation": {"egress_observation"},
+    "triage_small_llm": {"triage_small_llm"},
+    "ocr_deep_review": {"ocr_deep_review"},
+}
+_TOOL_NAMES = (
+    "policy",
+    "runtime",
+    "llm",
+    "clamav",
+    "yara",
+    "dependency",
+    *_REMOTE_TOOL_NAMES,
+)
+_WORKER_KINDS = ("artifact_worker", "external_reviewer", "runtime_runner")
 _RUN_TYPES = frozenset(item.value for item in ReviewRunType)
 _JOB_TYPES = frozenset(item.value for item in JobType)
 _JOB_STATUSES = frozenset(item.value for item in JobStatus)
@@ -832,6 +868,7 @@ def _resolved_tool_health(
         "clamav": policy.malware.clamav,
         "yara": bool(policy.malware.yara_ruleset),
         "dependency": policy.dependency.enabled,
+        **{name: False for name in _REMOTE_TOOL_NAMES},
     }
     for name, is_enabled in enabled.items():
         if not is_enabled:
@@ -866,37 +903,41 @@ def _heartbeat_component_status(
             "freshness": "unknown",
             "observed_at": "",
         }
-    worker_kind, component_name = _TOOL_HEARTBEAT_SOURCE[name]
-    rows = [item for item in heartbeats if item.get("worker_kind") == worker_kind]
-    live_rows = [item for item in rows if item.get("live") is True]
-    candidates: list[tuple[dict[str, Any], dict[str, Any]]] = []
-    for row in live_rows:
-        components = row.get("components")
-        component = components.get(component_name) if isinstance(components, Mapping) else None
-        if isinstance(component, Mapping):
-            candidates.append((row, dict(component)))
-    selected = next((item for item in candidates if item[1].get("ready") is True), None)
-    if selected is None and candidates:
-        selected = candidates[0]
-    if selected is None:
+    sources = _TOOL_HEARTBEAT_SOURCE[name]
+    source_rows = 0
+    for worker_kind, component_name in sources:
+        rows = [item for item in heartbeats if item.get("worker_kind") == worker_kind]
+        source_rows += len(rows)
+        live_rows = [item for item in rows if item.get("live") is True]
+        candidates: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for row in live_rows:
+            components = row.get("components")
+            component = components.get(component_name) if isinstance(components, Mapping) else None
+            if isinstance(component, Mapping):
+                candidates.append((row, dict(component)))
+        selected = next((item for item in candidates if item[1].get("ready") is True), None)
+        if selected is None and candidates:
+            selected = candidates[0]
+        if selected is None:
+            continue
+        row, component = selected
+        ready = component.get("ready") is True
         return {
-            "ready": False,
-            "reason": "health_unknown",
-            "detail_reason": f"{name}_heartbeat_stale" if rows else f"{name}_heartbeat_missing",
-            "version": "",
-            "data_updated_at": "",
+            "ready": ready,
+            "reason": str(component.get("reason") or ("" if ready else f"{name}_degraded")),
+            "version": str(component.get("version") or ""),
+            "data_updated_at": str(component.get("data_updated_at") or ""),
             "freshness": "unknown",
-            "observed_at": "",
+            "observed_at": str(row.get("observed_at") or ""),
         }
-    row, component = selected
-    ready = component.get("ready") is True
     return {
-        "ready": ready,
-        "reason": str(component.get("reason") or ("" if ready else f"{name}_degraded")),
-        "version": str(component.get("version") or ""),
-        "data_updated_at": str(component.get("data_updated_at") or ""),
+        "ready": False,
+        "reason": "health_unknown",
+        "detail_reason": f"{name}_heartbeat_stale" if source_rows else f"{name}_heartbeat_missing",
+        "version": "",
+        "data_updated_at": "",
         "freshness": "unknown",
-        "observed_at": str(row.get("observed_at") or ""),
+        "observed_at": "",
     }
 
 
@@ -904,8 +945,7 @@ def _latest_run_for_tool(
     name: str,
     latest_runs: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
-    run_types = {
-        "runtime": {"runtime"},
+    run_types = _REMOTE_TOOL_RUN_TYPES.get(name) or {
         "llm": {"llm_package", "llm_file", "llm_summary"},
         "clamav": {"clamav"},
         "yara": {"yara"},
@@ -966,7 +1006,7 @@ def _worker_health_projection(
     heartbeat_error: bool,
 ) -> list[dict[str, Any]]:
     result = []
-    for worker_kind in ("artifact_worker", "runtime_runner"):
+    for worker_kind in _WORKER_KINDS:
         rows = [item for item in heartbeats if item.get("worker_kind") == worker_kind]
         live = [item for item in rows if item.get("live") is True]
         observed = [
@@ -983,6 +1023,7 @@ def _worker_health_projection(
                 "stale_instances": len(rows) - len(live),
                 "capacity": sum(int(item.get("capacity") or 0) for item in live),
                 "active_count": sum(int(item.get("active_count") or 0) for item in live),
+                "queue_length": sum(int(item.get("queue_length") or 0) for item in live),
                 "last_observed_at": (
                     max(observed).isoformat().replace("+00:00", "Z") if observed else None
                 ),
@@ -1011,7 +1052,7 @@ def _tool_health_projection(
 ) -> list[dict[str, Any]]:
     components = review.get("components") if isinstance(review.get("components"), Mapping) else {}
     result: list[dict[str, Any]] = []
-    for name in ("policy", "runtime", "llm", "clamav", "yara", "dependency"):
+    for name in _TOOL_NAMES:
         component = components.get(name) if isinstance(components, Mapping) else None
         component = (
             dict(component)

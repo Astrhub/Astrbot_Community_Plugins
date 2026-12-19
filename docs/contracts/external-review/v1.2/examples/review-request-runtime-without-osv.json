@@ -1,0 +1,60 @@
+{
+  "schema_version": "1.2",
+  "request_id": "xrv_01JC8Z3K7Q4M2X9B6T5W8R1V7E",
+  "attempt": 1,
+  "artifact_id": "artifact_01JC8Z3K7Q4M2X9B6T5W8R1V7E",
+  "policy_version_id": "policy_2026_12_external_v1",
+  "plugin_id": "astrbot_plugin_contract_sample",
+  "version": "v1.1.0",
+  "normalized_version": "1.1.0",
+  "origin_kind": "upload",
+  "metadata": {
+    "name": "astrbot_plugin_contract_sample",
+    "display_name": "Contract Sample",
+    "desc": "Minimal package for External Review Protocol samples.",
+    "version": "v1.1.0",
+    "author": "Astrhub Samples",
+    "repo": "https://github.com/astrbot-samples/astrbot_plugin_contract_sample",
+    "astrbot_version": ">=4.26.0",
+    "tags": [
+      "sample"
+    ],
+    "category": "utility"
+  },
+  "technical_context": {
+    "runtime_targets": [],
+    "required_checks": [
+      "archive_verify",
+      "static_ast_graph",
+      "yara_offline",
+      "runtime"
+    ],
+    "full_review_required": true,
+    "allowed_categories": [
+      "utility",
+      "other"
+    ],
+    "ocr_policy": {
+      "mode": "disabled"
+    },
+    "egress_observation": {
+      "enabled": false
+    },
+    "declared_egress_domains": [],
+    "time_limits": {
+      "queue_timeout_seconds": 1800,
+      "execution_timeout_seconds": 300,
+      "heartbeat_interval_seconds": 15,
+      "heartbeat_stale_seconds": 60,
+      "deadline_at": "2026-12-19T03:35:00+00:00"
+    }
+  },
+  "callback_url": "https://market.example.test/v1/internal/artifacts/review-callback",
+  "source": {
+    "type": "market_archive",
+    "download_path": "/v1/internal/artifacts/review-requests/xrv_01JC8Z3K7Q4M2X9B6T5W8R1V7E/archives/aef217199c1b0be784fa72f1a38f87b2d3096d910459855780fe6aa948a018b1",
+    "archive_sha256": "aef217199c1b0be784fa72f1a38f87b2d3096d910459855780fe6aa948a018b1",
+    "tree_sha256": "e6fce3888557906819cf2300146a6e9aadbaa27d6b48e9bb26f282d6c3a29262",
+    "archive_size_bytes": 823
+  }
+}

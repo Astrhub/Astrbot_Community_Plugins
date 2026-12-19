@@ -48,6 +48,10 @@ class ReviewRunType(StrEnum):
     LLM_FILE = "llm_file"
     LLM_SUMMARY = "llm_summary"
     ROUTING = "routing"
+    ARCHIVE_VERIFY = "archive_verify"
+    EGRESS_OBSERVATION = "egress_observation"
+    TRIAGE_SMALL_LLM = "triage_small_llm"
+    OCR_DEEP_REVIEW = "ocr_deep_review"
 
 
 class ReviewRunStatus(StrEnum):
@@ -77,6 +81,8 @@ class JobType(StrEnum):
     LLM_FILE = "llm_file"
     LLM_SUMMARY = "llm_summary"
     ROUTE_REVIEW = "route_review"
+    EXTERNAL_REVIEW_DISPATCH = "external_review_dispatch"
+    EXTERNAL_REVIEW_RECONCILE = "external_review_reconcile"
 
 
 class JobStatus(StrEnum):
@@ -152,6 +158,37 @@ class RuntimeDispatchStatus(StrEnum):
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     TIMED_OUT = "timed_out"
+    CANCELLED = "cancelled"
+
+
+class ExternalReviewPhase(StrEnum):
+    PENDING_DISPATCH = "pending_dispatch"
+    QUEUED = "queued"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    DEGRADED = "degraded"
+    FAILED = "failed"
+    QUEUE_TIMEOUT = "queue_timeout"
+    EXECUTION_TIMEOUT = "execution_timeout"
+    EXTERNAL_REVIEW_TIMEOUT = "external_review_timeout"
+    CANCELLED = "cancelled"
+
+
+class ExternalReviewRequestState(StrEnum):
+    ACTIVE = "active"
+    TERMINAL = "terminal"
+    SUPERSEDED = "superseded"
+    CANCELLED = "cancelled"
+
+
+class ExternalReviewTerminalStatus(StrEnum):
+    COMPLETED = "completed"
+    DEGRADED = "degraded"
+    FAILED = "failed"
+    QUEUE_TIMEOUT = "queue_timeout"
+    EXECUTION_TIMEOUT = "execution_timeout"
+    EXTERNAL_REVIEW_TIMEOUT = "external_review_timeout"
+    MANUAL_DECIDED = "manual_decided"
     CANCELLED = "cancelled"
 
 

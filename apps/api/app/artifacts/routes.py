@@ -21,6 +21,12 @@ from .content import ArtifactContentError
 from .findings import StableRiskError
 from .github_source import GithubSourceError
 from .history import ReviewHistoryError
+from .maintenance import (
+    MAINTENANCE_CODE,
+    MAINTENANCE_MESSAGE,
+    RETRY_AFTER_SECONDS,
+    review_maintenance_enabled,
+)
 from .models import ArtifactStateError
 from .policy_service import (
     ReviewPolicyPermissionError,
@@ -118,6 +124,7 @@ def build_artifact_router() -> APIRouter:
         service = _require_service(request)
         actor = await _require_user(request)
         _ensure_submission_allowed(actor)
+        _require_review_intake(request)
         if request.query_params:
             raise _http_error(422, "unexpected_query", "此端点不接受查询参数")
         try:
@@ -156,6 +163,8 @@ def build_artifact_router() -> APIRouter:
     ) -> dict[str, Any]:
         service = _require_service(request)
         actor = await _require_admin(request)
+        if payload.action == "retry_review":
+            _require_review_intake(request)
         try:
             artifact = await service.repository.review_action(
                 artifact_id,
@@ -253,6 +262,7 @@ def build_artifact_router() -> APIRouter:
         service = _require_service(request)
         user = await _require_user(request)
         _ensure_submission_allowed(user)
+        _require_review_intake(request)
         await _enforce_submission_rate_limit(request, user)
         plugin = await _owned_plugin(request, plugin_id, user)
         if not file.filename or not ZIP_FILENAME_PATTERN.search(file.filename):
@@ -284,6 +294,7 @@ def build_artifact_router() -> APIRouter:
         service = _require_service(request)
         user = await _require_user(request)
         _ensure_submission_allowed(user)
+        _require_review_intake(request)
         await _enforce_submission_rate_limit(request, user)
         plugin = await _owned_plugin(request, plugin_id, user)
         try:
@@ -779,6 +790,7 @@ def build_artifact_router() -> APIRouter:
     ) -> dict[str, Any]:
         policy_service = _require_policy_service(request)
         actor = await _require_core_admin(request)
+        _require_review_intake(request)
         _private_read_headers(response)
         try:
             policy = await policy_service.create_draft(
@@ -808,6 +820,7 @@ def build_artifact_router() -> APIRouter:
     ) -> dict[str, Any]:
         policy_service = _require_policy_service(request)
         actor = await _require_core_admin(request)
+        _require_review_intake(request)
         _private_read_headers(response)
         try:
             policy = await policy_service.validate_draft(
@@ -1145,6 +1158,17 @@ def _require_service(request: Request) -> ArtifactService:
     return runtime.service
 
 
+def _require_review_intake(request: Request) -> None:
+    """Reject a request that would start a new review batch while review maintenance is on."""
+    if review_maintenance_enabled(request.app.state.artifact_runtime):
+        raise _http_error(
+            503,
+            MAINTENANCE_CODE,
+            MAINTENANCE_MESSAGE,
+            headers={"Retry-After": str(RETRY_AFTER_SECONDS), **PRIVATE_READ_HEADERS},
+        )
+
+
 def _require_policy_service(request: Request) -> ReviewPolicyService:
     _require_service(request)
     runtime = request.app.state.artifact_runtime
@@ -1453,6 +1477,7 @@ async def _transition_policy(
 ) -> dict[str, Any]:
     service = _require_policy_service(request)
     actor = await _require_core_admin(request)
+    _require_review_intake(request)
     _private_read_headers(response)
     method = {
         "activate": service.activate,

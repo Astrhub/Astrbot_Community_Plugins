@@ -1,0 +1,38 @@
+{
+  "$id": "urn:astrhub:external-review:1.2:protocol-error",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "error_code": {
+      "maxLength": 96,
+      "minLength": 1,
+      "title": "Error Code",
+      "type": "string"
+    },
+    "message": {
+      "default": "",
+      "maxLength": 500,
+      "title": "Message",
+      "type": "string"
+    },
+    "retry_after_seconds": {
+      "anyOf": [
+        {
+          "maximum": 3600,
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Retry After Seconds"
+    }
+  },
+  "required": [
+    "error_code"
+  ],
+  "title": "ProtocolError",
+  "type": "object"
+}
