@@ -1,0 +1,48 @@
+{
+  "$id": "urn:astrhub:external-review:1.2:review-headers",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Signature headers in the lowercase names listed at the top of this module.",
+  "properties": {
+    "key_id": {
+      "title": "Key Id",
+      "type": "string"
+    },
+    "nonce": {
+      "pattern": "^[A-Za-z0-9_-]{16,64}$",
+      "title": "Nonce",
+      "type": "string"
+    },
+    "protocol": {
+      "maxLength": 8,
+      "minLength": 1,
+      "title": "Protocol",
+      "type": "string"
+    },
+    "sender": {
+      "title": "Sender",
+      "type": "string"
+    },
+    "signature": {
+      "maxLength": 200,
+      "minLength": 1,
+      "title": "Signature",
+      "type": "string"
+    },
+    "timestamp": {
+      "pattern": "^[0-9]{1,20}$",
+      "title": "Timestamp",
+      "type": "string"
+    }
+  },
+  "required": [
+    "protocol",
+    "sender",
+    "key_id",
+    "timestamp",
+    "nonce",
+    "signature"
+  ],
+  "title": "ReviewHeaders",
+  "type": "object"
+}

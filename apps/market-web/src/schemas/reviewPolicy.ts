@@ -205,7 +205,7 @@ export type ReviewPolicyDiff = z.output<typeof reviewPolicyDiffSchema>;
 
 export const reviewWorkerHealthSchema = z
   .object({
-    kind: z.enum(["artifact_worker", "runtime_runner"]),
+    kind: z.enum(["artifact_worker", "external_reviewer", "runtime_runner"]),
     status: z.enum(["ready", "degraded"]),
     ready: z.boolean(),
     degraded: z.boolean(),
@@ -213,6 +213,7 @@ export const reviewWorkerHealthSchema = z
     stale_instances: z.number(),
     capacity: z.number(),
     active_count: z.number(),
+    queue_length: z.number(),
     last_observed_at: z.string().nullable(),
     reasons: z.array(z.string()),
   })
@@ -222,7 +223,21 @@ export type ReviewWorkerHealth = z.output<typeof reviewWorkerHealthSchema>;
 
 export const reviewToolHealthSchema = z
   .object({
-    name: z.enum(["policy", "runtime", "llm", "clamav", "yara", "dependency"]),
+    name: z.enum([
+      "policy",
+      "runtime",
+      "llm",
+      "clamav",
+      "yara",
+      "dependency",
+      "archive_verify",
+      "static_ast_graph",
+      "yara_offline",
+      "osv_dependency",
+      "egress_observation",
+      "triage_small_llm",
+      "ocr_deep_review",
+    ]),
     enabled: z.boolean(),
     configured: z.boolean(),
     ready: z.boolean(),

@@ -221,6 +221,7 @@ def test_core_health_and_metrics_are_typed_bounded_and_redacted() -> None:
     assert payload["health"]["review"]["components"]["policy"]["ready"] is True
     assert {item["kind"] for item in payload["health"]["workers"]} == {
         "artifact_worker",
+        "external_reviewer",
         "runtime_runner",
     }
     assert {item["name"] for item in payload["health"]["tools"]} == {
@@ -230,6 +231,13 @@ def test_core_health_and_metrics_are_typed_bounded_and_redacted() -> None:
         "clamav",
         "yara",
         "dependency",
+        "archive_verify",
+        "static_ast_graph",
+        "yara_offline",
+        "osv_dependency",
+        "egress_observation",
+        "triage_small_llm",
+        "ocr_deep_review",
     }
     assert payload["metrics"]["available"] is True
     disabled_tools = [item for item in payload["health"]["tools"] if not item["enabled"]]

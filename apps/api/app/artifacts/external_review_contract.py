@@ -1,0 +1,1397 @@
+"""External Review Protocol v1.2 wire models.
+
+This module is the single source of truth for the protocol. The JSON Schema files, samples
+and test vectors under docs/contracts/external-review/v1.2 are generated from these models.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from enum import StrEnum
+from pathlib import PurePosixPath
+from typing import Annotated, Any, Literal, Self
+from urllib.parse import urlsplit
+
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
+
+PROTOCOL_HEADER = "1"
+SCHEMA_VERSION = "1.2"
+# Name of the directory that stores the published contract documents.
+CONTRACT_RELEASE = f"v{SCHEMA_VERSION}"
+MARKET_SENDER = "market"
+SIGNATURE_LABEL = "v1"
+SIGNATURE_PREFIX = "ed25519="
+
+HEADER_PROTOCOL = "x-review-protocol"
+HEADER_SENDER = "x-review-sender"
+HEADER_KEY_ID = "x-review-key-id"
+HEADER_TIMESTAMP = "x-review-timestamp"
+HEADER_NONCE = "x-review-nonce"
+HEADER_SIGNATURE = "x-review-signature"
+HEADER_IDEMPOTENCY_KEY = "x-review-idempotency-key"
+
+DISPATCH_PATH = "/v1/review-requests"
+REQUEST_STATUS_PATH = "/v1/review-requests/{request_id}"
+CALLBACK_PATH = "/v1/internal/artifacts/review-callback"
+HEARTBEAT_PATH = "/v1/internal/artifacts/reviewer-heartbeat"
+ARCHIVE_DOWNLOAD_PATH = (
+    "/v1/internal/artifacts/review-requests/{request_id}/archives/{archive_sha256}"
+)
+
+MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
+MAX_DISPATCH_BYTES = 64 * 1024
+MAX_REPORT_BYTES = 1024 * 1024
+MAX_HEARTBEAT_BYTES = 16 * 1024
+MAX_TIMESTAMP_SKEW_SECONDS = 300
+NONCE_TTL_SECONDS = 900
+MAX_ATTEMPT = 100
+MAX_SEQUENCE = 2_147_483_647
+MAX_META_ENTRIES = 16
+MAX_META_KEY_LENGTH = 64
+MAX_META_TEXT_LENGTH = 256
+
+DEFAULT_QUEUE_TIMEOUT_SECONDS = 1800
+DEFAULT_EXECUTION_TIMEOUT_SECONDS = 300
+DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 15
+DEFAULT_HEARTBEAT_STALE_SECONDS = 60
+DEFAULT_TOTAL_DEADLINE_SECONDS = 2100
+
+_IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_SHA256 = re.compile(r"^[a-f0-9]{64}$")
+_ERROR_CODE = re.compile(r"^[a-z][a-z0-9_]{0,95}$")
+_NONCE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
+_SIGNATURE_TOKEN = re.compile(r"^[A-Za-z0-9_-]{86}$")
+_META_KEY = re.compile(r"^[^\x00-\x1f\x7f]{1,64}$")
+_HOSTNAME = re.compile(r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")
+_TOOL_NAME = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+_CATEGORY_ID = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+_RUNTIME_NAME = re.compile(r"^runtime(?::[A-Za-z0-9._-]+){0,2}$")
+_ASTRBOT_VERSION = re.compile(r"^(?:[0-9]+!)?[0-9]+(?:\.[0-9]+)*(?:\.post[0-9]+)?$")
+_PYTHON_VERSION = re.compile(r"^[0-9]+\.[0-9]+(?:\.[0-9]+)?$")
+_IMAGE_DIGEST = re.compile(r"^sha256:[a-f0-9]{64}$")
+_COMMIT_SHA = re.compile(r"^[a-f0-9]{7,40}$")
+_RULE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$")
+_UNSAFE_PATH_CHARACTER = re.compile(r"[\x00-\x1f\x7f\u200b-\u200f\u2060\ufeff]")
+
+
+class CheckId(StrEnum):
+    ARCHIVE_VERIFY = "archive_verify"
+    STATIC_AST_GRAPH = "static_ast_graph"
+    YARA_OFFLINE = "yara_offline"
+    RUNTIME = "runtime"
+    OSV_DEPENDENCY = "osv_dependency"
+    EGRESS_OBSERVATION = "egress_observation"
+    TRIAGE_SMALL_LLM = "triage_small_llm"
+    OCR_DEEP_REVIEW = "ocr_deep_review"
+
+
+class CheckStatus(StrEnum):
+    COMPLETED = "completed"
+    BLOCKED = "blocked"
+    SKIPPED = "skipped"
+    DEGRADED = "degraded"
+    FAILED = "failed"
+
+
+class ReportStatus(StrEnum):
+    QUEUED = "queued"
+    IN_PROGRESS = "in_progress"
+    COMPLETED = "completed"
+    DEGRADED = "degraded"
+    FAILED = "failed"
+
+
+class Severity(StrEnum):
+    INFO = "info"
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+    CRITICAL = "critical"
+
+
+class Recommendation(StrEnum):
+    APPROVE = "approve"
+    MANUAL_REVIEW = "manual_review"
+    REJECT = "reject"
+
+
+TERMINAL_REPORT_STATUSES = frozenset(
+    {ReportStatus.COMPLETED, ReportStatus.DEGRADED, ReportStatus.FAILED}
+)
+PER_TARGET_CHECKS = frozenset({CheckId.RUNTIME, CheckId.OSV_DEPENDENCY})
+MODEL_CHECKS = frozenset({CheckId.TRIAGE_SMALL_LLM, CheckId.OCR_DEEP_REVIEW})
+PAIRED_CHECKS = frozenset({CheckId.RUNTIME, CheckId.OSV_DEPENDENCY})
+# Worst status first; a per-target check takes the worst status of its target results.
+_CHECK_STATUS_ORDER = (
+    CheckStatus.FAILED,
+    CheckStatus.BLOCKED,
+    CheckStatus.DEGRADED,
+    CheckStatus.SKIPPED,
+    CheckStatus.COMPLETED,
+)
+
+# An abnormal current or base package. Nothing here proves a reviewer fault, so the market
+# never re-dispatches a request that ends with one of these codes.
+SOURCE_ANOMALY_CODES = frozenset(
+    {"source_unavailable", "source_size_mismatch", "source_digest_mismatch", "source_tree_mismatch"}
+)
+DEGRADED_CHECK_CODES = frozenset(
+    {
+        "sandbox_timeout",
+        "runtime_target_incomplete",
+        "sbom_missing",
+        "vulnerability_data_stale",
+        "llm_unavailable",
+        "ocr_budget_exhausted",
+        "ocr_timeout",
+        "ocr_partial",
+    }
+)
+# Transient reviewer faults that justify a bounded re-dispatch.
+RETRYABLE_REVIEWER_CODES = frozenset(
+    {"reviewer_internal_error", "reviewer_busy", "reviewer_restarting"}
+)
+
+
+class ContractModel(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+        str_strip_whitespace=True,
+        validate_default=True,
+    )
+
+
+def _require_timezone(value: datetime) -> datetime:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("timestamps must include a timezone offset")
+    return value.astimezone(UTC)
+
+
+def _validate_sha256(value: str, *, allow_empty: bool = False) -> str:
+    normalized = value.strip().lower()
+    if allow_empty and not normalized:
+        return ""
+    if not _SHA256.fullmatch(normalized):
+        raise ValueError("value must be a lowercase sha256 digest")
+    return normalized
+
+
+def _validate_identifier(value: str) -> str:
+    if not _IDENTIFIER.fullmatch(value):
+        raise ValueError("value must use identifier characters")
+    return value
+
+
+def _validate_error_code(value: str) -> str:
+    if value and not _ERROR_CODE.fullmatch(value):
+        raise ValueError("error codes use lowercase snake_case")
+    return value
+
+
+def _validate_member_path(value: str) -> str:
+    parsed = PurePosixPath(value)
+    if (
+        not value
+        or len(value) > 512
+        or "\\" in value
+        or _UNSAFE_PATH_CHARACTER.search(value)
+        or parsed.is_absolute()
+        or any(part in {"", ".", ".."} for part in parsed.parts)
+        or value != parsed.as_posix()
+    ):
+        raise ValueError("archive member path is unsafe")
+    return value
+
+
+def _validate_url(value: str) -> str:
+    parts = urlsplit(value)
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        raise ValueError("URL must be absolute with an http or https scheme")
+    if parts.username or parts.password or parts.query or parts.fragment:
+        raise ValueError("URL cannot carry credentials, a query string or a fragment")
+    if any(character.isspace() for character in value) or len(value) > 2048:
+        raise ValueError("URL is malformed or too long")
+    return value
+
+
+def _validate_application_path(value: str) -> str:
+    if not value.startswith("/") or "\\" in value or "?" in value or "#" in value:
+        raise ValueError("path must be absolute and cannot carry a query or fragment")
+    if _UNSAFE_PATH_CHARACTER.search(value) or len(value) > 512:
+        raise ValueError("path contains unsupported characters")
+    return value
+
+
+Timestamp = Annotated[datetime, AfterValidator(_require_timezone)]
+Sha256 = Annotated[str, AfterValidator(_validate_sha256)]
+Identifier = Annotated[str, AfterValidator(_validate_identifier)]
+ErrorCode = Annotated[str, AfterValidator(_validate_error_code)]
+MemberPath = Annotated[str, AfterValidator(_validate_member_path)]
+
+
+class Meta(ContractModel):
+    """Free-form diagnostic values that never take part in a review decision."""
+
+    model_config = ConfigDict(extra="allow", frozen=True, str_strip_whitespace=True)
+
+    @model_validator(mode="after")
+    def validate_entries(self) -> Self:
+        entries = self.__pydantic_extra__ or {}
+        if len(entries) > MAX_META_ENTRIES:
+            raise ValueError(f"meta accepts at most {MAX_META_ENTRIES} entries")
+        for key, value in entries.items():
+            if not isinstance(key, str) or not _META_KEY.fullmatch(key):
+                raise ValueError("meta keys are bounded printable strings")
+            if isinstance(value, bool):
+                continue
+            if isinstance(value, int):
+                continue
+            if isinstance(value, float) and math.isfinite(value):
+                continue
+            if isinstance(value, str) and len(value) <= MAX_META_TEXT_LENGTH:
+                continue
+            raise ValueError("meta values are booleans, finite numbers or short strings")
+        return self
+
+
+class RuntimeTargetRef(ContractModel):
+    """One runtime target the reviewer exercises, named by the market stage name."""
+
+    name: str = Field(min_length=1, max_length=64)
+    role: Literal["fixed", "minimum", "shadow"]
+    astrbot: str = Field(min_length=1, max_length=32)
+    python: str = Field(min_length=3, max_length=16)
+    image_digest: str = Field(default="", max_length=71)
+    astrbot_commit: str = Field(default="", max_length=40)
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        if not _RUNTIME_NAME.fullmatch(value):
+            raise ValueError("runtime target names use the runtime:<...> stage form")
+        return value
+
+    @field_validator("astrbot")
+    @classmethod
+    def validate_astrbot(cls, value: str) -> str:
+        if not _ASTRBOT_VERSION.fullmatch(value):
+            raise ValueError("AstrBot target must be an exact stable public release")
+        return value
+
+    @field_validator("python")
+    @classmethod
+    def validate_python(cls, value: str) -> str:
+        if not _PYTHON_VERSION.fullmatch(value):
+            raise ValueError("Python target must be an exact version")
+        return value
+
+    @field_validator("image_digest")
+    @classmethod
+    def validate_image_digest(cls, value: str) -> str:
+        if value and not _IMAGE_DIGEST.fullmatch(value):
+            raise ValueError("Runtime image must be pinned by a sha256 digest")
+        return value
+
+    @field_validator("astrbot_commit")
+    @classmethod
+    def validate_astrbot_commit(cls, value: str) -> str:
+        if value and not _COMMIT_SHA.fullmatch(value):
+            raise ValueError("AstrBot commit must be a lowercase Git SHA")
+        return value
+
+    @model_validator(mode="after")
+    def validate_minimum_target(self) -> Self:
+        if self.role == "minimum" and not self.image_digest:
+            raise ValueError("minimum runtime targets require an image digest")
+        return self
+
+
+class ArchiveSource(ContractModel):
+    type: Literal["market_archive"]
+    download_path: str = Field(min_length=1, max_length=512)
+    archive_sha256: Sha256
+    tree_sha256: Sha256
+    archive_size_bytes: int = Field(gt=0, le=MAX_ARCHIVE_BYTES)
+
+    @field_validator("download_path")
+    @classmethod
+    def validate_download_path(cls, value: str) -> str:
+        return _validate_application_path(value)
+
+
+class BaseArchiveSource(ArchiveSource):
+    artifact_id: Identifier
+    version: str = Field(min_length=1, max_length=64)
+
+
+class RuntimeSelection(ContractModel):
+    """The market's own selection of a runtime for this package."""
+
+    mode: Literal["fixed", "shadow", "minimum"]
+    constraint: str = Field(default="", max_length=256)
+    baseline: str = Field(default="", max_length=32)
+    astrbot: str = Field(default="", max_length=32)
+    python: str = Field(default="", max_length=16)
+    image_digest: str = Field(default="", max_length=71)
+    reason: str = Field(default="", max_length=64)
+    error: ErrorCode = ""
+
+
+class OcrPolicy(ContractModel):
+    mode: Literal["disabled", "optional", "required"]
+    max_images: int = Field(default=50, ge=0, le=500)
+    max_pages: int = Field(default=200, ge=0, le=5000)
+    budget_microusd: int = Field(default=0, ge=0, le=10_000_000)
+
+    @model_validator(mode="after")
+    def validate_budget(self) -> Self:
+        if self.mode != "disabled" and self.budget_microusd <= 0:
+            raise ValueError("enabled OCR review requires a positive budget")
+        return self
+
+
+class EgressObservationPolicy(ContractModel):
+    enabled: bool
+    install_profile: str = Field(default="", max_length=64)
+    smoke_profile: Literal["none"] = "none"
+    on_unverified: Literal["manual_review", "fail_closed"] = "fail_closed"
+
+    @field_validator("install_profile")
+    @classmethod
+    def validate_install_profile(cls, value: str) -> str:
+        if value and not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", value):
+            raise ValueError("install_profile must be a versioned identifier")
+        return value
+
+    @model_validator(mode="after")
+    def validate_enabled_profile(self) -> Self:
+        if self.enabled and not self.install_profile:
+            raise ValueError("enabled egress observation requires an install profile")
+        return self
+
+
+class TimeLimits(ContractModel):
+    queue_timeout_seconds: int = Field(default=DEFAULT_QUEUE_TIMEOUT_SECONDS, ge=30, le=7200)
+    execution_timeout_seconds: int = Field(
+        default=DEFAULT_EXECUTION_TIMEOUT_SECONDS, ge=30, le=3600
+    )
+    heartbeat_interval_seconds: int = Field(
+        default=DEFAULT_HEARTBEAT_INTERVAL_SECONDS, ge=5, le=120
+    )
+    heartbeat_stale_seconds: int = Field(default=DEFAULT_HEARTBEAT_STALE_SECONDS, ge=15, le=600)
+    deadline_at: Timestamp
+
+    @model_validator(mode="after")
+    def validate_related_limits(self) -> Self:
+        if self.heartbeat_stale_seconds <= self.heartbeat_interval_seconds:
+            raise ValueError("heartbeat_stale_seconds must exceed heartbeat_interval_seconds")
+        if self.execution_timeout_seconds >= self.queue_timeout_seconds:
+            raise ValueError("execution_timeout_seconds must be shorter than the queue timeout")
+        return self
+
+
+class PluginMetadata(ContractModel):
+    name: str = Field(min_length=16, max_length=112)
+    display_name: str = Field(default="", max_length=120)
+    desc: str = Field(default="", max_length=500)
+    version: str = Field(min_length=1, max_length=64)
+    author: str = Field(default="", max_length=120)
+    repo: str = Field(default="", max_length=500)
+    astrbot_version: str = Field(default="", max_length=128)
+    tags: tuple[str, ...] = Field(default=(), max_length=20)
+    category: str = Field(default="", max_length=32)
+
+
+class TechnicalContext(ContractModel):
+    runtime_targets: tuple[RuntimeTargetRef, ...] = Field(default=(), max_length=16)
+    runtime_selection: RuntimeSelection | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    required_checks: tuple[CheckId, ...] = Field(min_length=1, max_length=8)
+    full_review_required: bool
+    allowed_categories: tuple[str, ...] = Field(min_length=1, max_length=20)
+    ocr_policy: OcrPolicy
+    egress_observation: EgressObservationPolicy
+    declared_egress_domains: tuple[str, ...] = Field(default=(), max_length=50)
+    time_limits: TimeLimits
+
+    @field_validator("required_checks")
+    @classmethod
+    def validate_required_checks(cls, value: tuple[CheckId, ...]) -> tuple[CheckId, ...]:
+        if len(set(value)) != len(value):
+            raise ValueError("required_checks cannot contain duplicates")
+        if (set(value) & PAIRED_CHECKS) and not (PAIRED_CHECKS <= set(value)):
+            raise ValueError("runtime and osv_dependency are verified as a pair")
+        return value
+
+    @field_validator("allowed_categories")
+    @classmethod
+    def validate_allowed_categories(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if any(not _CATEGORY_ID.fullmatch(item) for item in value):
+            raise ValueError("allowed_categories use policy category IDs")
+        if len(set(value)) != len(value):
+            raise ValueError("allowed_categories cannot contain duplicates")
+        return value
+
+    @field_validator("declared_egress_domains")
+    @classmethod
+    def validate_declared_domains(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        normalized = tuple(item.rstrip(".") for item in value)
+        if any(not _HOSTNAME.fullmatch(item) for item in normalized):
+            raise ValueError("declared egress domains are lowercase hostnames")
+        if len(set(normalized)) != len(normalized):
+            raise ValueError("declared_egress_domains cannot contain duplicates")
+        return tuple(sorted(normalized))
+
+    @model_validator(mode="after")
+    def validate_targets(self) -> Self:
+        names = [target.name for target in self.runtime_targets]
+        if len(set(names)) != len(names):
+            raise ValueError("runtime target names must be unique")
+        required = set(self.required_checks)
+        official = [target for target in self.runtime_targets if target.role != "shadow"]
+        if (required & PER_TARGET_CHECKS) and not official:
+            raise ValueError("per-target checks require at least one non-shadow runtime target")
+        if not (required & PER_TARGET_CHECKS) and self.runtime_targets:
+            raise ValueError("runtime targets require the runtime and osv_dependency checks")
+        if CheckId.OCR_DEEP_REVIEW in required and self.ocr_policy.mode == "disabled":
+            raise ValueError("a required OCR review needs an enabled OCR policy")
+        if CheckId.EGRESS_OBSERVATION in required and not self.egress_observation.enabled:
+            raise ValueError("a required egress observation needs the policy enabled")
+        return self
+
+
+class ReviewRequest(ContractModel):
+    """Dispatch payload for POST /v1/review-requests."""
+
+    schema_version: Literal["1.2"]
+    request_id: Identifier
+    attempt: int = Field(ge=1, le=MAX_ATTEMPT)
+    artifact_id: Identifier
+    policy_version_id: Identifier
+    plugin_id: str = Field(min_length=16, max_length=112)
+    version: str = Field(min_length=1, max_length=64)
+    normalized_version: str = Field(min_length=1, max_length=64)
+    origin_kind: Literal["git_release", "git_commit", "upload"]
+    metadata: PluginMetadata
+    technical_context: TechnicalContext
+    callback_url: str = Field(min_length=1, max_length=2048)
+    source: ArchiveSource
+    base_source: BaseArchiveSource | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @field_validator("plugin_id")
+    @classmethod
+    def validate_plugin_id(cls, value: str) -> str:
+        if not re.fullmatch(r"astrbot_plugin_[a-z0-9][a-z0-9_]{0,95}", value):
+            raise ValueError("Plugin name must use the astrbot_plugin_<name> format")
+        return value
+
+    @field_validator("callback_url")
+    @classmethod
+    def validate_callback_url(cls, value: str) -> str:
+        return _validate_url(value)
+
+    @model_validator(mode="after")
+    def validate_identity(self) -> Self:
+        if self.metadata.name != self.plugin_id or self.metadata.version != self.version:
+            raise ValueError("metadata must echo the plugin identity of the request")
+        if self.base_source is not None and (
+            self.base_source.archive_sha256 == self.source.archive_sha256
+        ):
+            raise ValueError("base_source must differ from the current package")
+        return self
+
+
+class ReviewRequestAccepted(ContractModel):
+    """202 response of POST /v1/review-requests, also returned for resent requests."""
+
+    schema_version: Literal["1.2"]
+    request_id: Identifier
+    attempt: int = Field(ge=1, le=MAX_ATTEMPT)
+    external_job_id: str = Field(min_length=1, max_length=128)
+    status: Literal["queued", "running", "completed", "degraded", "failed"]
+    accepted_at: Timestamp
+    deadline_at: Timestamp
+    queue_position: int | None = Field(default=None, ge=1, le=100_000)
+
+    @model_validator(mode="after")
+    def validate_acceptance(self) -> Self:
+        if (self.status == "queued") != (self.queue_position is not None):
+            raise ValueError("only queued acceptances carry a queue position")
+        return self
+
+
+class EngineSnapshot(ContractModel):
+    meta: Meta = Field(default_factory=Meta)
+
+
+class Engine(ContractModel):
+    name: str = Field(min_length=1, max_length=64)
+    version: str = Field(min_length=1, max_length=64)
+    snapshot: EngineSnapshot = Field(default_factory=EngineSnapshot)
+
+
+class Progress(ContractModel):
+    """Queue and execution progress; queueing never consumes the execution budget."""
+
+    phase: Literal["queued", "running"]
+    queue_position: int | None = Field(default=None, ge=1, le=100_000)
+    queued_at: Timestamp
+    started_at: Timestamp | None = Field(default=None, exclude_if=lambda value: value is None)
+    last_heartbeat_at: Timestamp
+    message: str = Field(default="", max_length=500)
+
+    @model_validator(mode="after")
+    def validate_phase(self) -> Self:
+        if self.phase == "queued":
+            if self.queue_position is None or self.started_at is not None:
+                raise ValueError("queued progress carries a queue position and no start time")
+        elif self.queue_position is not None or self.started_at is None:
+            raise ValueError("running progress carries a fixed start time and no queue position")
+        if self.last_heartbeat_at < self.queued_at:
+            raise ValueError("last_heartbeat_at cannot precede queued_at")
+        if self.started_at is not None and self.started_at < self.queued_at:
+            raise ValueError("started_at cannot precede queued_at")
+        return self
+
+
+class SourceVerification(ContractModel):
+    """Digests the reviewer measured itself; the market compares them with the dispatch."""
+
+    archive_sha256: str | None = None
+    tree_sha256: str | None = None
+    archive_size_bytes: int | None = Field(default=None, ge=0, le=MAX_ARCHIVE_BYTES)
+    base_archive_sha256: str | None = None
+    base_tree_sha256: str | None = None
+    scope: Literal["full", "incremental", "unverified"]
+
+    @field_validator("archive_sha256", "tree_sha256", "base_archive_sha256", "base_tree_sha256")
+    @classmethod
+    def validate_digests(cls, value: str | None) -> str | None:
+        return _validate_sha256(value) if value is not None else None
+
+
+class ReportFinding(ContractModel):
+    """One finding; the market re-checks it against its own file manifest before storing."""
+
+    check_id: CheckId
+    rule_id: str = Field(min_length=1, max_length=96)
+    severity: Severity
+    category: str = Field(min_length=1, max_length=96)
+    message: str = Field(min_length=1, max_length=500)
+    suggestion: str = Field(default="", max_length=500)
+    path: MemberPath | None = None
+    line_start: int | None = Field(default=None, ge=1)
+    line_end: int | None = Field(default=None, ge=1)
+    file_sha256: str | None = None
+    evidence_excerpt: str = Field(default="", max_length=2000)
+    deterministic: bool
+    confidence: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
+    target: RuntimeTargetRef | None = Field(default=None, exclude_if=lambda value: value is None)
+    event_id: str | None = Field(default=None, max_length=128)
+    advisory_id: str | None = Field(default=None, max_length=128)
+    package_name: str | None = Field(default=None, max_length=128)
+    package_version: str | None = Field(default=None, max_length=128)
+
+    @field_validator("rule_id")
+    @classmethod
+    def validate_rule_id(cls, value: str) -> str:
+        if not _RULE_ID.fullmatch(value):
+            raise ValueError("rule_id must be a bounded public identifier")
+        return value
+
+    @field_validator("file_sha256")
+    @classmethod
+    def validate_file_digest(cls, value: str | None) -> str | None:
+        return _validate_sha256(value) if value is not None else None
+
+    @model_validator(mode="after")
+    def validate_finding(self) -> Self:
+        if (self.line_start is None) != (self.line_end is None):
+            raise ValueError("line_start and line_end are provided together")
+        if (
+            self.line_start is not None
+            and self.line_end is not None
+            and self.line_end < self.line_start
+        ):
+            raise ValueError("line_end cannot precede line_start")
+        if self.check_id in PER_TARGET_CHECKS and self.target is None:
+            raise ValueError("runtime and dependency findings carry their runtime target")
+        if self.target is not None and self.check_id not in PER_TARGET_CHECKS:
+            raise ValueError("only runtime and dependency findings carry a runtime target")
+        if self.check_id in MODEL_CHECKS:
+            if self.deterministic or self.confidence is None:
+                raise ValueError("model findings are non-deterministic and carry a confidence")
+        elif not self.deterministic:
+            raise ValueError("deterministic checks report deterministic findings")
+        if self.event_id is not None and self.check_id is not CheckId.EGRESS_OBSERVATION:
+            raise ValueError("only egress findings carry an event ID")
+        return self
+
+
+class CheckResultBase(ContractModel):
+    status: CheckStatus
+    duration_ms: int = Field(default=0, ge=0, le=7_200_000)
+    version: str = Field(min_length=1, max_length=64)
+    reason: ErrorCode = ""
+
+    @model_validator(mode="after")
+    def validate_status(self) -> Self:
+        if (self.status is not CheckStatus.COMPLETED) != bool(self.reason):
+            raise ValueError("only checks that did not complete carry a reason")
+        return self
+
+
+class ArchiveVerifyCheck(CheckResultBase):
+    id: Literal[CheckId.ARCHIVE_VERIFY]
+    meta: Meta = Field(default_factory=Meta)
+    scope: Literal["full", "incremental", "unverified"]
+    archive_sha256: str | None = None
+    tree_sha256: str | None = None
+    archive_size_bytes: int | None = Field(default=None, ge=0, le=MAX_ARCHIVE_BYTES)
+    base_archive_sha256: str | None = None
+    base_tree_sha256: str | None = None
+    changed_path_count: int = Field(default=0, ge=0, le=5000)
+    changed_paths: tuple[MemberPath, ...] = Field(default=(), max_length=200)
+
+    @field_validator("archive_sha256", "tree_sha256", "base_archive_sha256", "base_tree_sha256")
+    @classmethod
+    def validate_digests(cls, value: str | None) -> str | None:
+        return _validate_sha256(value) if value is not None else None
+
+    @model_validator(mode="after")
+    def verify_completed(self) -> Self:
+        if self.status is CheckStatus.COMPLETED and (
+            not self.archive_sha256
+            or not self.tree_sha256
+            or self.archive_size_bytes is None
+            or self.scope == "unverified"
+        ):
+            raise ValueError("completed archive verification carries measured digests and a scope")
+        return self
+
+
+class StaticEvidence(ContractModel):
+    ruleset_version: str = Field(min_length=1, max_length=64)
+    scanned_file_count: int = Field(default=0, ge=0, le=5000)
+    finding_count: int = Field(default=0, ge=0, le=5000)
+    entrypoints: tuple[MemberPath, ...] = Field(default=(), max_length=32)
+
+
+class ImportGraphEvidence(ContractModel):
+    tool_version: str = Field(min_length=1, max_length=64)
+    complete: bool = False
+    node_count: int = Field(default=0, ge=0, le=5000)
+    edge_count: int = Field(default=0, ge=0, le=100_000)
+    reachable_path_count: int = Field(default=0, ge=0, le=5000)
+    unreachable_path_count: int = Field(default=0, ge=0, le=5000)
+    entrypoints: tuple[MemberPath, ...] = Field(default=(), max_length=32)
+
+
+class StaticAstGraphCheck(CheckResultBase):
+    """Static rules and the Python import graph are reported as two separate evidences."""
+
+    id: Literal[CheckId.STATIC_AST_GRAPH]
+    meta: Meta = Field(default_factory=Meta)
+    static: StaticEvidence
+    import_graph: ImportGraphEvidence
+
+    @model_validator(mode="after")
+    def verify_completed(self) -> Self:
+        if self.status is CheckStatus.COMPLETED and not self.import_graph.complete:
+            raise ValueError("completed static evidence requires a complete import graph")
+        return self
+
+
+class YaraOfflineCheck(CheckResultBase):
+    id: Literal[CheckId.YARA_OFFLINE]
+    meta: Meta = Field(default_factory=Meta)
+    ruleset_version: str = Field(default="", max_length=128)
+    ruleset_sha256: str = ""
+    ruleset_activated_at: Timestamp | None = None
+    scanned_file_count: int = Field(default=0, ge=0, le=5000)
+    match_count: int = Field(default=0, ge=0, le=5000)
+
+    @field_validator("ruleset_sha256")
+    @classmethod
+    def validate_ruleset_digest(cls, value: str) -> str:
+        return _validate_sha256(value, allow_empty=True)
+
+    @model_validator(mode="after")
+    def verify_completed(self) -> Self:
+        if self.status is CheckStatus.COMPLETED and not (
+            self.ruleset_version and self.ruleset_sha256 and self.ruleset_activated_at
+        ):
+            raise ValueError("completed YARA evidence identifies its ruleset")
+        return self
+
+
+class RuntimeCheck(CheckResultBase):
+    """Install, smoke and network evidence of one runtime target."""
+
+    id: Literal[CheckId.RUNTIME]
+    meta: Meta = Field(default_factory=Meta)
+    target: RuntimeTargetRef
+    astrbot_version: str = Field(default="", max_length=32)
+    python_version: str = Field(default="", max_length=16)
+    resolved_python_version: str = Field(default="", max_length=16)
+    container_image_digest: str = Field(default="", max_length=71)
+    astrbot_commit: str = Field(default="", max_length=40)
+    install: Literal["passed", "failed", "skipped", "timed_out"]
+    smoke: Literal["passed", "failed", "skipped", "timed_out"]
+    network: Literal["passed", "failed", "unknown"]
+    install_profile: str = Field(default="", max_length=64)
+    smoke_profile: Literal["none"] = "none"
+    violation_count: int = Field(default=0, ge=0, le=100_000)
+    install_message: str = Field(default="", max_length=500)
+    smoke_message: str = Field(default="", max_length=500)
+    sbom_sha256: str | None = None
+
+    @field_validator("container_image_digest")
+    @classmethod
+    def validate_image_digest(cls, value: str) -> str:
+        if value and not _IMAGE_DIGEST.fullmatch(value):
+            raise ValueError("Runtime image must be pinned by a sha256 digest")
+        return value
+
+    @field_validator("sbom_sha256")
+    @classmethod
+    def validate_sbom_digest(cls, value: str | None) -> str | None:
+        return _validate_sha256(value) if value is not None else None
+
+    @model_validator(mode="after")
+    def verify_completed(self) -> Self:
+        if self.status is CheckStatus.COMPLETED and (
+            self.install != "passed"
+            or self.smoke != "passed"
+            or self.network != "passed"
+            or not self.container_image_digest
+            or not self.astrbot_version
+            or not self.resolved_python_version
+            or self.sbom_sha256 is None
+        ):
+            raise ValueError("completed runtime evidence requires every probe to pass")
+        return self
+
+
+class OsvDependencyCheck(CheckResultBase):
+    """Dependency audit of one runtime target against a pinned advisory snapshot."""
+
+    id: Literal[CheckId.OSV_DEPENDENCY]
+    meta: Meta = Field(default_factory=Meta)
+    target: RuntimeTargetRef
+    astrbot_version: str = Field(default="", max_length=32)
+    python_version: str = Field(default="", max_length=16)
+    advisory_source: str = Field(default="", max_length=128)
+    advisory_generated_at: Timestamp | None = None
+    advisory_sha256: str = ""
+    sbom_sha256: str | None = None
+    package_count: int = Field(default=0, ge=0, le=5000)
+    vulnerability_count: int = Field(default=0, ge=0, le=5000)
+    denied_license_count: int = Field(default=0, ge=0, le=5000)
+    dependency_conflict_count: int = Field(default=0, ge=0, le=5000)
+    direct_url_count: int = Field(default=0, ge=0, le=5000)
+    vcs_count: int = Field(default=0, ge=0, le=5000)
+
+    @field_validator("advisory_source")
+    @classmethod
+    def validate_advisory_source(cls, value: str) -> str:
+        if value and not re.fullmatch(r"[a-z0-9][a-z0-9._/-]{0,127}", value):
+            raise ValueError("advisory_source must be a public identifier")
+        return value
+
+    @field_validator("advisory_sha256")
+    @classmethod
+    def validate_advisory_digest(cls, value: str) -> str:
+        return _validate_sha256(value, allow_empty=True)
+
+    @field_validator("sbom_sha256")
+    @classmethod
+    def validate_sbom_digest(cls, value: str | None) -> str | None:
+        return _validate_sha256(value) if value is not None else None
+
+    @model_validator(mode="after")
+    def verify_completed(self) -> Self:
+        if self.status is CheckStatus.COMPLETED and not (
+            self.advisory_source
+            and self.advisory_generated_at is not None
+            and self.advisory_sha256
+            and self.sbom_sha256 is not None
+        ):
+            raise ValueError("completed dependency evidence identifies its advisory snapshot")
+        return self
+
+
+class EgressEvent(ContractModel):
+    event_id: str = Field(min_length=1, max_length=128)
+    phase: Literal["install", "smoke", "cleanup"]
+    host: str = Field(min_length=1, max_length=253)
+    port: int = Field(ge=1, le=65535)
+    protocol: Literal["tcp", "udp", "dns"]
+    allowed: bool
+    observed_at: Timestamp
+
+
+class EgressObservationCheck(CheckResultBase):
+    """Observed network egress; declared domains never grant access by themselves."""
+
+    id: Literal[CheckId.EGRESS_OBSERVATION]
+    meta: Meta = Field(default_factory=Meta)
+    install_profile: str = Field(min_length=1, max_length=64)
+    observed_domain_count: int = Field(default=0, ge=0, le=500)
+    violation_count: int = Field(default=0, ge=0, le=100_000)
+    event_count: int = Field(default=0, ge=0, le=100_000)
+    events: tuple[EgressEvent, ...] = Field(default=(), max_length=200)
+
+    @field_validator("events")
+    @classmethod
+    def validate_events(cls, value: tuple[EgressEvent, ...]) -> tuple[EgressEvent, ...]:
+        if len({event.event_id for event in value}) != len(value):
+            raise ValueError("egress event IDs are unique within a report")
+        return value
+
+
+class TriageSmallLlmCheck(CheckResultBase):
+    id: Literal[CheckId.TRIAGE_SMALL_LLM]
+    meta: Meta = Field(default_factory=Meta)
+    model: str = Field(default="", max_length=128)
+    prompt_version: str = Field(default="", max_length=64)
+    deterministic: Literal[False] = False
+    input_tokens: int = Field(default=0, ge=0, le=10_000_000)
+    output_tokens: int = Field(default=0, ge=0, le=10_000_000)
+    cost_microusd: int = Field(default=0, ge=0, le=10_000_000)
+    truncated: bool = False
+
+
+class OcrDeepReviewCheck(CheckResultBase):
+    id: Literal[CheckId.OCR_DEEP_REVIEW]
+    meta: Meta = Field(default_factory=Meta)
+    model: str = Field(default="", max_length=128)
+    prompt_version: str = Field(default="", max_length=64)
+    deterministic: Literal[False] = False
+    image_count: int = Field(default=0, ge=0, le=500)
+    page_count: int = Field(default=0, ge=0, le=5000)
+    cost_microusd: int = Field(default=0, ge=0, le=10_000_000)
+    budget_exhausted: bool = False
+
+
+CheckResult = Annotated[
+    ArchiveVerifyCheck
+    | StaticAstGraphCheck
+    | YaraOfflineCheck
+    | RuntimeCheck
+    | OsvDependencyCheck
+    | EgressObservationCheck
+    | TriageSmallLlmCheck
+    | OcrDeepReviewCheck,
+    Field(discriminator="id"),
+]
+
+_CHECK_RESULT_MODELS: tuple[type[BaseModel], ...] = (
+    ArchiveVerifyCheck,
+    StaticAstGraphCheck,
+    YaraOfflineCheck,
+    RuntimeCheck,
+    OsvDependencyCheck,
+    EgressObservationCheck,
+    TriageSmallLlmCheck,
+    OcrDeepReviewCheck,
+)
+
+
+class TargetCoverage(ContractModel):
+    target: RuntimeTargetRef
+    checks: dict[CheckId, CheckStatus] = Field(min_length=1, max_length=8)
+
+
+class ReportCoverage(ContractModel):
+    """The reviewer's own coverage summary; the market recomputes coverage and risk."""
+
+    required_checks: tuple[CheckId, ...] = Field(min_length=1, max_length=8)
+    completed: tuple[CheckId, ...] = Field(default=(), max_length=8)
+    blocked: tuple[CheckId, ...] = Field(default=(), max_length=8)
+    skipped: tuple[CheckId, ...] = Field(default=(), max_length=8)
+    degraded: tuple[CheckId, ...] = Field(default=(), max_length=8)
+    failed: tuple[CheckId, ...] = Field(default=(), max_length=8)
+    complete: bool
+    targets: tuple[TargetCoverage, ...] = Field(default=(), max_length=16)
+
+    @model_validator(mode="after")
+    def validate_buckets(self) -> Self:
+        required = set(self.required_checks)
+        if len(required) != len(self.required_checks):
+            raise ValueError("required_checks cannot contain duplicates")
+        buckets = {
+            CheckStatus.COMPLETED: self.completed,
+            CheckStatus.BLOCKED: self.blocked,
+            CheckStatus.SKIPPED: self.skipped,
+            CheckStatus.DEGRADED: self.degraded,
+            CheckStatus.FAILED: self.failed,
+        }
+        seen: set[CheckId] = set()
+        for bucket in buckets.values():
+            if len(set(bucket)) != len(bucket) or seen & set(bucket):
+                raise ValueError("each check appears in exactly one coverage bucket")
+            seen.update(bucket)
+        # Required checks must be reported; optional checks are reported when the reviewer ran them.
+        if not required <= seen:
+            raise ValueError("every required check appears in a coverage bucket")
+        if self.complete != (required <= set(self.completed)):
+            raise ValueError("complete is true only when every required check completed")
+        names = [item.target.name for item in self.targets]
+        if len(set(names)) != len(names):
+            raise ValueError("coverage targets are unique")
+        for item in self.targets:
+            if set(item.checks) - PER_TARGET_CHECKS:
+                raise ValueError("target coverage lists per-target checks only")
+            if not set(item.checks) <= seen:
+                raise ValueError("target coverage only lists reported checks")
+        return self
+
+
+class ReviewReport(ContractModel):
+    """Callback and status body; a terminal report is the final sequence of a request."""
+
+    schema_version: Literal["1.2"]
+    request_id: Identifier
+    attempt: int = Field(ge=1, le=MAX_ATTEMPT)
+    artifact_id: Identifier
+    policy_version_id: Identifier
+    archive_sha256: Sha256
+    sequence: int = Field(ge=1, le=MAX_SEQUENCE)
+    status: ReportStatus
+    error_code: ErrorCode = ""
+    engine: Engine
+    progress: Progress | None = Field(default=None, exclude_if=lambda value: value is None)
+    started_at: Timestamp | None = Field(default=None, exclude_if=lambda value: value is None)
+    completed_at: Timestamp | None = Field(default=None, exclude_if=lambda value: value is None)
+    source_verification: SourceVerification | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    checks: tuple[CheckResult, ...] | None = Field(
+        default=None, exclude_if=lambda value: value is None, max_length=128
+    )
+    coverage: ReportCoverage | None = Field(default=None, exclude_if=lambda value: value is None)
+    findings: tuple[ReportFinding, ...] | None = Field(
+        default=None, exclude_if=lambda value: value is None, max_length=2000
+    )
+    suggested_category: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    risk_level: Severity | None = Field(default=None, exclude_if=lambda value: value is None)
+    recommendation: Recommendation | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    summary: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    key_points: tuple[str, ...] | None = Field(
+        default=None, exclude_if=lambda value: value is None, max_length=20
+    )
+
+    @field_validator("suggested_category")
+    @classmethod
+    def validate_category(cls, value: str | None) -> str | None:
+        if value is not None and not _CATEGORY_ID.fullmatch(value):
+            raise ValueError("suggested_category uses policy category IDs")
+        return value
+
+    @field_validator("summary")
+    @classmethod
+    def validate_summary(cls, value: str | None) -> str | None:
+        if value is not None and len(value) > 2000:
+            raise ValueError("summary is limited to 2000 characters")
+        return value
+
+    @field_validator("key_points")
+    @classmethod
+    def validate_key_points(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        if value is not None and any(len(item) > 500 for item in value):
+            raise ValueError("each key point is limited to 500 characters")
+        return value
+
+    @model_validator(mode="after")
+    def validate_report(self) -> Self:
+        if self.status not in TERMINAL_REPORT_STATUSES:
+            return self._validate_progress_report()
+        return self._validate_terminal_report()
+
+    def _validate_progress_report(self) -> Self:
+        terminal_values = (
+            self.started_at,
+            self.completed_at,
+            self.source_verification,
+            self.checks,
+            self.coverage,
+            self.findings,
+            self.suggested_category,
+            self.risk_level,
+            self.recommendation,
+            self.summary,
+            self.key_points,
+        )
+        if self.progress is None:
+            raise ValueError("progress reports carry a progress object")
+        if any(value is not None for value in terminal_values):
+            raise ValueError("progress reports do not carry terminal report fields")
+        if self.error_code:
+            raise ValueError("progress reports do not carry an error code")
+        expected_phase = "queued" if self.status is ReportStatus.QUEUED else "running"
+        if self.progress.phase != expected_phase:
+            raise ValueError("progress phase must match the report status")
+        return self
+
+    def _validate_terminal_report(self) -> Self:
+        terminal_values = (
+            self.started_at,
+            self.completed_at,
+            self.source_verification,
+            self.checks,
+            self.coverage,
+            self.findings,
+            self.suggested_category,
+            self.risk_level,
+            self.recommendation,
+            self.summary,
+            self.key_points,
+        )
+        if any(value is None for value in terminal_values):
+            raise ValueError(
+                "terminal reports carry times, checks, coverage, findings and a verdict"
+            )
+        if self.progress is not None:
+            raise ValueError("terminal reports do not carry a progress object")
+        assert self.started_at is not None and self.completed_at is not None
+        if self.completed_at < self.started_at:
+            raise ValueError("completed_at cannot precede started_at")
+        checks = self.checks or ()
+        if self.status is ReportStatus.FAILED and not self.error_code:
+            raise ValueError("failed reports carry an error code")
+        if self.status is ReportStatus.COMPLETED and self.error_code:
+            raise ValueError("completed reports do not carry an error code")
+        if self.status is ReportStatus.DEGRADED and not (
+            self.error_code
+            or any(check.status in {CheckStatus.DEGRADED, CheckStatus.SKIPPED} for check in checks)
+        ):
+            raise ValueError("degraded reports name a degraded check or an error code")
+        self._validate_check_uniqueness(checks)
+        self._validate_coverage_buckets(checks, self.coverage)
+        if self.status is ReportStatus.COMPLETED:
+            required = set(self.coverage.required_checks)
+            for check in checks:
+                if check.id in required and check.status is not CheckStatus.COMPLETED:
+                    raise ValueError("completed reports complete every required check")
+                if check.id not in required and check.status not in {
+                    CheckStatus.COMPLETED,
+                    CheckStatus.SKIPPED,
+                }:
+                    raise ValueError(
+                        "optional checks are completed or skipped in a completed report"
+                    )
+        return self
+
+    @staticmethod
+    def _validate_check_uniqueness(checks: tuple[BaseModel, ...]) -> None:
+        keys: set[tuple[str, str]] = set()
+        for check in checks:
+            target = getattr(check, "target", None)
+            key = (str(check.id), target.name if target is not None else "")
+            if key in keys:
+                raise ValueError("check results are unique per check and runtime target")
+            keys.add(key)
+
+    @staticmethod
+    def _validate_coverage_buckets(checks: tuple[BaseModel, ...], coverage: BaseModel) -> None:
+        worst: dict[str, CheckStatus] = {}
+        for check in checks:
+            name = str(check.id)
+            if name not in worst or _CHECK_STATUS_ORDER.index(
+                check.status
+            ) < _CHECK_STATUS_ORDER.index(worst[name]):
+                worst[name] = check.status
+        buckets = {
+            CheckStatus.COMPLETED: coverage.completed,
+            CheckStatus.BLOCKED: coverage.blocked,
+            CheckStatus.SKIPPED: coverage.skipped,
+            CheckStatus.DEGRADED: coverage.degraded,
+            CheckStatus.FAILED: coverage.failed,
+        }
+        reported: set[str] = set()
+        for status, bucket in buckets.items():
+            for check_id in bucket:
+                name = str(check_id)
+                if name not in worst:
+                    raise ValueError("coverage buckets only reference reported checks")
+                if worst[name] is not status:
+                    raise ValueError("coverage buckets take the worst status of each check")
+                reported.add(name)
+        if reported != set(worst):
+            raise ValueError("every reported check appears in a coverage bucket")
+
+
+class ReviewerHeartbeat(ContractModel):
+    """Service heartbeat of a reviewer instance; replays never refresh its health window."""
+
+    schema_version: Literal["1.2"]
+    reviewer_id: Identifier
+    instance_id: Identifier
+    heartbeat_id: Identifier
+    sampled_at: Timestamp
+    capacity: int = Field(ge=0, le=1024)
+    active_count: int = Field(ge=0, le=1024)
+    queue_length: int = Field(ge=0, le=100_000)
+    tool_versions: dict[str, str] = Field(default_factory=dict, max_length=16)
+    ready: bool
+    reason: ErrorCode = ""
+    ruleset_updated_at: Timestamp | None = None
+
+    @field_validator("tool_versions")
+    @classmethod
+    def validate_tool_versions(cls, value: dict[str, str]) -> dict[str, str]:
+        if any(
+            not _TOOL_NAME.fullmatch(name) or not version or len(version) > 64
+            for name, version in value.items()
+        ):
+            raise ValueError("tool_versions maps bounded tool names to versions")
+        return value
+
+    @model_validator(mode="after")
+    def validate_sample(self) -> Self:
+        if self.active_count > self.capacity:
+            raise ValueError("active_count cannot exceed capacity")
+        if self.ready == bool(self.reason):
+            raise ValueError("only samples that are not ready carry a reason")
+        return self
+
+
+class ReviewerHeartbeatResult(ContractModel):
+    applied: bool
+    reason: Literal["", "replayed", "stale_sample"] = ""
+
+
+class CallbackResult(ContractModel):
+    """Response of the callback endpoint; applied=false reasons end or defer processing."""
+
+    applied: bool
+    reason: Literal[
+        "",
+        "duplicate",
+        "out_of_order",
+        "stale_request",
+        "manual_decided",
+        "duplicate_in_progress",
+        "already_terminal",
+        "superseded",
+    ] = ""
+    last_applied_sequence: int | None = Field(default=None, ge=1)
+    retry_after_seconds: int | None = Field(default=None, ge=1, le=3600)
+
+    @model_validator(mode="after")
+    def validate_result(self) -> Self:
+        if self.applied != (self.reason == ""):
+            raise ValueError("applied results carry no reason and unapplied results carry one")
+        return self
+
+
+class ProtocolError(ContractModel):
+    error_code: str = Field(min_length=1, max_length=96)
+    message: str = Field(default="", max_length=500)
+    retry_after_seconds: int | None = Field(default=None, ge=1, le=3600)
+
+
+class ReviewHeaders(ContractModel):
+    """Signature headers in the lowercase names listed at the top of this module."""
+
+    protocol: str = Field(min_length=1, max_length=8)
+    sender: Identifier
+    key_id: Identifier
+    timestamp: str = Field(pattern=r"^[0-9]{1,20}$")
+    nonce: str = Field(pattern=_NONCE.pattern)
+    signature: str = Field(min_length=1, max_length=200)
+
+    @field_validator("signature")
+    @classmethod
+    def validate_signature(cls, value: str) -> str:
+        token = value[len(SIGNATURE_PREFIX) :] if value.startswith(SIGNATURE_PREFIX) else ""
+        if not _SIGNATURE_TOKEN.fullmatch(token):
+            raise ValueError("signature uses the ed25519=<base64url_no_pad> form")
+        return value
+
+    @classmethod
+    def from_headers(cls, headers: Mapping[str, str]) -> ReviewHeaders:
+        """Read the signature headers case-insensitively; a missing header fails validation."""
+
+        lowered = {str(key).lower(): str(value).strip() for key, value in headers.items()}
+
+        def header(name: str) -> str:
+            return lowered.get(name, "")
+
+        return cls(
+            protocol=header(HEADER_PROTOCOL),
+            sender=header(HEADER_SENDER),
+            key_id=header(HEADER_KEY_ID),
+            timestamp=header(HEADER_TIMESTAMP),
+            nonce=header(HEADER_NONCE),
+            signature=header(HEADER_SIGNATURE),
+        )
+
+
+CONTRACT_SCHEMAS: tuple[tuple[str, type[BaseModel]], ...] = (
+    ("review-request", ReviewRequest),
+    ("review-request-accepted", ReviewRequestAccepted),
+    ("review-report", ReviewReport),
+    ("reviewer-heartbeat", ReviewerHeartbeat),
+    ("reviewer-heartbeat-result", ReviewerHeartbeatResult),
+    ("callback-result", CallbackResult),
+    ("protocol-error", ProtocolError),
+    ("review-headers", ReviewHeaders),
+)
+
+
+def contract_schemas() -> dict[str, dict[str, Any]]:
+    """Build the JSON Schema documents of every wire model, keyed by schema file name."""
+
+    schemas: dict[str, dict[str, Any]] = {}
+    for name, model in CONTRACT_SCHEMAS:
+        document = model.model_json_schema(mode="validation")
+        document = {
+            "$schema": document.get("$schema", "https://json-schema.org/draft/2020-12/schema"),
+            "$id": f"urn:astrhub:external-review:{SCHEMA_VERSION}:{name}",
+            **{key: value for key, value in document.items() if key != "$schema"},
+        }
+        schemas[name] = document
+    return schemas
+
+
+def canonical_json_bytes(value: Any) -> bytes:
+    """Serialize a contract model deterministically for hashing, signing and storage."""
+
+    payload = value.model_dump(mode="json") if isinstance(value, BaseModel) else value
+    return json.dumps(
+        payload, ensure_ascii=True, allow_nan=False, separators=(",", ":"), sort_keys=True
+    ).encode("utf-8")
+
+
+def body_sha256(body: bytes) -> str:
+    return hashlib.sha256(body).hexdigest()
+
+
+def signing_payload(method: str, path: str, timestamp: str, nonce: str, body: bytes) -> bytes:
+    """Build the six signed lines: label, method, path, timestamp, nonce and body digest."""
+
+    return "\n".join(
+        (SIGNATURE_LABEL, method.upper(), path, timestamp, nonce, body_sha256(body))
+    ).encode("utf-8")
+
+
+def dispatch_idempotency_key(request_id: str, attempt: int) -> str:
+    return f"dispatch:{request_id}:{attempt}"
+
+
+def callback_idempotency_key(request_id: str, attempt: int, sequence: int) -> str:
+    return f"callback:{request_id}:{attempt}:{sequence}"
+
+
+def heartbeat_idempotency_key(reviewer_id: str, heartbeat_id: str) -> str:
+    return f"heartbeat:{reviewer_id}:{heartbeat_id}"
+
+
+def archive_download_path(request_id: str, archive_sha256: str) -> str:
+    return ARCHIVE_DOWNLOAD_PATH.format(request_id=request_id, archive_sha256=archive_sha256)
+
+
+def request_status_path(request_id: str) -> str:
+    return REQUEST_STATUS_PATH.format(request_id=request_id)
+
+
+__all__ = [
+    "ARCHIVE_DOWNLOAD_PATH",
+    "ArchiveSource",
+    "ArchiveVerifyCheck",
+    "CONTRACT_RELEASE",
+    "CALLBACK_PATH",
+    "CallbackResult",
+    "CheckId",
+    "CheckResult",
+    "CheckStatus",
+    "ContractModel",
+    "DEGRADED_CHECK_CODES",
+    "DISPATCH_PATH",
+    "DEFAULT_EXECUTION_TIMEOUT_SECONDS",
+    "DEFAULT_HEARTBEAT_INTERVAL_SECONDS",
+    "DEFAULT_HEARTBEAT_STALE_SECONDS",
+    "DEFAULT_QUEUE_TIMEOUT_SECONDS",
+    "DEFAULT_TOTAL_DEADLINE_SECONDS",
+    "EgressEvent",
+    "EgressObservationCheck",
+    "EgressObservationPolicy",
+    "Engine",
+    "EngineSnapshot",
+    "HEADER_IDEMPOTENCY_KEY",
+    "HEADER_KEY_ID",
+    "HEADER_NONCE",
+    "HEADER_PROTOCOL",
+    "HEADER_SENDER",
+    "HEADER_SIGNATURE",
+    "HEADER_TIMESTAMP",
+    "HEARTBEAT_PATH",
+    "ImportGraphEvidence",
+    "MAX_ATTEMPT",
+    "MAX_DISPATCH_BYTES",
+    "MAX_HEARTBEAT_BYTES",
+    "MAX_REPORT_BYTES",
+    "MAX_SEQUENCE",
+    "MAX_TIMESTAMP_SKEW_SECONDS",
+    "MARKET_SENDER",
+    "Meta",
+    "NONCE_TTL_SECONDS",
+    "OcrDeepReviewCheck",
+    "OcrPolicy",
+    "OsvDependencyCheck",
+    "PAIRED_CHECKS",
+    "PER_TARGET_CHECKS",
+    "PROTOCOL_HEADER",
+    "ProtocolError",
+    "Progress",
+    "RETRYABLE_REVIEWER_CODES",
+    "RuntimeCheck",
+    "RuntimeSelection",
+    "RuntimeTargetRef",
+    "ReviewHeaders",
+    "ReviewReport",
+    "ReviewRequest",
+    "ReviewRequestAccepted",
+    "ReviewerHeartbeat",
+    "ReviewerHeartbeatResult",
+    "ReportCoverage",
+    "ReportFinding",
+    "ReportStatus",
+    "SOURCE_ANOMALY_CODES",
+    "SCHEMA_VERSION",
+    "SIGNATURE_LABEL",
+    "SIGNATURE_PREFIX",
+    "StaticAstGraphCheck",
+    "StaticEvidence",
+    "TriageSmallLlmCheck",
+    "YaraOfflineCheck",
+    "archive_download_path",
+    "body_sha256",
+    "callback_idempotency_key",
+    "canonical_json_bytes",
+    "contract_schemas",
+    "dispatch_idempotency_key",
+    "heartbeat_idempotency_key",
+    "request_status_path",
+    "signing_payload",
+]

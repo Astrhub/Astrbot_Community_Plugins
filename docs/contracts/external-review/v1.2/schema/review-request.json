@@ -1,0 +1,582 @@
+{
+  "$defs": {
+    "ArchiveSource": {
+      "additionalProperties": false,
+      "properties": {
+        "archive_sha256": {
+          "title": "Archive Sha256",
+          "type": "string"
+        },
+        "archive_size_bytes": {
+          "exclusiveMinimum": 0,
+          "maximum": 536870912,
+          "title": "Archive Size Bytes",
+          "type": "integer"
+        },
+        "download_path": {
+          "maxLength": 512,
+          "minLength": 1,
+          "title": "Download Path",
+          "type": "string"
+        },
+        "tree_sha256": {
+          "title": "Tree Sha256",
+          "type": "string"
+        },
+        "type": {
+          "const": "market_archive",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "download_path",
+        "archive_sha256",
+        "tree_sha256",
+        "archive_size_bytes"
+      ],
+      "title": "ArchiveSource",
+      "type": "object"
+    },
+    "BaseArchiveSource": {
+      "additionalProperties": false,
+      "properties": {
+        "archive_sha256": {
+          "title": "Archive Sha256",
+          "type": "string"
+        },
+        "archive_size_bytes": {
+          "exclusiveMinimum": 0,
+          "maximum": 536870912,
+          "title": "Archive Size Bytes",
+          "type": "integer"
+        },
+        "artifact_id": {
+          "title": "Artifact Id",
+          "type": "string"
+        },
+        "download_path": {
+          "maxLength": 512,
+          "minLength": 1,
+          "title": "Download Path",
+          "type": "string"
+        },
+        "tree_sha256": {
+          "title": "Tree Sha256",
+          "type": "string"
+        },
+        "type": {
+          "const": "market_archive",
+          "title": "Type",
+          "type": "string"
+        },
+        "version": {
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "download_path",
+        "archive_sha256",
+        "tree_sha256",
+        "archive_size_bytes",
+        "artifact_id",
+        "version"
+      ],
+      "title": "BaseArchiveSource",
+      "type": "object"
+    },
+    "CheckId": {
+      "enum": [
+        "archive_verify",
+        "static_ast_graph",
+        "yara_offline",
+        "runtime",
+        "osv_dependency",
+        "egress_observation",
+        "triage_small_llm",
+        "ocr_deep_review"
+      ],
+      "title": "CheckId",
+      "type": "string"
+    },
+    "EgressObservationPolicy": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "install_profile": {
+          "default": "",
+          "maxLength": 64,
+          "title": "Install Profile",
+          "type": "string"
+        },
+        "on_unverified": {
+          "default": "fail_closed",
+          "enum": [
+            "manual_review",
+            "fail_closed"
+          ],
+          "title": "On Unverified",
+          "type": "string"
+        },
+        "smoke_profile": {
+          "const": "none",
+          "default": "none",
+          "title": "Smoke Profile",
+          "type": "string"
+        }
+      },
+      "required": [
+        "enabled"
+      ],
+      "title": "EgressObservationPolicy",
+      "type": "object"
+    },
+    "OcrPolicy": {
+      "additionalProperties": false,
+      "properties": {
+        "budget_microusd": {
+          "default": 0,
+          "maximum": 10000000,
+          "minimum": 0,
+          "title": "Budget Microusd",
+          "type": "integer"
+        },
+        "max_images": {
+          "default": 50,
+          "maximum": 500,
+          "minimum": 0,
+          "title": "Max Images",
+          "type": "integer"
+        },
+        "max_pages": {
+          "default": 200,
+          "maximum": 5000,
+          "minimum": 0,
+          "title": "Max Pages",
+          "type": "integer"
+        },
+        "mode": {
+          "enum": [
+            "disabled",
+            "optional",
+            "required"
+          ],
+          "title": "Mode",
+          "type": "string"
+        }
+      },
+      "required": [
+        "mode"
+      ],
+      "title": "OcrPolicy",
+      "type": "object"
+    },
+    "PluginMetadata": {
+      "additionalProperties": false,
+      "properties": {
+        "astrbot_version": {
+          "default": "",
+          "maxLength": 128,
+          "title": "Astrbot Version",
+          "type": "string"
+        },
+        "author": {
+          "default": "",
+          "maxLength": 120,
+          "title": "Author",
+          "type": "string"
+        },
+        "category": {
+          "default": "",
+          "maxLength": 32,
+          "title": "Category",
+          "type": "string"
+        },
+        "desc": {
+          "default": "",
+          "maxLength": 500,
+          "title": "Desc",
+          "type": "string"
+        },
+        "display_name": {
+          "default": "",
+          "maxLength": 120,
+          "title": "Display Name",
+          "type": "string"
+        },
+        "name": {
+          "maxLength": 112,
+          "minLength": 16,
+          "title": "Name",
+          "type": "string"
+        },
+        "repo": {
+          "default": "",
+          "maxLength": 500,
+          "title": "Repo",
+          "type": "string"
+        },
+        "tags": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 20,
+          "title": "Tags",
+          "type": "array"
+        },
+        "version": {
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version"
+      ],
+      "title": "PluginMetadata",
+      "type": "object"
+    },
+    "RuntimeSelection": {
+      "additionalProperties": false,
+      "description": "The market's own selection of a runtime for this package.",
+      "properties": {
+        "astrbot": {
+          "default": "",
+          "maxLength": 32,
+          "title": "Astrbot",
+          "type": "string"
+        },
+        "baseline": {
+          "default": "",
+          "maxLength": 32,
+          "title": "Baseline",
+          "type": "string"
+        },
+        "constraint": {
+          "default": "",
+          "maxLength": 256,
+          "title": "Constraint",
+          "type": "string"
+        },
+        "error": {
+          "default": "",
+          "title": "Error",
+          "type": "string"
+        },
+        "image_digest": {
+          "default": "",
+          "maxLength": 71,
+          "title": "Image Digest",
+          "type": "string"
+        },
+        "mode": {
+          "enum": [
+            "fixed",
+            "shadow",
+            "minimum"
+          ],
+          "title": "Mode",
+          "type": "string"
+        },
+        "python": {
+          "default": "",
+          "maxLength": 16,
+          "title": "Python",
+          "type": "string"
+        },
+        "reason": {
+          "default": "",
+          "maxLength": 64,
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "mode"
+      ],
+      "title": "RuntimeSelection",
+      "type": "object"
+    },
+    "RuntimeTargetRef": {
+      "additionalProperties": false,
+      "description": "One runtime target the reviewer exercises, named by the market stage name.",
+      "properties": {
+        "astrbot": {
+          "maxLength": 32,
+          "minLength": 1,
+          "title": "Astrbot",
+          "type": "string"
+        },
+        "astrbot_commit": {
+          "default": "",
+          "maxLength": 40,
+          "title": "Astrbot Commit",
+          "type": "string"
+        },
+        "image_digest": {
+          "default": "",
+          "maxLength": 71,
+          "title": "Image Digest",
+          "type": "string"
+        },
+        "name": {
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "python": {
+          "maxLength": 16,
+          "minLength": 3,
+          "title": "Python",
+          "type": "string"
+        },
+        "role": {
+          "enum": [
+            "fixed",
+            "minimum",
+            "shadow"
+          ],
+          "title": "Role",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "role",
+        "astrbot",
+        "python"
+      ],
+      "title": "RuntimeTargetRef",
+      "type": "object"
+    },
+    "TechnicalContext": {
+      "additionalProperties": false,
+      "properties": {
+        "allowed_categories": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 20,
+          "minItems": 1,
+          "title": "Allowed Categories",
+          "type": "array"
+        },
+        "declared_egress_domains": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 50,
+          "title": "Declared Egress Domains",
+          "type": "array"
+        },
+        "egress_observation": {
+          "$ref": "#/$defs/EgressObservationPolicy"
+        },
+        "full_review_required": {
+          "title": "Full Review Required",
+          "type": "boolean"
+        },
+        "ocr_policy": {
+          "$ref": "#/$defs/OcrPolicy"
+        },
+        "required_checks": {
+          "items": {
+            "$ref": "#/$defs/CheckId"
+          },
+          "maxItems": 8,
+          "minItems": 1,
+          "title": "Required Checks",
+          "type": "array"
+        },
+        "runtime_selection": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RuntimeSelection"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "runtime_targets": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RuntimeTargetRef"
+          },
+          "maxItems": 16,
+          "title": "Runtime Targets",
+          "type": "array"
+        },
+        "time_limits": {
+          "$ref": "#/$defs/TimeLimits"
+        }
+      },
+      "required": [
+        "required_checks",
+        "full_review_required",
+        "allowed_categories",
+        "ocr_policy",
+        "egress_observation",
+        "time_limits"
+      ],
+      "title": "TechnicalContext",
+      "type": "object"
+    },
+    "TimeLimits": {
+      "additionalProperties": false,
+      "properties": {
+        "deadline_at": {
+          "format": "date-time",
+          "title": "Deadline At",
+          "type": "string"
+        },
+        "execution_timeout_seconds": {
+          "default": 300,
+          "maximum": 3600,
+          "minimum": 30,
+          "title": "Execution Timeout Seconds",
+          "type": "integer"
+        },
+        "heartbeat_interval_seconds": {
+          "default": 15,
+          "maximum": 120,
+          "minimum": 5,
+          "title": "Heartbeat Interval Seconds",
+          "type": "integer"
+        },
+        "heartbeat_stale_seconds": {
+          "default": 60,
+          "maximum": 600,
+          "minimum": 15,
+          "title": "Heartbeat Stale Seconds",
+          "type": "integer"
+        },
+        "queue_timeout_seconds": {
+          "default": 1800,
+          "maximum": 7200,
+          "minimum": 30,
+          "title": "Queue Timeout Seconds",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "deadline_at"
+      ],
+      "title": "TimeLimits",
+      "type": "object"
+    }
+  },
+  "$id": "urn:astrhub:external-review:1.2:review-request",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Dispatch payload for POST /v1/review-requests.",
+  "properties": {
+    "artifact_id": {
+      "title": "Artifact Id",
+      "type": "string"
+    },
+    "attempt": {
+      "maximum": 100,
+      "minimum": 1,
+      "title": "Attempt",
+      "type": "integer"
+    },
+    "base_source": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/BaseArchiveSource"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "callback_url": {
+      "maxLength": 2048,
+      "minLength": 1,
+      "title": "Callback Url",
+      "type": "string"
+    },
+    "metadata": {
+      "$ref": "#/$defs/PluginMetadata"
+    },
+    "normalized_version": {
+      "maxLength": 64,
+      "minLength": 1,
+      "title": "Normalized Version",
+      "type": "string"
+    },
+    "origin_kind": {
+      "enum": [
+        "git_release",
+        "git_commit",
+        "upload"
+      ],
+      "title": "Origin Kind",
+      "type": "string"
+    },
+    "plugin_id": {
+      "maxLength": 112,
+      "minLength": 16,
+      "title": "Plugin Id",
+      "type": "string"
+    },
+    "policy_version_id": {
+      "title": "Policy Version Id",
+      "type": "string"
+    },
+    "request_id": {
+      "title": "Request Id",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": "1.2",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "source": {
+      "$ref": "#/$defs/ArchiveSource"
+    },
+    "technical_context": {
+      "$ref": "#/$defs/TechnicalContext"
+    },
+    "version": {
+      "maxLength": 64,
+      "minLength": 1,
+      "title": "Version",
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "request_id",
+    "attempt",
+    "artifact_id",
+    "policy_version_id",
+    "plugin_id",
+    "version",
+    "normalized_version",
+    "origin_kind",
+    "metadata",
+    "technical_context",
+    "callback_url",
+    "source"
+  ],
+  "title": "ReviewRequest",
+  "type": "object"
+}

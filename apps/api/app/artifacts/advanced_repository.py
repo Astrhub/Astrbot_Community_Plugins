@@ -126,6 +126,12 @@ class PgAdvancedReviewRepositoryMixin:
         ttl_seconds: int,
         capacity: int,
         active_count: int,
+        queue_length: int = 0,
+        sampled_at: Any = None,
+        heartbeat_id: str = "",
+        instance_id: str = "",
+        tool_versions: Mapping[str, Any] | None = None,
+        ruleset_updated_at: Any = None,
     ) -> dict[str, Any]:
         heartbeat = normalize_worker_heartbeat(
             worker_kind=worker_kind,
@@ -134,6 +140,12 @@ class PgAdvancedReviewRepositoryMixin:
             ttl_seconds=ttl_seconds,
             capacity=capacity,
             active_count=active_count,
+            queue_length=queue_length,
+            sampled_at=sampled_at,
+            heartbeat_id=heartbeat_id,
+            instance_id=instance_id,
+            tool_versions=tool_versions,
+            ruleset_updated_at=ruleset_updated_at,
         )
         row = await self._advanced_pool().fetchrow(
             """
@@ -143,15 +155,25 @@ class PgAdvancedReviewRepositoryMixin:
             )
             INSERT INTO review_worker_heartbeats (
                 worker_kind, worker_id, components, capacity, active_count,
-                observed_at, expires_at, updated_at
+                queue_length, sampled_at, heartbeat_id, instance_id, tool_versions,
+                ruleset_updated_at, observed_at, expires_at, updated_at
             )
-            VALUES ($1, $2, $3::jsonb, $4, $5, now(), now() + ($6 * interval '1 second'), now())
+            VALUES (
+                $1, $2, $3::jsonb, $4, $5, $6, $7::timestamptz, $8, $9, $10::jsonb,
+                $11::timestamptz, now(), now() + ($12 * interval '1 second'), now()
+            )
             ON CONFLICT (worker_kind, worker_id) DO UPDATE
                SET components = EXCLUDED.components,
                    capacity = EXCLUDED.capacity,
                    active_count = EXCLUDED.active_count,
+                   queue_length = EXCLUDED.queue_length,
+                   sampled_at = EXCLUDED.sampled_at,
+                   heartbeat_id = EXCLUDED.heartbeat_id,
+                   instance_id = EXCLUDED.instance_id,
+                   tool_versions = EXCLUDED.tool_versions,
+                   ruleset_updated_at = EXCLUDED.ruleset_updated_at,
                    observed_at = now(),
-                   expires_at = now() + ($6 * interval '1 second'),
+                   expires_at = now() + ($12 * interval '1 second'),
                    updated_at = now()
             RETURNING *
             """,
@@ -160,6 +182,12 @@ class PgAdvancedReviewRepositoryMixin:
             heartbeat["components"],
             heartbeat["capacity"],
             heartbeat["active_count"],
+            heartbeat["queue_length"],
+            heartbeat["sampled_at"] or None,
+            heartbeat["heartbeat_id"],
+            heartbeat["instance_id"],
+            heartbeat["tool_versions"],
+            heartbeat["ruleset_updated_at"] or None,
             heartbeat["ttl_seconds"],
         )
         return _record(row)
@@ -184,7 +212,9 @@ class PgAdvancedReviewRepositoryMixin:
                    coverage, error_code, completed_at, created_at
               FROM review_runs
              WHERE type IN ('runtime', 'llm_package', 'llm_file', 'llm_summary',
-                            'clamav', 'yara', 'dependency')
+                            'clamav', 'yara', 'dependency',
+                            'archive_verify', 'egress_observation',
+                            'triage_small_llm', 'ocr_deep_review')
           ORDER BY type, COALESCE(completed_at, created_at) DESC, id DESC
             """
         )
@@ -266,7 +296,9 @@ class PgAdvancedReviewRepositoryMixin:
                    coverage, error_code, completed_at, created_at
               FROM review_runs
              WHERE type IN ('runtime', 'llm_package', 'llm_file', 'llm_summary',
-                            'clamav', 'yara', 'dependency')
+                            'clamav', 'yara', 'dependency',
+                            'archive_verify', 'egress_observation',
+                            'triage_small_llm', 'ocr_deep_review')
           ORDER BY type, COALESCE(completed_at, created_at) DESC, id DESC
             """
         )
@@ -2288,6 +2320,190 @@ class PgAdvancedReviewRepositoryMixin:
         ):
             raise ValueError(ArtifactErrorCode.DIFF_BASE_INVALID.value)
 
+    async def create_external_review_request(
+        self,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        pool = self._advanced_pool()
+        async with pool.acquire() as connection:
+            async with connection.transaction():
+                existing = await connection.fetchrow(
+                    "SELECT * FROM external_review_requests WHERE request_id = $1",
+                    payload["request_id"],
+                )
+                if existing:
+                    raise ValueError(ArtifactErrorCode.IDEMPOTENCY_KEY_CONFLICT.value)
+                active = await connection.fetchrow(
+                    """
+                    SELECT request_id FROM external_review_requests
+                     WHERE artifact_id = $1 AND request_state = 'active'
+                     FOR UPDATE
+                    """,
+                    payload["artifact_id"],
+                )
+                if active:
+                    raise ValueError(ArtifactErrorCode.RUNTIME_DISPATCH_CONFLICT.value)
+                row = await connection.fetchrow(
+                    """
+                    INSERT INTO external_review_requests (
+                        request_id, artifact_id, attempt, reviewer_id, policy_version_id,
+                        source_snapshot, target_snapshot, request_body, request_sha256,
+                        phase, request_state, queue_deadline_at, deadline_at
+                    )
+                    VALUES (
+                        $1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9,
+                        $10, 'active', $11::timestamptz, $12::timestamptz
+                    )
+                    RETURNING *
+                    """,
+                    payload["request_id"],
+                    payload["artifact_id"],
+                    int(payload["attempt"]),
+                    payload["reviewer_id"],
+                    payload["policy_version_id"],
+                    dict(payload.get("source_snapshot") or {}),
+                    dict(payload.get("target_snapshot") or {}),
+                    bytes(payload["request_body"]),
+                    payload["request_sha256"],
+                    str(payload.get("phase") or "pending_dispatch"),
+                    payload["queue_deadline_at"],
+                    payload["deadline_at"],
+                )
+        return _record(row)
+
+    async def get_external_review_request(self, request_id: str) -> dict[str, Any] | None:
+        row = await self._advanced_pool().fetchrow(
+            "SELECT * FROM external_review_requests WHERE request_id = $1",
+            request_id,
+        )
+        return _record(row) if row else None
+
+    async def get_active_external_review_request(
+        self, artifact_id: str
+    ) -> dict[str, Any] | None:
+        row = await self._advanced_pool().fetchrow(
+            """
+            SELECT * FROM external_review_requests
+             WHERE artifact_id = $1 AND request_state = 'active'
+            """,
+            artifact_id,
+        )
+        return _record(row) if row else None
+
+    async def list_external_review_requests(self, artifact_id: str) -> list[dict[str, Any]]:
+        rows = await self._advanced_pool().fetch(
+            """
+            SELECT request_id, artifact_id, attempt, reviewer_id, policy_version_id,
+                   external_job_id, phase, request_state, last_sequence, queued_at,
+                   started_at, last_heartbeat_at, last_reconciled_at, next_reconcile_at,
+                   queue_deadline_at, execution_deadline_at, deadline_at, finished_at,
+                   terminal_status, terminal_reason, superseded_at, superseded_by_request_id,
+                   superseded_reason, created_at, updated_at
+              FROM external_review_requests
+             WHERE artifact_id = $1
+          ORDER BY attempt DESC, created_at DESC
+            """,
+            artifact_id,
+        )
+        return [_record(row) for row in rows]
+
+    async def update_external_review_request(
+        self,
+        request_id: str,
+        *,
+        expected_state: str | None,
+        fields: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        allowed = {
+            "external_job_id",
+            "phase",
+            "request_state",
+            "last_sequence",
+            "queued_at",
+            "started_at",
+            "last_heartbeat_at",
+            "last_reconciled_at",
+            "next_reconcile_at",
+            "reconcile_backoff_seconds",
+            "queue_deadline_at",
+            "execution_deadline_at",
+            "deadline_at",
+            "finished_at",
+            "terminal_status",
+            "terminal_reason",
+            "superseded_at",
+            "superseded_by_request_id",
+            "superseded_reason",
+        }
+        updates = {key: value for key, value in fields.items() if key in allowed}
+        if not updates:
+            return await self.get_external_review_request(request_id)
+        assignments = ", ".join(f"{key} = ${index + 2}" for index, key in enumerate(updates))
+        params = [request_id, *updates.values()]
+        condition = "request_id = $1"
+        if expected_state is not None:
+            params.append(expected_state)
+            condition += f" AND request_state = ${len(params)}"
+        row = await self._advanced_pool().fetchrow(
+            f"""
+            UPDATE external_review_requests
+               SET {assignments}, updated_at = now()
+             WHERE {condition}
+            RETURNING *
+            """,
+            *params,
+        )
+        return _record(row) if row else None
+
+    async def store_external_review_report(
+        self,
+        payload: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], bool]:
+        pool = self._advanced_pool()
+        async with pool.acquire() as connection:
+            async with connection.transaction():
+                existing = await connection.fetchrow(
+                    """
+                    SELECT * FROM external_review_reports
+                     WHERE request_id = $1 AND sequence = $2
+                     FOR UPDATE
+                    """,
+                    payload["request_id"],
+                    int(payload["sequence"]),
+                )
+                if existing:
+                    if str(existing["body_sha256"]) != str(payload["body_sha256"]):
+                        raise ValueError(ArtifactErrorCode.IDEMPOTENCY_KEY_CONFLICT.value)
+                    return _record(existing), False
+                row = await connection.fetchrow(
+                    """
+                    INSERT INTO external_review_reports (
+                        request_id, sequence, artifact_id, status, body, body_sha256
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6)
+                    RETURNING *
+                    """,
+                    payload["request_id"],
+                    int(payload["sequence"]),
+                    payload["artifact_id"],
+                    payload["status"],
+                    bytes(payload["body"]),
+                    payload["body_sha256"],
+                )
+        return _record(row), True
+
+    async def list_external_review_reports(self, request_id: str) -> list[dict[str, Any]]:
+        rows = await self._advanced_pool().fetch(
+            """
+            SELECT request_id, sequence, artifact_id, status, body, body_sha256, received_at
+              FROM external_review_reports
+             WHERE request_id = $1
+          ORDER BY sequence ASC
+            """,
+            request_id,
+        )
+        return [_record(row) for row in rows]
+
     def _advanced_pool(self) -> asyncpg.Pool:
         return self.store._pool()
 
@@ -2459,6 +2675,12 @@ class InMemoryAdvancedReviewRepositoryMixin:
         ttl_seconds: int,
         capacity: int,
         active_count: int,
+        queue_length: int = 0,
+        sampled_at: Any = None,
+        heartbeat_id: str = "",
+        instance_id: str = "",
+        tool_versions: Mapping[str, Any] | None = None,
+        ruleset_updated_at: Any = None,
     ) -> dict[str, Any]:
         heartbeat = normalize_worker_heartbeat(
             worker_kind=worker_kind,
@@ -2467,6 +2689,12 @@ class InMemoryAdvancedReviewRepositoryMixin:
             ttl_seconds=ttl_seconds,
             capacity=capacity,
             active_count=active_count,
+            queue_length=queue_length,
+            sampled_at=sampled_at,
+            heartbeat_id=heartbeat_id,
+            instance_id=instance_id,
+            tool_versions=tool_versions,
+            ruleset_updated_at=ruleset_updated_at,
         )
         async with self._lock:
             now = datetime.now(UTC)
@@ -2482,6 +2710,12 @@ class InMemoryAdvancedReviewRepositoryMixin:
                 "components": deepcopy(heartbeat["components"]),
                 "capacity": heartbeat["capacity"],
                 "active_count": heartbeat["active_count"],
+                "queue_length": heartbeat["queue_length"],
+                "sampled_at": heartbeat["sampled_at"] or None,
+                "heartbeat_id": heartbeat["heartbeat_id"],
+                "instance_id": heartbeat["instance_id"],
+                "tool_versions": deepcopy(heartbeat["tool_versions"]),
+                "ruleset_updated_at": heartbeat["ruleset_updated_at"] or None,
                 "observed_at": now,
                 "expires_at": now + timedelta(seconds=heartbeat["ttl_seconds"]),
                 "created_at": previous["created_at"] if previous else now,
@@ -2506,6 +2740,149 @@ class InMemoryAdvancedReviewRepositoryMixin:
         )
         return [_record(item) for item in items[: max(1, min(int(limit), 100))]]
 
+    async def create_external_review_request(
+        self,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        async with self._lock:
+            request_id = str(payload["request_id"])
+            if request_id in self.external_review_requests:
+                raise ValueError(ArtifactErrorCode.IDEMPOTENCY_KEY_CONFLICT.value)
+            artifact_id = str(payload["artifact_id"])
+            if any(
+                item["artifact_id"] == artifact_id and item["request_state"] == "active"
+                for item in self.external_review_requests.values()
+            ):
+                raise ValueError(ArtifactErrorCode.RUNTIME_DISPATCH_CONFLICT.value)
+            now = datetime.now(UTC)
+            row = {
+                "request_id": request_id,
+                "artifact_id": artifact_id,
+                "attempt": int(payload["attempt"]),
+                "reviewer_id": str(payload["reviewer_id"]),
+                "policy_version_id": str(payload["policy_version_id"]),
+                "source_snapshot": deepcopy(dict(payload.get("source_snapshot") or {})),
+                "target_snapshot": deepcopy(dict(payload.get("target_snapshot") or {})),
+                "request_body": bytes(payload["request_body"]),
+                "request_sha256": str(payload["request_sha256"]),
+                "external_job_id": "",
+                "phase": str(payload.get("phase") or "pending_dispatch"),
+                "request_state": "active",
+                "last_sequence": 0,
+                "queued_at": payload.get("queued_at") or now,
+                "started_at": payload.get("started_at"),
+                "last_heartbeat_at": None,
+                "last_reconciled_at": None,
+                "next_reconcile_at": None,
+                "reconcile_backoff_seconds": 0,
+                "queue_deadline_at": payload["queue_deadline_at"],
+                "execution_deadline_at": payload.get("execution_deadline_at"),
+                "deadline_at": payload["deadline_at"],
+                "finished_at": None,
+                "terminal_status": "",
+                "terminal_reason": "",
+                "superseded_at": None,
+                "superseded_by_request_id": None,
+                "superseded_reason": "",
+                "created_at": now,
+                "updated_at": now,
+            }
+            self.external_review_requests[request_id] = row
+            return deepcopy(row)
+
+    async def get_external_review_request(self, request_id: str) -> dict[str, Any] | None:
+        row = self.external_review_requests.get(request_id)
+        return deepcopy(row) if row else None
+
+    async def get_active_external_review_request(
+        self, artifact_id: str
+    ) -> dict[str, Any] | None:
+        for item in self.external_review_requests.values():
+            if item["artifact_id"] == artifact_id and item["request_state"] == "active":
+                return deepcopy(item)
+        return None
+
+    async def list_external_review_requests(self, artifact_id: str) -> list[dict[str, Any]]:
+        rows = [
+            deepcopy(item)
+            for item in self.external_review_requests.values()
+            if item["artifact_id"] == artifact_id
+        ]
+        rows.sort(key=lambda item: (item["attempt"], item["created_at"]), reverse=True)
+        return rows
+
+    async def update_external_review_request(
+        self,
+        request_id: str,
+        *,
+        expected_state: str | None,
+        fields: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        async with self._lock:
+            row = self.external_review_requests.get(request_id)
+            if not row:
+                return None
+            if expected_state is not None and row["request_state"] != expected_state:
+                return None
+            allowed = {
+                "external_job_id",
+                "phase",
+                "request_state",
+                "last_sequence",
+                "queued_at",
+                "started_at",
+                "last_heartbeat_at",
+                "last_reconciled_at",
+                "next_reconcile_at",
+                "reconcile_backoff_seconds",
+                "queue_deadline_at",
+                "execution_deadline_at",
+                "deadline_at",
+                "finished_at",
+                "terminal_status",
+                "terminal_reason",
+                "superseded_at",
+                "superseded_by_request_id",
+                "superseded_reason",
+            }
+            for key, value in fields.items():
+                if key in allowed:
+                    row[key] = deepcopy(value)
+            row["updated_at"] = datetime.now(UTC)
+            return deepcopy(row)
+
+    async def store_external_review_report(
+        self,
+        payload: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], bool]:
+        async with self._lock:
+            key = (str(payload["request_id"]), int(payload["sequence"]))
+            existing = self.external_review_reports.get(key)
+            if existing:
+                if str(existing["body_sha256"]) != str(payload["body_sha256"]):
+                    raise ValueError(ArtifactErrorCode.IDEMPOTENCY_KEY_CONFLICT.value)
+                return deepcopy(existing), False
+            row = {
+                "request_id": key[0],
+                "sequence": key[1],
+                "artifact_id": str(payload["artifact_id"]),
+                "status": str(payload["status"]),
+                "body": bytes(payload["body"]),
+                "body_sha256": str(payload["body_sha256"]),
+                "received_at": datetime.now(UTC),
+            }
+            self.external_review_reports[key] = row
+            return deepcopy(row), True
+
+    async def list_external_review_reports(self, request_id: str) -> list[dict[str, Any]]:
+        rows = [
+            deepcopy(item)
+            for item in self.external_review_reports.values()
+            if item["request_id"] == request_id
+        ]
+        rows.sort(key=lambda item: item["sequence"])
+        return rows
+
     async def list_latest_review_tool_runs(self) -> list[dict[str, Any]]:
         latest_runs: dict[str, dict[str, Any]] = {}
         observed_types = {
@@ -2516,6 +2893,10 @@ class InMemoryAdvancedReviewRepositoryMixin:
             "clamav",
             "yara",
             "dependency",
+            "archive_verify",
+            "egress_observation",
+            "triage_small_llm",
+            "ocr_deep_review",
         }
         for run in self.runs.values():
             run_type = str(run.get("type") or "")
@@ -2550,6 +2931,10 @@ class InMemoryAdvancedReviewRepositoryMixin:
             "clamav",
             "yara",
             "dependency",
+            "archive_verify",
+            "egress_observation",
+            "triage_small_llm",
+            "ocr_deep_review",
         }
         for run in self.runs.values():
             created = timestamp(run.get("queued_at") or run.get("created_at"))

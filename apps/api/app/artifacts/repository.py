@@ -204,11 +204,50 @@ class ArtifactRepository(Protocol):
         ttl_seconds: int,
         capacity: int,
         active_count: int,
+        queue_length: int = 0,
+        sampled_at: Any = None,
+        heartbeat_id: str = "",
+        instance_id: str = "",
+        tool_versions: Mapping[str, Any] | None = None,
+        ruleset_updated_at: Any = None,
     ) -> dict[str, Any]:
         """Refresh the worker's component status, capacity, active count, and heartbeat expiry."""
 
     async def list_review_worker_heartbeats(self, limit: int = 100) -> list[dict[str, Any]]:
         """List worker heartbeats with a flag indicating whether each is still live."""
+
+    async def create_external_review_request(
+        self, payload: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Register an active external review request; reject a second active one per artifact."""
+
+    async def get_external_review_request(self, request_id: str) -> dict[str, Any] | None:
+        """Return the external review request with the given ID, or None if it is missing."""
+
+    async def get_active_external_review_request(
+        self, artifact_id: str
+    ) -> dict[str, Any] | None:
+        """Return the artifact's active external review request, or None."""
+
+    async def list_external_review_requests(self, artifact_id: str) -> list[dict[str, Any]]:
+        """List every external review attempt for the artifact, newest attempt first."""
+
+    async def update_external_review_request(
+        self,
+        request_id: str,
+        *,
+        expected_state: str | None,
+        fields: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        """Update lifecycle fields only while the request is in the expected state."""
+
+    async def store_external_review_report(
+        self, payload: Mapping[str, Any]
+    ) -> tuple[dict[str, Any], bool]:
+        """Persist one report round verbatim; return the stored row and whether it was new."""
+
+    async def list_external_review_reports(self, request_id: str) -> list[dict[str, Any]]:
+        """List the stored report rounds for the request in sequence order."""
 
     async def list_latest_review_tool_runs(self) -> list[dict[str, Any]]:
         """Return the latest run of each monitored review type."""
@@ -3143,6 +3182,8 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
         self.comment_events: dict[str, dict[str, Any]] = {}
         self.finding_events: dict[str, dict[str, Any]] = {}
         self.sboms: dict[str, dict[str, Any]] = {}
+        self.external_review_requests: dict[str, dict[str, Any]] = {}
+        self.external_review_reports: dict[tuple[str, int], dict[str, Any]] = {}
         self._lock = asyncio.Lock()
 
     def rebind_store(self, store: Any) -> None:

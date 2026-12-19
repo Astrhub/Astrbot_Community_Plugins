@@ -1,0 +1,91 @@
+{
+  "$id": "urn:astrhub:external-review:1.2:reviewer-heartbeat",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Service heartbeat of a reviewer instance; replays never refresh its health window.",
+  "properties": {
+    "active_count": {
+      "maximum": 1024,
+      "minimum": 0,
+      "title": "Active Count",
+      "type": "integer"
+    },
+    "capacity": {
+      "maximum": 1024,
+      "minimum": 0,
+      "title": "Capacity",
+      "type": "integer"
+    },
+    "heartbeat_id": {
+      "title": "Heartbeat Id",
+      "type": "string"
+    },
+    "instance_id": {
+      "title": "Instance Id",
+      "type": "string"
+    },
+    "queue_length": {
+      "maximum": 100000,
+      "minimum": 0,
+      "title": "Queue Length",
+      "type": "integer"
+    },
+    "ready": {
+      "title": "Ready",
+      "type": "boolean"
+    },
+    "reason": {
+      "default": "",
+      "title": "Reason",
+      "type": "string"
+    },
+    "reviewer_id": {
+      "title": "Reviewer Id",
+      "type": "string"
+    },
+    "ruleset_updated_at": {
+      "anyOf": [
+        {
+          "format": "date-time",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Ruleset Updated At"
+    },
+    "sampled_at": {
+      "format": "date-time",
+      "title": "Sampled At",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": "1.2",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "tool_versions": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "maxProperties": 16,
+      "title": "Tool Versions",
+      "type": "object"
+    }
+  },
+  "required": [
+    "schema_version",
+    "reviewer_id",
+    "instance_id",
+    "heartbeat_id",
+    "sampled_at",
+    "capacity",
+    "active_count",
+    "queue_length",
+    "ready"
+  ],
+  "title": "ReviewerHeartbeat",
+  "type": "object"
+}

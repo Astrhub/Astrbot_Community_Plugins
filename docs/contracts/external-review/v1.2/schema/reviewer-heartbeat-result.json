@@ -1,0 +1,26 @@
+{
+  "$id": "urn:astrhub:external-review:1.2:reviewer-heartbeat-result",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "applied": {
+      "title": "Applied",
+      "type": "boolean"
+    },
+    "reason": {
+      "default": "",
+      "enum": [
+        "",
+        "replayed",
+        "stale_sample"
+      ],
+      "title": "Reason",
+      "type": "string"
+    }
+  },
+  "required": [
+    "applied"
+  ],
+  "title": "ReviewerHeartbeatResult",
+  "type": "object"
+}

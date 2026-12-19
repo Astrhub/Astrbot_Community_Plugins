@@ -44,6 +44,10 @@ ReviewRunType = Literal[
     "llm_file",
     "llm_summary",
     "routing",
+    "archive_verify",
+    "egress_observation",
+    "triage_small_llm",
+    "ocr_deep_review",
 ]
 ReviewRunStatus = Literal[
     "queued",
@@ -776,7 +780,7 @@ class ReviewAggregateHealth(PublicResponseModel):
 
 
 class ReviewWorkerHealth(PublicResponseModel):
-    kind: Literal["artifact_worker", "runtime_runner"]
+    kind: Literal["artifact_worker", "external_reviewer", "runtime_runner"]
     status: Literal["ready", "degraded"]
     ready: bool
     degraded: bool
@@ -784,12 +788,27 @@ class ReviewWorkerHealth(PublicResponseModel):
     stale_instances: int = Field(ge=0)
     capacity: int = Field(ge=0)
     active_count: int = Field(ge=0)
+    queue_length: int = Field(default=0, ge=0, le=100_000)
     last_observed_at: datetime | None = None
     reasons: list[str] = Field(default_factory=list, max_length=20)
 
 
 class ReviewToolHealth(PublicResponseModel):
-    name: Literal["policy", "runtime", "llm", "clamav", "yara", "dependency"]
+    name: Literal[
+        "policy",
+        "runtime",
+        "llm",
+        "clamav",
+        "yara",
+        "dependency",
+        "archive_verify",
+        "static_ast_graph",
+        "yara_offline",
+        "osv_dependency",
+        "egress_observation",
+        "triage_small_llm",
+        "ocr_deep_review",
+    ]
     enabled: bool
     configured: bool
     ready: bool
@@ -804,8 +823,8 @@ class ReviewToolHealth(PublicResponseModel):
 
 class ReviewOperationsHealth(PublicResponseModel):
     review: ReviewAggregateHealth
-    workers: list[ReviewWorkerHealth] = Field(max_length=2)
-    tools: list[ReviewToolHealth] = Field(max_length=6)
+    workers: list[ReviewWorkerHealth] = Field(max_length=3)
+    tools: list[ReviewToolHealth] = Field(max_length=13)
 
 
 class ReviewQueueMetric(PublicResponseModel):
@@ -827,6 +846,8 @@ class ReviewQueueMetric(PublicResponseModel):
         "llm_file",
         "llm_summary",
         "route_review",
+        "external_review_dispatch",
+        "external_review_reconcile",
     ]
     status: Literal["queued", "running"]
     count: int = Field(ge=0)

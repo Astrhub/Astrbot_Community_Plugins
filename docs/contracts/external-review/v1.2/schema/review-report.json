@@ -1,0 +1,1796 @@
+{
+  "$defs": {
+    "ArchiveVerifyCheck": {
+      "additionalProperties": false,
+      "properties": {
+        "archive_sha256": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Archive Sha256"
+        },
+        "archive_size_bytes": {
+          "anyOf": [
+            {
+              "maximum": 536870912,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Archive Size Bytes"
+        },
+        "base_archive_sha256": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Base Archive Sha256"
+        },
+        "base_tree_sha256": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Base Tree Sha256"
+        },
+        "changed_path_count": {
+          "default": 0,
+          "maximum": 5000,
+          "minimum": 0,
+          "title": "Changed Path Count",
+          "type": "integer"
+        },
+        "changed_paths": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 200,
+          "title": "Changed Paths",
+          "type": "array"
+        },
+        "duration_ms": {
+          "default": 0,
+          "maximum": 7200000,
+          "minimum": 0,
+          "title": "Duration Ms",
+          "type": "integer"
+        },
+        "id": {
+          "const": "archive_verify",
+          "title": "Id",
+          "type": "string"
+        },
+        "meta": {
+          "$ref": "#/$defs/Meta"
+        },
+        "reason": {
+          "default": "",
+          "title": "Reason",
+          "type": "string"
+        },
+        "scope": {
+          "enum": [
+            "full",
+            "incremental",
+            "unverified"
+          ],
+          "title": "Scope",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/CheckStatus"
+        },
+        "tree_sha256": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tree Sha256"
+        },
+        "version": {
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "status",
+        "version",
+        "id",
+        "scope"
+      ],
+      "title": "ArchiveVerifyCheck",
+      "type": "object"
+    },
+    "CheckId": {
+      "enum": [
+        "archive_verify",
+        "static_ast_graph",
+        "yara_offline",
+        "runtime",
+        "osv_dependency",
+        "egress_observation",
+        "triage_small_llm",
+        "ocr_deep_review"
+      ],
+      "title": "CheckId",
+      "type": "string"
+    },
+    "CheckStatus": {
+      "enum": [
+        "completed",
+        "blocked",
+        "skipped",
+        "degraded",
+        "failed"
+      ],
+      "title": "CheckStatus",
+      "type": "string"
+    },
+    "EgressEvent": {
+      "additionalProperties": false,
+      "properties": {
+        "allowed": {
+          "title": "Allowed",
+          "type": "boolean"
+        },
+        "event_id": {
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Event Id",
+          "type": "string"
+        },
+        "host": {
+          "maxLength": 253,
+          "minLength": 1,
+          "title": "Host",
+          "type": "string"
+        },
+        "observed_at": {
+          "format": "date-time",
+          "title": "Observed At",
+          "type": "string"
+        },
+        "phase": {
+          "enum": [
+            "install",
+            "smoke",
+            "cleanup"
+          ],
+          "title": "Phase",
+          "type": "string"
+        },
+        "port": {
+          "maximum": 65535,
+          "minimum": 1,
+          "title": "Port",
+          "type": "integer"
+        },
+        "protocol": {
+          "enum": [
+            "tcp",
+            "udp",
+            "dns"
+          ],
+          "title": "Protocol",
+          "type": "string"
+        }
+      },
+      "required": [
+        "event_id",
+        "phase",
+        "host",
+        "port",
+        "protocol",
+        "allowed",
+        "observed_at"
+      ],
+      "title": "EgressEvent",
+      "type": "object"
+    },
+    "EgressObservationCheck": {
+      "additionalProperties": false,
+      "description": "Observed network egress; declared domains never grant access by themselves.",
+      "properties": {
+        "duration_ms": {
+          "default": 0,
+          "maximum": 7200000,
+          "minimum": 0,
+          "title": "Duration Ms",
+          "type": "integer"
+        },
+        "event_count": {
+          "default": 0,
+          "maximum": 100000,
+          "minimum": 0,
+          "title": "Event Count",
+          "type": "integer"
+        },
+        "events": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/EgressEvent"
+          },
+          "maxItems": 200,
+          "title": "Events",
+          "type": "array"
+        },
+        "id": {
+          "const": "egress_observation",
+          "title": "Id",
+          "type": "string"
+        },
+        "install_profile": {
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Install Profile",
+          "type": "string"
+        },
+        "meta": {
+          "$ref": "#/$defs/Meta"
+        },
+        "observed_domain_count": {
+          "default": 0,
+          "maximum": 500,
+          "minimum": 0,
+          "title": "Observed Domain Count",
+          "type": "integer"
+        },
+        "reason": {
+          "default": "",
+          "title": "Reason",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/CheckStatus"
+        },
+        "version": {
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Version",
+          "type": "string"
+        },
+        "violation_count": {
+          "default": 0,
+          "maximum": 100000,
+          "minimum": 0,
+          "title": "Violation Count",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "status",
+        "version",
+        "id",
+        "install_profile"
+      ],
+      "title": "EgressObservationCheck",
+      "type": "object"
+    },
+    "Engine": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "snapshot": {
+          "$ref": "#/$defs/EngineSnapshot"
+        },
+        "version": {
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version"
+      ],
+      "title": "Engine",
+      "type": "object"
+    },
+    "EngineSnapshot": {
+      "additionalProperties": false,
+      "properties": {
+        "meta": {
+          "$ref": "#/$defs/Meta"
+        }
+      },
+      "title": "EngineSnapshot",
+      "type": "object"
+    },
+    "ImportGraphEvidence": {
+      "additionalProperties": false,
+      "properties": {
+        "complete": {
+          "default": false,
+          "title": "Complete",
+          "type": "boolean"
+        },
+        "edge_count": {
+          "default": 0,
+          "maximum": 100000,
+          "minimum": 0,
+          "title": "Edge Count",
+          "type": "integer"
+        },
+        "entrypoints": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 32,
+          "title": "Entrypoints",
+          "type": "array"
+        },
+        "node_count": {
+          "default": 0,
+          "maximum": 5000,
+          "minimum": 0,
+          "title": "Node Count",
+          "type": "integer"
+        },
+        "reachable_path_count": {
+          "default": 0,
+          "maximum": 5000,
+          "minimum": 0,
+          "title": "Reachable Path Count",
+          "type": "integer"
+        },
+        "tool_version": {
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Tool Version",
+          "type": "string"
+        },
+        "unreachable_path_count": {
+          "default": 0,
+          "maximum": 5000,
+          "minimum": 0,
+          "title": "Unreachable Path Count",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "tool_version"
+      ],
+      "title": "ImportGraphEvidence",
+      "type": "object"
+    },
+    "Meta": {
+      "additionalProperties": true,
+      "description": "Free-form diagnostic values that never take part in a review decision.",
+      "properties": {},
+      "title": "Meta",
+      "type": "object"
+    },
+    "OcrDeepReviewCheck": {
+      "additionalProperties": false,
+      "properties": {
+        "budget_exhausted": {
+          "default": false,
+          "title": "Budget Exhausted",
+          "type": "boolean"
+        },
+        "cost_microusd": {
+          "default": 0,
+          "maximum": 10000000,
+          "minimum": 0,
+          "title": "Cost Microusd",
+          "type": "integer"
+        },
+        "deterministic": {
+          "const": false,
+          "default": false,
+          "title": "Deterministic",
+          "type": "boolean"
+        },
+        "duration_ms": {
+          "default": 0,
+          "maximum": 7200000,
+          "minimum": 0,
+          "title": "Duration Ms",
+          "type": "integer"
+        },
+        "id": {
+          "const": "ocr_deep_review",
+          "title": "Id",
+          "type": "string"
+        },
+        "image_count": {
+          "default": 0,
+          "maximum": 500,
+          "minimum": 0,
+          "title": "Image Count",
+          "type": "integer"
+        },
+        "meta": {
+          "$ref": "#/$defs/Meta"
+        },
+        "model": {
+          "default": "",
+          "maxLength": 128,
+          "title": "Model",
+          "type": "string"
+        },
+        "page_count": {
+          "default": 0,
+          "maximum": 5000,
+          "minimum": 0,
+          "title": "Page Count",
+          "type": "integer"
+        },
+        "prompt_version": {
+          "default": "",
+          "maxLength": 64,
+          "title": "Prompt Version",
+          "type": "string"
+        },
+        "reason": {
+          "default": "",
+          "title": "Reason",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/CheckStatus"
+        },
+        "version": {
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "status",
+        "version",
+        "id"
+      ],
+      "title": "OcrDeepReviewCheck",
+      "type": "object"
+    },
+    "OsvDependencyCheck": {
+      "additionalProperties": false,
+      "description": "Dependency audit of one runtime target against a pinned advisory snapshot.",
+      "properties": {
+        "advisory_generated_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Advisory Generated At"
+        },
+        "advisory_sha256": {
+          "default": "",
+          "title": "Advisory Sha256",
+          "type": "string"
+        },
+        "advisory_source": {
+          "default": "",
+          "maxLength": 128,
+          "title": "Advisory Source",
+          "type": "string"
+        },
+        "astrbot_version": {
+          "default": "",
+          "maxLength": 32,
+          "title": "Astrbot Version",
+          "type": "string"
+        },
+        "denied_license_count": {
+          "default": 0,
+          "maximum": 5000,
+          "minimum": 0,
+          "title": "Denied License Count",
+          "type": "integer"
+        },
+        "dependency_conflict_count": {
+          "default": 0,
+          "maximum": 5000,
+          "minimum": 0,
+          "title": "Dependency Conflict Count",
+          "type": "integer"
+        },
+        "direct_url_count": {
+          "default": 0,
+          "maximum": 5000,
+          "minimum": 0,
+          "title": "Direct Url Count",
+          "type": "integer"
+        },
+        "duration_ms": {
+          "default": 0,
+          "maximum": 7200000,
+          "minimum": 0,
+          "title": "Duration Ms",
+          "type": "integer"
+        },
+        "id": {
+          "const": "osv_dependency",
+          "title": "Id",
+          "type": "string"
+        },
+        "meta": {
+          "$ref": "#/$defs/Meta"
+        },
+        "package_count": {
+          "default": 0,
+          "maximum": 5000,
+          "minimum": 0,
+          "title": "Package Count",
+          "type": "integer"
+        },
+        "python_version": {
+          "default": "",
+          "maxLength": 16,
+          "title": "Python Version",
+          "type": "string"
+        },
+        "reason": {
+          "default": "",
+          "title": "Reason",
+          "type": "string"
+        },
+        "sbom_sha256": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sbom Sha256"
+        },
+        "status": {
+          "$ref": "#/$defs/CheckStatus"
+        },
+        "target": {
+          "$ref": "#/$defs/RuntimeTargetRef"
+        },
+        "vcs_count": {
+          "default": 0,
+          "maximum": 5000,
+          "minimum": 0,
+          "title": "Vcs Count",
+          "type": "integer"
+        },
+        "version": {
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Version",
+          "type": "string"
+        },
+        "vulnerability_count": {
+          "default": 0,
+          "maximum": 5000,
+          "minimum": 0,
+          "title": "Vulnerability Count",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "status",
+        "version",
+        "id",
+        "target"
+      ],
+      "title": "OsvDependencyCheck",
+      "type": "object"
+    },
+    "Progress": {
+      "additionalProperties": false,
+      "description": "Queue and execution progress; queueing never consumes the execution budget.",
+      "properties": {
+        "last_heartbeat_at": {
+          "format": "date-time",
+          "title": "Last Heartbeat At",
+          "type": "string"
+        },
+        "message": {
+          "default": "",
+          "maxLength": 500,
+          "title": "Message",
+          "type": "string"
+        },
+        "phase": {
+          "enum": [
+            "queued",
+            "running"
+          ],
+          "title": "Phase",
+          "type": "string"
+        },
+        "queue_position": {
+          "anyOf": [
+            {
+              "maximum": 100000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Queue Position"
+        },
+        "queued_at": {
+          "format": "date-time",
+          "title": "Queued At",
+          "type": "string"
+        },
+        "started_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Started At"
+        }
+      },
+      "required": [
+        "phase",
+        "queued_at",
+        "last_heartbeat_at"
+      ],
+      "title": "Progress",
+      "type": "object"
+    },
+    "Recommendation": {
+      "enum": [
+        "approve",
+        "manual_review",
+        "reject"
+      ],
+      "title": "Recommendation",
+      "type": "string"
+    },
+    "ReportCoverage": {
+      "additionalProperties": false,
+      "description": "The reviewer's own coverage summary; the market recomputes coverage and risk.",
+      "properties": {
+        "blocked": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/CheckId"
+          },
+          "maxItems": 8,
+          "title": "Blocked",
+          "type": "array"
+        },
+        "complete": {
+          "title": "Complete",
+          "type": "boolean"
+        },
+        "completed": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/CheckId"
+          },
+          "maxItems": 8,
+          "title": "Completed",
+          "type": "array"
+        },
+        "degraded": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/CheckId"
+          },
+          "maxItems": 8,
+          "title": "Degraded",
+          "type": "array"
+        },
+        "failed": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/CheckId"
+          },
+          "maxItems": 8,
+          "title": "Failed",
+          "type": "array"
+        },
+        "required_checks": {
+          "items": {
+            "$ref": "#/$defs/CheckId"
+          },
+          "maxItems": 8,
+          "minItems": 1,
+          "title": "Required Checks",
+          "type": "array"
+        },
+        "skipped": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/CheckId"
+          },
+          "maxItems": 8,
+          "title": "Skipped",
+          "type": "array"
+        },
+        "targets": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/TargetCoverage"
+          },
+          "maxItems": 16,
+          "title": "Targets",
+          "type": "array"
+        }
+      },
+      "required": [
+        "required_checks",
+        "complete"
+      ],
+      "title": "ReportCoverage",
+      "type": "object"
+    },
+    "ReportFinding": {
+      "additionalProperties": false,
+      "description": "One finding; the market re-checks it against its own file manifest before storing.",
+      "properties": {
+        "advisory_id": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Advisory Id"
+        },
+        "category": {
+          "maxLength": 96,
+          "minLength": 1,
+          "title": "Category",
+          "type": "string"
+        },
+        "check_id": {
+          "$ref": "#/$defs/CheckId"
+        },
+        "confidence": {
+          "anyOf": [
+            {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Confidence"
+        },
+        "deterministic": {
+          "title": "Deterministic",
+          "type": "boolean"
+        },
+        "event_id": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Event Id"
+        },
+        "evidence_excerpt": {
+          "default": "",
+          "maxLength": 2000,
+          "title": "Evidence Excerpt",
+          "type": "string"
+        },
+        "file_sha256": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "File Sha256"
+        },
+        "line_end": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Line End"
+        },
+        "line_start": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Line Start"
+        },
+        "message": {
+          "maxLength": 500,
+          "minLength": 1,
+          "title": "Message",
+          "type": "string"
+        },
+        "package_name": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Package Name"
+        },
+        "package_version": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Package Version"
+        },
+        "path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Path"
+        },
+        "rule_id": {
+          "maxLength": 96,
+          "minLength": 1,
+          "title": "Rule Id",
+          "type": "string"
+        },
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "suggestion": {
+          "default": "",
+          "maxLength": 500,
+          "title": "Suggestion",
+          "type": "string"
+        },
+        "target": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RuntimeTargetRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "check_id",
+        "rule_id",
+        "severity",
+        "category",
+        "message",
+        "deterministic"
+      ],
+      "title": "ReportFinding",
+      "type": "object"
+    },
+    "ReportStatus": {
+      "enum": [
+        "queued",
+        "in_progress",
+        "completed",
+        "degraded",
+        "failed"
+      ],
+      "title": "ReportStatus",
+      "type": "string"
+    },
+    "RuntimeCheck": {
+      "additionalProperties": false,
+      "description": "Install, smoke and network evidence of one runtime target.",
+      "properties": {
+        "astrbot_commit": {
+          "default": "",
+          "maxLength": 40,
+          "title": "Astrbot Commit",
+          "type": "string"
+        },
+        "astrbot_version": {
+          "default": "",
+          "maxLength": 32,
+          "title": "Astrbot Version",
+          "type": "string"
+        },
+        "container_image_digest": {
+          "default": "",
+          "maxLength": 71,
+          "title": "Container Image Digest",
+          "type": "string"
+        },
+        "duration_ms": {
+          "default": 0,
+          "maximum": 7200000,
+          "minimum": 0,
+          "title": "Duration Ms",
+          "type": "integer"
+        },
+        "id": {
+          "const": "runtime",
+          "title": "Id",
+          "type": "string"
+        },
+        "install": {
+          "enum": [
+            "passed",
+            "failed",
+            "skipped",
+            "timed_out"
+          ],
+          "title": "Install",
+          "type": "string"
+        },
+        "install_message": {
+          "default": "",
+          "maxLength": 500,
+          "title": "Install Message",
+          "type": "string"
+        },
+        "install_profile": {
+          "default": "",
+          "maxLength": 64,
+          "title": "Install Profile",
+          "type": "string"
+        },
+        "meta": {
+          "$ref": "#/$defs/Meta"
+        },
+        "network": {
+          "enum": [
+            "passed",
+            "failed",
+            "unknown"
+          ],
+          "title": "Network",
+          "type": "string"
+        },
+        "python_version": {
+          "default": "",
+          "maxLength": 16,
+          "title": "Python Version",
+          "type": "string"
+        },
+        "reason": {
+          "default": "",
+          "title": "Reason",
+          "type": "string"
+        },
+        "resolved_python_version": {
+          "default": "",
+          "maxLength": 16,
+          "title": "Resolved Python Version",
+          "type": "string"
+        },
+        "sbom_sha256": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sbom Sha256"
+        },
+        "smoke": {
+          "enum": [
+            "passed",
+            "failed",
+            "skipped",
+            "timed_out"
+          ],
+          "title": "Smoke",
+          "type": "string"
+        },
+        "smoke_message": {
+          "default": "",
+          "maxLength": 500,
+          "title": "Smoke Message",
+          "type": "string"
+        },
+        "smoke_profile": {
+          "const": "none",
+          "default": "none",
+          "title": "Smoke Profile",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/CheckStatus"
+        },
+        "target": {
+          "$ref": "#/$defs/RuntimeTargetRef"
+        },
+        "version": {
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Version",
+          "type": "string"
+        },
+        "violation_count": {
+          "default": 0,
+          "maximum": 100000,
+          "minimum": 0,
+          "title": "Violation Count",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "status",
+        "version",
+        "id",
+        "target",
+        "install",
+        "smoke",
+        "network"
+      ],
+      "title": "RuntimeCheck",
+      "type": "object"
+    },
+    "RuntimeTargetRef": {
+      "additionalProperties": false,
+      "description": "One runtime target the reviewer exercises, named by the market stage name.",
+      "properties": {
+        "astrbot": {
+          "maxLength": 32,
+          "minLength": 1,
+          "title": "Astrbot",
+          "type": "string"
+        },
+        "astrbot_commit": {
+          "default": "",
+          "maxLength": 40,
+          "title": "Astrbot Commit",
+          "type": "string"
+        },
+        "image_digest": {
+          "default": "",
+          "maxLength": 71,
+          "title": "Image Digest",
+          "type": "string"
+        },
+        "name": {
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "python": {
+          "maxLength": 16,
+          "minLength": 3,
+          "title": "Python",
+          "type": "string"
+        },
+        "role": {
+          "enum": [
+            "fixed",
+            "minimum",
+            "shadow"
+          ],
+          "title": "Role",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "role",
+        "astrbot",
+        "python"
+      ],
+      "title": "RuntimeTargetRef",
+      "type": "object"
+    },
+    "Severity": {
+      "enum": [
+        "info",
+        "low",
+        "medium",
+        "high",
+        "critical"
+      ],
+      "title": "Severity",
+      "type": "string"
+    },
+    "SourceVerification": {
+      "additionalProperties": false,
+      "description": "Digests the reviewer measured itself; the market compares them with the dispatch.",
+      "properties": {
+        "archive_sha256": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Archive Sha256"
+        },
+        "archive_size_bytes": {
+          "anyOf": [
+            {
+              "maximum": 536870912,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Archive Size Bytes"
+        },
+        "base_archive_sha256": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Base Archive Sha256"
+        },
+        "base_tree_sha256": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Base Tree Sha256"
+        },
+        "scope": {
+          "enum": [
+            "full",
+            "incremental",
+            "unverified"
+          ],
+          "title": "Scope",
+          "type": "string"
+        },
+        "tree_sha256": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tree Sha256"
+        }
+      },
+      "required": [
+        "scope"
+      ],
+      "title": "SourceVerification",
+      "type": "object"
+    },
+    "StaticAstGraphCheck": {
+      "additionalProperties": false,
+      "description": "Static rules and the Python import graph are reported as two separate evidences.",
+      "properties": {
+        "duration_ms": {
+          "default": 0,
+          "maximum": 7200000,
+          "minimum": 0,
+          "title": "Duration Ms",
+          "type": "integer"
+        },
+        "id": {
+          "const": "static_ast_graph",
+          "title": "Id",
+          "type": "string"
+        },
+        "import_graph": {
+          "$ref": "#/$defs/ImportGraphEvidence"
+        },
+        "meta": {
+          "$ref": "#/$defs/Meta"
+        },
+        "reason": {
+          "default": "",
+          "title": "Reason",
+          "type": "string"
+        },
+        "static": {
+          "$ref": "#/$defs/StaticEvidence"
+        },
+        "status": {
+          "$ref": "#/$defs/CheckStatus"
+        },
+        "version": {
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "status",
+        "version",
+        "id",
+        "static",
+        "import_graph"
+      ],
+      "title": "StaticAstGraphCheck",
+      "type": "object"
+    },
+    "StaticEvidence": {
+      "additionalProperties": false,
+      "properties": {
+        "entrypoints": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 32,
+          "title": "Entrypoints",
+          "type": "array"
+        },
+        "finding_count": {
+          "default": 0,
+          "maximum": 5000,
+          "minimum": 0,
+          "title": "Finding Count",
+          "type": "integer"
+        },
+        "ruleset_version": {
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Ruleset Version",
+          "type": "string"
+        },
+        "scanned_file_count": {
+          "default": 0,
+          "maximum": 5000,
+          "minimum": 0,
+          "title": "Scanned File Count",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "ruleset_version"
+      ],
+      "title": "StaticEvidence",
+      "type": "object"
+    },
+    "TargetCoverage": {
+      "additionalProperties": false,
+      "properties": {
+        "checks": {
+          "additionalProperties": {
+            "$ref": "#/$defs/CheckStatus"
+          },
+          "maxProperties": 8,
+          "minProperties": 1,
+          "propertyNames": {
+            "$ref": "#/$defs/CheckId"
+          },
+          "title": "Checks",
+          "type": "object"
+        },
+        "target": {
+          "$ref": "#/$defs/RuntimeTargetRef"
+        }
+      },
+      "required": [
+        "target",
+        "checks"
+      ],
+      "title": "TargetCoverage",
+      "type": "object"
+    },
+    "TriageSmallLlmCheck": {
+      "additionalProperties": false,
+      "properties": {
+        "cost_microusd": {
+          "default": 0,
+          "maximum": 10000000,
+          "minimum": 0,
+          "title": "Cost Microusd",
+          "type": "integer"
+        },
+        "deterministic": {
+          "const": false,
+          "default": false,
+          "title": "Deterministic",
+          "type": "boolean"
+        },
+        "duration_ms": {
+          "default": 0,
+          "maximum": 7200000,
+          "minimum": 0,
+          "title": "Duration Ms",
+          "type": "integer"
+        },
+        "id": {
+          "const": "triage_small_llm",
+          "title": "Id",
+          "type": "string"
+        },
+        "input_tokens": {
+          "default": 0,
+          "maximum": 10000000,
+          "minimum": 0,
+          "title": "Input Tokens",
+          "type": "integer"
+        },
+        "meta": {
+          "$ref": "#/$defs/Meta"
+        },
+        "model": {
+          "default": "",
+          "maxLength": 128,
+          "title": "Model",
+          "type": "string"
+        },
+        "output_tokens": {
+          "default": 0,
+          "maximum": 10000000,
+          "minimum": 0,
+          "title": "Output Tokens",
+          "type": "integer"
+        },
+        "prompt_version": {
+          "default": "",
+          "maxLength": 64,
+          "title": "Prompt Version",
+          "type": "string"
+        },
+        "reason": {
+          "default": "",
+          "title": "Reason",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/CheckStatus"
+        },
+        "truncated": {
+          "default": false,
+          "title": "Truncated",
+          "type": "boolean"
+        },
+        "version": {
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "status",
+        "version",
+        "id"
+      ],
+      "title": "TriageSmallLlmCheck",
+      "type": "object"
+    },
+    "YaraOfflineCheck": {
+      "additionalProperties": false,
+      "properties": {
+        "duration_ms": {
+          "default": 0,
+          "maximum": 7200000,
+          "minimum": 0,
+          "title": "Duration Ms",
+          "type": "integer"
+        },
+        "id": {
+          "const": "yara_offline",
+          "title": "Id",
+          "type": "string"
+        },
+        "match_count": {
+          "default": 0,
+          "maximum": 5000,
+          "minimum": 0,
+          "title": "Match Count",
+          "type": "integer"
+        },
+        "meta": {
+          "$ref": "#/$defs/Meta"
+        },
+        "reason": {
+          "default": "",
+          "title": "Reason",
+          "type": "string"
+        },
+        "ruleset_activated_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ruleset Activated At"
+        },
+        "ruleset_sha256": {
+          "default": "",
+          "title": "Ruleset Sha256",
+          "type": "string"
+        },
+        "ruleset_version": {
+          "default": "",
+          "maxLength": 128,
+          "title": "Ruleset Version",
+          "type": "string"
+        },
+        "scanned_file_count": {
+          "default": 0,
+          "maximum": 5000,
+          "minimum": 0,
+          "title": "Scanned File Count",
+          "type": "integer"
+        },
+        "status": {
+          "$ref": "#/$defs/CheckStatus"
+        },
+        "version": {
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "status",
+        "version",
+        "id"
+      ],
+      "title": "YaraOfflineCheck",
+      "type": "object"
+    }
+  },
+  "$id": "urn:astrhub:external-review:1.2:review-report",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Callback and status body; a terminal report is the final sequence of a request.",
+  "properties": {
+    "archive_sha256": {
+      "title": "Archive Sha256",
+      "type": "string"
+    },
+    "artifact_id": {
+      "title": "Artifact Id",
+      "type": "string"
+    },
+    "attempt": {
+      "maximum": 100,
+      "minimum": 1,
+      "title": "Attempt",
+      "type": "integer"
+    },
+    "checks": {
+      "anyOf": [
+        {
+          "items": {
+            "discriminator": {
+              "mapping": {
+                "archive_verify": "#/$defs/ArchiveVerifyCheck",
+                "egress_observation": "#/$defs/EgressObservationCheck",
+                "ocr_deep_review": "#/$defs/OcrDeepReviewCheck",
+                "osv_dependency": "#/$defs/OsvDependencyCheck",
+                "runtime": "#/$defs/RuntimeCheck",
+                "static_ast_graph": "#/$defs/StaticAstGraphCheck",
+                "triage_small_llm": "#/$defs/TriageSmallLlmCheck",
+                "yara_offline": "#/$defs/YaraOfflineCheck"
+              },
+              "propertyName": "id"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/$defs/ArchiveVerifyCheck"
+              },
+              {
+                "$ref": "#/$defs/StaticAstGraphCheck"
+              },
+              {
+                "$ref": "#/$defs/YaraOfflineCheck"
+              },
+              {
+                "$ref": "#/$defs/RuntimeCheck"
+              },
+              {
+                "$ref": "#/$defs/OsvDependencyCheck"
+              },
+              {
+                "$ref": "#/$defs/EgressObservationCheck"
+              },
+              {
+                "$ref": "#/$defs/TriageSmallLlmCheck"
+              },
+              {
+                "$ref": "#/$defs/OcrDeepReviewCheck"
+              }
+            ]
+          },
+          "maxItems": 128,
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Checks"
+    },
+    "completed_at": {
+      "anyOf": [
+        {
+          "format": "date-time",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Completed At"
+    },
+    "coverage": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ReportCoverage"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "engine": {
+      "$ref": "#/$defs/Engine"
+    },
+    "error_code": {
+      "default": "",
+      "title": "Error Code",
+      "type": "string"
+    },
+    "findings": {
+      "anyOf": [
+        {
+          "items": {
+            "$ref": "#/$defs/ReportFinding"
+          },
+          "maxItems": 2000,
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Findings"
+    },
+    "key_points": {
+      "anyOf": [
+        {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 20,
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Key Points"
+    },
+    "policy_version_id": {
+      "title": "Policy Version Id",
+      "type": "string"
+    },
+    "progress": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Progress"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "recommendation": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Recommendation"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "request_id": {
+      "title": "Request Id",
+      "type": "string"
+    },
+    "risk_level": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Severity"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "schema_version": {
+      "const": "1.2",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "sequence": {
+      "maximum": 2147483647,
+      "minimum": 1,
+      "title": "Sequence",
+      "type": "integer"
+    },
+    "source_verification": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SourceVerification"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "started_at": {
+      "anyOf": [
+        {
+          "format": "date-time",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Started At"
+    },
+    "status": {
+      "$ref": "#/$defs/ReportStatus"
+    },
+    "suggested_category": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Suggested Category"
+    },
+    "summary": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Summary"
+    }
+  },
+  "required": [
+    "schema_version",
+    "request_id",
+    "attempt",
+    "artifact_id",
+    "policy_version_id",
+    "archive_sha256",
+    "sequence",
+    "status",
+    "engine"
+  ],
+  "title": "ReviewReport",
+  "type": "object"
+}

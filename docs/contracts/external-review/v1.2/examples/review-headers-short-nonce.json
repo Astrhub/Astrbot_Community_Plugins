@@ -1,0 +1,8 @@
+{
+  "protocol": "1",
+  "sender": "market",
+  "key_id": "market-2026-01",
+  "timestamp": "1760000000",
+  "nonce": "tooshort",
+  "signature": "ed25519=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+}

@@ -1,0 +1,116 @@
+{
+  "schema_version": "1.2",
+  "request_id": "xrv_01JC8Z3K7Q4M2X9B6T5W8R1V7E",
+  "attempt": 1,
+  "artifact_id": "artifact_01JC8Z3K7Q4M2X9B6T5W8R1V7E",
+  "policy_version_id": "policy_2026_12_external_v1",
+  "plugin_id": "astrbot_plugin_contract_sample",
+  "version": "v1.1.0",
+  "normalized_version": "1.1.0",
+  "origin_kind": "git_release",
+  "metadata": {
+    "name": "astrbot_plugin_contract_sample",
+    "display_name": "Contract Sample",
+    "desc": "Minimal package for External Review Protocol samples.",
+    "version": "v9.9.9",
+    "author": "Astrhub Samples",
+    "repo": "https://github.com/astrbot-samples/astrbot_plugin_contract_sample",
+    "astrbot_version": ">=4.26.0",
+    "tags": [
+      "sample"
+    ],
+    "category": "utility"
+  },
+  "technical_context": {
+    "runtime_targets": [
+      {
+        "name": "runtime:4.26.6:python-3.12",
+        "role": "fixed",
+        "astrbot": "4.26.6",
+        "python": "3.12",
+        "image_digest": "",
+        "astrbot_commit": "5d10e0d428b41308cc63215db00359c61ee17195"
+      },
+      {
+        "name": "runtime:minimum",
+        "role": "minimum",
+        "astrbot": "4.27.1",
+        "python": "3.12",
+        "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+        "astrbot_commit": ""
+      },
+      {
+        "name": "runtime:shadow",
+        "role": "shadow",
+        "astrbot": "4.27.1",
+        "python": "3.12",
+        "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+        "astrbot_commit": ""
+      }
+    ],
+    "runtime_selection": {
+      "mode": "minimum",
+      "constraint": ">=4.26.0",
+      "baseline": "4.26.6",
+      "astrbot": "",
+      "python": "",
+      "image_digest": "",
+      "reason": "minimum",
+      "error": ""
+    },
+    "required_checks": [
+      "archive_verify",
+      "static_ast_graph",
+      "yara_offline",
+      "runtime",
+      "osv_dependency",
+      "egress_observation",
+      "triage_small_llm"
+    ],
+    "full_review_required": false,
+    "allowed_categories": [
+      "utility",
+      "integration",
+      "other"
+    ],
+    "ocr_policy": {
+      "mode": "optional",
+      "max_images": 50,
+      "max_pages": 200,
+      "budget_microusd": 500
+    },
+    "egress_observation": {
+      "enabled": true,
+      "install_profile": "pypi-only-v1",
+      "smoke_profile": "none",
+      "on_unverified": "fail_closed"
+    },
+    "declared_egress_domains": [
+      "api.example.com"
+    ],
+    "time_limits": {
+      "queue_timeout_seconds": 1800,
+      "execution_timeout_seconds": 300,
+      "heartbeat_interval_seconds": 15,
+      "heartbeat_stale_seconds": 60,
+      "deadline_at": "2026-12-19T03:35:00Z"
+    }
+  },
+  "callback_url": "https://market.example.test/v1/internal/artifacts/review-callback",
+  "source": {
+    "type": "market_archive",
+    "download_path": "/v1/internal/artifacts/review-requests/xrv_01JC8Z3K7Q4M2X9B6T5W8R1V7E/archives/aef217199c1b0be784fa72f1a38f87b2d3096d910459855780fe6aa948a018b1",
+    "archive_sha256": "aef217199c1b0be784fa72f1a38f87b2d3096d910459855780fe6aa948a018b1",
+    "tree_sha256": "e6fce3888557906819cf2300146a6e9aadbaa27d6b48e9bb26f282d6c3a29262",
+    "archive_size_bytes": 823
+  },
+  "base_source": {
+    "type": "market_archive",
+    "download_path": "/v1/internal/artifacts/review-requests/xrv_01JC8Z3K7Q4M2X9B6T5W8R1V7E/archives/60fb613d4c547f417c47255174fe49c93cb2a305245f58cd89ff791a8f78cac0",
+    "archive_sha256": "60fb613d4c547f417c47255174fe49c93cb2a305245f58cd89ff791a8f78cac0",
+    "tree_sha256": "ff218cb0a11a1472a2d0b5b493a66d9a016fb9398430b776ee31ba4a59b491dd",
+    "archive_size_bytes": 826,
+    "artifact_id": "artifact_01JC8YQ2P5R8T1W4B7C0D3F6A9",
+    "version": "v1.0.0"
+  }
+}

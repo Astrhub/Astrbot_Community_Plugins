@@ -1,0 +1,26 @@
+{
+  "schema_version": "1.2",
+  "request_id": "xrv_01JC8Z3K7Q4M2X9B6T5W8R1V7E",
+  "attempt": 1,
+  "artifact_id": "artifact_01JC8Z3K7Q4M2X9B6T5W8R1V7E",
+  "policy_version_id": "policy_2026_12_external_v1",
+  "archive_sha256": "aef217199c1b0be784fa72f1a38f87b2d3096d910459855780fe6aa948a018b1",
+  "sequence": 2,
+  "status": "in_progress",
+  "engine": {
+    "name": "astrbot-external-reviewer",
+    "version": "1.2.0",
+    "snapshot": {
+      "meta": {
+        "image": "reviewer-1.2.0",
+        "build": "20261219"
+      }
+    }
+  },
+  "progress": {
+    "phase": "running",
+    "queued_at": "2026-12-19T03:00:00+00:00",
+    "started_at": "2026-12-19T03:04:10+00:00",
+    "last_heartbeat_at": "2026-12-19T03:05:40+00:00"
+  }
+}

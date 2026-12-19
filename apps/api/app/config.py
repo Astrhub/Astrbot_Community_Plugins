@@ -216,6 +216,7 @@ class ArtifactSettings:
     worker_poll_seconds: int
     quarantine_retention_days: int
     review: ArtifactReviewSettings
+    review_maintenance: bool = False
 
     def validation_errors(self, database_url: str) -> tuple[str, ...]:
         if not self.enabled:
@@ -636,6 +637,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
                 ),
                 dependency_api_token=merged.get("ARTIFACT_DEPENDENCY_API_TOKEN", ""),
             ),
+            review_maintenance=_bool(merged.get("ARTIFACT_REVIEW_MAINTENANCE")),
         ),
     )
 
