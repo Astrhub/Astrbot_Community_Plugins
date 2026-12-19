@@ -89,10 +89,12 @@ async def resolve_plugin_management_access(
     store: Any,
     user: Mapping[str, Any] | None,
     plugin: Mapping[str, Any] | None,
+    *,
+    allow_admin: bool = True,
 ) -> PluginManagementAccess:
     if not user or not plugin or not user.get("id"):
         return PluginManagementAccess("none")
-    if is_admin(user):
+    if allow_admin and is_admin(user):
         return PluginManagementAccess("admin")
     if plugin.get("owner_user_id") == user.get("id"):
         return PluginManagementAccess("owner")

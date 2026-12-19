@@ -45,12 +45,7 @@ from .announcement_upload import (
 )
 from .artifacts import build_artifact_runtime
 from .artifacts.archive import PrecheckError, parse_plugin_metadata_bytes, resolved_github_repo_url
-from .artifacts.maintenance import (
-    MAINTENANCE_CODE,
-    MAINTENANCE_MESSAGE,
-    RETRY_AFTER_SECONDS,
-    review_maintenance_enabled,
-)
+from .artifacts.maintenance import require_review_intake, review_maintenance_enabled
 from .artifacts.policy import PluginCategory, resolve_plugin_category
 from .artifacts.routes import build_artifact_router
 from .downloads import normalize_publication_download_url
@@ -2016,8 +2011,8 @@ def register_routes(app: FastAPI) -> None:
             )
         validate_plugin_submission(data, settings)
         artifact_runtime = request.app.state.artifact_runtime
-        if data["cdn_enabled"] and review_maintenance_enabled(artifact_runtime):
-            raise review_maintenance_error()
+        if data["cdn_enabled"]:
+            require_review_intake(artifact_runtime)
         explicit_category_submitted = "category" in payload.model_fields_set and bool(
             data.get("category")
         )
@@ -2179,8 +2174,8 @@ def register_routes(app: FastAPI) -> None:
         )
         if cdn_enabled(plugin) == payload.enabled and existing_sub and whitelist_unchanged:
             return plugin
-        if payload.enabled and review_maintenance_enabled(request.app.state.artifact_runtime):
-            raise review_maintenance_error()
+        if payload.enabled:
+            require_review_intake(request.app.state.artifact_runtime)
         if payload.whitelist is True:
             if access.role == "collaborator" or not is_admin(user):
                 raise HTTPException(
@@ -2526,6 +2521,8 @@ def register_routes(app: FastAPI) -> None:
         if access.role == "none":
             raise error(403, "Forbidden")
         await require_plugin_repository_access(request, user, plugin, access, admin_override=True)
+        if plugin.get("cdn_enabled") is True:
+            require_review_intake(request.app.state.artifact_runtime)
         refresh_payload = payload or PluginGithubRefreshPayload()
         updated = await refresh_plugin_github_metadata(
             request,
@@ -2824,6 +2821,8 @@ def register_routes(app: FastAPI) -> None:
         if not can_moderate_plugins(user):
             raise error(403, "Forbidden")
         plugin = await get_plugin_or_404(request, plugin_id)
+        if plugin.get("cdn_enabled") is True:
+            require_review_intake(request.app.state.artifact_runtime)
         refresh_payload = payload or PluginGithubRefreshPayload()
         user = await update_user_github_sync_preferences(
             request,
@@ -5198,7 +5197,8 @@ async def sync_due_github_plugin_metadata_once(app: FastAPI, limit: int) -> int:
     token_statuses = parse_github_api_token_statuses(
         runtime_config.get("GITHUB_API_TOKEN_STATUS", "")
     )
-    plugins = await list_due_github_sync_plugins(app.state.store, limit)
+    include_cdn = not review_maintenance_enabled(app.state.artifact_runtime)
+    plugins = await list_due_github_sync_plugins(app.state.store, limit, include_cdn=include_cdn)
     for plugin in plugins:
         try:
             owner = await get_plugin_owner_for_sync(app.state.store, plugin)
@@ -5224,12 +5224,19 @@ async def sync_due_github_plugin_metadata_once(app: FastAPI, limit: int) -> int:
     return len(plugins)
 
 
-async def list_due_github_sync_plugins(store: Any, limit: int) -> list[dict[str, Any]]:
+async def list_due_github_sync_plugins(
+    store: Any, limit: int, *, include_cdn: bool = True
+) -> list[dict[str, Any]]:
     method = getattr(store, "list_due_github_sync_plugins", None)
     if method:
-        return await resolve_optional_awaitable(method(limit))
+        return await resolve_optional_awaitable(method(limit, include_cdn=include_cdn))
     plugins = await resolve_optional_awaitable(store.list_public_plugins())
-    due = [plugin for plugin in plugins if is_plugin_due_for_github_sync(plugin)]
+    due = [
+        plugin
+        for plugin in plugins
+        if is_plugin_due_for_github_sync(plugin)
+        and (include_cdn or plugin.get("cdn_enabled") is not True)
+    ]
     return due[:limit]
 
 
@@ -5330,6 +5337,8 @@ async def refresh_plugin_github_metadata_for_plugin(
 ) -> dict[str, Any] | None:
     fetched_at = isoformat_utc(datetime.now(UTC))
     capture_source = plugin.get("cdn_enabled") is True
+    if capture_source and review_maintenance_enabled(app.state.artifact_runtime):
+        return plugin
     settings = await runtime_settings_for_app(app)
     try:
         metadata = await fetch_plugin_github_metadata(
@@ -9201,14 +9210,6 @@ def public_api_key(key: ApiKey | dict[str, Any], include_key: bool = False) -> d
 
 def error(status_code: int, message: str) -> HTTPException:
     return HTTPException(status_code=status_code, detail=message)
-
-
-def review_maintenance_error() -> HTTPException:
-    return HTTPException(
-        status_code=503,
-        detail={"code": MAINTENANCE_CODE, "message": MAINTENANCE_MESSAGE},
-        headers={"Retry-After": str(RETRY_AFTER_SECONDS)},
-    )
 
 
 def parse_iso_datetime(value: str | None) -> datetime | None:

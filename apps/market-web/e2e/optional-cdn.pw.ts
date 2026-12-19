@@ -29,6 +29,7 @@ async function mockMarket(page: Page) {
       body = {
         username: "alice",
         display_name: "Alice",
+        bio: "",
         avatar_url: "",
         github_url: "https://github.com/alice",
         oauth_profiles: [{ provider: "github", login: "alice", url: "https://github.com/alice" }],
@@ -45,6 +46,7 @@ async function mockMarket(page: Page) {
             repo: plugin.repo,
             owner: "alice",
             owner_type: "User",
+            description: plugin.desc,
           },
         ],
         next_page: null,

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 
 from fastapi.testclient import TestClient
 
+from app.artifacts.models import JobType
 from app.artifacts.policy import ReviewPolicyStage
 from app.artifacts.policy_service import ReviewPolicyService
 from app.artifacts.runtime import build_artifact_runtime
@@ -193,7 +195,7 @@ def test_llm_component_rejects_unsupported_provider_and_unsafe_endpoint() -> Non
     assert "llm_endpoint_url_invalid" in unsafe_url["reasons"]
 
 
-def test_runtime_wires_category_adapter_into_external_worker(tmp_path) -> None:
+def test_runtime_wires_single_track_stages_without_retired_handlers(tmp_path) -> None:
     settings = load_settings(
         {
             "ARTIFACTS_ENABLED": "true",
@@ -210,46 +212,38 @@ def test_runtime_wires_category_adapter_into_external_worker(tmp_path) -> None:
         }
     )
 
-    async def scenario() -> tuple[bool, bool]:
-        runtime = build_artifact_runtime(settings, InMemoryMarketStore())
-        await runtime.start(runtime.store)
-        try:
-            runner = runtime.job_runner
-            assert runner is not None
-            stage_wired = "category" in runner._review_stages
-            snapshot = runner.review_orchestrator.tool_snapshots.get(ReviewPolicyStage.CATEGORY)
-            return stage_wired, bool(snapshot and snapshot.ready)
-        finally:
-            await runtime.close()
-
-    assert asyncio.run(scenario()) == (True, True)
-
-
-def test_runtime_keeps_category_handler_when_provider_is_unavailable(tmp_path) -> None:
-    settings = load_settings(
-        {
-            "ARTIFACTS_ENABLED": "true",
-            "ARTIFACT_LOCAL_ROOT": str(tmp_path / "artifacts"),
-            "ARTIFACT_CDN_BASE_URL": "https://cdn.example.test",
-            "ARTIFACT_ADVANCED_REVIEW_ENABLED": "true",
-            "DATABASE_URL": "postgresql://example.invalid/market",
-        }
-    )
-
-    async def scenario() -> tuple[bool, bool]:
+    async def scenario() -> tuple[set[str], set[str], set[ReviewPolicyStage]]:
         runtime = build_artifact_runtime(settings, InMemoryMarketStore())
         await runtime.start(runtime.store)
         try:
             runner = runtime.job_runner
             assert runner is not None
             return (
-                "category" in runner._handlers,
-                ReviewPolicyStage.CATEGORY in runner.review_orchestrator.tool_snapshots,
+                set(runner._review_stages),
+                set(runner._handlers),
+                set(runner.review_orchestrator.tool_snapshots),
             )
         finally:
             await runtime.close()
 
-    assert asyncio.run(scenario()) == (True, False)
+    review_stages, handlers, snapshots = asyncio.run(scenario())
+
+    assert review_stages == {
+        JobType.PRECHECK.value,
+        JobType.DIFF_GRAPH.value,
+        JobType.ROUTE_REVIEW.value,
+    }
+    assert handlers == {
+        JobType.PRECHECK.value,
+        JobType.DIFF_GRAPH.value,
+        JobType.ROUTE_REVIEW.value,
+        JobType.EXTERNAL_REVIEW_DISPATCH.value,
+        JobType.EXTERNAL_REVIEW_RECONCILE.value,
+        JobType.PUBLISH.value,
+        JobType.REVOKE.value,
+        JobType.CLEANUP_ORPHAN.value,
+    }
+    assert set(snapshots) == {ReviewPolicyStage.DIFF}
 
 
 def test_api_runtime_does_not_load_or_probe_configured_malware_tools(tmp_path) -> None:
@@ -282,52 +276,144 @@ def test_api_runtime_does_not_load_or_probe_configured_malware_tools(tmp_path) -
 
     handlers, snapshots = asyncio.run(scenario())
 
-    assert {"clamav_scan", "yara_scan"} <= handlers
+    assert "clamav_scan" not in handlers
+    assert "yara_scan" not in handlers
+    assert "category" not in handlers
     assert ReviewPolicyStage.CLAMAV not in snapshots
     assert ReviewPolicyStage.YARA not in snapshots
 
 
-def test_worker_runtime_loads_audited_yara_snapshot_without_probing_clamd(tmp_path) -> None:
-    rules = tmp_path / "market-v1.yar"
-    rules.write_text("rule fixture { condition: false }", encoding="utf-8")
-    settings = load_settings(
-        {
-            "ARTIFACTS_ENABLED": "true",
-            "ARTIFACT_LOCAL_ROOT": str(tmp_path / "artifacts"),
-            "ARTIFACT_CDN_BASE_URL": "https://cdn.example.test",
-            "ARTIFACT_ADVANCED_REVIEW_ENABLED": "true",
-            "ARTIFACT_CLAMAV_ENABLED": "true",
-            "ARTIFACT_CLAMAV_CONFIG_REF": "config:clamav-test",
-            "ARTIFACT_CLAMAV_HOST": "clamav.internal",
-            "ARTIFACT_YARA_ENABLED": "true",
-            "ARTIFACT_YARA_RULESET_VERSION": "market-v1",
-            "ARTIFACT_YARA_RULESET_PATH": str(rules),
-            "ARTIFACT_YARA_RULESET_SOURCE": "core-admin",
-            "ARTIFACT_YARA_RULESET_ACTIVATED_AT": "2026-07-16T00:00:00Z",
-            "DATABASE_URL": "postgresql://example.invalid/market",
-        }
-    )
+def test_external_reviewer_heartbeat_drives_yara_and_dependency_freshness_readiness() -> None:
+    policy_doc = {
+        "schema_version": "1",
+        "required_stages": ["static", "archive_verify", "yara", "dependency"],
+        "runtime_targets": [],
+        "limits": {
+            "cpu": 1,
+            "memory_mb": 768,
+            "pids": 128,
+            "timeout_seconds": 120,
+        },
+        "network_profiles": {"install": "pypi-only-v1", "smoke": "none"},
+        "llm": {"enabled": False},
+        "malware": {"clamav": False, "yara_ruleset": "market-v1", "max_database_age_hours": 12},
+        "dependency": {"enabled": True, "max_severity": "high", "max_data_age_hours": 12},
+        "routing": {"auto_approve": False, "manual_review_at": "low"},
+    }
 
-    async def scenario() -> dict[ReviewPolicyStage, object]:
-        runtime = build_artifact_runtime(
-            settings,
-            InMemoryMarketStore(),
-            worker_execution_enabled=True,
+    async def scenario() -> tuple[dict, dict, dict]:
+        now = datetime.now(UTC)
+        settings = load_settings(
+            {
+                "ARTIFACTS_ENABLED": "true",
+                "ARTIFACT_CDN_BASE_URL": "https://cdn.example.com",
+                "ARTIFACT_LOCAL_ROOT": "/tmp/artifacts",
+                "ARTIFACT_ADVANCED_REVIEW_ENABLED": "true",
+                "DATABASE_URL": "postgresql://example.invalid/market",
+            }
         )
-        await runtime.start(runtime.store)
-        try:
-            runner = runtime.job_runner
-            assert runner is not None
-            return dict(runner.review_orchestrator.tool_snapshots)
-        finally:
-            await runtime.close()
+        store = InMemoryMarketStore()
+        runtime = build_artifact_runtime(settings, store)
+        await runtime.start(store)
+        service = ReviewPolicyService(runtime.repository)
+        actor = {"id": "core", "role": "core_admin", "username": "core"}
+        draft = await service.create_draft(
+            version="ext-freshness-v1",
+            policy=policy_doc,
+            actor=actor,
+            request_id="ext-freshness-create",
+            idempotency_key="ext-freshness-create",
+        )
+        await service.activate(
+            draft["id"],
+            actor=actor,
+            request_id="ext-freshness-activate",
+            idempotency_key="ext-freshness-activate",
+            reason="Activate external tool policy",
+        )
+        missing = await runtime.review_operations_status()
 
-    snapshots = asyncio.run(scenario())
+        stale_time = (now - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
+        await runtime.repository.upsert_review_worker_heartbeat(
+            worker_kind="external_reviewer",
+            worker_id="reviewer-1",
+            components={
+                "reviewer": {"ready": True, "reason": "", "version": "reviewer-v1"},
+                "static_ast_graph": {"ready": True, "reason": "", "version": "ast-v1"},
+                "archive_verify": {"ready": True, "reason": "", "version": "verify-v1"},
+                "yara_offline": {
+                    "ready": True,
+                    "reason": "",
+                    "version": "yara-4.5:market-v1",
+                    "data_updated_at": stale_time,
+                },
+                "osv_dependency": {
+                    "ready": True,
+                    "reason": "",
+                    "version": "osv-v1",
+                    "data_updated_at": stale_time,
+                },
+            },
+            ttl_seconds=60,
+            capacity=4,
+            active_count=1,
+            queue_length=3,
+            sampled_at=now.isoformat(),
+            heartbeat_id="hb-stale-1",
+        )
+        stale = await runtime.review_operations_status()
 
-    assert snapshots[ReviewPolicyStage.CLAMAV].ready is True
-    assert snapshots[ReviewPolicyStage.CLAMAV].version == "clamd-instream-v1"
-    assert snapshots[ReviewPolicyStage.YARA].ready is True
-    assert snapshots[ReviewPolicyStage.YARA].version.startswith("yara-subprocess-v1:market-v1:")
+        fresh_time = (now - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+        await runtime.repository.upsert_review_worker_heartbeat(
+            worker_kind="external_reviewer",
+            worker_id="reviewer-1",
+            components={
+                "reviewer": {"ready": True, "reason": "", "version": "reviewer-v1"},
+                "static_ast_graph": {"ready": True, "reason": "", "version": "ast-v1"},
+                "archive_verify": {"ready": True, "reason": "", "version": "verify-v1"},
+                "yara_offline": {
+                    "ready": True,
+                    "reason": "",
+                    "version": "yara-4.5:market-v1",
+                    "data_updated_at": fresh_time,
+                },
+                "osv_dependency": {
+                    "ready": True,
+                    "reason": "",
+                    "version": "osv-v1",
+                    "data_updated_at": fresh_time,
+                },
+            },
+            ttl_seconds=60,
+            capacity=4,
+            active_count=1,
+            queue_length=2,
+            sampled_at=(now + timedelta(seconds=5)).isoformat(),
+            heartbeat_id="hb-fresh-2",
+        )
+        fresh = await runtime.review_operations_status()
+        await runtime.close()
+        return missing["health"], stale["health"], fresh["health"]
+
+    missing, stale, fresh = asyncio.run(scenario())
+
+    assert missing["review"]["ready"] is False
+    assert stale["review"]["ready"] is False
+    stale_tools = {item["name"]: item for item in stale["tools"]}
+    assert stale_tools["yara_offline"]["freshness"] == "stale"
+    assert stale_tools["osv_dependency"]["freshness"] == "stale"
+    assert stale_tools["yara_offline"]["reasons"] == ["yara_offline_data_stale"]
+    assert stale_tools["osv_dependency"]["reasons"] == ["osv_dependency_data_stale"]
+
+    assert fresh["review"]["ready"] is True
+    fresh_tools = {item["name"]: item for item in fresh["tools"]}
+    assert fresh_tools["yara_offline"]["ready"] is True
+    assert fresh_tools["yara_offline"]["freshness"] == "current"
+    assert fresh_tools["osv_dependency"]["ready"] is True
+    assert fresh_tools["osv_dependency"]["freshness"] == "current"
+    ext_worker = next(item for item in fresh["workers"] if item["kind"] == "external_reviewer")
+    assert ext_worker["active_count"] == 1
+    assert ext_worker["queue_length"] == 2
 
 
 def test_yara_component_rejects_unversioned_activation_metadata(tmp_path) -> None:
@@ -400,8 +486,8 @@ def review_policy_payload(*, runtime: bool, auto_approve: bool = False) -> dict:
     }
 
 
-def test_static_only_active_policy_can_be_ready_without_external_tools() -> None:
-    async def scenario() -> dict:
+def test_static_only_active_policy_requires_live_external_reviewer_heartbeat() -> None:
+    async def scenario() -> tuple[dict, dict]:
         settings = load_settings(
             {
                 "ARTIFACTS_ENABLED": "true",
@@ -430,18 +516,44 @@ def test_static_only_active_policy_can_be_ready_without_external_tools() -> None
             idempotency_key="health-static-activate",
             reason="Activate static health policy",
         )
-        status = await runtime.review_operations_status()
+        without_reviewer = await runtime.review_operations_status()
+        await runtime.repository.upsert_review_worker_heartbeat(
+            worker_kind="external_reviewer",
+            worker_id="reviewer-static-test",
+            components={
+                "reviewer": {
+                    "ready": True,
+                    "reason": "",
+                    "version": "reviewer-v1",
+                    "data_updated_at": "",
+                }
+            },
+            ttl_seconds=30,
+            capacity=2,
+            active_count=0,
+            sampled_at=datetime.now(UTC).isoformat(),
+            heartbeat_id="hb-static-ready",
+        )
+        with_reviewer = await runtime.review_operations_status()
         await runtime.close()
-        return status["health"]
+        return without_reviewer["health"], with_reviewer["health"]
 
-    review = asyncio.run(scenario())["review"]
+    without_reviewer, with_reviewer = asyncio.run(scenario())
 
-    assert review["configured"] is True
-    assert review["ready"] is True
-    assert review["degraded"] is False
-    assert review["components"]["policy"]["status"] == "ready"
-    assert review["auto_approve_enabled"] is False
-    assert review["auto_approve_effective"] is False
+    assert without_reviewer["review"]["configured"] is True
+    assert without_reviewer["review"]["components"]["policy"]["status"] == "ready"
+    assert without_reviewer["review"]["ready"] is False
+    static_tool = next(
+        item for item in without_reviewer["tools"] if item["name"] == "static_ast_graph"
+    )
+    assert static_tool["ready"] is False
+    assert static_tool["reasons"] == ["health_unknown"]
+
+    ready_review = with_reviewer["review"]
+    assert ready_review["ready"] is True
+    assert ready_review["degraded"] is False
+    assert ready_review["auto_approve_enabled"] is False
+    assert ready_review["auto_approve_effective"] is False
 
 
 def test_configured_runtime_stays_degraded_until_real_health_is_reported() -> None:
@@ -478,19 +590,27 @@ def test_configured_runtime_stays_degraded_until_real_health_is_reported() -> No
         )
         unknown = await runtime.review_operations_status()
         await runtime.repository.upsert_review_worker_heartbeat(
-            worker_kind="runtime_runner",
-            worker_id="runtime-health-test",
+            worker_kind="external_reviewer",
+            worker_id="reviewer-health-test",
             components={
+                "reviewer": {
+                    "ready": True,
+                    "reason": "",
+                    "version": "reviewer-v1",
+                    "data_updated_at": "",
+                },
                 "runtime": {
                     "ready": True,
                     "reason": "",
                     "version": "runtime-runner-v1",
                     "data_updated_at": "",
-                }
+                },
             },
             ttl_seconds=30,
             capacity=1,
             active_count=0,
+            sampled_at=datetime.now(UTC).isoformat(),
+            heartbeat_id="hb-runtime-ready",
         )
         ready = await runtime.review_operations_status()
         await runtime.close()

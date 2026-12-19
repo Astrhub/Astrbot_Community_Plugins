@@ -32,8 +32,10 @@
       "duration_ms": 120,
       "version": "archive-verify-1.0.0",
       "reason": "source_digest_mismatch",
-      "scope": "unverified",
-      "archive_sha256": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+      "evidence": {
+        "scope": "unverified",
+        "archive_sha256": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+      }
     },
     {
       "id": "static_ast_graph",
@@ -41,11 +43,13 @@
       "duration_ms": 0,
       "version": "not-executed",
       "reason": "source_unverified",
-      "static": {
-        "ruleset_version": "py-rules-v3"
-      },
-      "import_graph": {
-        "tool_version": "import-graph-v2"
+      "evidence": {
+        "static": {
+          "ruleset_version": "py-rules-v3"
+        },
+        "import_graph": {
+          "tool_version": "import-graph-v2"
+        }
       }
     },
     {
@@ -53,7 +57,8 @@
       "status": "skipped",
       "duration_ms": 0,
       "version": "not-executed",
-      "reason": "source_unverified"
+      "reason": "source_unverified",
+      "evidence": {}
     },
     {
       "id": "runtime",
@@ -68,9 +73,11 @@
         "python": "3.12",
         "astrbot_commit": "5d10e0d428b41308cc63215db00359c61ee17195"
       },
-      "install": "skipped",
-      "smoke": "skipped",
-      "network": "unknown"
+      "evidence": {
+        "install": "skipped",
+        "smoke": "skipped",
+        "network": "unknown"
+      }
     },
     {
       "id": "runtime",
@@ -85,9 +92,11 @@
         "python": "3.12",
         "image_digest": "sha256:abababababababababababababababababababababababababababababababab"
       },
-      "install": "skipped",
-      "smoke": "skipped",
-      "network": "unknown"
+      "evidence": {
+        "install": "skipped",
+        "smoke": "skipped",
+        "network": "unknown"
+      }
     },
     {
       "id": "runtime",
@@ -102,9 +111,11 @@
         "python": "3.12",
         "image_digest": "sha256:abababababababababababababababababababababababababababababababab"
       },
-      "install": "skipped",
-      "smoke": "skipped",
-      "network": "unknown"
+      "evidence": {
+        "install": "skipped",
+        "smoke": "skipped",
+        "network": "unknown"
+      }
     },
     {
       "id": "osv_dependency",
@@ -118,7 +129,8 @@
         "astrbot": "4.26.6",
         "python": "3.12",
         "astrbot_commit": "5d10e0d428b41308cc63215db00359c61ee17195"
-      }
+      },
+      "evidence": {}
     },
     {
       "id": "osv_dependency",
@@ -132,7 +144,8 @@
         "astrbot": "4.27.1",
         "python": "3.12",
         "image_digest": "sha256:abababababababababababababababababababababababababababababababab"
-      }
+      },
+      "evidence": {}
     },
     {
       "id": "osv_dependency",
@@ -146,7 +159,8 @@
         "astrbot": "4.27.1",
         "python": "3.12",
         "image_digest": "sha256:abababababababababababababababababababababababababababababababab"
-      }
+      },
+      "evidence": {}
     },
     {
       "id": "egress_observation",
@@ -154,14 +168,18 @@
       "duration_ms": 0,
       "version": "not-executed",
       "reason": "source_unverified",
-      "install_profile": "pypi-only-v1"
+      "evidence": {
+        "install_profile": "pypi-only-v1",
+        "events": []
+      }
     },
     {
       "id": "triage_small_llm",
       "status": "skipped",
       "duration_ms": 0,
       "version": "not-executed",
-      "reason": "source_unverified"
+      "reason": "source_unverified",
+      "evidence": {}
     }
   ],
   "coverage": {

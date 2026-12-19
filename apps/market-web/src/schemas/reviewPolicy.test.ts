@@ -126,4 +126,37 @@ describe("reviewPolicy schemas", () => {
       }),
     ).toBeNull();
   });
+
+  it("supports new external stages, ocr, egress_observation, and legacy read-only policies", () => {
+    const legacy = {
+      ...record,
+      policy: {
+        ...createDefaultReviewPolicy(),
+        required_stages: ["static", "clamav", "llm_package"],
+        malware: { ...createDefaultReviewPolicy().malware, clamav: true },
+      },
+    };
+    expect(reviewPolicyRecordSchema.safeParse(legacy).success).toBe(true);
+
+    const external = {
+      ...record,
+      policy: {
+        ...createDefaultReviewPolicy(),
+        required_stages: [
+          "archive_verify",
+          "static",
+          "diff",
+          "import_graph",
+          "egress_observation",
+          "triage_small_llm",
+          "ocr_deep_review",
+        ],
+        ocr: { mode: "optional", min_skip_confidence: 0.9 },
+        egress_observation: { enabled: true },
+      },
+    };
+    const parsed = reviewPolicyRecordSchema.parse(external);
+    expect(parsed.policy.ocr?.mode).toBe("optional");
+    expect(parsed.policy.egress_observation?.enabled).toBe(true);
+  });
 });

@@ -480,7 +480,7 @@ def test_explicit_app_loader_replaces_only_the_upstream_read(tmp_path, private_k
 def test_author_rereview_and_review_claim_postgres(tmp_path, private_key, revoke):
     async def run():
         async with market(tmp_path) as m:
-            origin, target = await m.add(bind=False)
+            origin, target = await m.add(bind=False, source_type="github")
             raw = repo(
                 id=origin.repository_id,
                 name=origin.name,

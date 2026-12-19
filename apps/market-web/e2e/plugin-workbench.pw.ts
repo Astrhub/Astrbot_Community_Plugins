@@ -48,9 +48,45 @@ function artifact(id: "artifact-alpha" | "artifact-beta") {
 }
 
 function detail(id: "artifact-alpha" | "artifact-beta") {
+  const isBeta = id === "artifact-beta";
   return {
     artifact: artifact(id),
+    external_review: {
+      request_id: `${id}-ext-req`,
+      attempt: 1,
+      reviewer_id: "external-reviewer-1",
+      policy_version_id: "policy-2026-07",
+      phase: isBeta ? "completed" : "degraded",
+      request_state: "terminal",
+      queue_position: isBeta ? null : 2,
+      queued_at: "2026-07-17T03:58:00Z",
+      started_at: "2026-07-17T03:58:30Z",
+      last_heartbeat_at: now,
+      deadline_at: "2026-07-17T04:33:00Z",
+      finished_at: now,
+      terminal_status: isBeta ? "completed" : "degraded",
+      terminal_reason: isBeta ? "" : "ocr_partial",
+      degradation_reasons: isBeta ? [] : ["ocr_partial"],
+      policy_compatible: true,
+      incompatible_stages: [],
+    },
     runs: [
+      {
+        id: `${id}-archive-verify`,
+        artifact_id: id,
+        type: "archive_verify",
+        status: "succeeded",
+        attempt: 1,
+        advisory: false,
+        label: "确定性检查",
+        summary: "远端归档完整性与文件树摘要核验通过。",
+        tool_name: "archive-verify",
+        tool_version: "1.2.0",
+        policy_version_id: "policy-2026-07",
+        coverage: { target_status: "completed" },
+        created_at: now,
+        completed_at: now,
+      },
       {
         id: `${id}-runtime`,
         artifact_id: id,
@@ -476,6 +512,9 @@ test("workbench renders loaded, loading, empty, error, and mobile queue states",
     const groups = sidebar.locator(".plugin-group__toggle");
     await expect(groups).toHaveCount(2);
     await expect(sidebar.locator(".artifact-row")).toHaveCount(0);
+    await expect(page.getByText("外部审查状态", { exact: true })).toBeVisible();
+    await expect(page.getByText("归档完整性校验", { exact: true })).toBeVisible();
+    await expect(page.getByText("LLM 汇总审查（历史记录）", { exact: true })).toBeVisible();
     await expect(page.getByText("入口读取动态主机配置", { exact: false })).toBeVisible();
     await expect(page.getByText("<img", { exact: false })).toBeVisible();
     await expect(page.locator('img[src="x"]')).toHaveCount(0);

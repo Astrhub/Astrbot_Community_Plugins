@@ -96,12 +96,21 @@ const {
   policies,
   operations: policyOperations,
   lastDiff: policyDiff,
+  activePolicy,
   loading: loadingPolicy,
   mutating: mutatingPolicy,
   error: policyError,
 } = storeToRefs(policyStore);
 
 const myPlugins = shallowRef<Plugin[]>([]);
+const managedPluginIds = computed(() => {
+  const ids = new Set<string>();
+  for (const item of myPlugins.value) {
+    if (item.id != null && String(item.id)) ids.add(String(item.id));
+    if (item.name) ids.add(item.name);
+  }
+  return Array.from(ids);
+});
 const initialized = shallowRef(false);
 let disposed = false;
 const drawerOpen = shallowRef(false);
@@ -668,6 +677,23 @@ async function manualReviewAction(payload: {
   }
 }
 
+async function migrateArtifactPolicy(payload: {
+  targetPolicyId: string;
+  reason: string;
+}): Promise<void> {
+  const artifact = selectedArtifact.value;
+  if (!artifact || artifact.id !== selectedId.value || commandBusy.value || !isCoreAdmin.value) {
+    return;
+  }
+  try {
+    await artifactStore.migrateArtifactPolicy(artifact.id, payload);
+    message.success("已迁移至当前生效策略，可重新触发审查");
+    await refreshAfterDecision(artifact.id);
+  } catch (error) {
+    message.error(errorMessage(error, "策略迁移失败"));
+  }
+}
+
 async function reject(reason: string): Promise<void> {
   const artifactId = selectedId.value;
   if (!artifactId || commandBusy.value) return;
@@ -793,6 +819,27 @@ function errorMessage(error: unknown, fallback: string): string {
   return error instanceof Error && error.message ? error.message : fallback;
 }
 
+watch(
+  () =>
+    [
+      isCoreAdmin.value,
+      detail.value?.artifact.id,
+      detail.value?.policy_compatible === false ||
+        detail.value?.external_review?.policy_compatible === false,
+    ] as const,
+  ([coreAdmin, artifactId, incompatible]) => {
+    if (
+      initialized.value &&
+      coreAdmin &&
+      artifactId &&
+      incompatible &&
+      !activePolicy.value &&
+      !loadingPolicy.value
+    ) {
+      void policyStore.load(true).catch(() => null);
+    }
+  },
+);
 watch(
   () => (policyMode.value ? "" : selectedId.value),
   (artifactId) => {
@@ -997,16 +1044,35 @@ onBeforeUnmount(() => {
       <AuthorRereviewPanel
         :artifact="selectedArtifact?.id === selectedId ? selectedArtifact : null"
         :user-id="currentUser?.id"
+        :managed-plugin-ids="managedPluginIds"
         :busy="commandBusy"
         @completed="afterAuthorRereview"
       />
       <ReviewManualPanel
         :artifact="selectedArtifact?.id === selectedId ? selectedArtifact : null"
         :decisions="reviewContext?.decisions || []"
+        :external-review="
+          detail?.artifact.id === selectedId ? (detail?.external_review ?? null) : null
+        "
+        :policy-compatible="
+          detail?.artifact.id === selectedId
+            ? (detail?.policy_compatible ?? detail?.external_review?.policy_compatible ?? true)
+            : true
+        "
+        :incompatible-stages="
+          detail?.artifact.id === selectedId
+            ? detail?.incompatible_stages?.length
+              ? detail.incompatible_stages
+              : detail?.external_review?.incompatible_stages || []
+            : []
+        "
         :is-admin="isAdmin"
+        :is-core-admin="isCoreAdmin"
+        :active-policy="activePolicy"
         :busy="commandBusy"
         :error="contextError"
         @action="manualReviewAction"
+        @migrate-policy="migrateArtifactPolicy"
         @refresh="refreshAll"
       />
       <ReviewCommentThread

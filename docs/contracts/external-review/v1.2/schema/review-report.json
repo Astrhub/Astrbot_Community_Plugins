@@ -3,6 +3,48 @@
     "ArchiveVerifyCheck": {
       "additionalProperties": false,
       "properties": {
+        "duration_ms": {
+          "default": 0,
+          "maximum": 7200000,
+          "minimum": 0,
+          "title": "Duration Ms",
+          "type": "integer"
+        },
+        "evidence": {
+          "$ref": "#/$defs/ArchiveVerifyEvidence"
+        },
+        "id": {
+          "const": "archive_verify",
+          "title": "Id",
+          "type": "string"
+        },
+        "reason": {
+          "default": "",
+          "title": "Reason",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/CheckStatus"
+        },
+        "version": {
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "status",
+        "version",
+        "evidence"
+      ],
+      "title": "ArchiveVerifyCheck",
+      "type": "object"
+    },
+    "ArchiveVerifyEvidence": {
+      "additionalProperties": false,
+      "properties": {
         "archive_sha256": {
           "anyOf": [
             {
@@ -69,25 +111,8 @@
           "title": "Changed Paths",
           "type": "array"
         },
-        "duration_ms": {
-          "default": 0,
-          "maximum": 7200000,
-          "minimum": 0,
-          "title": "Duration Ms",
-          "type": "integer"
-        },
-        "id": {
-          "const": "archive_verify",
-          "title": "Id",
-          "type": "string"
-        },
         "meta": {
           "$ref": "#/$defs/Meta"
-        },
-        "reason": {
-          "default": "",
-          "title": "Reason",
-          "type": "string"
         },
         "scope": {
           "enum": [
@@ -97,9 +122,6 @@
           ],
           "title": "Scope",
           "type": "string"
-        },
-        "status": {
-          "$ref": "#/$defs/CheckStatus"
         },
         "tree_sha256": {
           "anyOf": [
@@ -112,21 +134,12 @@
           ],
           "default": null,
           "title": "Tree Sha256"
-        },
-        "version": {
-          "maxLength": 64,
-          "minLength": 1,
-          "title": "Version",
-          "type": "string"
         }
       },
       "required": [
-        "status",
-        "version",
-        "id",
         "scope"
       ],
-      "title": "ArchiveVerifyCheck",
+      "title": "ArchiveVerifyEvidence",
       "type": "object"
     },
     "CheckId": {
@@ -226,6 +239,41 @@
           "title": "Duration Ms",
           "type": "integer"
         },
+        "evidence": {
+          "$ref": "#/$defs/EgressObservationEvidence"
+        },
+        "id": {
+          "const": "egress_observation",
+          "title": "Id",
+          "type": "string"
+        },
+        "reason": {
+          "default": "",
+          "title": "Reason",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/CheckStatus"
+        },
+        "version": {
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "status",
+        "version",
+        "evidence"
+      ],
+      "title": "EgressObservationCheck",
+      "type": "object"
+    },
+    "EgressObservationEvidence": {
+      "additionalProperties": false,
+      "properties": {
         "event_count": {
           "default": 0,
           "maximum": 100000,
@@ -241,11 +289,6 @@
           "maxItems": 200,
           "title": "Events",
           "type": "array"
-        },
-        "id": {
-          "const": "egress_observation",
-          "title": "Id",
-          "type": "string"
         },
         "install_profile": {
           "maxLength": 64,
@@ -263,20 +306,6 @@
           "title": "Observed Domain Count",
           "type": "integer"
         },
-        "reason": {
-          "default": "",
-          "title": "Reason",
-          "type": "string"
-        },
-        "status": {
-          "$ref": "#/$defs/CheckStatus"
-        },
-        "version": {
-          "maxLength": 64,
-          "minLength": 1,
-          "title": "Version",
-          "type": "string"
-        },
         "violation_count": {
           "default": 0,
           "maximum": 100000,
@@ -286,12 +315,9 @@
         }
       },
       "required": [
-        "status",
-        "version",
-        "id",
         "install_profile"
       ],
-      "title": "EgressObservationCheck",
+      "title": "EgressObservationEvidence",
       "type": "object"
     },
     "Engine": {
@@ -398,24 +424,6 @@
     "OcrDeepReviewCheck": {
       "additionalProperties": false,
       "properties": {
-        "budget_exhausted": {
-          "default": false,
-          "title": "Budget Exhausted",
-          "type": "boolean"
-        },
-        "cost_microusd": {
-          "default": 0,
-          "maximum": 10000000,
-          "minimum": 0,
-          "title": "Cost Microusd",
-          "type": "integer"
-        },
-        "deterministic": {
-          "const": false,
-          "default": false,
-          "title": "Deterministic",
-          "type": "boolean"
-        },
         "duration_ms": {
           "default": 0,
           "maximum": 7200000,
@@ -423,38 +431,12 @@
           "title": "Duration Ms",
           "type": "integer"
         },
+        "evidence": {
+          "$ref": "#/$defs/OcrDeepReviewEvidence"
+        },
         "id": {
           "const": "ocr_deep_review",
           "title": "Id",
-          "type": "string"
-        },
-        "image_count": {
-          "default": 0,
-          "maximum": 500,
-          "minimum": 0,
-          "title": "Image Count",
-          "type": "integer"
-        },
-        "meta": {
-          "$ref": "#/$defs/Meta"
-        },
-        "model": {
-          "default": "",
-          "maxLength": 128,
-          "title": "Model",
-          "type": "string"
-        },
-        "page_count": {
-          "default": 0,
-          "maximum": 5000,
-          "minimum": 0,
-          "title": "Page Count",
-          "type": "integer"
-        },
-        "prompt_version": {
-          "default": "",
-          "maxLength": 64,
-          "title": "Prompt Version",
           "type": "string"
         },
         "reason": {
@@ -473,16 +455,145 @@
         }
       },
       "required": [
+        "id",
         "status",
         "version",
-        "id"
+        "evidence"
       ],
       "title": "OcrDeepReviewCheck",
+      "type": "object"
+    },
+    "OcrDeepReviewEvidence": {
+      "additionalProperties": false,
+      "properties": {
+        "budget_exhausted": {
+          "default": false,
+          "title": "Budget Exhausted",
+          "type": "boolean"
+        },
+        "command": {
+          "anyOf": [
+            {
+              "enum": [
+                "scan",
+                "review"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Command"
+        },
+        "deterministic": {
+          "const": false,
+          "default": false,
+          "title": "Deterministic",
+          "type": "boolean"
+        },
+        "expected_files": {
+          "default": 0,
+          "maximum": 5000,
+          "minimum": 0,
+          "title": "Expected Files",
+          "type": "integer"
+        },
+        "input_tokens": {
+          "default": 0,
+          "maximum": 10000000,
+          "minimum": 0,
+          "title": "Input Tokens",
+          "type": "integer"
+        },
+        "meta": {
+          "$ref": "#/$defs/Meta"
+        },
+        "model": {
+          "default": "",
+          "maxLength": 128,
+          "title": "Model",
+          "type": "string"
+        },
+        "output_tokens": {
+          "default": 0,
+          "maximum": 10000000,
+          "minimum": 0,
+          "title": "Output Tokens",
+          "type": "integer"
+        },
+        "partial": {
+          "default": false,
+          "title": "Partial",
+          "type": "boolean"
+        },
+        "prompt_version": {
+          "default": "",
+          "maxLength": 64,
+          "title": "Prompt Version",
+          "type": "string"
+        },
+        "reviewed_files": {
+          "default": 0,
+          "maximum": 5000,
+          "minimum": 0,
+          "title": "Reviewed Files",
+          "type": "integer"
+        }
+      },
+      "title": "OcrDeepReviewEvidence",
       "type": "object"
     },
     "OsvDependencyCheck": {
       "additionalProperties": false,
       "description": "Dependency audit of one runtime target against a pinned advisory snapshot.",
+      "properties": {
+        "duration_ms": {
+          "default": 0,
+          "maximum": 7200000,
+          "minimum": 0,
+          "title": "Duration Ms",
+          "type": "integer"
+        },
+        "evidence": {
+          "$ref": "#/$defs/OsvDependencyEvidence"
+        },
+        "id": {
+          "const": "osv_dependency",
+          "title": "Id",
+          "type": "string"
+        },
+        "reason": {
+          "default": "",
+          "title": "Reason",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/CheckStatus"
+        },
+        "target": {
+          "$ref": "#/$defs/RuntimeTargetRef"
+        },
+        "version": {
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "status",
+        "version",
+        "evidence",
+        "target"
+      ],
+      "title": "OsvDependencyCheck",
+      "type": "object"
+    },
+    "OsvDependencyEvidence": {
+      "additionalProperties": false,
       "properties": {
         "advisory_generated_at": {
           "anyOf": [
@@ -535,18 +646,6 @@
           "title": "Direct Url Count",
           "type": "integer"
         },
-        "duration_ms": {
-          "default": 0,
-          "maximum": 7200000,
-          "minimum": 0,
-          "title": "Duration Ms",
-          "type": "integer"
-        },
-        "id": {
-          "const": "osv_dependency",
-          "title": "Id",
-          "type": "string"
-        },
         "meta": {
           "$ref": "#/$defs/Meta"
         },
@@ -563,11 +662,6 @@
           "title": "Python Version",
           "type": "string"
         },
-        "reason": {
-          "default": "",
-          "title": "Reason",
-          "type": "string"
-        },
         "sbom_sha256": {
           "anyOf": [
             {
@@ -580,24 +674,12 @@
           "default": null,
           "title": "Sbom Sha256"
         },
-        "status": {
-          "$ref": "#/$defs/CheckStatus"
-        },
-        "target": {
-          "$ref": "#/$defs/RuntimeTargetRef"
-        },
         "vcs_count": {
           "default": 0,
           "maximum": 5000,
           "minimum": 0,
           "title": "Vcs Count",
           "type": "integer"
-        },
-        "version": {
-          "maxLength": 64,
-          "minLength": 1,
-          "title": "Version",
-          "type": "string"
         },
         "vulnerability_count": {
           "default": 0,
@@ -607,13 +689,7 @@
           "type": "integer"
         }
       },
-      "required": [
-        "status",
-        "version",
-        "id",
-        "target"
-      ],
-      "title": "OsvDependencyCheck",
+      "title": "OsvDependencyEvidence",
       "type": "object"
     },
     "Progress": {
@@ -966,6 +1042,52 @@
       "additionalProperties": false,
       "description": "Install, smoke and network evidence of one runtime target.",
       "properties": {
+        "duration_ms": {
+          "default": 0,
+          "maximum": 7200000,
+          "minimum": 0,
+          "title": "Duration Ms",
+          "type": "integer"
+        },
+        "evidence": {
+          "$ref": "#/$defs/RuntimeEvidence"
+        },
+        "id": {
+          "const": "runtime",
+          "title": "Id",
+          "type": "string"
+        },
+        "reason": {
+          "default": "",
+          "title": "Reason",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/CheckStatus"
+        },
+        "target": {
+          "$ref": "#/$defs/RuntimeTargetRef"
+        },
+        "version": {
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "status",
+        "version",
+        "evidence",
+        "target"
+      ],
+      "title": "RuntimeCheck",
+      "type": "object"
+    },
+    "RuntimeEvidence": {
+      "additionalProperties": false,
+      "properties": {
         "astrbot_commit": {
           "default": "",
           "maxLength": 40,
@@ -982,18 +1104,6 @@
           "default": "",
           "maxLength": 71,
           "title": "Container Image Digest",
-          "type": "string"
-        },
-        "duration_ms": {
-          "default": 0,
-          "maximum": 7200000,
-          "minimum": 0,
-          "title": "Duration Ms",
-          "type": "integer"
-        },
-        "id": {
-          "const": "runtime",
-          "title": "Id",
           "type": "string"
         },
         "install": {
@@ -1036,11 +1146,6 @@
           "title": "Python Version",
           "type": "string"
         },
-        "reason": {
-          "default": "",
-          "title": "Reason",
-          "type": "string"
-        },
         "resolved_python_version": {
           "default": "",
           "maxLength": 16,
@@ -1081,18 +1186,6 @@
           "title": "Smoke Profile",
           "type": "string"
         },
-        "status": {
-          "$ref": "#/$defs/CheckStatus"
-        },
-        "target": {
-          "$ref": "#/$defs/RuntimeTargetRef"
-        },
-        "version": {
-          "maxLength": 64,
-          "minLength": 1,
-          "title": "Version",
-          "type": "string"
-        },
         "violation_count": {
           "default": 0,
           "maximum": 100000,
@@ -1102,15 +1195,11 @@
         }
       },
       "required": [
-        "status",
-        "version",
-        "id",
-        "target",
         "install",
         "smoke",
         "network"
       ],
-      "title": "RuntimeCheck",
+      "title": "RuntimeEvidence",
       "type": "object"
     },
     "RuntimeTargetRef": {
@@ -1270,24 +1359,18 @@
           "title": "Duration Ms",
           "type": "integer"
         },
+        "evidence": {
+          "$ref": "#/$defs/StaticAstGraphEvidence"
+        },
         "id": {
           "const": "static_ast_graph",
           "title": "Id",
           "type": "string"
         },
-        "import_graph": {
-          "$ref": "#/$defs/ImportGraphEvidence"
-        },
-        "meta": {
-          "$ref": "#/$defs/Meta"
-        },
         "reason": {
           "default": "",
           "title": "Reason",
           "type": "string"
-        },
-        "static": {
-          "$ref": "#/$defs/StaticEvidence"
         },
         "status": {
           "$ref": "#/$defs/CheckStatus"
@@ -1300,13 +1383,32 @@
         }
       },
       "required": [
+        "id",
         "status",
         "version",
-        "id",
+        "evidence"
+      ],
+      "title": "StaticAstGraphCheck",
+      "type": "object"
+    },
+    "StaticAstGraphEvidence": {
+      "additionalProperties": false,
+      "properties": {
+        "import_graph": {
+          "$ref": "#/$defs/ImportGraphEvidence"
+        },
+        "meta": {
+          "$ref": "#/$defs/Meta"
+        },
+        "static": {
+          "$ref": "#/$defs/StaticEvidence"
+        }
+      },
+      "required": [
         "static",
         "import_graph"
       ],
-      "title": "StaticAstGraphCheck",
+      "title": "StaticAstGraphEvidence",
       "type": "object"
     },
     "StaticEvidence": {
@@ -1377,6 +1479,48 @@
     "TriageSmallLlmCheck": {
       "additionalProperties": false,
       "properties": {
+        "duration_ms": {
+          "default": 0,
+          "maximum": 7200000,
+          "minimum": 0,
+          "title": "Duration Ms",
+          "type": "integer"
+        },
+        "evidence": {
+          "$ref": "#/$defs/TriageSmallLlmEvidence"
+        },
+        "id": {
+          "const": "triage_small_llm",
+          "title": "Id",
+          "type": "string"
+        },
+        "reason": {
+          "default": "",
+          "title": "Reason",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/CheckStatus"
+        },
+        "version": {
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "status",
+        "version",
+        "evidence"
+      ],
+      "title": "TriageSmallLlmCheck",
+      "type": "object"
+    },
+    "TriageSmallLlmEvidence": {
+      "additionalProperties": false,
+      "properties": {
         "cost_microusd": {
           "default": 0,
           "maximum": 10000000,
@@ -1389,18 +1533,6 @@
           "default": false,
           "title": "Deterministic",
           "type": "boolean"
-        },
-        "duration_ms": {
-          "default": 0,
-          "maximum": 7200000,
-          "minimum": 0,
-          "title": "Duration Ms",
-          "type": "integer"
-        },
-        "id": {
-          "const": "triage_small_llm",
-          "title": "Id",
-          "type": "string"
         },
         "input_tokens": {
           "default": 0,
@@ -1431,32 +1563,13 @@
           "title": "Prompt Version",
           "type": "string"
         },
-        "reason": {
-          "default": "",
-          "title": "Reason",
-          "type": "string"
-        },
-        "status": {
-          "$ref": "#/$defs/CheckStatus"
-        },
         "truncated": {
           "default": false,
           "title": "Truncated",
           "type": "boolean"
-        },
-        "version": {
-          "maxLength": 64,
-          "minLength": 1,
-          "title": "Version",
-          "type": "string"
         }
       },
-      "required": [
-        "status",
-        "version",
-        "id"
-      ],
-      "title": "TriageSmallLlmCheck",
+      "title": "TriageSmallLlmEvidence",
       "type": "object"
     },
     "YaraOfflineCheck": {
@@ -1469,11 +1582,41 @@
           "title": "Duration Ms",
           "type": "integer"
         },
+        "evidence": {
+          "$ref": "#/$defs/YaraOfflineEvidence"
+        },
         "id": {
           "const": "yara_offline",
           "title": "Id",
           "type": "string"
         },
+        "reason": {
+          "default": "",
+          "title": "Reason",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/CheckStatus"
+        },
+        "version": {
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "status",
+        "version",
+        "evidence"
+      ],
+      "title": "YaraOfflineCheck",
+      "type": "object"
+    },
+    "YaraOfflineEvidence": {
+      "additionalProperties": false,
+      "properties": {
         "match_count": {
           "default": 0,
           "maximum": 5000,
@@ -1483,11 +1626,6 @@
         },
         "meta": {
           "$ref": "#/$defs/Meta"
-        },
-        "reason": {
-          "default": "",
-          "title": "Reason",
-          "type": "string"
         },
         "ruleset_activated_at": {
           "anyOf": [
@@ -1519,23 +1657,9 @@
           "minimum": 0,
           "title": "Scanned File Count",
           "type": "integer"
-        },
-        "status": {
-          "$ref": "#/$defs/CheckStatus"
-        },
-        "version": {
-          "maxLength": 64,
-          "minLength": 1,
-          "title": "Version",
-          "type": "string"
         }
       },
-      "required": [
-        "status",
-        "version",
-        "id"
-      ],
-      "title": "YaraOfflineCheck",
+      "title": "YaraOfflineEvidence",
       "type": "object"
     }
   },

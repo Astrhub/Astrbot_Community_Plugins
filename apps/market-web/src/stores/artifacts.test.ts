@@ -464,4 +464,64 @@ describe("useArtifactStore", () => {
     expect(store.reviewContext).toBe(context);
     expect(fetchMock).toHaveBeenCalledTimes(8);
   });
+
+  it("supports explicit git_refresh, reuse_existing, upload_new rereview modes, and policy migration", async () => {
+    const rereviewResult = (
+      mode: "git_refresh" | "reuse_existing" | "upload_new",
+      id = "artifact-2",
+    ) => ({
+      outcome: "new_candidate",
+      mode,
+      artifact_id: id,
+      previous_artifact_id: "artifact-1",
+      previous_normalized_version: "1.0.0",
+      normalized_version: "1.0.1",
+      source_commit_sha: "",
+      artifact: artifact({ id, source_type: "upload" }),
+    });
+    const migratedArtifact = artifact({ id: "artifact-1", policy_version_id: "policy-active-2" });
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json(rereviewResult("reuse_existing"), { status: 202 }))
+      .mockResolvedValueOnce(
+        Response.json(rereviewResult("upload_new", "artifact-3"), { status: 202 }),
+      )
+      .mockResolvedValueOnce(Response.json({ artifact: migratedArtifact }))
+      .mockResolvedValueOnce(
+        Response.json(detail({ id: "artifact-1", policy_version_id: "policy-active-2" })),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    const store = useArtifactStore();
+
+    const reused = await store.authorRereview("artifact-1", { mode: "reuse_existing" });
+    expect(reused.mode).toBe("reuse_existing");
+    const reuseBody = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body));
+    expect(reuseBody.mode).toBe("reuse_existing");
+    expect(reuseBody.idempotency_key).toEqual(expect.any(String));
+
+    const zipFile = new File(["zip"], "next.zip", { type: "application/zip" });
+    const uploaded = await store.authorUploadRereview("astrbot_plugin_demo", "artifact-1", zipFile);
+    expect(uploaded.artifact_id).toBe("artifact-3");
+    expect(fetchMock.mock.calls[1]?.[0]).toContain(
+      "/v1/plugins/astrbot_plugin_demo/artifacts/upload",
+    );
+    const uploadForm = fetchMock.mock.calls[1]?.[1]?.body as FormData;
+    expect(uploadForm.get("file")).toBe(zipFile);
+    expect(uploadForm.get("mode")).toBe("upload_new");
+    expect(uploadForm.get("target_artifact_id")).toBe("artifact-1");
+    expect(uploadForm.get("idempotency_key")).toEqual(expect.any(String));
+
+    const migrated = await store.migrateArtifactPolicy("artifact-1", {
+      targetPolicyId: "policy-active-2",
+      reason: "迁移至现行外部审查策略",
+    });
+    expect(migrated.policy_version_id).toBe("policy-active-2");
+    expect(fetchMock.mock.calls[2]?.[0]).toContain(
+      "/v1/core-admin/artifacts/artifact-1/migrate-policy",
+    );
+    const migrateBody = JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body));
+    expect(migrateBody.target_policy_id).toBe("policy-active-2");
+    expect(migrateBody.reason).toBe("迁移至现行外部审查策略");
+    expect(migrateBody.idempotency_key).toEqual(expect.any(String));
+  });
 });

@@ -15,13 +15,11 @@ import pytest
 
 from app.artifacts.content import ArtifactContentService
 from app.artifacts.diff import ArtifactDiffService, DiffBuildError, manifest_tree_sha256
-from app.artifacts.import_graph import ImportGraphBuildError, ImportGraphService
 from app.artifacts.history import ReviewHistoryService
 from app.artifacts.models import ArtifactErrorCode, PublicationStatus, ReviewStatus
-from app.artifacts.policy_service import ReviewPolicyService
+from app.artifacts.policy_service import ReviewPolicyService, ReviewPolicyServiceError
 from app.artifacts.repository import PgArtifactRepository
 from app.artifacts.storage import LocalArtifactStorage, build_content_key
-from app.runtime_runner.repository import PgRuntimeRunnerRepository
 from app.schema_migrations import (
     SchemaMigrationError,
     SqlMigration,
@@ -180,8 +178,8 @@ def test_diff_service_tree_binding_against_postgres(tmp_path: Path) -> None:
     asyncio.run(run_diff_service_scenario(database_url(), tmp_path))
 
 
-def test_import_graph_service_against_postgres(tmp_path: Path) -> None:
-    asyncio.run(run_import_graph_service_scenario(database_url(), tmp_path))
+def test_artifact_graph_and_external_review_against_postgres() -> None:
+    asyncio.run(run_artifact_graph_and_external_review_scenario(database_url()))
 
 
 def test_review_policy_lifecycle_against_postgres() -> None:
@@ -218,7 +216,7 @@ async def run_review_observability_scenario(url: str) -> None:
         await apply_schema_migrations(connection, discover_schema_migrations())
         await seed_market(connection)
         repository = PgArtifactRepository(RepositoryStore(connection))
-        runtime_repository = PgRuntimeRunnerRepository(SingleConnectionPool(connection))
+        now = datetime.now(UTC)
         artifact_heartbeat = await repository.upsert_review_worker_heartbeat(
             worker_kind="artifact_worker",
             worker_id="artifact-worker-1",
@@ -234,7 +232,31 @@ async def run_review_observability_scenario(url: str) -> None:
             capacity=4,
             active_count=1,
         )
-        runtime_heartbeat = await runtime_repository.upsert_review_worker_heartbeat(
+        external_heartbeat = await repository.upsert_review_worker_heartbeat(
+            worker_kind="external_reviewer",
+            worker_id="reviewer-1",
+            components={
+                "reviewer": {
+                    "ready": True,
+                    "reason": "",
+                    "version": "reviewer-v1",
+                    "data_updated_at": "",
+                },
+                "runtime": {
+                    "ready": True,
+                    "reason": "",
+                    "version": "runtime-v1",
+                    "data_updated_at": "",
+                },
+            },
+            ttl_seconds=30,
+            capacity=4,
+            active_count=1,
+            queue_length=3,
+            sampled_at=now.isoformat(),
+            heartbeat_id="hb-pg-1",
+        )
+        runtime_heartbeat = await repository.upsert_review_worker_heartbeat(
             worker_kind="runtime_runner",
             worker_id="runtime-runner-1",
             components={
@@ -250,12 +272,14 @@ async def run_review_observability_scenario(url: str) -> None:
             active_count=0,
         )
         assert artifact_heartbeat["worker_kind"] == "artifact_worker"
+        assert external_heartbeat["applied"] is True
         assert runtime_heartbeat["worker_kind"] == "runtime_runner"
         heartbeats = await repository.list_review_worker_heartbeats()
-        assert [(item["worker_kind"], item["live"]) for item in heartbeats] == [
+        assert {(item["worker_kind"], item["live"]) for item in heartbeats} == {
             ("artifact_worker", True),
+            ("external_reviewer", True),
             ("runtime_runner", True),
-        ]
+        }
 
         artifact = await repository.create_artifact(artifact_payload("o"))
         await connection.execute(
@@ -265,7 +289,7 @@ async def run_review_observability_scenario(url: str) -> None:
         run = await repository.create_review_run(
             {
                 "artifact_id": artifact["id"],
-                "type": "static",
+                "type": "diff",
                 "status": "running",
                 "idempotency_key": "observability-run",
             }
@@ -274,27 +298,28 @@ async def run_review_observability_scenario(url: str) -> None:
             run["id"],
             {
                 "status": "failed",
-                "summary": "Static stage failed",
-                "error_code": "static_scan_failed",
+                "summary": "Diff stage failed",
+                "error_code": "diff_build_failed",
             },
         )
         job = await repository.enqueue_job(
             {
                 "artifact_id": artifact["id"],
-                "type": "static_scan",
-                "payload": {},
+                "type": "diff_graph",
+                "stage_name": "diff",
+                "payload": {"stage": "diff"},
                 "available_at": datetime.now(UTC).isoformat(),
                 "idempotency_key": "observability-job",
             }
         )
-        # ISO 字符串 available_at 必须被接受并归一化为时间戳（回归：runtime collect 入队）
+        # ISO 字符串 available_at 必须被接受并归一化为时间戳
         assert datetime.fromisoformat(str(job["available_at"]).replace("Z", "+00:00"))
 
         snapshot = await repository.get_review_observability_snapshot(
             datetime.now(UTC) - timedelta(hours=24)
         )
-        assert snapshot["queue"] == [{"type": "static_scan", "status": "queued", "count": 1}]
-        assert snapshot["stages"][0]["type"] == "static"
+        assert snapshot["queue"] == [{"type": "diff_graph", "status": "queued", "count": 1}]
+        assert snapshot["stages"][0]["type"] == "diff"
         assert snapshot["stages"][0]["failure_count"] == 1
         assert snapshot["manual_wait"]["waiting_count"] == 1
     finally:
@@ -910,7 +935,7 @@ async def run_concurrent_auto_approve_scenario(url: str) -> None:
                 INSERT INTO artifact_jobs (
                     id, artifact_id, type, idempotency_key, policy_version_id
                 )
-                VALUES ($1, $2, 'static_scan', $3, $4)
+                VALUES ($1, $2, 'diff_graph', $3, $4)
                 """,
                 "conflicting-publish-job",
                 conflict_artifact["id"],
@@ -1138,6 +1163,31 @@ async def run_review_policy_lifecycle_scenario(url: str) -> None:
                 "idempotency_key": "postgres-policy-old-run",
             }
         )
+        with pytest.raises(ReviewPolicyServiceError) as retired_migration:
+            await service.migrate_artifact_snapshot(
+                artifact["id"],
+                first["id"],
+                actor=actor,
+                request_id="postgres-artifact-policy-migrate-retired",
+                idempotency_key="postgres-artifact-policy-migrate-retired",
+                reason="Verify retired policy cannot be a migration target",
+            )
+        assert retired_migration.value.code == ArtifactErrorCode.REVIEW_POLICY_INVALID.value
+
+        rolled_back = await service.rollback(
+            first["id"],
+            actor=actor,
+            request_id="postgres-policy-rollback-1",
+            idempotency_key="postgres-policy-rollback-1",
+            reason="Rollback PostgreSQL policy",
+        )
+        assert rolled_back["status"] == "active"
+        assert (await repository.get_review_policy(second["id"]))["status"] == "retired"
+        active_count = await connection.fetchval(
+            "SELECT count(*) FROM review_policies WHERE status = 'active' AND is_default"
+        )
+        assert active_count == 1
+
         migrated = await service.migrate_artifact_snapshot(
             artifact["id"],
             first["id"],
@@ -1163,24 +1213,12 @@ async def run_review_policy_lifecycle_scenario(url: str) -> None:
             if decision["action"] == "policy_migrate"
         )
         assert migration_decision["policy_version_id"] == first["id"]
-        assert (
-            migration_decision["metadata"]["policy_migration"]["invalidates_automated_review"]
-            is True
-        )
-
-        rolled_back = await service.rollback(
-            first["id"],
-            actor=actor,
-            request_id="postgres-policy-rollback-1",
-            idempotency_key="postgres-policy-rollback-1",
-            reason="Rollback PostgreSQL policy",
-        )
-        assert rolled_back["status"] == "active"
-        assert (await repository.get_review_policy(second["id"]))["status"] == "retired"
-        active_count = await connection.fetchval(
-            "SELECT count(*) FROM review_policies WHERE status = 'active' AND is_default"
-        )
-        assert active_count == 1
+        policy_migration = migration_decision["metadata"]["policy_migration"]
+        assert policy_migration["from_policy_version_id"] == second["id"]
+        assert policy_migration["from_policy_sha256"] == second["policy_sha256"]
+        assert policy_migration["to_policy_version_id"] == first["id"]
+        assert policy_migration["to_policy_sha256"] == first["policy_sha256"]
+        assert policy_migration["invalidates_automated_review"] is True
 
         events = await repository.list_review_policy_events(first["id"])
         assert {event["action"] for event in events} >= {
@@ -1322,34 +1360,33 @@ async def run_advanced_repository_scenario(url: str) -> None:
                 }
             )
 
-        malware_run = await repository.create_review_run(
+        archive_run = await repository.create_review_run(
             {
                 "artifact_id": first["id"],
-                "type": "clamav",
+                "type": "archive_verify",
                 "status": "running",
                 "policy_version_id": policy["id"],
-                "tool_name": "clamav",
-                "tool_version": "clamd-instream-v1",
+                "tool_name": "archive_verify",
+                "tool_version": "archive-verify-1.0.0",
                 "input_sha256": "d" * 64,
-                "idempotency_key": "postgres-clamav-run",
+                "idempotency_key": "postgres-archive-verify-run",
             }
         )
-        malware_run = await repository.complete_review_run(
-            malware_run["id"],
+        archive_run = await repository.complete_review_run(
+            archive_run["id"],
             {
                 "status": "succeeded",
-                "summary": "ClamAV scan completed",
-                "ruleset_version": "28000",
+                "summary": "Archive verify completed",
+                "ruleset_version": "1.0.0",
                 "coverage": {
                     "outcome": "completed",
-                    "stage_name": "clamav",
-                    "scan_result": "clean",
-                    "database_version": "28000",
+                    "stage_name": "archive_verify",
+                    "scope": "full",
                 },
             },
         )
-        assert malware_run and malware_run["ruleset_version"] == "28000"
-        assert malware_run["coverage"]["database_version"] == "28000"
+        assert archive_run and archive_run["ruleset_version"] == "1.0.0"
+        assert archive_run["coverage"]["scope"] == "full"
 
         dispatch_payload = {
             "artifact_id": first["id"],
@@ -1367,11 +1404,10 @@ async def run_advanced_repository_scenario(url: str) -> None:
             await repository.create_runtime_dispatch(
                 {**dispatch_payload, "request_sha256": "0" * 64}
             )
-        runner_repository = PgRuntimeRunnerRepository(SingleConnectionPool(connection))
-        claimed = await runner_repository.claim_runtime_dispatches("runner-a", 1, 60)
+        claimed = await repository.claim_runtime_dispatches("runner-a", 1, 60)
         assert claimed[0]["attempts"] == 1
-        assert await runner_repository.renew_runtime_dispatch_lease(dispatch["id"], "runner-a", 60)
-        assert await runner_repository.claim_runtime_dispatches("runner-b", 1, 60) == []
+        assert await repository.renew_runtime_dispatch_lease(dispatch["id"], "runner-a", 60)
+        assert await repository.claim_runtime_dispatches("runner-b", 1, 60) == []
         await connection.execute(
             """
             UPDATE runtime_dispatches
@@ -1380,9 +1416,9 @@ async def run_advanced_repository_scenario(url: str) -> None:
             """,
             dispatch["id"],
         )
-        reclaimed = await runner_repository.claim_runtime_dispatches("runner-b", 1, 60)
+        reclaimed = await repository.claim_runtime_dispatches("runner-b", 1, 60)
         assert reclaimed[0]["attempts"] == 2
-        completed = await runner_repository.complete_runtime_dispatch(
+        completed = await repository.complete_runtime_dispatch(
             dispatch["id"],
             "runner-b",
             {
@@ -1965,67 +2001,105 @@ async def run_diff_service_scenario(url: str, root: Path) -> None:
         await connection.close()
 
 
-async def run_import_graph_service_scenario(url: str, root: Path) -> None:
+async def run_artifact_graph_and_external_review_scenario(url: str) -> None:
     connection, transaction = await begin_isolated_schema(url)
     try:
         await apply_schema_migrations(connection)
         await seed_market(connection)
         repository = PgArtifactRepository(RepositoryStore(connection))
-        storage = LocalArtifactStorage(root, "https://cdn.example.test")
-        artifact = await repository.create_artifact(artifact_payload("6"))
-        payloads = {
-            "helper.py": b"VALUE = 1\n",
-            "main.py": b"from . import helper\n",
+        service = ReviewPolicyService(repository)
+        actor = {
+            "id": "reviewer-1",
+            "role": "core_admin",
+            "github_login": "reviewer",
         }
-        manifests = []
-        for path, content in sorted(payloads.items()):
-            file_id = f"file-pg-graph-{path.removesuffix('.py')}"
-            content_key = build_content_key(artifact["id"], file_id)
-            await storage.put_text_content(content_key, content)
-            manifests.append(
-                {
-                    "id": file_id,
-                    "path": path,
-                    "language": "python",
-                    "mime_type": "text/x-python",
-                    "sha256": hashlib.sha256(content).hexdigest(),
-                    "size_bytes": len(content),
-                    "line_count": 1,
-                    "is_text": True,
-                    "content_key": content_key,
-                }
-            )
+        policy_doc = review_policy_payload("4.26.5")
+        policy_doc["required_stages"] = ["static", "diff", "import_graph"]
+        policy_doc["runtime_targets"] = []
+        policy_doc["dependency"]["enabled"] = False
+        draft = await service.create_draft(
+            version="pg-graph-external-v1",
+            policy=policy_doc,
+            actor=actor,
+            request_id="pg-graph-external-create",
+            idempotency_key="pg-graph-external-create",
+        )
+        policy = await service.activate(
+            draft["id"],
+            actor=actor,
+            request_id="pg-graph-external-activate",
+            idempotency_key="pg-graph-external-activate",
+            reason="Activate graph and external review policy",
+        )
+        artifact = await repository.create_artifact(
+            {**artifact_payload("6"), "policy_version_id": policy["id"]}
+        )
+        helper_sha = hashlib.sha256(b"VALUE = 1\n").hexdigest()
+        main_sha = hashlib.sha256(b"from . import helper\n").hexdigest()
+        manifests = [
+            {
+                "id": "file-pg-graph-helper",
+                "path": "helper.py",
+                "language": "python",
+                "mime_type": "text/x-python",
+                "sha256": helper_sha,
+                "size_bytes": 10,
+                "line_count": 1,
+                "is_text": True,
+                "content_key": build_content_key(artifact["id"], "file-pg-graph-helper"),
+            },
+            {
+                "id": "file-pg-graph-main",
+                "path": "main.py",
+                "language": "python",
+                "mime_type": "text/x-python",
+                "sha256": main_sha,
+                "size_bytes": 21,
+                "line_count": 1,
+                "is_text": True,
+                "content_key": build_content_key(artifact["id"], "file-pg-graph-main"),
+            },
+        ]
         tree_sha256 = manifest_tree_sha256(manifests)
         await repository.replace_artifact_files(artifact["id"], manifests, tree_sha256)
-        artifact = await repository.get_artifact(artifact["id"])
-        assert artifact is not None
-
-        service = ImportGraphService()
-        first = await service.build(
-            artifact=artifact,
-            repository=repository,
-            storage=storage,
-            entrypoint_paths={"main.py"},
-        )
-        second = await service.build(
-            artifact=artifact,
-            repository=repository,
-            storage=storage,
-            entrypoint_paths={"main.py"},
-        )
         files = await repository.list_artifact_files(artifact["id"])
-        edges = await repository.list_dependency_edges(artifact["id"])
-        refreshed = await repository.get_artifact(artifact["id"])
-        assert refreshed is not None
-        assert first.input_sha256 == second.input_sha256
-        assert first.output_sha256 == second.output_sha256
-        assert len(edges) == 1
-        assert edges[0]["source_path"] == "main.py"
-        assert edges[0]["target_path"] == "helper.py"
-        assert all(item["graph_status"] == "complete" for item in files)
-        assert refreshed["review_coverage"]["import_graph"]["output_sha256"] == (
-            first.output_sha256
+        files_by_path = {item["path"]: item for item in files}
+        updated_files, edges = await repository.replace_artifact_graph(
+            artifact["id"],
+            tree_sha256=tree_sha256,
+            files=[
+                {
+                    "file_id": files_by_path["helper.py"]["id"],
+                    "is_entrypoint": False,
+                    "is_reachable": True,
+                    "graph_status": "complete",
+                    "scan_summary": {},
+                },
+                {
+                    "file_id": files_by_path["main.py"]["id"],
+                    "is_entrypoint": True,
+                    "is_reachable": True,
+                    "graph_status": "complete",
+                    "scan_summary": {},
+                },
+            ],
+            edges=[
+                {
+                    "source_file_id": files_by_path["main.py"]["id"],
+                    "target_file_id": files_by_path["helper.py"]["id"],
+                    "target_name": "helper",
+                    "edge_type": "from",
+                    "line_start": 1,
+                    "metadata": {"symbol": "helper"},
+                }
+            ],
+            coverage={"complete": True, "stage_name": "import_graph"},
         )
+        assert len(edges) == 1
+        assert edges[0]["source_file_id"] == files_by_path["main.py"]["id"]
+        assert edges[0]["target_file_id"] == files_by_path["helper.py"]["id"]
+        assert edges[0]["target_name"] == "helper"
+        assert all(item["graph_status"] == "complete" for item in updated_files)
 
         unrelated_base = await repository.create_artifact(artifact_payload("7"))
         with pytest.raises(ValueError, match=ArtifactErrorCode.DIFF_BASE_INVALID.value):
@@ -2069,20 +2143,57 @@ async def run_import_graph_service_scenario(url: str, root: Path) -> None:
             )
         assert len(await repository.list_dependency_edges(artifact["id"])) == 1
 
-        await connection.execute(
-            "UPDATE plugin_artifacts SET tree_sha256 = $2 WHERE id = $1",
-            artifact["id"],
-            "0" * 64,
-        )
-        with pytest.raises(ImportGraphBuildError) as caught:
-            await service.build(
-                artifact=artifact,
-                repository=repository,
-                storage=storage,
-                entrypoint_paths={"main.py"},
+        with pytest.raises(ValueError, match=ArtifactErrorCode.DIFF_TREE_CHANGED.value):
+            await repository.replace_artifact_graph(
+                artifact["id"],
+                tree_sha256="0" * 64,
+                files=[],
+                edges=[],
+                coverage={"complete": False},
             )
-        assert caught.value.code == ArtifactErrorCode.DIFF_TREE_CHANGED.value
-        assert caught.value.retryable is True
+
+        # Register external review dispatch atomically, verify due listing, and close timeout.
+        await connection.execute(
+            "UPDATE plugin_artifacts SET review_status='scanning' WHERE id=$1",
+            artifact["id"],
+        )
+        now = datetime.now(UTC)
+        registered = await repository.register_external_review_dispatch(
+            artifact_id=artifact["id"],
+            request_payload={
+                "request_id": "xrv_pg_graph_1",
+                "artifact_id": artifact["id"],
+                "attempt": 1,
+                "reviewer_id": "reviewer-lab-1",
+                "policy_version_id": policy["id"],
+                "source_snapshot": {"archive_sha256": artifact["archive_sha256"]},
+                "target_snapshot": {},
+                "request_body": b"{}",
+                "request_sha256": "d" * 64,
+                "queued_at": now - timedelta(minutes=1),
+                "queue_deadline_at": now - timedelta(seconds=5),
+                "deadline_at": now + timedelta(minutes=10),
+            },
+            job_payload={"request_id": "xrv_pg_graph_1", "attempt": 1},
+            idempotency_key="external-dispatch:xrv_pg_graph_1",
+        )
+        assert registered["request"]["request_id"] == "xrv_pg_graph_1"
+        assert registered["job"]["type"] == "external_review_dispatch"
+        due = await repository.list_due_external_review_requests(now=now, limit=10)
+        assert any(item["request_id"] == "xrv_pg_graph_1" for item in due)
+        closed = await repository.close_external_review_timeout(
+            request_id="xrv_pg_graph_1",
+            phase="queue_timeout",
+            terminal_status="queue_timeout",
+            terminal_reason="external_review_queue_timeout",
+            now=now,
+        )
+        assert closed is not None
+        assert closed["request"]["request_state"] == "terminal"
+        assert closed["request"]["terminal_status"] == "queue_timeout"
+        assert closed["route_job_id"]
+        jobs = await repository.list_artifact_jobs(artifact["id"])
+        assert any(item["type"] == "route_review" for item in jobs)
     finally:
         await transaction.rollback()
         await connection.close()

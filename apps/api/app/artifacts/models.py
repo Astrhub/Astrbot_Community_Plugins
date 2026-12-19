@@ -297,6 +297,16 @@ class ArtifactErrorCode(StrEnum):
     MALWARE_SCAN_UNKNOWN = "malware_scan_unknown"
     VULNERABILITY_DATA_STALE = "vulnerability_data_stale"
     STABLE_RELEASE_CORRELATION_REQUIRED = "stable_release_correlation_required"
+    ARTIFACT_POLICY_INCOMPATIBLE = "artifact_policy_incompatible"
+    EXTERNAL_REVIEW_ACTIVE = "external_review_active"
+    INVALID_REREVIEW_MODE = "invalid_rereview_mode"
+    EXTERNAL_REVIEW_UNAVAILABLE = "external_review_unavailable"
+    EXTERNAL_REVIEW_CONFLICT = "external_review_conflict"
+    EXTERNAL_REVIEW_NOT_FOUND = "external_review_not_found"
+    EXTERNAL_REVIEW_EXPIRED = "external_review_expired"
+    EXTERNAL_REVIEW_FORBIDDEN = "external_review_forbidden"
+    EXTERNAL_REVIEW_PAYLOAD_TOO_LARGE = "external_review_payload_too_large"
+    EXTERNAL_REVIEW_PAYLOAD_INVALID = "external_review_payload_invalid"
 
 
 REVIEW_TRANSITIONS: dict[ReviewStatus, frozenset[ReviewStatus]] = {

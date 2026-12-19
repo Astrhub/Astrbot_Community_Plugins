@@ -30,7 +30,7 @@ uv run --project apps/api python scripts/build_external_review_contract.py --che
 | 主站 → 审查端 | `GET /v1/review-requests/{request_id}` | 无 | `200` 最新的 `ReviewReport` 原始字节，回调头按 `POST` 与主站登记的 `callback_path` 重签 |
 | 审查端 → 主站 | `GET /v1/internal/artifacts/review-requests/{request_id}/archives/{archive_sha256}` | 无 | `200` 流式 ZIP，带 `Content-Length` 与 `X-Archive-Sha256` |
 | 审查端 → 主站 | `POST /v1/internal/artifacts/review-callback` | `ReviewReport` | `200` `CallbackResult` |
-| 审查端 → 主站 | `POST /v1/internal/artifacts/reviewer-heartbeat` | `ReviewerHeartbeat` | `202` `ReviewerHeartbeatResult` |
+| 审查端 → 主站 | `POST /v1/internal/artifacts/reviewer-heartbeat` | `ReviewerHeartbeat` | `200` `ReviewerHeartbeatResult` |
 
 主站的三个内部端点 `include_in_schema=False`，对所有角色不可见，成功与错误响应均为 `Cache-Control: private, no-store`。路径不能被反向代理改写，带非空查询串的请求返回 `400`。只接受已登记的对端，不跟随重定向；HTTP 只用于确认经 WireGuard 的内网，公网使用 HTTPS。
 
@@ -102,7 +102,7 @@ uv run --project apps/api python scripts/build_external_review_contract.py --che
 | `required_checks` | 必需的检查：`archive_verify`、`static_ast_graph`、`yara_offline`、`runtime`、`osv_dependency`、`egress_observation`、`triage_small_llm`、`ocr_deep_review`。`runtime` 与 `osv_dependency` 必须成对出现 |
 | `full_review_required` | 是否要求全量审查 |
 | `allowed_categories` | 策略现行的分类 ID |
-| `ocr_policy` | OCR 深审模式 `disabled`、`optional` 或 `required`，以及图片数、页数和预算上限 |
+| `ocr_policy` | Open Code Review 深审采用 `disabled`、`optional` 或 `required`。`max_tokens_budget` 固定为 30000，增量 `review_effort` 固定为 `low`。`min_skip_confidence` 是允许跳过可选深审的最低置信度，默认为 0.95 |
 | `egress_observation` | 网络观测策略：是否启用、安装网络配置名、冒烟网络固定为 `none`、未验证时的处理 |
 | `declared_egress_domains` | 插件声明的出口域名；声明不直接授予访问权 |
 | `time_limits` | 排队、执行、心跳间隔、心跳失联的秒数，以及主站首次登记时固定的 `deadline_at` |
@@ -124,7 +124,11 @@ uv run --project apps/api python scripts/build_external_review_contract.py --che
 | `findings[]` | 发现：检查、规则、严重级别、路径与行号、文件摘要、脱敏的 `evidence_excerpt`、是否确定性、置信度、运行目标、网络事件 ID、通告与包信息 |
 | `suggested_category`、`risk_level`、`recommendation`、`summary`、`key_points` | 结论与要点 |
 
-`archive_verify` 独立于预检；`static_ast_graph` 分别给出 `static` 与 `import_graph` 两份证据；`runtime` 与 `osv_dependency` 按运行目标成对出现。模型类的发现（`triage_small_llm`、`ocr_deep_review`）固定 `deterministic=false` 并带置信度，其余检查的发现必须 `deterministic=true`。
+`archive_verify` 独立于预检。`static_ast_graph` 在 `evidence` 内分别提供 `static` 和 `import_graph`。每个运行目标的 `runtime` 与 `osv_dependency` 必须成对出现，目标身份和结果状态须与 `coverage.targets` 逐项一致。
+
+模型类发现（`triage_small_llm`、`ocr_deep_review`）必须标记 `deterministic=false` 并提供置信度，其余检查的发现必须标记 `deterministic=true`。`EGRESS001` 只引用该次观察中实际被拒绝的事件。
+
+Open Code Review 全量检查用 `scan`，增量检查用 `review`。`evidence` 记录 `command`、模型、输入输出 token 数、应审文件数 `expected_files` 和有完成证据的文件数 `reviewed_files`。`scan` 的 `files_reviewed` 仅表示选入数。应审集为空、无法证明全部完成、`partial=true` 或 `budget_exhausted=true` 时不得报告深审完成，即使命令退出码为 0。
 
 除了 `engine.snapshot.meta` 和 `checks[].evidence.meta`，所有嵌套结构都是 `extra="forbid"`。`meta` 最多 16 个键，键长不超过 64，值只能是布尔、有限数或不超过 256 字符的字符串，不参与判定。
 
@@ -134,4 +138,6 @@ uv run --project apps/api python scripts/build_external_review_contract.py --che
 
 ## 服务心跳（`ReviewerHeartbeat`）
 
-字段为 `schema_version`、`reviewer_id`、`instance_id`、`heartbeat_id`、`sampled_at`、`capacity`、`active_count`、`queue_length`、`tool_versions`、`ready`、`reason` 和 `ruleset_updated_at`。重投的 `heartbeat_id` 返回 `applied:false`（`replayed`），采样时间早于已记录样本的返回 `applied:false`（`stale_sample`）；两者都不刷新健康期。
+字段为 `schema_version`、`reviewer_id`、`instance_id`、`heartbeat_id`、`sampled_at`、`capacity`、`active_count`、`queue_length`、`tool_versions`、`ready`、`reason` 和 `ruleset_updated_at`。
+
+相同 `heartbeat_id` 重投时返回 `applied:false`（`replayed`）。不同 ID 的采样时间必须晚于当前样本，否则返回 `applied:false`（`stale_sample`）。两者都不刷新健康期。主站用接收时间计算存活期，只有仍在线且明确上报 `ready=true` 的审查端才算就绪。`queue_length` 单独统计，不计入 `active_count`。

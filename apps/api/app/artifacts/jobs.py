@@ -1,91 +1,84 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import secrets
 import tempfile
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from .advisory import (
-    DependencyAdvisoryProvider,
-    UnavailableDependencyAdvisoryProvider,
-)
-from .category import CategoryProvider, CategorySuggestionService, UnavailableCategoryProvider
-from .diff import DIFF_TOOL_VERSION, ArtifactDiffService
-from .import_graph import IMPORT_GRAPH_TOOL_VERSION, ImportGraphService
-from .file_review import FileReviewService
+from ..cdn import CdnPublicationError, check_publication_cdn
+from ..config import ExternalReviewSettings
 from .archive import (
     ArchivePrechecker,
     PrecheckError,
     github_repo_name,
 )
-from ..cdn import CdnPublicationError, check_publication_cdn
-from .metadata_runtime import INDEX_FAILURE_TTL, SHADOW_STAGE
-from .models import JobType, PublicationStatus, ReviewStatus
-from .malware import (
-    ClamAvScanner,
-    UnavailableClamAvScanner,
-    UnavailableYaraScanner,
-    YaraScanner,
+from .diff import DIFF_TOOL_VERSION, ArtifactDiffService
+from .external_review import (
+    ExternalReviewClient,
+    ExternalReviewProtocolError,
+    ReconcileOutcome,
+    build_external_review_request_record,
+    materialize_review_report,
+    verify_reconcile_report_response,
 )
+from .external_review_contract import (
+    ReviewReport,
+    TERMINAL_REPORT_STATUSES,
+    body_sha256,
+)
+from .metadata_runtime import INDEX_FAILURE_TTL, SHADOW_STAGE, precheck_selection
+from .models import JobType, PublicationStatus, ReviewStatus, TERMINAL_REVIEW_STATUSES
 from .notifications import ArtifactNotificationDispatcher
 from .orchestration import ReviewOrchestrator, StageToolSnapshot, review_run_type_for_job
-from .policy import ReviewPolicyStage
-from .repository import ArtifactRepository, artifact_status_event
+from .policy import ReviewPolicyStage, parse_review_policy
 from .publication import check_publish_payload
 from .publication_authorization import PublicationAuthorizationClient, PublicationAuthorizationError
-from .runtime_dispatch import RuntimeDispatchController
+from .repository import ArtifactRepository, artifact_status_event
 from .stages import (
-    CategoryStage,
-    ClamAvStage,
     DiffGraphStage,
-    DependencyStage,
-    LlmFileStage,
-    LlmPackageStage,
-    LlmSummaryStage,
     PrecheckStage,
     ReviewStage,
+    RoutingStage,
     StageContext,
     StageOutcome,
     StageOutcomeKind,
-    StaticScanStage,
-    YaraStage,
-    RoutingStage,
-    RuntimeCollectStage,
-    RuntimeDispatchStage,
 )
-from .static_scan import StaticScanner
-from .summary_review import SummaryReviewService
+from .storage import (
+    ArtifactStorage,
+    ArtifactStorageError,
+    build_published_key,
+)
 from .whitelist import (
     WhitelistPublicationError,
     check_verified_repository,
     check_whitelist_approval,
     inspect_whitelist_archive,
 )
-from .structured_llm import StructuredLlmProvider, UnavailableStructuredLlmProvider
-from .package_review import PackageReviewService
-from .storage import (
-    ArtifactStorage,
-    ArtifactStorageError,
-    build_published_key,
-)
 
 LOGGER = logging.getLogger(__name__)
 ARTIFACT_WORKER_VERSION = "artifact-worker-v1"
-_LEASE_PRESERVING_REVIEW_JOBS = {
-    JobType.RUNTIME_DISPATCH.value,
-    JobType.RUNTIME_COLLECT.value,
-}
+_TERMINAL_REVIEW_STATUS_VALUES = frozenset(status.value for status in TERMINAL_REVIEW_STATUSES)
 
 
 class JobExecutionError(RuntimeError):
-    def __init__(self, code: str, message: str, *, retryable: bool) -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        retryable: bool,
+        retry_delay_seconds: int | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.retryable = retryable
+        self.retry_delay_seconds = retry_delay_seconds
 
 
 class ArtifactJobRunner:
@@ -95,7 +88,7 @@ class ArtifactJobRunner:
         repository: ArtifactRepository,
         storage: ArtifactStorage,
         prechecker: ArchivePrechecker,
-        scanner: StaticScanner,
+        scanner: Any = None,
         worker_id: str,
         lease_seconds: int,
         poll_seconds: int,
@@ -103,19 +96,13 @@ class ArtifactJobRunner:
         advanced_review_enabled: bool = False,
         review_stages: Mapping[str, ReviewStage] | None = None,
         review_orchestrator: ReviewOrchestrator | None = None,
-        category_provider: CategoryProvider | None = None,
-        category_provider_config_ref: str = "config:llm-default",
-        llm_provider: StructuredLlmProvider | None = None,
-        llm_provider_config_ref: str = "config:llm-default",
-        llm_retry_delay_seconds: float = 0.25,
-        clamav_scanner: ClamAvScanner | None = None,
-        yara_scanner: YaraScanner | None = None,
-        runtime_controller: RuntimeDispatchController | None = None,
         runtime_image_digest: str = "",
-        runtime_result_storage: object | None = None,
-        dependency_provider: DependencyAdvisoryProvider | None = None,
         publication_authorizer: PublicationAuthorizationClient | None = None,
         storage_refresh: Callable[[], Awaitable[None]] | None = None,
+        external_review_settings: ExternalReviewSettings | None = None,
+        external_review_client: ExternalReviewClient | None = None,
+        redis_client: Any = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.repository = repository
         self.publication_authorizer = publication_authorizer
@@ -128,122 +115,44 @@ class ArtifactJobRunner:
         self.poll_seconds = poll_seconds
         self.notification_dispatcher = notification_dispatcher
         self.advanced_review_enabled = advanced_review_enabled
-        self.category_provider = category_provider or UnavailableCategoryProvider()
-        self.llm_provider = llm_provider or UnavailableStructuredLlmProvider()
-        self.clamav_scanner = clamav_scanner or UnavailableClamAvScanner()
-        self.yara_scanner = yara_scanner or UnavailableYaraScanner()
-        self.runtime_controller = runtime_controller
-        self.runtime_result_storage = runtime_result_storage
-        self.dependency_provider = dependency_provider or UnavailableDependencyAdvisoryProvider()
-        self._llm_ready = llm_provider is not None
+        self.external_review_settings = external_review_settings
+        self.redis_client = redis_client
+        self._clock = clock or (lambda: datetime.now(UTC))
+        if external_review_client is not None:
+            self.external_review_client: ExternalReviewClient | None = external_review_client
+        elif external_review_settings is not None and external_review_settings.configured:
+            self.external_review_client = ExternalReviewClient(
+                external_review_settings,
+                clock=self._clock,
+            )
+        else:
+            self.external_review_client = None
+
         self._heartbeat_ttl_seconds = max(
             30,
             min(3600, max(lease_seconds, poll_seconds * 6)),
         )
         self._heartbeat_capacity = 1
         self._active_jobs = 0
-        runtime_stage = RuntimeDispatchStage(
-            runtime_controller,
-            image_digest=runtime_image_digest,
-        )
-        tool_snapshots: dict[ReviewPolicyStage, StageToolSnapshot] = {}
-        tool_snapshots[ReviewPolicyStage.DIFF] = StageToolSnapshot(DIFF_TOOL_VERSION)
-        tool_snapshots[ReviewPolicyStage.IMPORT_GRAPH] = StageToolSnapshot(
-            IMPORT_GRAPH_TOOL_VERSION
-        )
-        if category_provider is not None:
-            tool_snapshots[ReviewPolicyStage.CATEGORY] = StageToolSnapshot(
-                category_provider.version
-            )
-        if llm_provider is not None:
-            for stage in (
-                ReviewPolicyStage.LLM_PACKAGE,
-                ReviewPolicyStage.LLM_FILE,
-                ReviewPolicyStage.LLM_SUMMARY,
-            ):
-                tool_snapshots[stage] = StageToolSnapshot(llm_provider.version)
-        if clamav_scanner is not None:
-            tool_snapshots[ReviewPolicyStage.CLAMAV] = StageToolSnapshot(
-                self.clamav_scanner.version,
-                ready=self.clamav_scanner.ready,
-                reason=self.clamav_scanner.unavailable_reason,
-            )
-        if yara_scanner is not None:
-            tool_snapshots[ReviewPolicyStage.YARA] = StageToolSnapshot(
-                self.yara_scanner.version,
-                ready=self.yara_scanner.ready,
-                reason=self.yara_scanner.unavailable_reason,
-            )
-        runtime_ready = runtime_controller is not None and runtime_image_digest.startswith(
-            "sha256:"
-        )
-        tool_snapshots[ReviewPolicyStage.RUNTIME] = StageToolSnapshot(
-            runtime_stage.version,
-            ready=runtime_ready,
-            reason="" if runtime_ready else "runtime_runner_unavailable",
-        )
-        dependency_ready = self.dependency_provider.ready and runtime_result_storage is not None
-        tool_snapshots[ReviewPolicyStage.DEPENDENCY] = StageToolSnapshot(
-            self.dependency_provider.version,
-            ready=dependency_ready,
-            reason=(
-                ""
-                if dependency_ready
-                else self.dependency_provider.unavailable_reason
-                or "dependency_runtime_evidence_unavailable"
-            ),
-        )
+
+        tool_snapshots: dict[ReviewPolicyStage, StageToolSnapshot] = {
+            ReviewPolicyStage.DIFF: StageToolSnapshot(DIFF_TOOL_VERSION),
+        }
         self.review_orchestrator = review_orchestrator or ReviewOrchestrator(
             repository,
             tool_snapshots=tool_snapshots,
+            external_review_settings=external_review_settings,
+            clock=self._clock,
         )
         self._stopping = asyncio.Event()
         default_stages: list[ReviewStage] = [
             PrecheckStage(
-                advanced_review_enabled=advanced_review_enabled, image_digest=runtime_image_digest
+                advanced_review_enabled=advanced_review_enabled,
+                image_digest=runtime_image_digest,
             ),
-            StaticScanStage(advanced_review_enabled=advanced_review_enabled),
-            DiffGraphStage(ArtifactDiffService(), ImportGraphService()),
-            ClamAvStage(self.clamav_scanner),
-            YaraStage(self.yara_scanner),
-            runtime_stage,
-            RuntimeCollectStage(runtime_controller),
-            DependencyStage(self.dependency_provider, runtime_result_storage),
+            DiffGraphStage(ArtifactDiffService()),
             RoutingStage(),
         ]
-        default_stages.append(
-            CategoryStage(
-                CategorySuggestionService(self.category_provider),
-                provider_config_ref=category_provider_config_ref,
-            )
-        )
-        default_stages.append(
-            LlmPackageStage(
-                PackageReviewService(
-                    self.llm_provider,
-                    retry_delay_seconds=llm_retry_delay_seconds,
-                ),
-                provider_config_ref=llm_provider_config_ref,
-            )
-        )
-        default_stages.append(
-            LlmFileStage(
-                FileReviewService(
-                    self.llm_provider,
-                    retry_delay_seconds=llm_retry_delay_seconds,
-                ),
-                provider_config_ref=llm_provider_config_ref,
-            )
-        )
-        default_stages.append(
-            LlmSummaryStage(
-                SummaryReviewService(
-                    self.llm_provider,
-                    retry_delay_seconds=llm_retry_delay_seconds,
-                ),
-                provider_config_ref=llm_provider_config_ref,
-            )
-        )
         self._review_stages = (
             dict(review_stages)
             if review_stages is not None
@@ -251,10 +160,11 @@ class ArtifactJobRunner:
         )
         self._stage_tools: Mapping[str, object] = {
             "prechecker": prechecker,
-            "scanner": scanner,
         }
         self._handlers: dict[str, Callable[[Mapping[str, Any]], Awaitable[None]]] = {
             **{job_type: self._run_review_stage for job_type in self._review_stages},
+            JobType.EXTERNAL_REVIEW_DISPATCH.value: self._run_external_review_dispatch,
+            JobType.EXTERNAL_REVIEW_RECONCILE.value: self._run_external_review_reconcile,
             JobType.PUBLISH.value: self._run_publish,
             JobType.REVOKE.value: self._run_revoke,
             JobType.CLEANUP_ORPHAN.value: self._run_cleanup_orphan,
@@ -264,20 +174,11 @@ class ArtifactJobRunner:
         self._stopping.set()
 
     async def close(self) -> None:
-        closed: set[int] = set()
-        for provider in (
-            self.category_provider,
-            self.llm_provider,
-            self.clamav_scanner,
-            self.yara_scanner,
-            self.dependency_provider,
-        ):
-            if id(provider) in closed:
-                continue
-            closed.add(id(provider))
-            close = getattr(provider, "close", None)
-            if close is not None:
-                result = close()
+        client = self.external_review_client
+        if client is not None:
+            close_fn = getattr(client, "close", None)
+            if close_fn is not None:
+                result = close_fn()
                 if hasattr(result, "__await__"):
                     await result
 
@@ -298,6 +199,7 @@ class ArtifactJobRunner:
             except Exception as exc:
                 LOGGER.warning("Artifact storage refresh failed; leaving jobs unclaimed: %s", exc)
                 return 0
+        await self._enqueue_due_external_review_reconciles()
         jobs = await self.repository.claim_jobs(
             self.worker_id,
             limit,
@@ -316,6 +218,7 @@ class ArtifactJobRunner:
             await self._publish_worker_heartbeat(capacity=limit)
 
     def rebind_store(self, store: Any) -> None:
+        self.redis_client = getattr(store, "redis", None)
         if self.notification_dispatcher is not None:
             self.notification_dispatcher.rebind_store(store)
 
@@ -325,53 +228,22 @@ class ArtifactJobRunner:
             if hasattr(stage, "advanced_review_enabled"):
                 stage.advanced_review_enabled = bool(enabled)
 
+    def update_external_review_settings(
+        self,
+        settings: ExternalReviewSettings | None,
+        *,
+        external_review_client: ExternalReviewClient | None = None,
+    ) -> None:
+        self.external_review_settings = settings
+        self.review_orchestrator.external_review_settings = settings
+        if external_review_client is not None:
+            self.external_review_client = external_review_client
+
     def heartbeat_components(self) -> dict[str, dict[str, object]]:
-        yara_ruleset = getattr(self.yara_scanner, "ruleset", None)
-        dependency_snapshot = getattr(self.dependency_provider, "snapshot", None)
-        generated_at = str(getattr(dependency_snapshot, "generated_at", "") or "")
         return {
             "artifact_worker": _heartbeat_component(
                 ready=True,
                 version=ARTIFACT_WORKER_VERSION,
-            ),
-            "llm": _heartbeat_component(
-                ready=self._llm_ready,
-                version=str(getattr(self.llm_provider, "version", "") or ""),
-                reason="" if self._llm_ready else "llm_tool_not_configured",
-            ),
-            "clamav": _heartbeat_component(
-                ready=bool(getattr(self.clamav_scanner, "ready", False)),
-                version=str(getattr(self.clamav_scanner, "version", "") or ""),
-                reason=str(
-                    getattr(self.clamav_scanner, "unavailable_reason", "")
-                    or (
-                        "" if getattr(self.clamav_scanner, "ready", False) else "clamav_unavailable"
-                    )
-                ),
-                data_updated_at=getattr(self.clamav_scanner, "database_time", ""),
-            ),
-            "yara": _heartbeat_component(
-                ready=bool(getattr(self.yara_scanner, "ready", False)),
-                version=str(getattr(self.yara_scanner, "version", "") or ""),
-                reason=str(
-                    getattr(self.yara_scanner, "unavailable_reason", "")
-                    or ("" if getattr(self.yara_scanner, "ready", False) else "yara_unavailable")
-                ),
-                data_updated_at=getattr(yara_ruleset, "activated_at", ""),
-            ),
-            "dependency": _heartbeat_component(
-                ready=bool(getattr(self.dependency_provider, "ready", False))
-                and self.runtime_result_storage is not None,
-                version=str(getattr(self.dependency_provider, "version", "") or ""),
-                reason=str(
-                    getattr(self.dependency_provider, "unavailable_reason", "")
-                    or (
-                        "dependency_runtime_evidence_unavailable"
-                        if self.runtime_result_storage is None
-                        else ""
-                    )
-                ),
-                data_updated_at=generated_at,
             ),
         }
 
@@ -380,9 +252,6 @@ class ArtifactJobRunner:
         if publish is None:
             return
         try:
-            refresh = getattr(self.clamav_scanner, "refresh_health", None)
-            if refresh is not None:
-                await refresh()
             await publish(
                 worker_kind="artifact_worker",
                 worker_id=self.worker_id,
@@ -393,6 +262,59 @@ class ArtifactJobRunner:
             )
         except Exception as exc:
             LOGGER.warning("Artifact worker heartbeat failed: %s", type(exc).__name__)
+
+    async def _enqueue_due_external_review_reconciles(self) -> None:
+        list_due = getattr(self.repository, "list_due_external_review_requests", None)
+        if list_due is None:
+            return
+        now = self._clock()
+        try:
+            due_requests = await list_due(now=now, limit=20)
+        except Exception as exc:
+            LOGGER.warning("Failed to list due external review requests: %s", type(exc).__name__)
+            return
+        for request_row in due_requests:
+            request_id = str(request_row.get("request_id") or "")
+            artifact_id = str(request_row.get("artifact_id") or "")
+            if not request_id or not artifact_id:
+                continue
+            try:
+                existing_jobs = await self.repository.list_artifact_jobs(artifact_id)
+                has_inflight_reconcile = any(
+                    item.get("type") == JobType.EXTERNAL_REVIEW_RECONCILE.value
+                    and item.get("status") in {"queued", "running"}
+                    and str((item.get("payload") or {}).get("request_id") or "") == request_id
+                    for item in existing_jobs
+                )
+                if has_inflight_reconcile:
+                    continue
+                marker_dt = (
+                    _utc_dt(request_row.get("next_reconcile_at"))
+                    or _utc_dt(request_row.get("last_reconciled_at"))
+                    or _utc_dt(request_row.get("queued_at"))
+                )
+                marker = str(int(marker_dt.timestamp())) if marker_dt is not None else "initial"
+                phase = str(request_row.get("phase") or "unknown")
+                await self.repository.enqueue_job(
+                    {
+                        "artifact_id": artifact_id,
+                        "type": JobType.EXTERNAL_REVIEW_RECONCILE.value,
+                        "payload": {
+                            "request_id": request_id,
+                            "attempt": int(request_row.get("attempt") or 1),
+                        },
+                        "max_attempts": 3,
+                        "idempotency_key": f"external-reconcile:{request_id}:{phase}:{marker}",
+                        "policy_version_id": request_row.get("policy_version_id"),
+                        "stage_name": "external_review_reconcile",
+                    }
+                )
+            except Exception as exc:
+                LOGGER.warning(
+                    "Failed to enqueue reconcile job for request %s: %s",
+                    request_id,
+                    type(exc).__name__,
+                )
 
     async def _execute(self, job: Mapping[str, Any]) -> None:
         job_id = str(job["id"])
@@ -413,9 +335,16 @@ class ArtifactJobRunner:
             await handler(job)
         except Exception as exc:
             code, retry = _job_failure(exc)
+            delay_override = exc.retry_delay_seconds if isinstance(exc, JobExecutionError) else None
             if not isinstance(exc, (JobExecutionError, ArtifactStorageError)):
                 LOGGER.exception("Artifact job %s failed", job_id)
-            await self._fail_job(job, code, exc, retry=retry)
+            await self._fail_job(
+                job,
+                code,
+                exc,
+                retry=retry,
+                retry_delay_seconds=delay_override,
+            )
         else:
             await self.repository.complete_job(job_id, self.worker_id)
         finally:
@@ -431,21 +360,27 @@ class ArtifactJobRunner:
         error: Exception,
         *,
         retry: bool,
+        retry_delay_seconds: int | None = None,
     ) -> None:
         attempts = int(job.get("attempts") or 1)
         will_retry = retry and attempts < int(job.get("max_attempts") or 1)
         await self._record_stage_failure(job, error_code, error, will_retry=will_retry)
+        computed_delay = (
+            max(1, int(retry_delay_seconds))
+            if retry_delay_seconds is not None
+            else (
+                max(INDEX_FAILURE_TTL, _retry_delay(attempts))
+                if error_code == "pypi_directory_unavailable"
+                else _retry_delay(attempts)
+            )
+        )
         await self.repository.fail_job(
             str(job["id"]),
             self.worker_id,
             error_code=error_code,
             error_message=_safe_error(error),
             retry=retry,
-            retry_delay_seconds=(
-                max(INDEX_FAILURE_TTL, _retry_delay(attempts))
-                if error_code == "pypi_directory_unavailable"
-                else _retry_delay(attempts)
-            ),
+            retry_delay_seconds=computed_delay,
         )
 
     async def _record_stage_failure(
@@ -462,26 +397,12 @@ class ArtifactJobRunner:
             return
         run_type = review_run_type_for_job(job)
         if run_type:
-            run_id = ""
-            if job_type in _LEASE_PRESERVING_REVIEW_JOBS:
-                if will_retry:
-                    return
-                run_id = await self._runtime_run_id_for_job(job)
-            if run_id:
-                await self.repository.fail_open_review_runs(
-                    artifact_id,
-                    run_type,
-                    error_code=error_code,
-                    summary=_safe_error(error),
-                    run_id=run_id,
-                )
-            elif job_type not in _LEASE_PRESERVING_REVIEW_JOBS:
-                await self.repository.fail_open_review_runs(
-                    artifact_id,
-                    run_type,
-                    error_code=error_code,
-                    summary=_safe_error(error),
-                )
+            await self.repository.fail_open_review_runs(
+                artifact_id,
+                run_type,
+                error_code=error_code,
+                summary=_safe_error(error),
+            )
             if will_retry:
                 return
             if job.get("stage_name") == SHADOW_STAGE:
@@ -533,35 +454,6 @@ class ArtifactJobRunner:
                         extra,
                     )
 
-    async def _runtime_run_id_for_job(self, job: Mapping[str, Any]) -> str:
-        artifact_id = str(job.get("artifact_id") or "")
-        policy_version_id = str(job.get("policy_version_id") or "")
-        payload = job.get("payload") if isinstance(job.get("payload"), Mapping) else {}
-        explicit_run_id = str(job.get("run_id") or payload.get("run_id") or "")
-        stage_name = str(job.get("stage_name") or payload.get("stage_name") or "")
-        target = payload.get("target") if isinstance(payload.get("target"), Mapping) else {}
-        runs = await self.repository.list_review_runs(artifact_id, include_shadow=True)
-        matches = []
-        for run in runs:
-            coverage = run.get("coverage") if isinstance(run.get("coverage"), Mapping) else {}
-            if (
-                run.get("type") != "runtime"
-                or run.get("status") not in {"queued", "running"}
-                or str(run.get("policy_version_id") or "") != policy_version_id
-                or (explicit_run_id and str(run.get("id") or "") != explicit_run_id)
-                or (stage_name and str(coverage.get("stage_name") or "") != stage_name)
-                or (
-                    target
-                    and (
-                        str(run.get("astrbot_version") or "") != str(target.get("astrbot") or "")
-                        or str(run.get("python_version") or "") != str(target.get("python") or "")
-                    )
-                )
-            ):
-                continue
-            matches.append(str(run["id"]))
-        return matches[0] if len(matches) == 1 else ""
-
     async def _renew_lease(self, job_id: str, stop: asyncio.Event) -> None:
         interval = max(10, self.lease_seconds // 3)
         while not stop.is_set():
@@ -583,7 +475,7 @@ class ArtifactJobRunner:
                 "Unsupported artifact review stage",
                 retryable=False,
             )
-        if int(job.get("attempts") or 1) > 1 and job_type not in _LEASE_PRESERVING_REVIEW_JOBS:
+        if int(job.get("attempts") or 1) > 1:
             run_type = review_run_type_for_job(job)
             if run_type:
                 await self.repository.fail_open_review_runs(
@@ -645,6 +537,578 @@ class ArtifactJobRunner:
             retryable=outcome.retryable,
         )
 
+    async def _run_external_review_dispatch(self, job: Mapping[str, Any]) -> None:
+        payload = job.get("payload") if isinstance(job.get("payload"), Mapping) else {}
+        request_id = str(payload.get("request_id") or "").strip()
+        if not request_id:
+            raise JobExecutionError(
+                "external_review_request_missing",
+                "External review dispatch job missing request_id",
+                retryable=False,
+            )
+        request_row = await self.repository.get_external_review_request(request_id)
+        if request_row is None or str(request_row.get("request_state") or "") != "active":
+            return
+        artifact = await self.repository.get_artifact(str(request_row["artifact_id"]))
+        if (
+            artifact is None
+            or str(artifact.get("review_status") or "") != ReviewStatus.SCANNING.value
+        ):
+            return
+
+        now = self._clock()
+        settings = self.external_review_settings
+        interval_seconds = settings.reconcile_interval_seconds if settings else 15
+        phase = str(request_row.get("phase") or "pending_dispatch")
+        deadline_at = _utc_dt(request_row.get("deadline_at"))
+        queue_deadline_at = _utc_dt(request_row.get("queue_deadline_at"))
+
+        if _deadline_reached(now, deadline_at) or (
+            phase in {"pending_dispatch", "queued"} and _deadline_reached(now, queue_deadline_at)
+        ):
+            if self.external_review_client is not None:
+                reconciled = await self.external_review_client.reconcile_review(request_id)
+                if reconciled.status == "report":
+                    await self._apply_reconciled_report(request_row, reconciled, now=now)
+                    latest = await self.repository.get_external_review_request(request_id)
+                    if latest is None or str(latest.get("request_state") or "") != "active":
+                        return
+                    request_row = latest
+                    phase = str(request_row.get("phase") or phase)
+            timeout_phase, timeout_status, timeout_reason = _timeout_classification(
+                phase=phase,
+                now=now,
+                queue_deadline_at=queue_deadline_at,
+                execution_deadline_at=_utc_dt(request_row.get("execution_deadline_at")),
+                deadline_at=deadline_at,
+            )
+            await self.repository.close_external_review_timeout(
+                request_id=request_id,
+                phase=timeout_phase,
+                terminal_status=timeout_status,
+                terminal_reason=timeout_reason,
+                now=now,
+            )
+            return
+
+        if phase != "pending_dispatch":
+            if request_row.get("next_reconcile_at") is None:
+                await self.repository.update_external_review_request(
+                    request_id,
+                    expected_state="active",
+                    fields={"next_reconcile_at": now + timedelta(seconds=interval_seconds)},
+                )
+            return
+
+        if self.external_review_client is None:
+            raise JobExecutionError(
+                "external_review_unavailable",
+                "External review client is not configured",
+                retryable=True,
+            )
+
+        outcome = await self.external_review_client.dispatch_review(request_row)
+        if outcome.status == "accepted":
+            latest = await self.repository.get_external_review_request(request_id)
+            if latest is None or str(latest.get("request_state") or "") != "active":
+                return
+            fields: dict[str, Any] = {}
+            if outcome.external_job_id:
+                fields["external_job_id"] = outcome.external_job_id
+            if str(latest.get("phase") or "") == "pending_dispatch":
+                fields["phase"] = "queued"
+            if latest.get("next_reconcile_at") is None:
+                fields["next_reconcile_at"] = now + timedelta(seconds=interval_seconds)
+            if fields:
+                await self.repository.update_external_review_request(
+                    request_id,
+                    expected_state="active",
+                    fields=fields,
+                )
+            return
+
+        if outcome.status == "rate_limited":
+            delay = max(
+                1,
+                min(
+                    3600,
+                    int(outcome.retry_after_seconds or _retry_delay(int(job.get("attempts") or 1))),
+                ),
+            )
+            next_try_at = now + timedelta(seconds=delay)
+            if _deadline_reached(next_try_at, queue_deadline_at) or _deadline_reached(
+                next_try_at, deadline_at
+            ):
+                timeout_phase, timeout_status, timeout_reason = _timeout_classification(
+                    phase=phase,
+                    now=next_try_at,
+                    queue_deadline_at=queue_deadline_at,
+                    execution_deadline_at=None,
+                    deadline_at=deadline_at,
+                )
+                await self.repository.close_external_review_timeout(
+                    request_id=request_id,
+                    phase=timeout_phase,
+                    terminal_status=timeout_status,
+                    terminal_reason=timeout_reason,
+                    now=now,
+                )
+                return
+            await self.repository.update_external_review_request(
+                request_id,
+                expected_state="active",
+                fields={"next_reconcile_at": next_try_at},
+            )
+            raise JobExecutionError(
+                outcome.error_code or "rate_limited",
+                outcome.message or "External reviewer queue is full",
+                retryable=True,
+                retry_delay_seconds=delay,
+            )
+
+        if outcome.status == "conflict":
+            reconciled = await self.external_review_client.reconcile_review(request_id)
+            if reconciled.status == "report":
+                await self._apply_reconciled_report(request_row, reconciled, now=now)
+                latest = await self.repository.get_external_review_request(request_id)
+                if latest is None or str(latest.get("request_state") or "") != "active":
+                    return
+            await self.repository.close_external_review_timeout(
+                request_id=request_id,
+                phase="failed",
+                terminal_status="failed",
+                terminal_reason=outcome.error_code or "external_review_conflict",
+                now=now,
+            )
+            return
+
+        # transient_error: retry with exponential backoff inside the queue deadline
+        delay = _retry_delay(int(job.get("attempts") or 1))
+        next_try_at = now + timedelta(seconds=delay)
+        if _deadline_reached(next_try_at, queue_deadline_at) or _deadline_reached(
+            next_try_at, deadline_at
+        ):
+            reconciled = await self.external_review_client.reconcile_review(request_id)
+            if reconciled.status == "report":
+                await self._apply_reconciled_report(request_row, reconciled, now=now)
+                latest = await self.repository.get_external_review_request(request_id)
+                if latest is None or str(latest.get("request_state") or "") != "active":
+                    return
+            timeout_phase, timeout_status, timeout_reason = _timeout_classification(
+                phase=phase,
+                now=next_try_at,
+                queue_deadline_at=queue_deadline_at,
+                execution_deadline_at=None,
+                deadline_at=deadline_at,
+            )
+            await self.repository.close_external_review_timeout(
+                request_id=request_id,
+                phase=timeout_phase,
+                terminal_status=timeout_status,
+                terminal_reason=timeout_reason,
+                now=now,
+            )
+            return
+        await self.repository.update_external_review_request(
+            request_id,
+            expected_state="active",
+            fields={"next_reconcile_at": next_try_at},
+        )
+        raise JobExecutionError(
+            outcome.error_code or "external_review_http_error",
+            outcome.message or "External review dispatch failed transiently",
+            retryable=True,
+            retry_delay_seconds=delay,
+        )
+
+    async def _run_external_review_reconcile(self, job: Mapping[str, Any]) -> None:
+        payload = job.get("payload") if isinstance(job.get("payload"), Mapping) else {}
+        request_id = str(payload.get("request_id") or "").strip()
+        if not request_id:
+            raise JobExecutionError(
+                "external_review_request_missing",
+                "External review reconcile job missing request_id",
+                retryable=False,
+            )
+        request_row = await self.repository.get_external_review_request(request_id)
+        if request_row is None or str(request_row.get("request_state") or "") != "active":
+            return
+        artifact = await self.repository.get_artifact(str(request_row["artifact_id"]))
+        if (
+            artifact is None
+            or str(artifact.get("review_status") or "") != ReviewStatus.SCANNING.value
+        ):
+            return
+
+        now = self._clock()
+        settings = self.external_review_settings
+        interval_seconds = settings.reconcile_interval_seconds if settings else 15
+        backoff_max = settings.reconcile_backoff_max_seconds if settings else 120
+        stale_seconds = settings.heartbeat_stale_seconds if settings else 60
+
+        phase = str(request_row.get("phase") or "pending_dispatch")
+        deadline_at = _utc_dt(request_row.get("deadline_at"))
+        queue_deadline_at = _utc_dt(request_row.get("queue_deadline_at"))
+        execution_deadline_at = _utc_dt(request_row.get("execution_deadline_at"))
+        last_heartbeat_at = _utc_dt(request_row.get("last_heartbeat_at"))
+        queued_at = _utc_dt(request_row.get("queued_at"))
+        next_reconcile_at = _utc_dt(request_row.get("next_reconcile_at"))
+        current_backoff = int(request_row.get("reconcile_backoff_seconds") or 0)
+
+        heartbeat_reference = last_heartbeat_at or (
+            queued_at if phase in {"queued", "running"} else None
+        )
+        is_heartbeat_stale = (
+            heartbeat_reference is not None
+            and (now - heartbeat_reference).total_seconds() > stale_seconds
+        )
+        queue_expired = phase in {"pending_dispatch", "queued"} and _deadline_reached(
+            now, queue_deadline_at
+        )
+        execution_expired = phase == "running" and _deadline_reached(now, execution_deadline_at)
+        total_expired = _deadline_reached(now, deadline_at)
+        reconcile_due = (
+            is_heartbeat_stale
+            or queue_expired
+            or execution_expired
+            or total_expired
+            or next_reconcile_at is None
+            or now >= next_reconcile_at
+        )
+        if not reconcile_due:
+            return
+
+        if self.external_review_client is None:
+            if queue_expired or execution_expired or total_expired:
+                timeout_phase, timeout_status, timeout_reason = _timeout_classification(
+                    phase=phase,
+                    now=now,
+                    queue_deadline_at=queue_deadline_at,
+                    execution_deadline_at=execution_deadline_at,
+                    deadline_at=deadline_at,
+                )
+                await self.repository.close_external_review_timeout(
+                    request_id=request_id,
+                    phase=timeout_phase,
+                    terminal_status=timeout_status,
+                    terminal_reason=timeout_reason,
+                    now=now,
+                )
+                return
+            raise JobExecutionError(
+                "external_review_unavailable",
+                "External review client is not configured",
+                retryable=True,
+            )
+
+        outcome = await self.external_review_client.reconcile_review(request_id)
+        if outcome.status == "report":
+            try:
+                applied = await self._apply_reconciled_report(request_row, outcome, now=now)
+            except ExternalReviewProtocolError as exc:
+                if exc.status_code == 503:
+                    raise JobExecutionError(
+                        exc.error_code,
+                        exc.message,
+                        retryable=True,
+                        retry_delay_seconds=interval_seconds,
+                    ) from exc
+                LOGGER.warning(
+                    "Reconciled report for request %s failed verification (%s): %s",
+                    request_id,
+                    exc.error_code,
+                    exc.message,
+                )
+                applied = {"applied": False, "reason": "verification_failed"}
+
+            latest = await self.repository.get_external_review_request(request_id)
+            if latest is None or str(latest.get("request_state") or "") != "active":
+                return
+            latest_phase = str(latest.get("phase") or phase)
+            latest_queue_deadline = _utc_dt(latest.get("queue_deadline_at"))
+            latest_exec_deadline = _utc_dt(latest.get("execution_deadline_at"))
+            latest_deadline = _utc_dt(latest.get("deadline_at"))
+            if (
+                _deadline_reached(now, latest_deadline)
+                or (
+                    latest_phase in {"pending_dispatch", "queued"}
+                    and _deadline_reached(now, latest_queue_deadline)
+                )
+                or (latest_phase == "running" and _deadline_reached(now, latest_exec_deadline))
+            ):
+                timeout_phase, timeout_status, timeout_reason = _timeout_classification(
+                    phase=latest_phase,
+                    now=now,
+                    queue_deadline_at=latest_queue_deadline,
+                    execution_deadline_at=latest_exec_deadline,
+                    deadline_at=latest_deadline,
+                )
+                await self.repository.close_external_review_timeout(
+                    request_id=request_id,
+                    phase=timeout_phase,
+                    terminal_status=timeout_status,
+                    terminal_reason=timeout_reason,
+                    now=now,
+                )
+                return
+
+            if applied.get("applied") is True:
+                next_backoff = 0
+                delay = interval_seconds
+            else:
+                next_backoff = min(
+                    backoff_max,
+                    max(
+                        interval_seconds,
+                        current_backoff * 2 if current_backoff else interval_seconds,
+                    ),
+                )
+                delay = next_backoff
+            await self.repository.update_external_review_request(
+                request_id,
+                expected_state="active",
+                fields={
+                    "last_reconciled_at": now,
+                    "next_reconcile_at": now + timedelta(seconds=delay),
+                    "reconcile_backoff_seconds": next_backoff,
+                },
+            )
+            return
+
+        if outcome.status == "not_found":
+            if phase == "pending_dispatch" and not (queue_expired or total_expired):
+                jobs = await self.repository.list_artifact_jobs(str(request_row["artifact_id"]))
+                has_active_dispatch = any(
+                    item.get("type") == JobType.EXTERNAL_REVIEW_DISPATCH.value
+                    and item.get("status") in {"queued", "running"}
+                    and str((item.get("payload") or {}).get("request_id") or "") == request_id
+                    for item in jobs
+                )
+                if not has_active_dispatch:
+                    await self.repository.enqueue_job(
+                        {
+                            "artifact_id": str(request_row["artifact_id"]),
+                            "type": JobType.EXTERNAL_REVIEW_DISPATCH.value,
+                            "payload": {
+                                "request_id": request_id,
+                                "attempt": int(request_row.get("attempt") or 1),
+                                "reviewer_id": str(request_row.get("reviewer_id") or ""),
+                            },
+                            "max_attempts": 5,
+                            "idempotency_key": f"external-dispatch:{request_id}:requeue:{job['id']}",
+                            "policy_version_id": request_row.get("policy_version_id"),
+                            "stage_name": "external_review_dispatch",
+                        }
+                    )
+                await self.repository.update_external_review_request(
+                    request_id,
+                    expected_state="active",
+                    fields={
+                        "last_reconciled_at": now,
+                        "next_reconcile_at": now + timedelta(seconds=interval_seconds),
+                        "reconcile_backoff_seconds": 0,
+                    },
+                )
+                return
+
+            if queue_expired or execution_expired or total_expired:
+                timeout_phase, timeout_status, timeout_reason = _timeout_classification(
+                    phase=phase,
+                    now=now,
+                    queue_deadline_at=queue_deadline_at,
+                    execution_deadline_at=execution_deadline_at,
+                    deadline_at=deadline_at,
+                )
+            else:
+                timeout_phase = "external_review_timeout"
+                timeout_status = "external_review_timeout"
+                timeout_reason = "external_review_timeout"
+            await self.repository.close_external_review_timeout(
+                request_id=request_id,
+                phase=timeout_phase,
+                terminal_status=timeout_status,
+                terminal_reason=timeout_reason,
+                now=now,
+            )
+            return
+
+        # rate_limited or transient_error during reconcile
+        if (
+            queue_expired
+            or execution_expired
+            or total_expired
+            or (is_heartbeat_stale and current_backoff >= backoff_max)
+        ):
+            timeout_phase, timeout_status, timeout_reason = _timeout_classification(
+                phase=phase,
+                now=now,
+                queue_deadline_at=queue_deadline_at,
+                execution_deadline_at=execution_deadline_at,
+                deadline_at=deadline_at,
+            )
+            await self.repository.close_external_review_timeout(
+                request_id=request_id,
+                phase=timeout_phase,
+                terminal_status=timeout_status,
+                terminal_reason=timeout_reason,
+                now=now,
+            )
+            return
+
+        if outcome.status == "rate_limited" and outcome.retry_after_seconds is not None:
+            delay = max(1, min(3600, int(outcome.retry_after_seconds)))
+            next_backoff = min(backoff_max, max(interval_seconds, delay))
+        else:
+            delay = min(
+                backoff_max,
+                max(
+                    interval_seconds,
+                    current_backoff * 2 if current_backoff else interval_seconds,
+                ),
+            )
+            next_backoff = delay
+        await self.repository.update_external_review_request(
+            request_id,
+            expected_state="active",
+            fields={
+                "last_reconciled_at": now,
+                "next_reconcile_at": now + timedelta(seconds=delay),
+                "reconcile_backoff_seconds": next_backoff,
+            },
+        )
+
+    async def _apply_reconciled_report(
+        self,
+        request_row: Mapping[str, Any],
+        outcome: ReconcileOutcome,
+        *,
+        now: datetime,
+    ) -> dict[str, Any]:
+        settings = self.external_review_settings
+        if settings is None:
+            raise ExternalReviewProtocolError(
+                503,
+                "external_review_unavailable",
+                "External review settings are unavailable",
+            )
+        await verify_reconcile_report_response(
+            outcome.headers,
+            outcome.raw_body,
+            settings=settings,
+            expected_sender=str(request_row.get("reviewer_id") or ""),
+            redis_client=self.redis_client,
+            now=now,
+        )
+        try:
+            text = outcome.raw_body.decode("utf-8")
+            json.loads(text)
+            report = ReviewReport.model_validate_json(text)
+        except Exception as exc:
+            raise ExternalReviewProtocolError(
+                422,
+                "external_review_payload_invalid",
+                "Reconciled report failed contract validation",
+            ) from exc
+
+        source_snapshot = (
+            request_row.get("source_snapshot")
+            if isinstance(request_row.get("source_snapshot"), Mapping)
+            else {}
+        )
+        expected_sha = str(source_snapshot.get("archive_sha256") or "").lower()
+        if (
+            report.request_id != str(request_row.get("request_id") or "")
+            or report.attempt != int(request_row.get("attempt") or 0)
+            or report.artifact_id != str(request_row.get("artifact_id") or "")
+            or report.policy_version_id != str(request_row.get("policy_version_id") or "")
+            or (expected_sha and report.archive_sha256 != expected_sha)
+        ):
+            raise ExternalReviewProtocolError(
+                409,
+                "external_review_conflict",
+                "Reconciled report identity conflicts with request",
+            )
+
+        evidence = None
+        next_attempt_payload: dict[str, Any] | None = None
+        if report.status in TERMINAL_REPORT_STATUSES:
+            artifact = await self.repository.get_artifact(report.artifact_id)
+            if artifact is None:
+                raise ExternalReviewProtocolError(
+                    404,
+                    "external_review_not_found",
+                    "Artifact not found",
+                )
+            policy_row = await self.repository.get_review_policy(report.policy_version_id)
+            if policy_row is None:
+                raise ExternalReviewProtocolError(
+                    409,
+                    "external_review_conflict",
+                    "Bound review policy could not be loaded",
+                )
+            policy = parse_review_policy(policy_row.get("policy") or {})
+            artifact_files = await self.repository.list_artifact_files(report.artifact_id)
+            runs = await self.repository.list_review_runs(report.artifact_id, include_shadow=True)
+            selection = precheck_selection(runs, report.policy_version_id)
+            try:
+                evidence = materialize_review_report(
+                    report=report,
+                    request_row=request_row,
+                    artifact=artifact,
+                    policy=policy,
+                    artifact_files=artifact_files,
+                    precheck_selection_data=selection,
+                )
+            except ValueError as exc:
+                raise ExternalReviewProtocolError(
+                    409, "external_review_conflict", str(exc)
+                ) from exc
+
+            deadline_at = _utc_dt(request_row.get("deadline_at"))
+            if (
+                str(request_row.get("request_state") or "") == "active"
+                and evidence.retryable_failure
+                and int(request_row.get("attempt") or 0) < settings.max_attempts
+                and deadline_at is not None
+                and now < deadline_at
+            ):
+                precheck_run = _latest_precheck_run(runs, report.policy_version_id) or {}
+                plugin = await _load_plugin_snapshot(self.repository, artifact)
+                base_artifact = (
+                    await self.repository.get_artifact(str(artifact["base_artifact_id"]))
+                    if artifact.get("base_artifact_id")
+                    else None
+                )
+                next_attempt_payload = build_external_review_request_record(
+                    artifact=artifact,
+                    plugin=plugin,
+                    precheck_run=precheck_run,
+                    policy_row=policy_row,
+                    base_artifact=base_artifact,
+                    settings=settings,
+                    attempt=int(request_row["attempt"]) + 1,
+                    deadline_at=deadline_at,
+                    now=now,
+                )
+                next_attempt_payload["superseded_reason"] = (
+                    evidence.retry_reason or "retryable_failure"
+                )
+
+        next_reconcile = now + timedelta(seconds=settings.reconcile_interval_seconds)
+        return await self.repository.apply_external_review_report(
+            request_id=report.request_id,
+            attempt=report.attempt,
+            sequence=report.sequence,
+            status=report.status.value,
+            raw_body=outcome.raw_body,
+            body_sha256=body_sha256(outcome.raw_body),
+            report=report.model_dump(mode="json"),
+            evidence=evidence,
+            next_attempt_payload=next_attempt_payload,
+            next_reconcile_at=next_reconcile,
+            now=now,
+        )
+
     async def _emit_review_stage_notification(
         self,
         job: Mapping[str, Any],
@@ -652,38 +1116,14 @@ class ArtifactJobRunner:
         outcome: StageOutcome,
     ) -> None:
         job_type = str(job.get("type") or "")
-        event_type = ""
-        recipient_user_id: Any = artifact.get("submitted_by")
-        if job_type in {JobType.RUNTIME_DISPATCH.value, JobType.RUNTIME_COLLECT.value} and (
-            outcome.kind in {StageOutcomeKind.BLOCKED, StageOutcomeKind.DEGRADED}
-        ):
-            event_type = "artifact_runtime_failed"
-        elif job_type == JobType.DEPENDENCY_SCAN.value and outcome.kind in {
-            StageOutcomeKind.BLOCKED,
-            StageOutcomeKind.DEGRADED,
-        }:
-            event_type = "artifact_dependency_failed"
-        elif (
-            job_type
-            in {
-                JobType.DIFF_GRAPH.value,
-                JobType.CATEGORY.value,
-                JobType.LLM_PACKAGE.value,
-                JobType.LLM_FILE.value,
-                JobType.LLM_SUMMARY.value,
-            }
-            and outcome.kind is StageOutcomeKind.DEGRADED
-        ):
-            event_type = "artifact_review_tool_degraded"
-            recipient_user_id = None
-        if not event_type:
+        if job_type != JobType.DIFF_GRAPH.value or outcome.kind is not StageOutcomeKind.DEGRADED:
             return
         await self.repository.enqueue_outbox(
             {
-                "event_type": event_type,
+                "event_type": "artifact_review_tool_degraded",
                 "aggregate_type": "artifact",
                 "aggregate_id": artifact["id"],
-                "recipient_user_id": recipient_user_id,
+                "recipient_user_id": None,
                 "payload": {
                     "artifact_id": artifact["id"],
                     "plugin_id": artifact["plugin_id"],
@@ -922,7 +1362,10 @@ class ArtifactJobRunner:
         try:
             if verified_archive is None:
                 published = await self.storage.publish_if_absent(
-                    str(artifact["quarantine_key"]), published_key, str(artifact["archive_sha256"])
+                    str(artifact["quarantine_key"]),
+                    published_key,
+                    str(artifact["archive_sha256"]),
+                    expected_size_bytes=int(artifact["size_bytes"]),
                 )
             else:
                 published = await self.storage.publish_verified_file(
@@ -1081,6 +1524,8 @@ class ArtifactJobRunner:
 def _job_failure(error: Exception) -> tuple[str, bool]:
     if isinstance(error, JobExecutionError):
         return error.code, error.retryable
+    if isinstance(error, ExternalReviewProtocolError):
+        return error.error_code, error.status_code in {429, 503}
     if isinstance(error, ArtifactStorageError):
         return error.code, error.retryable or error.code == "quarantine_object_missing"
     return "artifact_job_failed", True
@@ -1129,4 +1574,87 @@ def _heartbeat_component(
         "reason": str(reason or "").strip(),
         "version": str(version or "").strip(),
         "data_updated_at": timestamp,
+    }
+
+
+def _utc_dt(value: Any) -> datetime | None:
+    if value in {None, ""}:
+        return None
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        try:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _deadline_reached(now: datetime, deadline: datetime | None) -> bool:
+    return deadline is not None and now >= deadline
+
+
+def _timeout_classification(
+    *,
+    phase: str,
+    now: datetime,
+    queue_deadline_at: datetime | None,
+    execution_deadline_at: datetime | None,
+    deadline_at: datetime | None,
+) -> tuple[str, str, str]:
+    if phase in {"pending_dispatch", "queued"} and _deadline_reached(now, queue_deadline_at):
+        return "queue_timeout", "queue_timeout", "queue_timeout"
+    if phase == "running" and _deadline_reached(now, execution_deadline_at):
+        return "execution_timeout", "execution_timeout", "execution_timeout"
+    if _deadline_reached(now, deadline_at):
+        return "external_review_timeout", "external_review_timeout", "external_review_timeout"
+    return "external_review_timeout", "external_review_timeout", "external_review_timeout"
+
+
+def _latest_precheck_run(
+    runs: list[dict[str, Any]],
+    policy_version_id: str,
+) -> Mapping[str, Any] | None:
+    preferred = next(
+        (
+            run
+            for run in reversed(runs)
+            if run.get("type") == "precheck"
+            and run.get("status") == "succeeded"
+            and str(run.get("policy_version_id") or "") == policy_version_id
+        ),
+        None,
+    )
+    if preferred is not None:
+        return preferred
+    return next(
+        (
+            run
+            for run in reversed(runs)
+            if run.get("type") == "precheck" and run.get("status") == "succeeded"
+        ),
+        None,
+    )
+
+
+async def _load_plugin_snapshot(
+    repository: ArtifactRepository,
+    artifact: Mapping[str, Any],
+) -> dict[str, Any]:
+    plugin_id = str(artifact.get("plugin_id") or "")
+    store = getattr(repository, "store", None)
+    if store is not None and hasattr(store, "get_plugin"):
+        from ..github_app_recheck import store_call
+
+        plugin = await store_call(store, "get_plugin", plugin_id)
+        if isinstance(plugin, Mapping):
+            return dict(plugin)
+    listing = await repository.get_registered_plugin_metadata(plugin_id)
+    return {
+        "id": plugin_id,
+        "name": str(artifact.get("plugin_name") or plugin_id),
+        "repo": str(artifact.get("plugin_repo") or artifact.get("source_repo") or ""),
+        **dict(listing or {}),
     }

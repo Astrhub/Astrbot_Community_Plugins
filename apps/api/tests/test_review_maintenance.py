@@ -9,6 +9,7 @@ import json
 import uuid
 from copy import deepcopy
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -16,12 +17,21 @@ from fastapi.testclient import TestClient
 
 from app import github_app as github
 from app import main
+from app.artifacts.external_review import ExternalReviewClient
 from app.artifacts.review_source import ReviewSource
 from app.cdn import CdnSubscriptions, process_cdn_reviews
 from app.config import load_settings
 from app.main import create_app
 from app.store import InMemoryMarketStore
-from test_artifact_pipeline import byte_stream, plugin_zip
+from test_artifact_pipeline import (
+    _MemoryRedis,
+    _activate_compatible_policy,
+    _external_settings,
+    _make_external_transport,
+    _pem_pair,
+    byte_stream,
+    plugin_zip,
+)
 from tests.github_access_helpers import install_github_access_double
 
 REPO = "https://github.com/alice/astrbot_plugin_demo"
@@ -101,20 +111,6 @@ def _storage_files(tmp_path: Path) -> list[str]:
     return sorted(str(path.relative_to(root)) for path in root.rglob("*") if path.is_file())
 
 
-def _policy_payload() -> dict:
-    return {
-        "schema_version": "1",
-        "required_stages": ["static"],
-        "runtime_targets": [],
-        "limits": {"cpu": 1, "memory_mb": 768, "pids": 128, "timeout_seconds": 120},
-        "network_profiles": {"install": "pypi-only-v1", "smoke": "none"},
-        "llm": {"enabled": False},
-        "malware": {"clamav": False},
-        "dependency": {"enabled": False},
-        "routing": {"auto_approve": False, "manual_review_at": "low"},
-    }
-
-
 def test_review_maintenance_config_defaults_off_and_is_not_public(tmp_path):
     default = load_settings({})
     assert default.artifacts.review_maintenance is False
@@ -125,14 +121,59 @@ def test_review_maintenance_config_defaults_off_and_is_not_public(tmp_path):
     assert "review_maintenance" not in enabled.artifacts.public_status(enabled.database_url)
 
 
+def test_maintenance_rejects_manual_github_refresh_without_side_effects(tmp_path):
+    app, store = _market(tmp_path, rpm="0")
+    with TestClient(app) as client:
+        plugin = _register(client)
+        reviewer = store.upsert_github_user({"id": "200", "login": "reviewer", "name": "R"})
+        store.update_user_role(reviewer["id"], "admin")
+        enabled = client.patch(
+            f"/v1/plugins/{plugin['id']}/cdn",
+            headers={"x-dev-github-login": "alice"},
+            json={"enabled": True},
+        )
+        assert enabled.status_code == 200, enabled.text
+        runtime = app.state.artifact_runtime
+        before_plugin = store.get_plugin(plugin["id"])
+        before_user = store.get_user_by_github_login("alice")
+        before_artifacts = deepcopy(runtime.repository.artifacts)
+        before_jobs = deepcopy(runtime.repository.jobs)
+        _set_maintenance(app, True)
+
+        _assert_maintenance(
+            client.post(
+                f"/v1/plugins/{plugin['id']}/refresh-github",
+                headers={"x-dev-github-login": "alice"},
+                json={
+                    "github_token": "ghp_fixture",
+                    "save_token": True,
+                    "refresh_interval_seconds": 900,
+                },
+            )
+        )
+        _assert_maintenance(
+            client.post(
+                f"/v1/admin/plugins/{plugin['id']}/refresh-github",
+                headers={"x-dev-github-login": "reviewer"},
+                json={
+                    "github_token": "ghp_fixture",
+                    "save_token": True,
+                    "refresh_interval_seconds": 900,
+                },
+            )
+        )
+        assert store.get_plugin(plugin["id"]) == before_plugin
+        assert store.get_user_by_github_login("alice") == before_user
+        assert runtime.repository.artifacts == before_artifacts
+        assert runtime.repository.jobs == before_jobs
+
+
 def test_maintenance_rejects_new_intake_before_quota_storage_or_queue(tmp_path):
     app, store = _market(tmp_path, rpm="1")
     with TestClient(app) as client:
         plugin = _register(client)
         reviewer = store.upsert_github_user({"id": "200", "login": "reviewer", "name": "R"})
         store.update_user_role(reviewer["id"], "admin")
-        core_admin = store.upsert_github_user({"id": "300", "login": "core", "name": "C"})
-        store.update_user_role(core_admin["id"], "core_admin")
         _set_maintenance(app, True)
         before = _storage_files(tmp_path)
 
@@ -148,9 +189,12 @@ def test_maintenance_rejects_new_intake_before_quota_storage_or_queue(tmp_path):
             },
         )
         _assert_maintenance(cdn_submission)
-        assert store.get_owned_plugin_by_name(
-            store.get_user_by_github_login("alice")["id"], "astrbot_plugin_cdn_new"
-        ) is None
+        assert (
+            store.get_owned_plugin_by_name(
+                store.get_user_by_github_login("alice")["id"], "astrbot_plugin_cdn_new"
+            )
+            is None
+        )
 
         plain_submission = client.post(
             "/v1/plugins/submissions",
@@ -195,49 +239,6 @@ def test_maintenance_rejects_new_intake_before_quota_storage_or_queue(tmp_path):
             )
         )
 
-        for path, payload in (
-            (
-                "/v1/core-admin/review-policies",
-                {
-                    "version": "policy-maintenance-v1",
-                    "policy": _policy_payload(),
-                    "reason": "maintenance",
-                    "idempotency_key": "maintenance-policy-create",
-                },
-            ),
-            (
-                "/v1/core-admin/review-policies/policy-1/validate",
-                {"reason": "maintenance", "idempotency_key": "maintenance-policy-validate"},
-            ),
-            (
-                "/v1/core-admin/review-policies/policy-1/activate",
-                {"reason": "maintenance", "idempotency_key": "maintenance-policy-activate"},
-            ),
-            (
-                "/v1/core-admin/review-policies/policy-1/retire",
-                {"reason": "maintenance", "idempotency_key": "maintenance-policy-retire"},
-            ),
-            (
-                "/v1/core-admin/review-policies/policy-1/rollback",
-                {"reason": "maintenance", "idempotency_key": "maintenance-policy-rollback"},
-            ),
-        ):
-            _assert_maintenance(
-                client.post(path, headers={"x-dev-github-login": "core"}, json=payload)
-            )
-        assert (
-            client.get(
-                "/v1/admin/review-policies/active", headers={"x-dev-github-login": "reviewer"}
-            ).status_code
-            == 200
-        )
-        assert (
-            client.get(
-                "/v1/core-admin/review-policies", headers={"x-dev-github-login": "core"}
-            ).status_code
-            == 200
-        )
-
         disabled = client.patch(
             f"/v1/plugins/{plugin['id']}/cdn",
             headers={"x-dev-github-login": "alice"},
@@ -279,18 +280,45 @@ def test_maintenance_rejects_new_intake_before_quota_storage_or_queue(tmp_path):
 def test_accepted_jobs_and_manual_approval_publish_during_maintenance(tmp_path):
     app, store = _market(tmp_path, rpm="0")
     with TestClient(app) as client:
+        runtime = app.state.artifact_runtime
+        asyncio.run(_activate_compatible_policy(runtime.repository))
+        market_pem, peer_pub_pem, _, peer_priv = _pem_pair()
+        ext_settings = _external_settings(
+            tmp_path / "external",
+            market_pem=market_pem,
+            peer_pub_pem=peer_pub_pem,
+        ).artifacts.external_review
+        ext_client = ExternalReviewClient(
+            ext_settings,
+            transport=_make_external_transport(repository=runtime.repository, peer_priv=peer_priv),
+        )
+        runtime.job_runner.redis_client = _MemoryRedis()
+        runtime.job_runner.configure_advanced_review(True)
+        runtime.job_runner.update_external_review_settings(
+            ext_settings, external_review_client=ext_client
+        )
+
         plugin = _register(client)
         reviewer = store.upsert_github_user({"id": "200", "login": "reviewer", "name": "R"})
         store.update_user_role(reviewer["id"], "admin")
         uploaded = _upload(client, plugin["id"])
         assert uploaded.status_code == 202, uploaded.text
         artifact_id = uploaded.json()["artifact"]["id"]
-        runtime = app.state.artifact_runtime
+        archive_sha256 = uploaded.json()["artifact"]["archive_sha256"]
         assert asyncio.run(runtime.job_runner.run_once()) == 1
         assert asyncio.run(runtime.job_runner.run_once()) == 1
-        assert asyncio.run(runtime.repository.get_artifact(artifact_id))[
-            "review_status"
-        ] == "pending_review"
+        assert asyncio.run(runtime.job_runner.run_once()) == 1
+        req = asyncio.run(runtime.repository.get_active_external_review_request(artifact_id))
+        assert req is not None
+        runtime.repository.external_review_requests[req["request_id"]]["next_reconcile_at"] = (
+            datetime.now(UTC) - timedelta(seconds=1)
+        ).isoformat()
+        assert asyncio.run(runtime.job_runner.run_once()) == 1
+        assert asyncio.run(runtime.job_runner.run_once()) == 1
+        assert (
+            asyncio.run(runtime.repository.get_artifact(artifact_id))["review_status"]
+            == "pending_review"
+        )
 
         _set_maintenance(app, True)
         comment = client.post(
@@ -299,7 +327,7 @@ def test_accepted_jobs_and_manual_approval_publish_during_maintenance(tmp_path):
             json={
                 "action": "comment",
                 "reason": "maintenance comment",
-                "archive_sha256": hashlib.sha256(plugin_zip()).hexdigest(),
+                "archive_sha256": archive_sha256,
                 "idempotency_key": "maintenance-comment",
             },
         )
@@ -310,7 +338,7 @@ def test_accepted_jobs_and_manual_approval_publish_during_maintenance(tmp_path):
             json={
                 "action": "manual_approve",
                 "reason": "maintenance approval",
-                "archive_sha256": hashlib.sha256(plugin_zip()).hexdigest(),
+                "archive_sha256": archive_sha256,
                 "confirmed": True,
                 "idempotency_key": "maintenance-approve",
             },
@@ -322,12 +350,13 @@ def test_accepted_jobs_and_manual_approval_publish_during_maintenance(tmp_path):
             for job in runtime.repository.jobs.values()
         )
         assert asyncio.run(runtime.job_runner.run_once()) == 1
-        detail = client.get(
-            f"/v1/artifacts/{artifact_id}", headers={"x-dev-github-login": "alice"}
-        )
+        detail = client.get(f"/v1/artifacts/{artifact_id}", headers={"x-dev-github-login": "alice"})
         assert detail.status_code == 200, detail.text
         assert detail.json()["artifact"]["publication_status"] == "published"
-        assert client.get("/v1/me/artifacts", headers={"x-dev-github-login": "alice"}).status_code == 200
+        assert (
+            client.get("/v1/me/artifacts", headers={"x-dev-github-login": "alice"}).status_code
+            == 200
+        )
 
 
 def test_cdn_worker_does_not_claim_during_maintenance_and_resumes_once(tmp_path, monkeypatch):
@@ -397,9 +426,7 @@ def test_cdn_worker_does_not_claim_during_maintenance_and_resumes_once(tmp_path,
         runtime.service.github.stream_archive = lambda _: byte_stream(plugin_zip())
 
         _set_maintenance(app, True)
-        paused = asyncio.run(
-            process_cdn_reviews(app, repository_loader=loader, limit=2)
-        )
+        paused = asyncio.run(process_cdn_reviews(app, repository_loader=loader, limit=2))
         assert paused == 0
         assert claim_rows == []
         still = asyncio.run(subscriptions.get(plugin["id"]))
@@ -409,9 +436,7 @@ def test_cdn_worker_does_not_claim_during_maintenance_and_resumes_once(tmp_path,
         assert runtime.repository.jobs == {}
 
         _set_maintenance(app, False)
-        resumed = asyncio.run(
-            process_cdn_reviews(app, repository_loader=loader, limit=2)
-        )
+        resumed = asyncio.run(process_cdn_reviews(app, repository_loader=loader, limit=2))
         assert resumed == 1
         assert len(claim_rows) == 1 and len(claim_rows[0]) == 1
         claimed = claim_rows[0][0]
@@ -424,9 +449,7 @@ def test_cdn_worker_does_not_claim_during_maintenance_and_resumes_once(tmp_path,
         assert len(runtime.repository.artifacts) == 1
         assert len(runtime.repository.jobs) == 1
 
-        repeated = asyncio.run(
-            process_cdn_reviews(app, repository_loader=loader, limit=2)
-        )
+        repeated = asyncio.run(process_cdn_reviews(app, repository_loader=loader, limit=2))
         assert repeated == 0
         assert len(claim_rows) == 2 and claim_rows[1] == []
         assert len(runtime.repository.artifacts) == 1
@@ -521,7 +544,7 @@ def _post_hook(client: TestClient, event: str, action: str, *, delivery: str, **
 
 def test_github_app_webhook_authorization_changes_work_during_maintenance(tmp_path):
     app, store = _webhook_app(tmp_path, maintenance=True)
-    user = _seed_installation(store)
+    _seed_installation(store)
     with TestClient(app) as client:
         suspended = _post_hook(client, "installation", "suspend", delivery="maintenance-suspend")
         assert suspended.status_code == 200, suspended.text

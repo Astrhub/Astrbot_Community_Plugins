@@ -1,28 +1,28 @@
 from __future__ import annotations
 
-import hashlib
-import json
-from collections.abc import Mapping, Sequence
+import logging
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Any
 
-from .metadata_runtime import (
-    MINIMUM_STAGE,
-    SHADOW_STAGE,
-    SHADOW_TOOL,
-    precheck_selection,
-    runtime_units,
-)
-from .models import JobStatus, JobType, ReviewRunStatus, ReviewStatus
-from .policy import ReviewPolicyStage, ReviewPolicyV1, parse_review_policy
+from ..config import ExternalReviewSettings
+from ..github_app_recheck import store_call
+from .diff import DIFF_TOOL_VERSION
+from .external_review import build_external_review_request_record
+from .external_review_contract import MAX_ATTEMPT
+from .models import JobStatus, JobType, ReviewStatus
+from .policy import ReviewPolicyStage, parse_review_policy, policy_is_external_compatible
 from .repository import ArtifactRepository
-from .static_scan import RULESET_VERSION
-from .runner_contract import runtime_dispatch_id
+from .stages.diff_graph import diff_job_input_sha256
+
+LOGGER = logging.getLogger(__name__)
 
 ROUTING_STAGE_NAME = "routing"
 ROUTING_TOOL_VERSION = "routing-v1"
+_RESETTING_DECISION_ACTIONS = frozenset({"retry_review", "policy_migrate"})
 
 
 class StageState(StrEnum):
@@ -77,52 +77,7 @@ class OrchestrationResult:
     recorded_run_ids: tuple[str, ...]
     route_job_id: str | None
     waiting_on: tuple[str, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class _StageUnit:
-    stage: ReviewPolicyStage
-    name: str
-    job_type: JobType
-    run_type: str
-    target: Mapping[str, str]
-
-
-_STAGE_PHASES: tuple[tuple[ReviewPolicyStage, ...], ...] = (
-    (ReviewPolicyStage.STATIC,),
-    (ReviewPolicyStage.DIFF,),
-    (ReviewPolicyStage.IMPORT_GRAPH,),
-    (ReviewPolicyStage.CLAMAV, ReviewPolicyStage.YARA),
-    (ReviewPolicyStage.RUNTIME,),
-    (ReviewPolicyStage.DEPENDENCY,),
-    (ReviewPolicyStage.CATEGORY,),
-    (ReviewPolicyStage.LLM_PACKAGE,),
-    (ReviewPolicyStage.LLM_FILE,),
-    (ReviewPolicyStage.LLM_SUMMARY,),
-)
-_STAGE_PHASE = {
-    stage: phase_index for phase_index, stages in enumerate(_STAGE_PHASES) for stage in stages
-}
-_STAGE_JOB_TYPES = {
-    ReviewPolicyStage.STATIC: JobType.STATIC_SCAN,
-    ReviewPolicyStage.DIFF: JobType.DIFF_GRAPH,
-    ReviewPolicyStage.IMPORT_GRAPH: JobType.DIFF_GRAPH,
-    ReviewPolicyStage.CLAMAV: JobType.CLAMAV_SCAN,
-    ReviewPolicyStage.YARA: JobType.YARA_SCAN,
-    ReviewPolicyStage.RUNTIME: JobType.RUNTIME_DISPATCH,
-    ReviewPolicyStage.DEPENDENCY: JobType.DEPENDENCY_SCAN,
-    ReviewPolicyStage.CATEGORY: JobType.CATEGORY,
-    ReviewPolicyStage.LLM_PACKAGE: JobType.LLM_PACKAGE,
-    ReviewPolicyStage.LLM_FILE: JobType.LLM_FILE,
-    ReviewPolicyStage.LLM_SUMMARY: JobType.LLM_SUMMARY,
-}
-_ARTIFACT_TERMINAL_STATUSES = {
-    ReviewStatus.APPROVED.value,
-    ReviewStatus.REJECTED.value,
-    ReviewStatus.WITHDRAWN.value,
-    ReviewStatus.CHANGES_REQUESTED.value,
-    ReviewStatus.PROCESSING_FAILED.value,
-}
+    blocked_reason: str = ""
 
 
 class ReviewOrchestrator:
@@ -130,557 +85,620 @@ class ReviewOrchestrator:
         self,
         repository: ArtifactRepository,
         *,
-        tool_snapshots: Mapping[ReviewPolicyStage | str, StageToolSnapshot],
+        tool_snapshots: Mapping[ReviewPolicyStage | str, StageToolSnapshot] | None = None,
+        external_review_settings: ExternalReviewSettings | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.repository = repository
         self.tool_snapshots = {
-            ReviewPolicyStage(str(stage)): snapshot for stage, snapshot in tool_snapshots.items()
+            ReviewPolicyStage(str(stage)): snapshot
+            for stage, snapshot in (tool_snapshots or {}).items()
         }
+        self.external_review_settings = external_review_settings
+        self._clock = clock or (lambda: datetime.now(UTC))
 
     async def reconcile(self, artifact_id: str) -> OrchestrationResult:
         artifact = await self.repository.get_artifact(artifact_id)
         if artifact is None:
-            raise ValueError("artifact_not_found")
+            return _empty_result(artifact_id)
         policy_version_id = str(artifact.get("policy_version_id") or "")
+        if str(artifact.get("review_status") or "") != ReviewStatus.SCANNING.value:
+            return _empty_result(artifact_id, policy_version_id=policy_version_id)
+
         if not policy_version_id:
-            raise ValueError("review_policy_unavailable")
+            LOGGER.warning("Artifact %s has no bound review policy snapshot", artifact_id)
+            return _blocked_result(
+                artifact_id,
+                policy_version_id="",
+                stage_states={"policy": StageState.BLOCKED},
+                waiting_on=("review_policy_unavailable",),
+                reason="review_policy_unavailable",
+            )
         policy_record = await self.repository.get_review_policy(policy_version_id)
         if policy_record is None:
-            raise ValueError("review_policy_unavailable")
-        policy = parse_review_policy(policy_record.get("policy") or {})
+            LOGGER.warning(
+                "Bound review policy %s for artifact %s could not be loaded",
+                policy_version_id,
+                artifact_id,
+            )
+            return _blocked_result(
+                artifact_id,
+                policy_version_id=policy_version_id,
+                stage_states={"policy": StageState.BLOCKED},
+                waiting_on=("review_policy_unavailable",),
+                reason="review_policy_unavailable",
+            )
+        try:
+            policy = parse_review_policy(policy_record.get("policy") or {})
+        except Exception:
+            LOGGER.warning(
+                "Bound review policy %s for artifact %s is invalid",
+                policy_version_id,
+                artifact_id,
+            )
+            return _blocked_result(
+                artifact_id,
+                policy_version_id=policy_version_id,
+                stage_states={"policy": StageState.BLOCKED},
+                waiting_on=("review_policy_invalid",),
+                reason="review_policy_invalid",
+            )
+        compatible, incompatible = policy_is_external_compatible(policy)
+        if not compatible:
+            LOGGER.warning(
+                "Artifact %s policy %s uses retired stages (%s); external review dispatch halted",
+                artifact_id,
+                policy_version_id,
+                ", ".join(incompatible),
+            )
+            return _blocked_result(
+                artifact_id,
+                policy_version_id=policy_version_id,
+                stage_states={"policy": StageState.BLOCKED},
+                waiting_on=("artifact_policy_incompatible",),
+                reason=f"artifact_policy_incompatible:{','.join(incompatible)}",
+            )
+
         runs = await self.repository.list_review_runs(artifact_id, include_shadow=True)
         jobs = await self.repository.list_artifact_jobs(artifact_id)
-        selection = precheck_selection(runs, policy_version_id)
-        units = _stage_units(policy, selection)
-        unit_states = {
-            unit.name: self._unit_state(
-                artifact_id,
-                unit,
+        existing_job_ids = {str(job["id"]) for job in jobs}
+
+        completed_diff = any(
+            run.get("type") == "diff"
+            and run.get("status") == "succeeded"
+            and str(run.get("policy_version_id") or "") == policy_version_id
+            for run in runs
+        )
+        if not completed_diff:
+            return await self._reconcile_diff(
+                artifact=artifact,
+                policy_version_id=policy_version_id,
+                jobs=jobs,
+                existing_job_ids=existing_job_ids,
+            )
+
+        requests = await self.repository.list_external_review_requests(artifact_id)
+        active_request = next(
+            (item for item in requests if item.get("request_state") == "active"),
+            None,
+        )
+        if active_request is not None:
+            return await self._reconcile_active_external_request(
+                artifact_id=artifact_id,
+                policy_version_id=policy_version_id,
+                active_request=active_request,
+                jobs=jobs,
+                existing_job_ids=existing_job_ids,
+            )
+
+        decisions = await self.repository.list_review_decisions(artifact_id)
+        terminal_request = _current_terminal_request(
+            requests=requests,
+            decisions=decisions,
+            policy_version_id=policy_version_id,
+        )
+        if terminal_request is not None:
+            return await self._reconcile_terminal_external_request(
+                artifact_id=artifact_id,
+                policy_version_id=policy_version_id,
+                terminal_request=terminal_request,
+                jobs=jobs,
+                existing_job_ids=existing_job_ids,
+            )
+
+        return await self._register_new_external_request(
+            artifact=artifact,
+            policy_record=policy_record,
+            policy_version_id=policy_version_id,
+            runs=runs,
+            requests=requests,
+            existing_job_ids=existing_job_ids,
+        )
+
+    async def _reconcile_diff(
+        self,
+        *,
+        artifact: Mapping[str, Any],
+        policy_version_id: str,
+        jobs: list[dict[str, Any]],
+        existing_job_ids: set[str],
+    ) -> OrchestrationResult:
+        artifact_id = str(artifact["id"])
+        diff_key = f"diff:{artifact_id}:{policy_version_id}"
+        matching_job = next(
+            (
+                job
+                for job in reversed(jobs)
+                if job.get("type") == JobType.DIFF_GRAPH.value
+                and str(job.get("policy_version_id") or "") == policy_version_id
+                and (_job_stage_name(job) == "diff" or job.get("idempotency_key") == diff_key)
+            ),
+            None,
+        )
+        if matching_job is not None:
+            status = str(matching_job.get("status") or "")
+            if status in {JobStatus.QUEUED.value, JobStatus.RUNNING.value}:
+                return OrchestrationResult(
+                    artifact_id=artifact_id,
+                    policy_version_id=policy_version_id,
+                    stage_states=MappingProxyType({"diff": StageState.RUNNING}),
+                    enqueued_job_ids=(),
+                    recorded_run_ids=(),
+                    route_job_id=None,
+                    waiting_on=("diff",),
+                )
+            return OrchestrationResult(
+                artifact_id=artifact_id,
+                policy_version_id=policy_version_id,
+                stage_states=MappingProxyType({"diff": StageState.FAILED}),
+                enqueued_job_ids=(),
+                recorded_run_ids=(),
+                route_job_id=None,
+                waiting_on=("diff",),
+                blocked_reason="diff_job_failed_without_run",
+            )
+
+        job = await self.repository.enqueue_job(
+            {
+                "artifact_id": artifact_id,
+                "type": JobType.DIFF_GRAPH.value,
+                "payload": {
+                    "stage": "diff",
+                    "tool_version": DIFF_TOOL_VERSION,
+                    "input_sha256": diff_job_input_sha256(artifact, policy_version_id),
+                },
+                "max_attempts": 3,
+                "idempotency_key": diff_key,
+                "policy_version_id": policy_version_id,
+                "stage_name": "diff",
+            }
+        )
+        job_id = str(job["id"])
+        enqueued = (job_id,) if job_id not in existing_job_ids else ()
+        return OrchestrationResult(
+            artifact_id=artifact_id,
+            policy_version_id=policy_version_id,
+            stage_states=MappingProxyType({"diff": StageState.RUNNING}),
+            enqueued_job_ids=enqueued,
+            recorded_run_ids=(),
+            route_job_id=None,
+            waiting_on=("diff",),
+        )
+
+    async def _reconcile_active_external_request(
+        self,
+        *,
+        artifact_id: str,
+        policy_version_id: str,
+        active_request: Mapping[str, Any],
+        jobs: list[dict[str, Any]],
+        existing_job_ids: set[str],
+    ) -> OrchestrationResult:
+        request_id = str(active_request["request_id"])
+        if str(active_request.get("policy_version_id") or "") != policy_version_id:
+            LOGGER.warning(
+                "Active external review request %s policy %s does not match artifact policy %s",
+                request_id,
+                active_request.get("policy_version_id"),
                 policy_version_id,
-                runs,
-                jobs,
             )
-            for unit in units
-        }
-        enqueued_job_ids: list[str] = []
-        recorded_run_ids: list[str] = []
-        waiting_on: set[str] = set()
-
-        if str(artifact.get("review_status") or "") not in _ARTIFACT_TERMINAL_STATUSES:
-            required = set(policy.required_stages)
-            for phase_index, phase in enumerate(_STAGE_PHASES):
-                phase_stages = [stage for stage in phase if stage in required]
-                for stage in phase_stages:
-                    dependency_states = {
-                        dependency.value: _aggregate_stage_state(
-                            dependency,
-                            units,
-                            unit_states,
-                        )
-                        for dependency in required
-                        if _STAGE_PHASE[dependency] < phase_index
-                    }
-                    incomplete_dependencies = {
-                        name: state
-                        for name, state in dependency_states.items()
-                        if state not in TERMINAL_STAGE_STATES
-                    }
-                    if incomplete_dependencies:
-                        waiting_on.update(incomplete_dependencies)
-                        continue
-                    blocking_dependencies = {
-                        name: state
-                        for name, state in dependency_states.items()
-                        if state != StageState.COMPLETED
-                    }
-                    for unit in [item for item in units if item.stage == stage]:
-                        if unit_states[unit.name] != StageState.PENDING:
-                            continue
-                        tool = self._unit_tool(unit)
-                        if blocking_dependencies:
-                            reason = _upstream_reason(blocking_dependencies)
-                            run = await self._record_synthetic_outcome(
-                                artifact,
-                                policy_version_id,
-                                unit,
-                                tool,
-                                state=StageState.SKIPPED,
-                                reason=reason,
-                                upstream=blocking_dependencies,
-                                selection=selection,
-                            )
-                            unit_states[unit.name] = StageState.SKIPPED
-                            recorded_run_ids.append(str(run["id"]))
-                            runs.append(run)
-                            continue
-                        if not tool.ready:
-                            run = await self._record_synthetic_outcome(
-                                artifact,
-                                policy_version_id,
-                                unit,
-                                tool,
-                                state=StageState.DEGRADED,
-                                reason="stage_tool_unavailable",
-                                upstream={},
-                                selection=selection,
-                            )
-                            unit_states[unit.name] = StageState.DEGRADED
-                            recorded_run_ids.append(str(run["id"]))
-                            runs.append(run)
-                            continue
-                        job = await self._enqueue_stage_job(
-                            artifact,
-                            policy_version_id,
-                            unit,
-                            tool,
-                        )
-                        if str(job["id"]) not in {str(item["id"]) for item in jobs}:
-                            enqueued_job_ids.append(str(job["id"]))
-                            jobs.append(job)
-                        unit_states[unit.name] = StageState.RUNNING
-
-        stage_states = {
-            stage.value: _aggregate_stage_state(stage, units, unit_states)
-            for stage in policy.required_stages
-        }
-        route_job = _find_route_job(jobs, artifact_id, policy_version_id)
-        gates = {name: state for name, state in unit_states.items() if name != SHADOW_STAGE}
-        all_terminal = all(state in TERMINAL_STAGE_STATES for state in gates.values())
-        if (
-            str(artifact.get("review_status") or "") not in _ARTIFACT_TERMINAL_STATUSES
-            and all_terminal
-        ):
-            route_job = await self._enqueue_route_job(artifact, policy_version_id, gates)
-            if str(route_job["id"]) not in {str(item["id"]) for item in jobs}:
-                enqueued_job_ids.append(str(route_job["id"]))
-                jobs.append(route_job)
-        elif not all_terminal:
-            waiting_on.update(
-                name for name, state in unit_states.items() if state not in TERMINAL_STAGE_STATES
+            return _blocked_result(
+                artifact_id,
+                policy_version_id=policy_version_id,
+                stage_states={"diff": StageState.COMPLETED, "external_review": StageState.BLOCKED},
+                waiting_on=("external_review_policy_mismatch",),
+                reason="external_review_policy_mismatch",
             )
+
+        phase = str(active_request.get("phase") or "")
+        dispatch_key = f"external-dispatch:{request_id}"
+        enqueued: tuple[str, ...] = ()
+        if phase == "pending_dispatch":
+            matching_dispatch = next(
+                (
+                    job
+                    for job in reversed(jobs)
+                    if job.get("type") == JobType.EXTERNAL_REVIEW_DISPATCH.value
+                    and (
+                        job.get("idempotency_key") == dispatch_key
+                        or str((job.get("payload") or {}).get("request_id") or "") == request_id
+                    )
+                ),
+                None,
+            )
+            if matching_dispatch is None:
+                job = await self.repository.enqueue_job(
+                    {
+                        "artifact_id": artifact_id,
+                        "type": JobType.EXTERNAL_REVIEW_DISPATCH.value,
+                        "payload": {
+                            "request_id": request_id,
+                            "attempt": int(active_request.get("attempt") or 1),
+                            "reviewer_id": str(active_request.get("reviewer_id") or ""),
+                        },
+                        "max_attempts": 5,
+                        "idempotency_key": dispatch_key,
+                        "policy_version_id": policy_version_id,
+                        "stage_name": "external_review_dispatch",
+                    }
+                )
+                job_id = str(job["id"])
+                if job_id not in existing_job_ids:
+                    enqueued = (job_id,)
+            elif str(matching_dispatch.get("status") or "") == JobStatus.FAILED.value:
+                return _blocked_result(
+                    artifact_id,
+                    policy_version_id=policy_version_id,
+                    stage_states={
+                        "diff": StageState.COMPLETED,
+                        "external_review": StageState.FAILED,
+                    },
+                    waiting_on=("external_review",),
+                    reason=str(
+                        matching_dispatch.get("last_error_code")
+                        or "external_review_dispatch_failed"
+                    ),
+                )
 
         return OrchestrationResult(
             artifact_id=artifact_id,
             policy_version_id=policy_version_id,
-            stage_states=MappingProxyType(stage_states),
-            enqueued_job_ids=tuple(enqueued_job_ids),
-            recorded_run_ids=tuple(recorded_run_ids),
-            route_job_id=str(route_job["id"]) if route_job else None,
-            waiting_on=tuple(sorted(waiting_on)),
+            stage_states=MappingProxyType(
+                {"diff": StageState.COMPLETED, "external_review": StageState.RUNNING}
+            ),
+            enqueued_job_ids=enqueued,
+            recorded_run_ids=(),
+            route_job_id=None,
+            waiting_on=("external_review",),
         )
 
-    def _unit_state(
+    async def _reconcile_terminal_external_request(
         self,
+        *,
         artifact_id: str,
-        unit: _StageUnit,
         policy_version_id: str,
-        runs: Sequence[Mapping[str, Any]],
-        jobs: Sequence[Mapping[str, Any]],
-    ) -> StageState:
-        tool = self._unit_tool(unit)
-        latest_run = _latest_unit_run(unit, policy_version_id, tool.version, runs)
-        job_key = _stage_key(
-            "job",
-            artifact_id=artifact_id,
-            policy_version_id=policy_version_id,
-            stage_name=unit.name,
-            tool_version=tool.version,
-        )
-        matching_job = next(
-            (job for job in reversed(jobs) if job.get("idempotency_key") == job_key),
+        terminal_request: Mapping[str, Any],
+        jobs: list[dict[str, Any]],
+        existing_job_ids: set[str],
+    ) -> OrchestrationResult:
+        request_id = str(terminal_request["request_id"])
+        route_key = f"route:{artifact_id}:{policy_version_id}:{request_id}"
+        existing_route = next(
+            (
+                job
+                for job in reversed(jobs)
+                if job.get("type") == JobType.ROUTE_REVIEW.value
+                and job.get("idempotency_key") == route_key
+            ),
             None,
         )
-        if matching_job is None and unit.stage == ReviewPolicyStage.STATIC:
-            matching_job = next(
-                (
-                    job
-                    for job in reversed(jobs)
-                    if job.get("type") == JobType.STATIC_SCAN.value
-                    and str(job.get("policy_version_id") or "") == policy_version_id
-                ),
-                None,
-            )
-        active_job = matching_job and matching_job.get("status") in {
-            JobStatus.QUEUED.value,
-            JobStatus.RUNNING.value,
-        }
-        if latest_run is not None:
-            run_state = _run_state(latest_run)
-            synthetic = bool((latest_run.get("coverage") or {}).get("synthetic"))
-            if run_state in TERMINAL_STAGE_STATES and not (synthetic and active_job):
-                return run_state
-            if run_state == StageState.RUNNING and _active_runtime_collect_job(
-                artifact_id,
-                unit,
-                policy_version_id,
-                latest_run,
-                jobs,
-            ):
-                return StageState.RUNNING
-        if active_job:
-            return StageState.RUNNING
-        if matching_job is not None:
-            return StageState.FAILED
-        if latest_run is not None:
-            return StageState.FAILED
-        return StageState.PENDING
-
-    def _unit_tool(self, unit: _StageUnit) -> StageToolSnapshot:
-        tool = self._tool_snapshot(unit.stage)
-        if unit.name in {MINIMUM_STAGE, SHADOW_STAGE}:
-            return StageToolSnapshot(
-                "metadata-runtime-v1", tool.ready, tool.reason, tool.max_attempts
-            )
-        return tool
-
-    def _tool_snapshot(self, stage: ReviewPolicyStage) -> StageToolSnapshot:
-        if stage == ReviewPolicyStage.STATIC:
-            return self.tool_snapshots.get(stage) or StageToolSnapshot(RULESET_VERSION)
-        return self.tool_snapshots.get(stage) or StageToolSnapshot(
-            "unconfigured",
-            ready=False,
-            reason=f"{stage.value}_tool_not_configured",
-        )
-
-    async def _enqueue_stage_job(
-        self,
-        artifact: Mapping[str, Any],
-        policy_version_id: str,
-        unit: _StageUnit,
-        tool: StageToolSnapshot,
-    ) -> dict[str, Any]:
-        input_sha256 = _stage_input_sha256(artifact, policy_version_id, unit, tool.version)
-        return await self.repository.enqueue_job(
-            {
-                "artifact_id": artifact["id"],
-                "type": unit.job_type.value,
-                "payload": {
-                    "stage": unit.stage.value,
-                    "stage_name": unit.name,
-                    "tool_version": tool.version,
-                    "input_sha256": input_sha256,
-                    "artifact_sha256": artifact.get("archive_sha256") or "",
-                    "tree_sha256": artifact.get("tree_sha256") or "",
-                    "target": dict(unit.target),
-                },
-                "max_attempts": tool.max_attempts,
-                "idempotency_key": _stage_key(
-                    "job",
-                    artifact_id=str(artifact["id"]),
-                    policy_version_id=policy_version_id,
-                    stage_name=unit.name,
-                    tool_version=tool.version,
-                ),
-                "policy_version_id": policy_version_id,
-                "stage_name": unit.name,
-            }
-        )
-
-    async def _record_synthetic_outcome(
-        self,
-        artifact: Mapping[str, Any],
-        policy_version_id: str,
-        unit: _StageUnit,
-        tool: StageToolSnapshot,
-        *,
-        state: StageState,
-        reason: str,
-        upstream: Mapping[str, StageState],
-        selection: Mapping[str, Any],
-    ) -> dict[str, Any]:
-        input_sha256 = _stage_input_sha256(artifact, policy_version_id, unit, tool.version)
-        coverage = {
-            "outcome": state.value,
-            "complete": False,
-            "synthetic": True,
-            "reason": reason,
-            "stage": unit.stage.value,
-            "stage_name": unit.name,
-            "upstream": {name: value.value for name, value in sorted(upstream.items())},
-        }
-        if unit.name in {MINIMUM_STAGE, SHADOW_STAGE}:
-            coverage["runtime_selection"] = selection
-        if not tool.ready:
-            coverage["tool_reason"] = tool.reason
-        return await self.repository.create_review_run(
-            {
-                "artifact_id": artifact["id"],
-                "type": unit.run_type,
-                "status": ReviewRunStatus.CANCELLED.value,
-                "attempt": 1,
-                "tool_name": SHADOW_TOOL if unit.name == SHADOW_STAGE else unit.stage.value,
-                "tool_version": tool.version,
-                "policy_version_id": policy_version_id,
-                "input_sha256": input_sha256,
-                "coverage": coverage,
-                "summary": f"Stage {unit.name} was not executed: {reason}",
-                "error_code": reason,
-                "astrbot_version": unit.target.get("astrbot", ""),
-                "python_version": unit.target.get("python", ""),
-                "idempotency_key": _stage_key(
-                    f"synthetic:{state.value}:{reason}",
-                    artifact_id=str(artifact["id"]),
-                    policy_version_id=policy_version_id,
-                    stage_name=unit.name,
-                    tool_version=tool.version,
-                ),
-            }
-        )
-
-    async def _enqueue_route_job(
-        self,
-        artifact: Mapping[str, Any],
-        policy_version_id: str,
-        unit_states: Mapping[str, StageState],
-    ) -> dict[str, Any]:
-        return await self.repository.enqueue_job(
-            {
-                "artifact_id": artifact["id"],
-                "type": JobType.ROUTE_REVIEW.value,
-                "payload": {
-                    "stage": ROUTING_STAGE_NAME,
-                    "tool_version": ROUTING_TOOL_VERSION,
-                    "stage_states": {
-                        name: state.value for name, state in sorted(unit_states.items())
+        if existing_route is None:
+            route_job = await self.repository.enqueue_job(
+                {
+                    "artifact_id": artifact_id,
+                    "type": JobType.ROUTE_REVIEW.value,
+                    "payload": {
+                        "stage": ROUTING_STAGE_NAME,
+                        "tool_version": ROUTING_TOOL_VERSION,
+                        "request_id": request_id,
+                        "terminal_status": str(terminal_request.get("terminal_status") or ""),
                     },
+                    "max_attempts": 3,
+                    "idempotency_key": route_key,
+                    "policy_version_id": policy_version_id,
+                    "stage_name": ROUTING_STAGE_NAME,
+                }
+            )
+        else:
+            route_job = existing_route
+
+        route_job_id = str(route_job["id"])
+        enqueued = (route_job_id,) if route_job_id not in existing_job_ids else ()
+        routing_state = (
+            StageState.COMPLETED
+            if route_job.get("status") == JobStatus.SUCCEEDED.value
+            else StageState.RUNNING
+        )
+        return OrchestrationResult(
+            artifact_id=artifact_id,
+            policy_version_id=policy_version_id,
+            stage_states=MappingProxyType(
+                {
+                    "diff": StageState.COMPLETED,
+                    "external_review": _terminal_request_stage_state(terminal_request),
+                    ROUTING_STAGE_NAME: routing_state,
+                }
+            ),
+            enqueued_job_ids=enqueued,
+            recorded_run_ids=(),
+            route_job_id=route_job_id,
+            waiting_on=(),
+        )
+
+    async def _register_new_external_request(
+        self,
+        *,
+        artifact: Mapping[str, Any],
+        policy_record: Mapping[str, Any],
+        policy_version_id: str,
+        runs: list[dict[str, Any]],
+        requests: list[dict[str, Any]],
+        existing_job_ids: set[str],
+    ) -> OrchestrationResult:
+        artifact_id = str(artifact["id"])
+        settings = self.external_review_settings
+        if settings is None or not settings.configured:
+            errors = (
+                settings.validation_errors()
+                if settings is not None
+                else ("external_review_not_configured",)
+            )
+            LOGGER.warning(
+                "External review is not configured for artifact %s: %s",
+                artifact_id,
+                ", ".join(errors),
+            )
+            return _blocked_result(
+                artifact_id,
+                policy_version_id=policy_version_id,
+                stage_states={
+                    "diff": StageState.COMPLETED,
+                    "external_review": StageState.DEGRADED,
                 },
-                "max_attempts": 3,
-                "idempotency_key": _stage_key(
-                    "job",
-                    artifact_id=str(artifact["id"]),
-                    policy_version_id=policy_version_id,
-                    stage_name=ROUTING_STAGE_NAME,
-                    tool_version=ROUTING_TOOL_VERSION,
-                ),
-                "policy_version_id": policy_version_id,
-                "stage_name": ROUTING_STAGE_NAME,
-            }
+                waiting_on=errors,
+                reason=errors[0],
+            )
+
+        precheck_run = _latest_precheck_run(runs, policy_version_id)
+        if precheck_run is None:
+            LOGGER.warning(
+                "Artifact %s has no completed precheck run for external review dispatch",
+                artifact_id,
+            )
+            return _blocked_result(
+                artifact_id,
+                policy_version_id=policy_version_id,
+                stage_states={
+                    "diff": StageState.COMPLETED,
+                    "external_review": StageState.BLOCKED,
+                },
+                waiting_on=("precheck_run_missing",),
+                reason="precheck_run_missing",
+            )
+
+        attempt = max((int(item.get("attempt") or 0) for item in requests), default=0) + 1
+        if attempt > MAX_ATTEMPT:
+            return _blocked_result(
+                artifact_id,
+                policy_version_id=policy_version_id,
+                stage_states={
+                    "diff": StageState.COMPLETED,
+                    "external_review": StageState.BLOCKED,
+                },
+                waiting_on=("external_review_max_attempts_exceeded",),
+                reason="external_review_max_attempts_exceeded",
+            )
+
+        plugin = await _load_plugin_snapshot(self.repository, artifact)
+        base_artifact = (
+            await self.repository.get_artifact(str(artifact["base_artifact_id"]))
+            if artifact.get("base_artifact_id")
+            else None
+        )
+        now = self._clock()
+        request_payload = build_external_review_request_record(
+            artifact=artifact,
+            plugin=plugin,
+            precheck_run=precheck_run,
+            policy_row=policy_record,
+            base_artifact=base_artifact,
+            settings=settings,
+            attempt=attempt,
+            now=now,
+        )
+        request_id = str(request_payload["request_id"])
+        dispatch_key = f"external-dispatch:{request_id}"
+        job_payload = {
+            "request_id": request_id,
+            "attempt": attempt,
+            "reviewer_id": str(request_payload["reviewer_id"]),
+            "policy_version_id": policy_version_id,
+        }
+        registered = await self.repository.register_external_review_dispatch(
+            artifact_id=artifact_id,
+            request_payload=request_payload,
+            job_payload=job_payload,
+            idempotency_key=dispatch_key,
+        )
+        job = registered.get("job") if isinstance(registered, Mapping) else None
+        job_id = str((job or registered).get("id") or "") if isinstance(registered, Mapping) else ""
+        enqueued = (job_id,) if job_id and job_id not in existing_job_ids else ()
+        return OrchestrationResult(
+            artifact_id=artifact_id,
+            policy_version_id=policy_version_id,
+            stage_states=MappingProxyType(
+                {"diff": StageState.COMPLETED, "external_review": StageState.RUNNING}
+            ),
+            enqueued_job_ids=enqueued,
+            recorded_run_ids=(),
+            route_job_id=None,
+            waiting_on=("external_review",),
         )
 
 
 def review_run_type_for_job(job: Mapping[str, Any]) -> str | None:
     payload = job.get("payload") if isinstance(job.get("payload"), Mapping) else {}
-    stage_name = str(payload.get("stage") or job.get("stage_name") or "")
-    if stage_name == ROUTING_STAGE_NAME:
-        return ROUTING_STAGE_NAME
-    try:
-        return ReviewPolicyStage(stage_name).value
-    except ValueError:
-        pass
     job_type = str(job.get("type") or "")
-    return {
-        JobType.PRECHECK.value: "precheck",
-        JobType.STATIC_SCAN.value: ReviewPolicyStage.STATIC.value,
-        JobType.DIFF_GRAPH.value: ReviewPolicyStage.DIFF.value,
-        JobType.CLAMAV_SCAN.value: ReviewPolicyStage.CLAMAV.value,
-        JobType.YARA_SCAN.value: ReviewPolicyStage.YARA.value,
-        JobType.RUNTIME_DISPATCH.value: ReviewPolicyStage.RUNTIME.value,
-        JobType.RUNTIME_COLLECT.value: ReviewPolicyStage.RUNTIME.value,
-        JobType.DEPENDENCY_SCAN.value: ReviewPolicyStage.DEPENDENCY.value,
-        JobType.CATEGORY.value: ReviewPolicyStage.CATEGORY.value,
-        JobType.LLM_PACKAGE.value: ReviewPolicyStage.LLM_PACKAGE.value,
-        JobType.LLM_FILE.value: ReviewPolicyStage.LLM_FILE.value,
-        JobType.LLM_SUMMARY.value: ReviewPolicyStage.LLM_SUMMARY.value,
-        JobType.ROUTE_REVIEW.value: ROUTING_STAGE_NAME,
-    }.get(job_type)
-
-
-def _stage_units(policy: ReviewPolicyV1, selection: Mapping[str, Any]) -> tuple[_StageUnit, ...]:
-    units: list[_StageUnit] = []
-    for phase in _STAGE_PHASES:
-        for stage in phase:
-            if stage not in policy.required_stages:
-                continue
-            if stage == ReviewPolicyStage.RUNTIME:
-                for target in runtime_units(policy, selection, shadow=True):
-                    units.append(
-                        _StageUnit(
-                            stage=stage,
-                            name=target.name,
-                            job_type=_STAGE_JOB_TYPES[stage],
-                            run_type=stage.value,
-                            target=MappingProxyType(
-                                {"astrbot": target.astrbot, "python": target.python}
-                            ),
-                        )
-                    )
-                continue
-            units.append(
-                _StageUnit(
-                    stage=stage,
-                    name=stage.value,
-                    job_type=_STAGE_JOB_TYPES[stage],
-                    run_type=stage.value,
-                    target=MappingProxyType({}),
-                )
-            )
-    return tuple(units)
-
-
-def _latest_unit_run(
-    unit: _StageUnit,
-    policy_version_id: str,
-    tool_version: str,
-    runs: Sequence[Mapping[str, Any]],
-) -> Mapping[str, Any] | None:
-    for run in reversed(runs):
-        if (
-            str(run.get("type") or "") != unit.run_type
-            or str(run.get("policy_version_id") or "") != policy_version_id
-        ):
-            continue
-        coverage = run.get("coverage") if isinstance(run.get("coverage"), Mapping) else {}
-        run_stage_name = str(coverage.get("stage_name") or run.get("type") or "")
-        if unit.stage == ReviewPolicyStage.RUNTIME:
-            if (unit.name == SHADOW_STAGE) != (run.get("tool_name") == SHADOW_TOOL):
-                continue
-            if unit.name == MINIMUM_STAGE and run_stage_name != MINIMUM_STAGE:
-                continue
-            if str(run.get("astrbot_version") or "") != unit.target.get("astrbot") or str(
-                run.get("python_version") or ""
-            ) != unit.target.get("python"):
-                continue
-        elif run_stage_name != unit.name:
-            continue
-        if (
-            unit.stage != ReviewPolicyStage.STATIC
-            and str(run.get("tool_version") or "") != tool_version
-        ):
-            continue
-        return run
+    if job_type == JobType.PRECHECK.value:
+        return "precheck"
+    if job_type == JobType.DIFF_GRAPH.value:
+        stage_name = str(payload.get("stage") or job.get("stage_name") or "")
+        return ReviewPolicyStage.DIFF.value if stage_name in {"", "diff"} else None
+    if job_type == JobType.ROUTE_REVIEW.value:
+        return ROUTING_STAGE_NAME
+    if job_type in {
+        JobType.EXTERNAL_REVIEW_DISPATCH.value,
+        JobType.EXTERNAL_REVIEW_RECONCILE.value,
+    }:
+        return None
     return None
 
 
-def _run_state(run: Mapping[str, Any]) -> StageState:
-    coverage = run.get("coverage") if isinstance(run.get("coverage"), Mapping) else {}
-    outcome = str(coverage.get("outcome") or "")
-    if outcome in {state.value for state in TERMINAL_STAGE_STATES}:
-        return StageState(outcome)
-    status = str(run.get("status") or "")
-    if status == ReviewRunStatus.SUCCEEDED.value:
+def _empty_result(
+    artifact_id: str,
+    *,
+    policy_version_id: str = "",
+) -> OrchestrationResult:
+    return OrchestrationResult(
+        artifact_id=artifact_id,
+        policy_version_id=policy_version_id,
+        stage_states=MappingProxyType({}),
+        enqueued_job_ids=(),
+        recorded_run_ids=(),
+        route_job_id=None,
+        waiting_on=(),
+    )
+
+
+def _blocked_result(
+    artifact_id: str,
+    *,
+    policy_version_id: str,
+    stage_states: Mapping[str, StageState],
+    waiting_on: tuple[str, ...],
+    reason: str,
+) -> OrchestrationResult:
+    return OrchestrationResult(
+        artifact_id=artifact_id,
+        policy_version_id=policy_version_id,
+        stage_states=MappingProxyType(dict(stage_states)),
+        enqueued_job_ids=(),
+        recorded_run_ids=(),
+        route_job_id=None,
+        waiting_on=waiting_on,
+        blocked_reason=reason,
+    )
+
+
+def _job_stage_name(job: Mapping[str, Any]) -> str:
+    payload = job.get("payload") if isinstance(job.get("payload"), Mapping) else {}
+    return str(payload.get("stage") or job.get("stage_name") or "")
+
+
+def _latest_precheck_run(
+    runs: list[dict[str, Any]],
+    policy_version_id: str,
+) -> Mapping[str, Any] | None:
+    preferred = next(
+        (
+            run
+            for run in reversed(runs)
+            if run.get("type") == "precheck"
+            and run.get("status") == "succeeded"
+            and str(run.get("policy_version_id") or "") == policy_version_id
+        ),
+        None,
+    )
+    if preferred is not None:
+        return preferred
+    return next(
+        (
+            run
+            for run in reversed(runs)
+            if run.get("type") == "precheck" and run.get("status") == "succeeded"
+        ),
+        None,
+    )
+
+
+async def _load_plugin_snapshot(
+    repository: ArtifactRepository,
+    artifact: Mapping[str, Any],
+) -> dict[str, Any]:
+    plugin_id = str(artifact.get("plugin_id") or "")
+    store = getattr(repository, "store", None)
+    if store is not None and hasattr(store, "get_plugin"):
+        plugin = await store_call(store, "get_plugin", plugin_id)
+        if isinstance(plugin, Mapping):
+            return dict(plugin)
+    listing = await repository.get_registered_plugin_metadata(plugin_id)
+    return {
+        "id": plugin_id,
+        "name": str(artifact.get("plugin_name") or plugin_id),
+        "repo": str(artifact.get("plugin_repo") or artifact.get("source_repo") or ""),
+        **dict(listing or {}),
+    }
+
+
+def _current_terminal_request(
+    *,
+    requests: list[dict[str, Any]],
+    decisions: list[dict[str, Any]],
+    policy_version_id: str,
+) -> Mapping[str, Any] | None:
+    latest_reset_at = max(
+        (
+            dt
+            for item in decisions
+            if item.get("action") in _RESETTING_DECISION_ACTIONS
+            and (dt := _parse_timestamp(item.get("created_at"))) is not None
+        ),
+        default=None,
+    )
+    for item in requests:
+        if item.get("request_state") != "terminal":
+            continue
+        if str(item.get("policy_version_id") or "") != policy_version_id:
+            continue
+        if latest_reset_at is not None:
+            request_at = _parse_timestamp(item.get("finished_at")) or _parse_timestamp(
+                item.get("created_at")
+            )
+            if request_at is None or request_at < latest_reset_at:
+                continue
+        return item
+    return None
+
+
+def _terminal_request_stage_state(request: Mapping[str, Any]) -> StageState:
+    terminal_status = str(request.get("terminal_status") or request.get("phase") or "")
+    if terminal_status == "completed":
         return StageState.COMPLETED
-    if status in {ReviewRunStatus.QUEUED.value, ReviewRunStatus.RUNNING.value}:
-        return StageState.RUNNING
+    if terminal_status == "degraded":
+        return StageState.DEGRADED
     return StageState.FAILED
 
 
-def _active_runtime_collect_job(
-    artifact_id: str,
-    unit: _StageUnit,
-    policy_version_id: str,
-    run: Mapping[str, Any],
-    jobs: Sequence[Mapping[str, Any]],
-) -> bool:
-    if unit.stage != ReviewPolicyStage.RUNTIME:
-        return False
-    run_id = str(run.get("id") or "")
-    if not run_id:
-        return False
-    expected_dispatch_id = runtime_dispatch_id(
-        run_id,
-        artifact_id,
-        str(run.get("astrbot_version") or ""),
-        str(run.get("python_version") or ""),
-        str(run.get("container_image_digest") or ""),
-    )
-    for job in reversed(jobs):
-        payload = job.get("payload") if isinstance(job.get("payload"), Mapping) else {}
-        if (
-            job.get("type") == JobType.RUNTIME_COLLECT.value
-            and str(job.get("policy_version_id") or "") == policy_version_id
-            and str(job.get("run_id") or payload.get("run_id") or "") == run_id
-            and str(job.get("stage_name") or payload.get("stage_name") or "") == unit.name
-            and str(payload.get("dispatch_id") or "") == expected_dispatch_id
-            and job.get("status") in {JobStatus.QUEUED.value, JobStatus.RUNNING.value}
-        ):
-            return True
-    return False
-
-
-def _aggregate_stage_state(
-    stage: ReviewPolicyStage,
-    units: Sequence[_StageUnit],
-    unit_states: Mapping[str, StageState],
-) -> StageState:
-    states = [unit_states[u.name] for u in units if u.stage == stage and u.name != SHADOW_STAGE]
-    if not states:
-        return StageState.PENDING
-    if any(state == StageState.PENDING for state in states):
-        return StageState.PENDING
-    if any(state == StageState.RUNNING for state in states):
-        return StageState.RUNNING
-    for state in (
-        StageState.BLOCKED,
-        StageState.DEGRADED,
-        StageState.FAILED,
-        StageState.SKIPPED,
-    ):
-        if state in states:
-            return state
-    return StageState.COMPLETED
-
-
-def _upstream_reason(states: Mapping[str, StageState]) -> str:
-    for state, reason in (
-        (StageState.BLOCKED, "upstream_blocked"),
-        (StageState.DEGRADED, "upstream_degraded"),
-        (StageState.FAILED, "upstream_failed"),
-        (StageState.SKIPPED, "upstream_incomplete"),
-    ):
-        if state in states.values():
-            return reason
-    return "upstream_incomplete"
-
-
-def _stage_input_sha256(
-    artifact: Mapping[str, Any],
-    policy_version_id: str,
-    unit: _StageUnit,
-    tool_version: str,
-) -> str:
-    payload = {
-        "artifact_id": artifact["id"],
-        "archive_sha256": artifact.get("archive_sha256") or "",
-        "base_artifact_id": artifact.get("base_artifact_id") or "",
-        "tree_sha256": artifact.get("tree_sha256") or "",
-        "policy_version_id": policy_version_id,
-        "stage_name": unit.name,
-        "target": dict(unit.target),
-        "tool_version": tool_version,
-    }
-    return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
-
-
-def _stage_key(
-    kind: str,
-    *,
-    artifact_id: str,
-    policy_version_id: str,
-    stage_name: str,
-    tool_version: str,
-) -> str:
-    digest = hashlib.sha256(
-        "\x00".join((artifact_id, policy_version_id, stage_name, tool_version, kind)).encode(
-            "utf-8"
-        )
-    ).hexdigest()
-    return f"review-stage:{stage_name}:{digest}"
-
-
-def _find_route_job(
-    jobs: Sequence[Mapping[str, Any]],
-    artifact_id: str,
-    policy_version_id: str,
-) -> Mapping[str, Any] | None:
-    key = _stage_key(
-        "job",
-        artifact_id=artifact_id,
-        policy_version_id=policy_version_id,
-        stage_name=ROUTING_STAGE_NAME,
-        tool_version=ROUTING_TOOL_VERSION,
-    )
-    return next((job for job in reversed(jobs) if job.get("idempotency_key") == key), None)
-
-
-def _canonical_json(value: Mapping[str, Any]) -> str:
-    return json.dumps(value, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+def _parse_timestamp(value: Any) -> datetime | None:
+    if value in {None, ""}:
+        return None
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        try:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)

@@ -142,26 +142,18 @@
     "OcrPolicy": {
       "additionalProperties": false,
       "properties": {
-        "budget_microusd": {
-          "default": 0,
-          "maximum": 10000000,
-          "minimum": 0,
-          "title": "Budget Microusd",
+        "max_tokens_budget": {
+          "const": 30000,
+          "default": 30000,
+          "title": "Max Tokens Budget",
           "type": "integer"
         },
-        "max_images": {
-          "default": 50,
-          "maximum": 500,
+        "min_skip_confidence": {
+          "default": 0.95,
+          "maximum": 1,
           "minimum": 0,
-          "title": "Max Images",
-          "type": "integer"
-        },
-        "max_pages": {
-          "default": 200,
-          "maximum": 5000,
-          "minimum": 0,
-          "title": "Max Pages",
-          "type": "integer"
+          "title": "Min Skip Confidence",
+          "type": "number"
         },
         "mode": {
           "enum": [
@@ -170,6 +162,12 @@
             "required"
           ],
           "title": "Mode",
+          "type": "string"
+        },
+        "review_effort": {
+          "const": "low",
+          "default": "low",
+          "title": "Review Effort",
           "type": "string"
         }
       },

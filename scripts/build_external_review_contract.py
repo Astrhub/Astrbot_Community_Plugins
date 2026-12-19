@@ -34,7 +34,9 @@ from app.artifacts import external_review_signing as signing  # noqa: E402
 from app.artifacts.archive import ArchivePrechecker, PrecheckResult  # noqa: E402
 from app.config import load_settings  # noqa: E402
 
-CONTRACT_DIR = REPO_ROOT / "docs" / "contracts" / "external-review" / contract.CONTRACT_RELEASE
+CONTRACT_DIR = (
+    REPO_ROOT / "docs" / "contracts" / "external-review" / contract.CONTRACT_RELEASE
+)
 
 # Public test vectors only. These fixed seeds are published with the contract and must never
 # be deployed as signing keys.
@@ -100,9 +102,9 @@ REQUIRED_CHECKS = [
 
 
 def json_bytes(value: Any, *, sort_keys: bool = False) -> bytes:
-    return (json.dumps(value, indent=2, ensure_ascii=False, sort_keys=sort_keys) + "\n").encode(
-        "utf-8"
-    )
+    return (
+        json.dumps(value, indent=2, ensure_ascii=False, sort_keys=sort_keys) + "\n"
+    ).encode("utf-8")
 
 
 def private_key(name: str) -> Ed25519PrivateKey:
@@ -182,12 +184,14 @@ def sample_entry(name: str, archive: bytes, expected_repo: str) -> dict[str, Any
 def build_samples() -> tuple[dict[str, bytes], dict[str, Any]]:
     base = build_zip(
         sample_members(
-            "v1.0.0", "from astrbot.api.star import Context\n\n\ndef greet():\n    return 'hello'\n"
+            "v1.0.0",
+            "from astrbot.api.star import Context\n\n\ndef greet():\n    return 'hello'\n",
         )
     )
     current = build_zip(
         sample_members(
-            "v1.1.0", "from astrbot.api.star import Context\n\n\ndef greet():\n    return 'hi'\n"
+            "v1.1.0",
+            "from astrbot.api.star import Context\n\n\ndef greet():\n    return 'hi'\n",
         )
     )
     blobs = {"samples/base.zip": base, "samples/current.zip": current}
@@ -207,7 +211,9 @@ def build_samples() -> tuple[dict[str, bytes], dict[str, Any]]:
 def source_spec(entry: dict[str, Any], *, base: bool = False) -> dict[str, Any]:
     source: dict[str, Any] = {
         "type": "market_archive",
-        "download_path": contract.archive_download_path(REQUEST_ID, entry["archive_sha256"]),
+        "download_path": contract.archive_download_path(
+            REQUEST_ID, entry["archive_sha256"]
+        ),
         "archive_sha256": entry["archive_sha256"],
         "tree_sha256": entry["tree_sha256"],
         "archive_size_bytes": entry["archive_size_bytes"],
@@ -218,7 +224,9 @@ def source_spec(entry: dict[str, Any], *, base: bool = False) -> dict[str, Any]:
     return source
 
 
-def example_request(samples: dict[str, Any], *, with_base: bool = True) -> dict[str, Any]:
+def example_request(
+    samples: dict[str, Any], *, with_base: bool = True
+) -> dict[str, Any]:
     current = samples["current"]
     request = contract.ReviewRequest(
         schema_version="1.2",
@@ -248,12 +256,15 @@ def example_request(samples: dict[str, Any], *, with_base: bool = True) -> dict[
                 contract.RuntimeTargetRef(**SHADOW_TARGET),
             ),
             runtime_selection=contract.RuntimeSelection(
-                mode="minimum", constraint=">=4.26.0", baseline="4.26.6", reason="minimum"
+                mode="minimum",
+                constraint=">=4.26.0",
+                baseline="4.26.6",
+                reason="minimum",
             ),
             required_checks=tuple(contract.CheckId(item) for item in REQUIRED_CHECKS),
             full_review_required=False,
             allowed_categories=("utility", "integration", "other"),
-            ocr_policy=contract.OcrPolicy(mode="optional", budget_microusd=500),
+            ocr_policy=contract.OcrPolicy(mode="optional"),
             egress_observation=contract.EgressObservationPolicy(
                 enabled=True, install_profile="pypi-only-v1"
             ),
@@ -291,18 +302,20 @@ def runtime_check(target: dict[str, Any]) -> dict[str, Any]:
         duration_ms=95_000,
         version="probe-1.4.0",
         target=contract.RuntimeTargetRef(**target),
-        astrbot_version=target["astrbot"],
-        python_version=target["python"],
-        resolved_python_version="3.12.3",
-        container_image_digest=SAMPLE_IMAGE_DIGEST,
-        astrbot_commit=target.get("astrbot_commit", ""),
-        install="passed",
-        smoke="passed",
-        network="passed",
-        install_profile="pypi-only-v1",
-        violation_count=0,
-        sbom_sha256=SAMPLE_SBOM_SHA256,
-        meta={"worker": "sandbox-a"},
+        evidence=contract.RuntimeEvidence(
+            astrbot_version=target["astrbot"],
+            python_version=target["python"],
+            resolved_python_version="3.12.3",
+            container_image_digest=SAMPLE_IMAGE_DIGEST,
+            astrbot_commit=target.get("astrbot_commit", ""),
+            install="passed",
+            smoke="passed",
+            network="passed",
+            install_profile="pypi-only-v1",
+            violation_count=0,
+            sbom_sha256=SAMPLE_SBOM_SHA256,
+            meta={"worker": "sandbox-a"},
+        ),
     ).model_dump(mode="json")
 
 
@@ -313,17 +326,21 @@ def dependency_check(target: dict[str, Any]) -> dict[str, Any]:
         duration_ms=4_200,
         version="osv-audit-0.9.2",
         target=contract.RuntimeTargetRef(**target),
-        astrbot_version=target["astrbot"],
-        python_version=target["python"],
-        advisory_source="osv-ecosystems-2026-12-19",
-        advisory_generated_at="2026-12-19T02:00:00+00:00",
-        advisory_sha256=SAMPLE_ADVISORY_SHA256,
-        sbom_sha256=SAMPLE_SBOM_SHA256,
-        package_count=212,
+        evidence=contract.OsvDependencyEvidence(
+            astrbot_version=target["astrbot"],
+            python_version=target["python"],
+            advisory_source="osv-ecosystems-2026-12-19",
+            advisory_generated_at="2026-12-19T02:00:00+00:00",
+            advisory_sha256=SAMPLE_ADVISORY_SHA256,
+            sbom_sha256=SAMPLE_SBOM_SHA256,
+            package_count=212,
+        ),
     ).model_dump(mode="json")
 
 
-def skipped_check(check_id: str, target: dict[str, Any] | None = None) -> dict[str, Any]:
+def skipped_check(
+    check_id: str, target: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """Build a check result that was not executed after package verification failed."""
 
     check: dict[str, Any] = {
@@ -334,14 +351,24 @@ def skipped_check(check_id: str, target: dict[str, Any] | None = None) -> dict[s
         "reason": "source_unverified",
     }
     if check_id == "static_ast_graph":
-        check["static"] = {"ruleset_version": "py-rules-v3"}
-        check["import_graph"] = {"tool_version": "import-graph-v2"}
+        check["evidence"] = {
+            "static": {"ruleset_version": "py-rules-v3"},
+            "import_graph": {"tool_version": "import-graph-v2"},
+        }
     elif check_id == "egress_observation":
-        check["install_profile"] = "pypi-only-v1"
+        check["evidence"] = {"install_profile": "pypi-only-v1", "events": []}
     elif check_id in contract.PER_TARGET_CHECKS:
         check["target"] = target
-    if check_id == "runtime":
-        check.update(install="skipped", smoke="skipped", network="unknown")
+        if check_id == "runtime":
+            check["evidence"] = {
+                "install": "skipped",
+                "smoke": "skipped",
+                "network": "unknown",
+            }
+        else:
+            check["evidence"] = {}
+    elif check_id in {"yara_offline", "triage_small_llm", "ocr_deep_review"}:
+        check["evidence"] = {}
     return check
 
 
@@ -366,7 +393,6 @@ def report_shell(status: str, sequence: int) -> dict[str, Any]:
 def example_reports(samples: dict[str, Any]) -> dict[str, dict[str, Any]]:
     current = samples["current"]
     base = samples["base"]
-    main_file = next(item for item in current["files"] if item["path"] == "main.py")
     targets = (FIXED_TARGET, MINIMUM_TARGET, SHADOW_TARGET)
 
     queued = {
@@ -396,33 +422,37 @@ def example_reports(samples: dict[str, Any]) -> dict[str, dict[str, Any]]:
             status="completed",
             duration_ms=180,
             version="archive-verify-1.0.0",
-            scope="incremental",
-            archive_sha256=current["archive_sha256"],
-            tree_sha256=current["tree_sha256"],
-            archive_size_bytes=current["archive_size_bytes"],
-            base_archive_sha256=base["archive_sha256"],
-            base_tree_sha256=base["tree_sha256"],
-            changed_path_count=1,
-            changed_paths=("main.py",),
+            evidence=contract.ArchiveVerifyEvidence(
+                scope="incremental",
+                archive_sha256=current["archive_sha256"],
+                tree_sha256=current["tree_sha256"],
+                archive_size_bytes=current["archive_size_bytes"],
+                base_archive_sha256=base["archive_sha256"],
+                base_tree_sha256=base["tree_sha256"],
+                changed_path_count=2,
+                changed_paths=("main.py", "metadata.yaml"),
+            ),
         ).model_dump(mode="json"),
         contract.StaticAstGraphCheck(
             id="static_ast_graph",
             status="completed",
             duration_ms=950,
             version="static-rules-v3",
-            static=contract.StaticEvidence(
-                ruleset_version="py-rules-v3",
-                scanned_file_count=len(current["files"]),
-                finding_count=1,
-                entrypoints=("main.py",),
-            ),
-            import_graph=contract.ImportGraphEvidence(
-                tool_version="import-graph-v2",
-                complete=True,
-                node_count=6,
-                edge_count=5,
-                reachable_path_count=2,
-                entrypoints=("main.py",),
+            evidence=contract.StaticAstGraphEvidence(
+                static=contract.StaticEvidence(
+                    ruleset_version="py-rules-v3",
+                    scanned_file_count=len(current["files"]),
+                    finding_count=0,
+                    entrypoints=("main.py",),
+                ),
+                import_graph=contract.ImportGraphEvidence(
+                    tool_version="import-graph-v2",
+                    complete=True,
+                    node_count=6,
+                    edge_count=5,
+                    reachable_path_count=2,
+                    entrypoints=("main.py",),
+                ),
             ),
         ).model_dump(mode="json"),
         contract.YaraOfflineCheck(
@@ -430,10 +460,12 @@ def example_reports(samples: dict[str, Any]) -> dict[str, dict[str, Any]]:
             status="completed",
             duration_ms=320,
             version="yara-4.5.4",
-            ruleset_version="astrbot-2026.12",
-            ruleset_sha256=SAMPLE_RULESET_SHA256,
-            ruleset_activated_at="2026-12-01T00:00:00+00:00",
-            scanned_file_count=len(current["files"]),
+            evidence=contract.YaraOfflineEvidence(
+                ruleset_version="astrbot-2026.12",
+                ruleset_sha256=SAMPLE_RULESET_SHA256,
+                ruleset_activated_at="2026-12-01T00:00:00+00:00",
+                scanned_file_count=len(current["files"]),
+            ),
         ).model_dump(mode="json"),
         *(runtime_check(target) for target in targets),
         *(dependency_check(target) for target in targets),
@@ -442,27 +474,29 @@ def example_reports(samples: dict[str, Any]) -> dict[str, dict[str, Any]]:
             status="completed",
             duration_ms=2_100,
             version="netobserve-0.3.1",
-            install_profile="pypi-only-v1",
-            observed_domain_count=2,
-            event_count=2,
-            events=(
-                contract.EgressEvent(
-                    event_id="evt_01",
-                    phase="install",
-                    host="pypi.org",
-                    port=443,
-                    protocol="tcp",
-                    allowed=True,
-                    observed_at=SAMPLE_STARTED_AT,
-                ),
-                contract.EgressEvent(
-                    event_id="evt_02",
-                    phase="install",
-                    host="files.pythonhosted.org",
-                    port=443,
-                    protocol="tcp",
-                    allowed=True,
-                    observed_at=SAMPLE_STARTED_AT,
+            evidence=contract.EgressObservationEvidence(
+                install_profile="pypi-only-v1",
+                observed_domain_count=2,
+                event_count=2,
+                events=(
+                    contract.EgressEvent(
+                        event_id="evt_01",
+                        phase="install",
+                        host="pypi.org",
+                        port=443,
+                        protocol="tcp",
+                        allowed=True,
+                        observed_at=SAMPLE_STARTED_AT,
+                    ),
+                    contract.EgressEvent(
+                        event_id="evt_02",
+                        phase="install",
+                        host="files.pythonhosted.org",
+                        port=443,
+                        protocol="tcp",
+                        allowed=True,
+                        observed_at=SAMPLE_STARTED_AT,
+                    ),
                 ),
             ),
         ).model_dump(mode="json"),
@@ -471,53 +505,33 @@ def example_reports(samples: dict[str, Any]) -> dict[str, dict[str, Any]]:
             status="completed",
             duration_ms=5_400,
             version="triage-v2",
-            model="small-review-model",
-            prompt_version="triage-prompt-v2",
-            input_tokens=4_120,
-            output_tokens=310,
-            cost_microusd=120,
+            evidence=contract.TriageSmallLlmEvidence(
+                model="small-review-model",
+                prompt_version="triage-prompt-v2",
+                input_tokens=4_120,
+                output_tokens=310,
+                cost_microusd=120,
+            ),
         ).model_dump(mode="json"),
         contract.OcrDeepReviewCheck(
             id="ocr_deep_review",
             status="skipped",
             duration_ms=0,
-            version="ocr-v1",
             reason="ocr_not_warranted",
+            version="not-executed",
+            evidence={},
         ).model_dump(mode="json"),
     ]
     findings = [
-        contract.ReportFinding(
-            check_id="static_ast_graph",
-            rule_id="PY006",
-            severity="low",
-            category="dynamic_execution",
-            message="Version lookup reads a remote resource (co-occurrence only).",
-            path="main.py",
-            line_start=1,
-            line_end=1,
-            file_sha256=main_file["sha256"],
-            evidence_excerpt="from astrbot.api.star import Context",
-            deterministic=True,
-        ).model_dump(mode="json"),
-        contract.ReportFinding(
-            check_id="egress_observation",
-            rule_id="EGRESS001",
-            severity="info",
-            category="network",
-            message="Package index access during install.",
-            event_id="evt_01",
-            evidence_excerpt="pypi.org:443",
-            deterministic=True,
-        ).model_dump(mode="json"),
         contract.ReportFinding(
             check_id="triage_small_llm",
             rule_id="LLM_TRIAGE",
             severity="info",
             category="summary",
-            message="No risky behavior beyond the static finding.",
+            message="No risky behavior was found in the reviewed files.",
             evidence_excerpt="import astrbot.api.star only",
             deterministic=False,
-            confidence=0.93,
+            confidence=0.98,
         ).model_dump(mode="json"),
     ]
     coverage = contract.ReportCoverage(
@@ -553,8 +567,11 @@ def example_reports(samples: dict[str, Any]) -> dict[str, dict[str, Any]]:
         "suggested_category": "utility",
         "risk_level": "low",
         "recommendation": "manual_review",
-        "summary": "One low static finding needs a human decision.",
-        "key_points": ("Only main.py changed.", "No malware or dependency findings."),
+        "summary": "main.py and metadata.yaml changed; no deterministic findings were reported.",
+        "key_points": (
+            "main.py and metadata.yaml changed.",
+            "No malware or dependency findings.",
+        ),
     }
     completed = {
         **report_shell("completed", 3),
@@ -574,7 +591,9 @@ def example_reports(samples: dict[str, Any]) -> dict[str, dict[str, Any]]:
         for check in degraded["checks"]
     ]
     degraded["findings"] = [
-        finding for finding in degraded["findings"] if finding["check_id"] != "triage_small_llm"
+        finding
+        for finding in degraded["findings"]
+        if finding["check_id"] != "triage_small_llm"
     ]
     degraded["coverage"] = {
         **degraded["coverage"],
@@ -582,7 +601,9 @@ def example_reports(samples: dict[str, Any]) -> dict[str, dict[str, Any]]:
         "degraded": ["triage_small_llm"],
         "complete": False,
     }
-    degraded["summary"] = "Model triage was unavailable; deterministic checks completed."
+    degraded["summary"] = (
+        "Model triage was unavailable; deterministic checks completed."
+    )
 
     failed_checks: list[dict[str, Any]] = [
         {
@@ -591,9 +612,11 @@ def example_reports(samples: dict[str, Any]) -> dict[str, dict[str, Any]]:
             "duration_ms": 120,
             "version": "archive-verify-1.0.0",
             "reason": "source_digest_mismatch",
-            "scope": "unverified",
-            "archive_sha256": "cd" * 32,
-        }
+            "evidence": {
+                "scope": "unverified",
+                "archive_sha256": "cd" * 32,
+            },
+        },
     ]
     for check_id in REQUIRED_CHECKS[1:]:
         if check_id in contract.PER_TARGET_CHECKS:
@@ -632,7 +655,13 @@ def example_reports(samples: dict[str, Any]) -> dict[str, dict[str, Any]]:
         "summary": "The downloaded package does not match the dispatched digest.",
         "key_points": ("Archive digest mismatch; no check was executed.",),
     }
-    return {"queued": queued, "in-progress": running, "completed": completed, "degraded": degraded, "failed": failed}
+    return {
+        "queued": queued,
+        "in-progress": running,
+        "completed": completed,
+        "degraded": degraded,
+        "failed": failed,
+    }
 
 
 def example_heartbeat() -> dict[str, Any]:
@@ -665,7 +694,11 @@ def examples(samples: dict[str, Any]) -> dict[str, tuple[str, str, dict[str, Any
                 "origin_kind": "upload",
                 "technical_context": {
                     "runtime_targets": [],
-                    "required_checks": ["archive_verify", "static_ast_graph", "yara_offline"],
+                    "required_checks": [
+                        "archive_verify",
+                        "static_ast_graph",
+                        "yara_offline",
+                    ],
                     "full_review_required": True,
                     "allowed_categories": ["utility", "other"],
                     "ocr_policy": {"mode": "disabled"},
@@ -681,9 +714,17 @@ def examples(samples: dict[str, Any]) -> dict[str, tuple[str, str, dict[str, Any
                 },
             },
         ),
-        "review-request-accepted.json": ("ReviewRequestAccepted", "valid", example_accepted()),
+        "review-request-accepted.json": (
+            "ReviewRequestAccepted",
+            "valid",
+            example_accepted(),
+        ),
         "review-report-queued.json": ("ReviewReport", "valid", reports["queued"]),
-        "review-report-in-progress.json": ("ReviewReport", "valid", reports["in-progress"]),
+        "review-report-in-progress.json": (
+            "ReviewReport",
+            "valid",
+            reports["in-progress"],
+        ),
         "review-report-completed.json": ("ReviewReport", "valid", reports["completed"]),
         "review-report-degraded.json": ("ReviewReport", "valid", reports["degraded"]),
         "review-report-failed.json": ("ReviewReport", "valid", reports["failed"]),
@@ -698,7 +739,11 @@ def examples(samples: dict[str, Any]) -> dict[str, tuple[str, str, dict[str, Any
             "valid",
             {"applied": False, "reason": "replayed"},
         ),
-        "callback-result-applied.json": ("CallbackResult", "valid", {"applied": True, "reason": ""}),
+        "callback-result-applied.json": (
+            "CallbackResult",
+            "valid",
+            {"applied": True, "reason": ""},
+        ),
         "callback-result-duplicate.json": (
             "CallbackResult",
             "valid",
@@ -717,7 +762,11 @@ def examples(samples: dict[str, Any]) -> dict[str, tuple[str, str, dict[str, Any
         "protocol-error.json": (
             "ProtocolError",
             "valid",
-            {"error_code": "queue_full", "message": "Reviewer queue is full", "retry_after_seconds": 30},
+            {
+                "error_code": "queue_full",
+                "message": "Reviewer queue is full",
+                "retry_after_seconds": 30,
+            },
         ),
         "review-headers.json": (
             "ReviewHeaders",
@@ -742,7 +791,9 @@ def examples(samples: dict[str, Any]) -> dict[str, tuple[str, str, dict[str, Any
         "review-request-unknown-field.json": (
             "ReviewRequest",
             "invalid",
-            changed("review-request.json", lambda p: p.__setitem__("callback_secret", "x")),
+            changed(
+                "review-request.json", lambda p: p.__setitem__("callback_secret", "x")
+            ),
         ),
         "review-request-runtime-without-osv.json": (
             "ReviewRequest",
@@ -765,7 +816,10 @@ def examples(samples: dict[str, Any]) -> dict[str, tuple[str, str, dict[str, Any
         "review-request-metadata-identity-mismatch.json": (
             "ReviewRequest",
             "invalid",
-            changed("review-request.json", lambda p: p["metadata"].__setitem__("version", "v9.9.9")),
+            changed(
+                "review-request.json",
+                lambda p: p["metadata"].__setitem__("version", "v9.9.9"),
+            ),
         ),
         "review-request-callback-with-query.json": (
             "ReviewRequest",
@@ -802,7 +856,9 @@ def examples(samples: dict[str, Any]) -> dict[str, tuple[str, str, dict[str, Any
         "review-report-failed-without-error-code.json": (
             "ReviewReport",
             "invalid",
-            changed("review-report-failed.json", lambda p: p.__setitem__("error_code", "")),
+            changed(
+                "review-report-failed.json", lambda p: p.__setitem__("error_code", "")
+            ),
         ),
         "review-report-bucket-mismatch.json": (
             "ReviewReport",
@@ -827,7 +883,9 @@ def examples(samples: dict[str, Any]) -> dict[str, tuple[str, str, dict[str, Any
             "invalid",
             changed(
                 "review-report-completed.json",
-                lambda p: p["engine"]["snapshot"]["meta"].__setitem__("note", "x" * 257),
+                lambda p: p["engine"]["snapshot"]["meta"].__setitem__(
+                    "note", "x" * 257
+                ),
             ),
         ),
         "review-report-check-extra-field.json": (
@@ -843,7 +901,7 @@ def examples(samples: dict[str, Any]) -> dict[str, tuple[str, str, dict[str, Any
             "invalid",
             changed(
                 "review-report-completed.json",
-                lambda p: p["findings"][2].__setitem__("deterministic", True),
+                lambda p: p["findings"][0].__setitem__("deterministic", True),
             ),
         ),
         "review-report-finding-without-runtime-target.json": (
@@ -857,7 +915,9 @@ def examples(samples: dict[str, Any]) -> dict[str, tuple[str, str, dict[str, Any
         "reviewer-heartbeat-active-over-capacity.json": (
             "ReviewerHeartbeat",
             "invalid",
-            changed("reviewer-heartbeat.json", lambda p: p.__setitem__("active_count", 2)),
+            changed(
+                "reviewer-heartbeat.json", lambda p: p.__setitem__("active_count", 2)
+            ),
         ),
         "reviewer-heartbeat-not-ready-without-reason.json": (
             "ReviewerHeartbeat",
@@ -870,12 +930,17 @@ def examples(samples: dict[str, Any]) -> dict[str, tuple[str, str, dict[str, Any
         "review-headers-short-nonce.json": (
             "ReviewHeaders",
             "invalid",
-            changed("review-headers.json", lambda p: p.__setitem__("nonce", "tooshort")),
+            changed(
+                "review-headers.json", lambda p: p.__setitem__("nonce", "tooshort")
+            ),
         ),
         "callback-result-applied-with-reason.json": (
             "CallbackResult",
             "invalid",
-            changed("callback-result-applied.json", lambda p: p.__setitem__("reason", "duplicate")),
+            changed(
+                "callback-result-applied.json",
+                lambda p: p.__setitem__("reason", "duplicate"),
+            ),
         ),
     }
     return {**valid, **invalid}
@@ -887,18 +952,20 @@ def nonce(fill: int) -> str:
 
 def signing_vectors(samples: dict[str, Any]) -> dict[str, Any]:
     request_body = contract.canonical_json_bytes(example_request(samples))
-    report_body = contract.canonical_json_bytes(
-        example_reports(samples)["completed"]
-    )
+    report_body = contract.canonical_json_bytes(example_reports(samples)["completed"])
     status_path = contract.request_status_path(REQUEST_ID)
     keys = {
         name: {"seed_hex": seed, "public_key_hex": public_key_hex(name)}
         for name, seed in SEEDS.items()
     }
     registered = {
-        name: {"sender": SENDERS[name], "key_id": KEY_IDS[name]} for name in ("market", "reviewer")
+        name: {"sender": SENDERS[name], "key_id": KEY_IDS[name]}
+        for name in ("market", "reviewer")
     }
-    unregistered = {"sender": SENDERS["unregistered"], "key_id": KEY_IDS["unregistered"]}
+    unregistered = {
+        "sender": SENDERS["unregistered"],
+        "key_id": KEY_IDS["unregistered"],
+    }
     cases: list[dict[str, Any]] = []
 
     def signed(
@@ -931,7 +998,9 @@ def signing_vectors(samples: dict[str, Any]) -> dict[str, Any]:
                 "method": method,
                 "path": path,
                 "body": body.decode("utf-8"),
-                "signing_lines": contract.signing_payload(method, path, stamp, value, body)
+                "signing_lines": contract.signing_payload(
+                    method, path, stamp, value, body
+                )
                 .decode("utf-8")
                 .split("\n"),
                 "signature": headers[contract.HEADER_SIGNATURE],
@@ -1048,7 +1117,11 @@ def signing_vectors(samples: dict[str, Any]) -> dict[str, Any]:
     )
     malformed(
         "callback-missing-nonce",
-        {key: value for key, value in callback_headers.items() if key != contract.HEADER_NONCE},
+        {
+            key: value
+            for key, value in callback_headers.items()
+            if key != contract.HEADER_NONCE
+        },
         "review_headers_invalid",
     )
     malformed("callback-unsigned", {}, "review_headers_invalid")
@@ -1138,14 +1211,22 @@ def check() -> int:
     elif manifest_path.read_bytes() != manifest_bytes():
         problems.append("outdated manifest.json")
     for relative in sorted(_relative_paths()):
-        if relative != "manifest.json" and relative not in outputs and relative not in hand_written:
+        if (
+            relative != "manifest.json"
+            and relative not in outputs
+            and relative not in hand_written
+        ):
             problems.append(f"untracked {relative}")
     for problem in problems:
         print(problem)
     if problems:
-        print("contract directory is out of date; rerun scripts/build_external_review_contract.py")
+        print(
+            "contract directory is out of date; rerun scripts/build_external_review_contract.py"
+        )
         return 1
-    print(f"contract directory matches the wire models ({len(outputs)} generated files)")
+    print(
+        f"contract directory matches the wire models ({len(outputs)} generated files)"
+    )
     return 0
 
 

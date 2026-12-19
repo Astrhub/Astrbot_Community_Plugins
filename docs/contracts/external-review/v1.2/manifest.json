@@ -2,7 +2,7 @@
   "files": [
     {
       "path": "README.md",
-      "sha256": "b502f85a69e3927eca0bce6d016f932683c80eac7fce7f9f846381365d5b4ae5"
+      "sha256": "1e9e20dbe0b6484a5bb154fa8d90a77b496f688f07aad9fe2011cd674b250f66"
     },
     {
       "path": "examples/callback-result-applied-with-reason.json",
@@ -38,35 +38,35 @@
     },
     {
       "path": "examples/review-report-bucket-mismatch.json",
-      "sha256": "1d24536f6bc03c4368e3f24d5cc38c9472a964a6c9a08474ed5120367f45cfe7"
+      "sha256": "43717b20fc9d2bc31869ad9ac536c290429e02ec232d676219efee660ff6ffd7"
     },
     {
       "path": "examples/review-report-check-extra-field.json",
-      "sha256": "3c571f902ea762310395e8f0f5f7be20c4c17d74e81fb9add69c58a7e259cbd6"
+      "sha256": "1bedca53e72ba4e4293dbd261ac6a445a9e731fc7ff11caedaa6f4cd71adec18"
     },
     {
       "path": "examples/review-report-completed-with-failed-check.json",
-      "sha256": "a131c0228c3fbb1375be2652c22549379e89ad16c41a69305ca63103bd539cdd"
+      "sha256": "6cf9bacfff1773248bda5128350844213477f8e748e8c25ddbe1d609c8127553"
     },
     {
       "path": "examples/review-report-completed.json",
-      "sha256": "21e683c6d664f01361e71a7641fd05f108e577e90b4d7a64435877d360683fdf"
+      "sha256": "3b6447de6122bded0fd0ef41747c22fdc3defc5cb25f79b3749c21a77dcebf19"
     },
     {
       "path": "examples/review-report-degraded.json",
-      "sha256": "d176e71887dedf876cfcb383865f0a1f83652acd467b4af5e474c1adc4b9389b"
+      "sha256": "65c6733b9430273810503c9f96c4b5c3a61480cdcb11ac1bf9af8f443c1c2267"
     },
     {
       "path": "examples/review-report-failed-without-error-code.json",
-      "sha256": "876ddf78c0f3fdf80e434b85207853579f615379590d8792f1323d399d4a4c7d"
+      "sha256": "5d59ab5c4f5cc87349f399e1ec78cde7e04f897db7f0269dbeee7cd00a390e3f"
     },
     {
       "path": "examples/review-report-failed.json",
-      "sha256": "d5ac895d7584638221ed2bf5933f99f4b173d2f50a8d1c4c8dfafda85e70fc5d"
+      "sha256": "cedf81ab297b504d1c2da4ec963f546bd8286e5dc2f80c8c4071c64a40801814"
     },
     {
       "path": "examples/review-report-finding-without-runtime-target.json",
-      "sha256": "bc0499b25e797eedd40db286113dd5867e9d9712462ef8511fe91c05d46521a7"
+      "sha256": "e5d01721d60a07de47473b1d37fe7ece828d4e68e7353148a3fb8e6800ce9f3c"
     },
     {
       "path": "examples/review-report-in-progress.json",
@@ -74,15 +74,15 @@
     },
     {
       "path": "examples/review-report-meta-too-many-entries.json",
-      "sha256": "6a26532f1b2d27057c5b51a1697fca02efdb2800225f2a610252b802793d7da3"
+      "sha256": "4bd7dcbad0fb383dda4a72b1cdd5cb518564bd5ee65f3d4a315cbf7bc1181d81"
     },
     {
       "path": "examples/review-report-meta-value-too-long.json",
-      "sha256": "97420a05dda5ddf834e150bead9fdf4753590631b60ca1075bc1923b1d49fffc"
+      "sha256": "c6ab271006f38769e3d968fd67beda933d9b0b54b90aebb9cc36b44272d01982"
     },
     {
       "path": "examples/review-report-model-finding-deterministic.json",
-      "sha256": "8505e0c8c7f2d9e259fec0d43a8e1a7506b55ddf2f163f64be6cca328aea895e"
+      "sha256": "3a9e03cae87dd9b08512bb0f04a3a7624f407a40a199023b18baa16530d6a5f3"
     },
     {
       "path": "examples/review-report-progress-with-terminal-fields.json",
@@ -102,15 +102,15 @@
     },
     {
       "path": "examples/review-request-base-equals-current.json",
-      "sha256": "5b27d626d13e5c2d0cd15a832aab2c67fe3deb70c59ea64011f7f11a9069c396"
+      "sha256": "cc382e40a306fe392b67dcf8e57d87ff6fdb98e7c39a305db866fbcc9a2d4b3e"
     },
     {
       "path": "examples/review-request-callback-with-query.json",
-      "sha256": "1d08e284e86ddd53768f475dd5a88d373021d8e4f3f99b9c33d368115d2efbe2"
+      "sha256": "11274c6c46d65cc945764a31adad3ee72aeb7d5a8ee879f611cfaa7218685a19"
     },
     {
       "path": "examples/review-request-metadata-identity-mismatch.json",
-      "sha256": "bf1f15acb77903c425fedd2d8d8e9041fd160b05048f1e044dda04671aae71cf"
+      "sha256": "81c0b6918316c9dc216db8ac843e2b7b705664c5e77e46d53e046f1c14eac5cc"
     },
     {
       "path": "examples/review-request-runtime-without-osv.json",
@@ -118,7 +118,7 @@
     },
     {
       "path": "examples/review-request-unknown-field.json",
-      "sha256": "7e7448a626310ded9c1cdbf2ce219f445b554d7ebfc69d16a5920402c93b9006"
+      "sha256": "a9fe9136c95d1f86bee6a3529553c80da81ab50bab130091802d19f4abdd3b96"
     },
     {
       "path": "examples/review-request-upload.json",
@@ -126,7 +126,7 @@
     },
     {
       "path": "examples/review-request.json",
-      "sha256": "e5d7149cb136fb986311f9de56567bd03fc7b691bef12b5878c36cb1688a1281"
+      "sha256": "1bfc465044db04f11388ef298b68c5b83a0066b5cd65d6e4e8e7268238717a4e"
     },
     {
       "path": "examples/reviewer-heartbeat-active-over-capacity.json",
@@ -150,7 +150,7 @@
     },
     {
       "path": "parameters.md",
-      "sha256": "0d4d7cfc2a40bc2119036b862ba4342488dc39383fc889ea4b3cf2306a5e06c5"
+      "sha256": "9404d88a37e255d2342a05c463c447e1003e5c6d5949c605a6ffc7a4ac3fa041"
     },
     {
       "path": "samples/base.zip",
@@ -178,7 +178,7 @@
     },
     {
       "path": "schema/review-report.json",
-      "sha256": "17b9c06e920348e2d78d4c18154add7b469b77c32cbb0b119e7ece273d519658"
+      "sha256": "1348317ce2833a6e95985434bcafc2de815da68154836c2803f1e49d42ee43a4"
     },
     {
       "path": "schema/review-request-accepted.json",
@@ -186,7 +186,7 @@
     },
     {
       "path": "schema/review-request.json",
-      "sha256": "06205da618130e9e72a7bd5521c9b69e1d9643a53eace6f117a357a03f016dfa"
+      "sha256": "9b7317e6c8f9cde9793fffc427541a24518bb9f06a521e85b6df26cbc933a2bc"
     },
     {
       "path": "schema/reviewer-heartbeat-result.json",
@@ -198,7 +198,7 @@
     },
     {
       "path": "vectors/signing.json",
-      "sha256": "905313461763c44bb453ed9d8ef09e9d44564c5be2ccf652afe16dc4840a4a23"
+      "sha256": "15a3ce337fe0f69df0ed3bab0e1d98b90e0beb6337ca061f1e6342f71ea820c6"
     }
   ],
   "generated_by": "scripts/build_external_review_contract.py",

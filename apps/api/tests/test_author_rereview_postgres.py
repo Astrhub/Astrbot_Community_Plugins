@@ -23,7 +23,6 @@ from app.artifacts.models import new_domain_id
 from app.artifacts.notifications import ArtifactNotificationDispatcher
 from app.artifacts.repository import PgArtifactRepository
 from app.artifacts.service import ArtifactService, ArtifactServiceError
-from app.artifacts.static_scan import StaticScanner
 from app.artifacts.storage import LocalArtifactStorage, build_quarantine_key
 from app.artifacts.author_rereview_store import quota_retry_after
 from app.config import load_settings
@@ -35,7 +34,7 @@ from app.main import create_app
 from app.schema_migrations import apply_schema_migrations
 from app.store import PgRedisMarketStore, SCHEMA_SQL
 from test_advanced_artifact_postgres import _configure_json_codec, database_url, seed_market
-from test_artifact_pipeline import byte_stream
+from test_artifact_pipeline import _activate_compatible_policy, byte_stream
 
 
 class Upstream:
@@ -98,7 +97,15 @@ class Upstream:
 
 
 class Market:
-    async def add(self, provider="github", *, bind=True):
+    async def add(
+        self,
+        provider="github",
+        *,
+        bind=True,
+        source_type: str | None = None,
+        source_ref: str | None = None,
+        source_commit_sha: str | None = None,
+    ):
         number = len(self.origins) + 20
         name = f"astrbot_plugin_source_{number}"
         origin = Upstream(name, provider, number)
@@ -147,12 +154,25 @@ class Market:
             build_quarantine_key(old_id),
             65536,
         )
+        resolved_source_type = (
+            source_type
+            if source_type is not None
+            else ("github" if provider == "github" else "git")
+        )
+        if resolved_source_type in {"github", "git"}:
+            resolved_source_ref = "trunk" if source_ref is None else source_ref
+            resolved_commit_sha = origin.head if source_commit_sha is None else source_commit_sha
+        else:
+            resolved_source_ref = "" if source_ref is None else source_ref
+            resolved_commit_sha = "" if source_commit_sha is None else source_commit_sha
         await self.repo.create_artifact(
             {
                 "id": old_id,
                 "plugin_id": plugin_id,
-                "source_type": "upload",
+                "source_type": resolved_source_type,
                 "source_repo": origin.repo,
+                "source_ref": resolved_source_ref,
+                "source_commit_sha": resolved_commit_sha,
                 "version": "v1.0.0",
                 "normalized_version": "1.0.0",
                 "archive_sha256": old.sha256,
@@ -315,7 +335,7 @@ def test_default_branch_zip_replaces_only_the_target(
                 {"artifact_id": old, "type": "static", "status": "running"}
             )
             await m.repo.enqueue_job(
-                {"artifact_id": old, "type": "static_scan", "idempotency_key": "old-job"}
+                {"artifact_id": old, "type": "diff_graph", "idempotency_key": "old-job"}
             )
             (leased,) = await m.repo.claim_jobs("late", 1, 60)
             key = uuid.uuid4()
@@ -374,7 +394,7 @@ def test_default_branch_zip_replaces_only_the_target(
                 await m.repo.create_review_run({"artifact_id": old, "type": "static"})
             with pytest.raises(ValueError, match="artifact_not_reviewable"):
                 await m.repo.enqueue_job(
-                    {"artifact_id": old, "type": "static_scan", "idempotency_key": "late"}
+                    {"artifact_id": old, "type": "diff_graph", "idempotency_key": "late"}
                 )
             with pytest.raises(ValueError, match="artifact_not_reviewable"):
                 await m.repo.review_action(
@@ -397,11 +417,11 @@ def test_default_branch_zip_replaces_only_the_target(
                 )
                 == 2
             )
+            await _activate_compatible_policy(m.repo)
             runner = ArtifactJobRunner(
                 repository=m.repo,
                 storage=m.storage,
                 prechecker=m.checker,
-                scanner=StaticScanner(),
                 worker_id="author-test",
                 lease_seconds=60,
                 poll_seconds=1,
@@ -609,7 +629,9 @@ def test_role_oauth_input_and_published_boundaries(tmp_path):
             await m.db.execute(
                 "UPDATE plugin_artifacts SET submitted_by='reviewer-1' WHERE id=$1", target
             )
-            assert (await m.call(target, actor="reviewer-1")).status_code == 403
+            reviewer = await m.call(target, actor="reviewer-1")
+            assert reviewer.status_code == 403
+            assert reviewer.json()["code"] == "plugin_owner_required"
             for field in ("source_ref", "repo", "action", "supersedes_artifact_id"):
                 assert (await m.call(target, extra={field: "forbidden"})).status_code == 422
             assert (await m.call(target, query="?ref=other")).status_code == 422
@@ -632,7 +654,9 @@ def test_role_oauth_input_and_published_boundaries(tmp_path):
             await m.db.execute(
                 "UPDATE market_oauth_identities SET revoked_at=now() WHERE provider='github'"
             )
-            assert (await m.call(target)).status_code == 403
+            revoked = await m.call(target)
+            assert revoked.status_code == 403
+            assert revoked.json()["code"] == "oauth_binding_required"
             assert (
                 origin.downloads == 0
                 and await m.db.fetchval("SELECT count(*) FROM author_rereview_requests") == 0
@@ -898,5 +922,40 @@ def test_author_supersedes_earlier_sync_and_links_versioned_request(tmp_path):
             ]
             assert rows[1]["source_target"]["commit_sha"] == origin.head
             assert not rows[1]["lease_id"] and rows[1]["lease_until"] is None
+
+    asyncio.run(run())
+
+
+def test_upload_target_requires_explicit_mode_and_reuses_existing_quarantine(tmp_path):
+    async def run():
+        async with market(tmp_path) as m:
+            origin, target = await m.add(source_type="upload")
+            missing_mode = await m.call(target)
+            assert missing_mode.status_code == 400
+            assert missing_mode.json()["code"] == "invalid_rereview_mode"
+            assert origin.downloads == 0
+            assert await m.db.fetchval("SELECT count(*) FROM author_rereview_requests") == 0
+
+            reused = await m.call(target, extra={"mode": "reuse_existing"})
+            assert reused.status_code == 202, reused.text
+            result = reused.json()
+            assert result["outcome"] == "rescanned"
+            assert result["mode"] == "reuse_existing"
+            assert result["previous_artifact_id"] == target
+            assert result["normalized_version"] == "1.0.0"
+            assert result["source_commit_sha"] == ""
+
+            old_artifact = await m.repo.get_artifact(target)
+            candidate = await m.repo.get_artifact(result["artifact_id"])
+            assert old_artifact["review_status"] == "withdrawn"
+            assert candidate["source_type"] == "upload"
+            assert candidate["archive_root_id"] == target
+            assert candidate["quarantine_key"] == old_artifact["quarantine_key"]
+            assert candidate["archive_sha256"] == old_artifact["archive_sha256"]
+            assert origin.downloads == 0
+            assert [j["type"] for j in await m.repo.list_artifact_jobs(candidate["id"])] == [
+                "precheck"
+            ]
+            assert len(list(m.storage.quarantine_root.rglob("source.zip"))) == 1
 
     asyncio.run(run())

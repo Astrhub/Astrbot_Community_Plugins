@@ -1,55 +1,36 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
 
 from ..config import (
-    ArtifactReviewSettings,
     ArtifactSettings,
     Settings,
     runtime_image_digest,
 )
 from ..object_storage.models import StoragePurpose
-from ..runtime_runner.storage import LocalRuntimeResultWriter
-from .advisory import (
-    DependencyAdvisoryProvider,
-    HttpsDependencyAdvisoryProvider,
-    LocalDependencyAdvisoryProvider,
-    UnavailableDependencyAdvisoryProvider,
-)
 from .archive import ArchivePrechecker
-from .category import OpenAICompatibleCategoryProvider
 from .github_source import GithubSourceClient, RepositoryTokenLoader
 from .jobs import ArtifactJobRunner, worker_id
-from .publication_authorization import PublicationAuthorizationClient
-from .malware import (
-    ClamAvScanner,
-    ClamdInstreamScanner,
-    UnavailableClamAvScanner,
-    UnavailableYaraScanner,
-    YaraRulesetSnapshot,
-    YaraScanner,
-    YaraSubprocessScanner,
-)
 from .models import DecisionAction, DecisionSource, JobStatus, JobType, ReviewRunType
 from .notifications import ArtifactNotificationDispatcher
 from .policy import (
+    RETIRED_POLICY_STAGES,
+    ReviewPolicyStage,
     ReviewPolicyV1,
     parse_review_policy,
     policy_matches_sha256,
 )
+from .policy_service import check_external_reviewer_readiness
+from .publication_authorization import PublicationAuthorizationClient
 from .repository import InMemoryArtifactRepository, PgArtifactRepository
-from .runtime_dispatch import RuntimeDispatchController
 from .service import ArtifactService
-from .static_scan import StaticScanner
 from .storage import create_artifact_storage
-from .structured_llm import OpenAICompatibleStructuredLlmProvider
 
 LOGGER = logging.getLogger(__name__)
 
@@ -74,6 +55,8 @@ class ArtifactRuntime:
     storage_refresh: Any | None = None
     service: Any | None = None
     job_runner: Any | None = None
+    external_review_client: Any | None = None
+    clock: Callable[[], datetime] | None = None
     _component_errors: list[str] = field(default_factory=list)
 
     @property
@@ -141,55 +124,30 @@ class ArtifactRuntime:
                     worker_id=identity,
                     lease_seconds=self.config.job_lease_seconds,
                 )
-                category_provider = _category_provider(self.config.review)
-                llm_provider = _structured_llm_provider(self.config.review)
-                clamav_scanner, yara_scanner = _malware_scanners(
-                    self.config.review,
-                    enabled=self.worker_execution_enabled,
-                )
-                runtime_result_storage = None
-                runtime_controller = None
                 runtime_digest = ""
-                if self.worker_execution_enabled and self.config.review.runtime_enabled:
+                if self.config.review.runtime_container_image:
                     runtime_digest = runtime_image_digest(
                         self.config.review.runtime_container_image
                     )
-                    result_root = Path(self.config.review.runtime_result_root)
-                    if runtime_digest and result_root.is_absolute():
-                        runtime_result_storage = LocalRuntimeResultWriter(result_root)
-                        runtime_controller = RuntimeDispatchController(
-                            repository,
-                            runtime_result_storage,
-                        )
-                dependency_provider = _dependency_provider(
-                    self.config.review,
-                    enabled=self.worker_execution_enabled,
-                )
                 job_runner = ArtifactJobRunner(
                     repository=repository,
                     storage=storage,
                     prechecker=ArchivePrechecker(self.config),
-                    scanner=StaticScanner(),
                     worker_id=identity,
                     lease_seconds=self.config.job_lease_seconds,
                     poll_seconds=self.config.worker_poll_seconds,
                     notification_dispatcher=notifications,
                     advanced_review_enabled=self.config.review.enabled,
-                    category_provider=category_provider,
-                    category_provider_config_ref=self.config.review.llm_config_ref,
-                    llm_provider=llm_provider,
-                    llm_provider_config_ref=self.config.review.llm_config_ref,
-                    clamav_scanner=clamav_scanner,
-                    yara_scanner=yara_scanner,
-                    runtime_controller=runtime_controller,
                     runtime_image_digest=runtime_digest,
-                    runtime_result_storage=runtime_result_storage,
-                    dependency_provider=dependency_provider,
                     publication_authorizer=PublicationAuthorizationClient(
                         self.settings.artifact_authorization_url,
                         self.settings.artifact_authorization_token,
                     ),
                     storage_refresh=self.storage_refresh,
+                    external_review_settings=self.config.external_review,
+                    external_review_client=self.external_review_client,
+                    redis_client=getattr(store, "redis", None),
+                    clock=self.clock,
                 )
                 self.attach_components(
                     repository=repository,
@@ -230,6 +188,9 @@ class ArtifactRuntime:
             dispatcher.settings = settings
         if self.job_runner is not None:
             self.job_runner.configure_advanced_review(self.config.review.enabled)
+            update_ext = getattr(self.job_runner, "update_external_review_settings", None)
+            if update_ext is not None:
+                update_ext(self.config.external_review)
 
     def attach_components(
         self,
@@ -372,6 +333,7 @@ class ArtifactRuntime:
             latest_runs,
             heartbeat_error=heartbeat_error,
             require_freshness=True,
+            now=self.clock() if self.clock else None,
         )
         return _finalize_review_status(
             review,
@@ -386,42 +348,20 @@ class ArtifactRuntime:
         self,
         policy: ReviewPolicyV1,
     ) -> list[dict[str, str]]:
-        heartbeats, heartbeat_error = await self._review_heartbeats()
-        tool_health = _resolved_tool_health(
-            policy,
-            heartbeats,
-            await self._latest_tool_runs(),
-            heartbeat_error=heartbeat_error,
-            require_freshness=False,
-        )
-        status = _finalize_review_status(
-            self.config.review.public_status(),
-            policy=_health_component(
-                enabled=True,
-                configured=self.config.review.enabled,
-                ready=self.config.review.enabled,
-                reasons=[] if self.config.review.enabled else ["advanced_review_disabled"],
-            ),
-            policy_model=policy,
-            tool_health=tool_health,
-            config=self.config,
-            remote_tools=not self.worker_execution_enabled,
-        )
-        issues: list[dict[str, str]] = []
-        for name, component in dict(status.get("components") or {}).items():
-            if name == "policy" or not isinstance(component, Mapping):
-                continue
-            if not component.get("enabled") or component.get("ready"):
-                continue
-            reasons = component.get("reasons") if isinstance(component.get("reasons"), list) else []
-            code = str(reasons[0] if reasons else f"{name}_not_ready")[:96]
-            issues.append(
+        if self.repository is None:
+            return [
                 {
-                    "path": f"tools.{name}",
-                    "code": code,
-                    "message": "Required review tool is not ready for policy activation",
+                    "path": "tools.external_reviewer",
+                    "code": "external_reviewer_heartbeat_unavailable",
+                    "message": "External reviewer heartbeat storage is unavailable",
                 }
-            )
+            ]
+        now = self.clock() if self.clock else None
+        issues = await check_external_reviewer_readiness(
+            self.repository,
+            policy,
+            now=now,
+        )
         if not self.config.review.enabled:
             issues.append(
                 {
@@ -433,7 +373,7 @@ class ArtifactRuntime:
         return issues[:100]
 
     async def review_operations_status(self) -> dict[str, Any]:
-        now = datetime.now(UTC)
+        now = (self.clock() if self.clock else datetime.now(UTC)).astimezone(UTC)
         heartbeats, heartbeat_error = await self._review_heartbeats()
         review = await self._review_health_status(
             heartbeats=heartbeats,
@@ -458,6 +398,7 @@ class ArtifactRuntime:
             latest_runs,
             heartbeat_error=heartbeat_error,
             require_freshness=True,
+            now=now,
         )
         snapshot = _empty_observability_snapshot(now - timedelta(hours=24))
         metrics_available = False
@@ -513,6 +454,8 @@ def build_artifact_runtime(
     worker_execution_enabled: bool = False,
     object_storage: Any | None = None,
     storage_refresh: Any | None = None,
+    external_review_client: Any | None = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> ArtifactRuntime:
     """Build the shared runtime shell without starting an in-process worker."""
     return ArtifactRuntime(
@@ -525,111 +468,8 @@ def build_artifact_runtime(
         worker_execution_enabled=worker_execution_enabled,
         object_storage=object_storage,
         storage_refresh=storage_refresh,
-    )
-
-
-def _category_provider(
-    review: ArtifactReviewSettings,
-) -> OpenAICompatibleCategoryProvider | None:
-    if not review.llm_enabled or review.llm_provider not in {"openai", "openai-compatible"}:
-        return None
-    if not all((review.llm_endpoint_url, review.llm_api_key, review.llm_model)):
-        return None
-    try:
-        return OpenAICompatibleCategoryProvider(
-            endpoint_url=review.llm_endpoint_url,
-            api_key=review.llm_api_key,
-            configured_model=review.llm_model,
-        )
-    except ValueError:
-        return None
-
-
-def _structured_llm_provider(
-    review: ArtifactReviewSettings,
-) -> OpenAICompatibleStructuredLlmProvider | None:
-    if not review.llm_enabled or review.llm_provider not in {"openai", "openai-compatible"}:
-        return None
-    if not all((review.llm_endpoint_url, review.llm_api_key, review.llm_model)):
-        return None
-    try:
-        return OpenAICompatibleStructuredLlmProvider(
-            endpoint_url=review.llm_endpoint_url,
-            api_key=review.llm_api_key,
-            configured_model=review.llm_model,
-        )
-    except ValueError:
-        return None
-
-
-def _malware_scanners(
-    review: ArtifactReviewSettings,
-    *,
-    enabled: bool,
-) -> tuple[ClamAvScanner | None, YaraScanner | None]:
-    if not enabled:
-        return None, None
-
-    clamav: ClamAvScanner | None = None
-    if review.clamav_enabled:
-        try:
-            clamav = ClamdInstreamScanner(
-                host=review.clamav_host,
-                port=review.clamav_port,
-                config_ref=review.clamav_config_ref,
-                timezone=review.clamav_timezone,
-            )
-        except ValueError:
-            clamav = UnavailableClamAvScanner("clamav_configuration_invalid")
-
-    yara: YaraScanner | None = None
-    if review.yara_enabled:
-        try:
-            snapshot = YaraRulesetSnapshot.load(
-                version=review.yara_ruleset_version,
-                path=Path(review.yara_ruleset_path),
-                source=review.yara_ruleset_source,
-                activated_at=review.yara_ruleset_activated_at,
-            )
-            yara = YaraSubprocessScanner(snapshot)
-        except (OSError, ValueError):
-            yara = UnavailableYaraScanner("yara_ruleset_unavailable")
-    return clamav, yara
-
-
-def _dependency_provider(
-    review: ArtifactReviewSettings,
-    *,
-    enabled: bool,
-) -> DependencyAdvisoryProvider | None:
-    if not enabled or not review.dependency_enabled:
-        return None
-    if review.dependency_advisory_path:
-        try:
-            return LocalDependencyAdvisoryProvider.from_file(
-                review.dependency_advisory_path,
-                config_ref=review.dependency_config_ref,
-            )
-        except (OSError, ValueError):
-            return UnavailableDependencyAdvisoryProvider(
-                "dependency_advisory_snapshot_unavailable",
-                config_ref=review.dependency_config_ref,
-            )
-    if review.dependency_advisory_url:
-        try:
-            return HttpsDependencyAdvisoryProvider(
-                review.dependency_advisory_url,
-                api_token=review.dependency_api_token,
-                config_ref=review.dependency_config_ref,
-            )
-        except ValueError:
-            return UnavailableDependencyAdvisoryProvider(
-                "dependency_advisory_configuration_invalid",
-                config_ref=review.dependency_config_ref,
-            )
-    return UnavailableDependencyAdvisoryProvider(
-        "dependency_advisory_source_missing",
-        config_ref=review.dependency_config_ref,
+        external_review_client=external_review_client,
+        clock=clock,
     )
 
 
@@ -644,69 +484,76 @@ def _finalize_review_status(
 ) -> dict[str, object]:
     components = dict(review.get("components") or {})
     components["policy"] = policy
+    extra_not_ready = False
     if policy_model:
+        required = set(policy_model.required_stages)
         policy_tools = {
-            "runtime": bool(policy_model.runtime_targets or policy_model.metadata_runtime),
+            "runtime": (
+                ReviewPolicyStage.RUNTIME in required
+                or bool(policy_model.runtime_targets or policy_model.metadata_runtime)
+            ),
             "llm": policy_model.llm.enabled or policy_model.category.enabled,
-            "clamav": policy_model.malware.clamav,
-            "yara": bool(policy_model.malware.yara_ruleset),
-            "dependency": policy_model.dependency.enabled,
-        }
-        configured = config.review.component_configuration()
-        if remote_tools:
-            # The API holds feature flags and public config references, while the worker
-            # owns scanner endpoints, rules and provider credentials. A live worker's
-            # health remains mandatory; copying those private settings into the API is not.
-            for name in ("llm", "clamav", "yara", "dependency"):
-                configured[name] = {
-                    "enabled": configured[name]["enabled"],
-                    "configured": configured[name]["enabled"],
-                    "reasons": [],
-                }
-        reference_errors = {
-            "llm": [
-                code
-                for enabled, reference, code in (
-                    (
-                        policy_model.llm.enabled,
-                        policy_model.llm.provider_config_ref,
-                        "llm_config_ref_mismatch",
-                    ),
-                    (
-                        policy_model.category.enabled,
-                        policy_model.category.provider_config_ref,
-                        "category_config_ref_mismatch",
-                    ),
-                )
-                if enabled and reference != config.review.llm_config_ref
-            ],
-            "clamav": (
-                []
-                if policy_model.malware.clamav_config_ref == config.review.clamav_config_ref
-                else ["clamav_config_ref_mismatch"]
-            ),
-            "yara": (
-                []
-                if not policy_model.malware.yara_ruleset
-                or policy_model.malware.yara_ruleset == config.review.yara_ruleset_version
-                else ["yara_ruleset_version_mismatch"]
-            ),
+            "clamav": policy_model.malware.clamav or ReviewPolicyStage.CLAMAV in required,
+            "yara": bool(policy_model.malware.yara_ruleset) or ReviewPolicyStage.YARA in required,
             "dependency": (
-                []
-                if policy_model.dependency.advisory_config_ref
-                == config.review.dependency_config_ref
-                else ["dependency_config_ref_mismatch"]
+                policy_model.dependency.enabled or ReviewPolicyStage.DEPENDENCY in required
             ),
-            "runtime": [],
         }
+        ext_configured = config.external_review.configured or remote_tools
         for name, enabled in policy_tools.items():
+            if not enabled:
+                components[name] = _health_component(
+                    enabled=False,
+                    configured=False,
+                    ready=False,
+                    reasons=[],
+                )
+                continue
+            if name == "clamav":
+                components[name] = _health_component(
+                    enabled=True,
+                    configured=False,
+                    ready=False,
+                    reasons=["retired_policy_clamav"],
+                )
+                continue
+            if name == "llm":
+                retired = any(
+                    stage in RETIRED_POLICY_STAGES
+                    for stage in (
+                        ReviewPolicyStage.CATEGORY,
+                        ReviewPolicyStage.LLM_PACKAGE,
+                        ReviewPolicyStage.LLM_FILE,
+                        ReviewPolicyStage.LLM_SUMMARY,
+                    )
+                    if stage in required
+                )
+                components[name] = _health_component(
+                    enabled=True,
+                    configured=False,
+                    ready=False,
+                    reasons=["retired_policy_llm"] if retired else ["legacy_llm_retired"],
+                )
+                continue
+            configuration = {
+                "enabled": True,
+                "configured": ext_configured,
+                "reasons": []
+                if ext_configured
+                else list(config.external_review.validation_errors()),
+            }
             components[name] = _tool_component(
                 name,
-                enabled=enabled,
-                configuration=dict(configured[name]),
-                reference_errors=reference_errors[name],
+                enabled=True,
+                configuration=configuration,
+                reference_errors=[],
                 health=tool_health.get(name),
             )
+        for remote_name in _REMOTE_TOOL_NAMES:
+            remote_entry = tool_health.get(remote_name)
+            if isinstance(remote_entry, Mapping) and remote_entry.get("enabled"):
+                if not remote_entry.get("ready"):
+                    extra_not_ready = True
 
     enabled_components = [
         component
@@ -716,8 +563,10 @@ def _finalize_review_status(
     configured_all = bool(policy.get("ready")) and all(
         bool(component.get("configured")) for component in enabled_components
     )
-    ready_all = bool(policy.get("ready")) and all(
-        bool(component.get("ready")) for component in enabled_components
+    ready_all = (
+        bool(policy.get("ready"))
+        and all(bool(component.get("ready")) for component in enabled_components)
+        and not extra_not_ready
     )
     review.update(
         {
@@ -794,11 +643,11 @@ def _health_component(
 
 
 _TOOL_HEARTBEAT_SOURCE = {
-    "runtime": (("external_reviewer", "runtime"), ("runtime_runner", "runtime")),
-    "llm": (("artifact_worker", "llm"),),
-    "clamav": (("artifact_worker", "clamav"),),
-    "yara": (("artifact_worker", "yara"),),
-    "dependency": (("artifact_worker", "dependency"),),
+    "runtime": (("external_reviewer", "runtime"),),
+    "llm": (),
+    "clamav": (),
+    "yara": (("external_reviewer", "yara_offline"),),
+    "dependency": (("external_reviewer", "osv_dependency"),),
     "archive_verify": (("external_reviewer", "archive_verify"),),
     "static_ast_graph": (("external_reviewer", "static_ast_graph"),),
     "yara_offline": (("external_reviewer", "yara_offline"),),
@@ -821,7 +670,9 @@ _REMOTE_TOOL_RUN_TYPES = {
     "archive_verify": {"archive_verify"},
     "static_ast_graph": {"static", "import_graph"},
     "yara_offline": {"yara"},
+    "yara": {"yara"},
     "osv_dependency": {"dependency"},
+    "dependency": {"dependency"},
     "egress_observation": {"egress_observation"},
     "triage_small_llm": {"triage_small_llm"},
     "ocr_deep_review": {"ocr_deep_review"},
@@ -850,6 +701,7 @@ def _resolved_tool_health(
     *,
     heartbeat_error: bool,
     require_freshness: bool,
+    now: datetime | None = None,
 ) -> dict[str, dict[str, object]]:
     result = {
         name: _heartbeat_component_status(
@@ -862,15 +714,35 @@ def _resolved_tool_health(
     if policy is None:
         return result
 
+    required = set(policy.required_stages)
     enabled = {
-        "runtime": bool(policy.runtime_targets or policy.metadata_runtime),
+        "runtime": (
+            ReviewPolicyStage.RUNTIME in required
+            or bool(policy.runtime_targets or policy.metadata_runtime)
+        ),
         "llm": policy.llm.enabled or policy.category.enabled,
-        "clamav": policy.malware.clamav,
-        "yara": bool(policy.malware.yara_ruleset),
-        "dependency": policy.dependency.enabled,
-        **{name: False for name in _REMOTE_TOOL_NAMES},
+        "clamav": policy.malware.clamav or ReviewPolicyStage.CLAMAV in required,
+        "yara": bool(policy.malware.yara_ruleset) or ReviewPolicyStage.YARA in required,
+        "dependency": policy.dependency.enabled or ReviewPolicyStage.DEPENDENCY in required,
+        "archive_verify": ReviewPolicyStage.ARCHIVE_VERIFY in required,
+        "static_ast_graph": (
+            ReviewPolicyStage.STATIC in required or ReviewPolicyStage.IMPORT_GRAPH in required
+        ),
+        "yara_offline": bool(policy.malware.yara_ruleset) or ReviewPolicyStage.YARA in required,
+        "osv_dependency": policy.dependency.enabled or ReviewPolicyStage.DEPENDENCY in required,
+        "egress_observation": (
+            ReviewPolicyStage.EGRESS_OBSERVATION in required
+            or (policy.egress_observation is not None and policy.egress_observation.enabled)
+        ),
+        "triage_small_llm": ReviewPolicyStage.TRIAGE_SMALL_LLM in required,
+        "ocr_deep_review": (
+            ReviewPolicyStage.OCR_DEEP_REVIEW in required
+            or (policy.ocr is not None and policy.ocr.mode != "disabled")
+        ),
     }
+    reference_now = (now or datetime.now(UTC)).astimezone(UTC)
     for name, is_enabled in enabled.items():
+        result[name]["enabled"] = is_enabled
         if not is_enabled:
             continue
         latest = _latest_run_for_tool(name, latest_runs)
@@ -880,7 +752,7 @@ def _resolved_tool_health(
             )
         data_updated_at = _tool_data_updated_at(name, result[name], latest)
         result[name]["data_updated_at"] = data_updated_at
-        freshness = _freshness_status(name, data_updated_at, policy)
+        freshness = _freshness_status(name, data_updated_at, policy, now=reference_now)
         result[name]["freshness"] = freshness
         if require_freshness and freshness in {"unknown", "stale"}:
             result[name]["ready"] = False
@@ -912,9 +784,18 @@ def _heartbeat_component_status(
         candidates: list[tuple[dict[str, Any], dict[str, Any]]] = []
         for row in live_rows:
             components = row.get("components")
-            component = components.get(component_name) if isinstance(components, Mapping) else None
+            if not isinstance(components, Mapping):
+                continue
+            component = components.get(component_name)
             if isinstance(component, Mapping):
                 candidates.append((row, dict(component)))
+                continue
+            reviewer_component = components.get("reviewer")
+            if worker_kind == "external_reviewer" and isinstance(reviewer_component, Mapping):
+                fallback = dict(reviewer_component)
+                if not fallback.get("data_updated_at") and row.get("ruleset_updated_at"):
+                    fallback["data_updated_at"] = row.get("ruleset_updated_at")
+                candidates.append((row, fallback))
         selected = next((item for item in candidates if item[1].get("ready") is True), None)
         if selected is None and candidates:
             selected = candidates[0]
@@ -922,18 +803,31 @@ def _heartbeat_component_status(
             continue
         row, component = selected
         ready = component.get("ready") is True
+        data_updated_at = str(component.get("data_updated_at") or "")
+        if (
+            not data_updated_at
+            and name in {"yara_offline", "yara", "osv_dependency", "dependency"}
+            and row.get("ruleset_updated_at")
+        ):
+            parsed = _parse_timestamp(row.get("ruleset_updated_at"))
+            if parsed is not None:
+                data_updated_at = parsed.isoformat().replace("+00:00", "Z")
         return {
             "ready": ready,
             "reason": str(component.get("reason") or ("" if ready else f"{name}_degraded")),
             "version": str(component.get("version") or ""),
-            "data_updated_at": str(component.get("data_updated_at") or ""),
+            "data_updated_at": data_updated_at,
             "freshness": "unknown",
             "observed_at": str(row.get("observed_at") or ""),
         }
     return {
         "ready": False,
         "reason": "health_unknown",
-        "detail_reason": f"{name}_heartbeat_stale" if source_rows else f"{name}_heartbeat_missing",
+        "detail_reason": (
+            "external_reviewer_heartbeat_stale"
+            if source_rows
+            else "external_reviewer_heartbeat_missing"
+        ),
         "version": "",
         "data_updated_at": "",
         "freshness": "unknown",
@@ -948,9 +842,9 @@ def _latest_run_for_tool(
     run_types = _REMOTE_TOOL_RUN_TYPES.get(name) or {
         "llm": {"llm_package", "llm_file", "llm_summary"},
         "clamav": {"clamav"},
-        "yara": {"yara"},
-        "dependency": {"dependency"},
-    }[name]
+    }.get(name, set())
+    if not run_types:
+        return None
     matches = [item for item in latest_runs if item.get("type") in run_types]
     matches.sort(
         key=lambda item: (
@@ -970,34 +864,64 @@ def _tool_data_updated_at(
     candidates = [str(health.get("data_updated_at") or "")]
     coverage = latest.get("coverage") if isinstance(latest, Mapping) else None
     if isinstance(coverage, Mapping):
-        field = {
-            "clamav": "database_time",
-            "yara": "ruleset_activated_at",
-            "dependency": "database_generated_at",
-        }.get(name)
-        if field:
-            candidates.append(str(coverage.get(field) or ""))
+        if name in {"yara_offline", "yara"}:
+            candidates.append(str(coverage.get("ruleset_activated_at") or ""))
+        elif name in {"osv_dependency", "dependency"}:
+            candidates.append(str(coverage.get("advisory_generated_at") or ""))
+            candidates.append(str(coverage.get("database_generated_at") or ""))
     parsed = [value for value in (_parse_timestamp(item) for item in candidates) if value]
     if not parsed:
         return ""
     return max(parsed).isoformat().replace("+00:00", "Z")
 
 
-def _freshness_status(name: str, value: str, policy: ReviewPolicyV1) -> str:
-    if name not in {"clamav", "dependency"}:
+def _freshness_status(
+    name: str,
+    value: str,
+    policy: ReviewPolicyV1,
+    *,
+    now: datetime | None = None,
+) -> str:
+    if name not in {"yara_offline", "yara", "osv_dependency", "dependency"}:
         return "not_applicable"
     observed = _parse_timestamp(value)
     if observed is None:
         return "unknown"
-    now = datetime.now(UTC)
+    reference = (now or datetime.now(UTC)).astimezone(UTC)
     max_age = (
         policy.malware.max_database_age_hours
-        if name == "clamav"
+        if name in {"yara_offline", "yara"}
         else policy.dependency.max_data_age_hours
     )
-    if observed > now + timedelta(minutes=5):
+    if observed > reference + timedelta(minutes=5):
         return "stale"
-    return "current" if now - observed <= timedelta(hours=max_age) else "stale"
+    return "current" if reference - observed <= timedelta(hours=max_age) else "stale"
+
+
+def _worker_health_reasons(
+    worker_kind: str,
+    rows: list[dict[str, Any]],
+    live: list[dict[str, Any]],
+    *,
+    heartbeat_error: bool,
+) -> list[str]:
+    if heartbeat_error:
+        return ["health_lookup_failed"]
+    if not live:
+        return [f"{worker_kind}_heartbeat_stale" if rows else f"{worker_kind}_heartbeat_missing"]
+    if worker_kind != "external_reviewer":
+        return []
+    reason = ""
+    for item in live:
+        components = item.get("components")
+        component = components.get("reviewer") if isinstance(components, Mapping) else None
+        if not isinstance(component, Mapping):
+            continue
+        if component.get("ready") is True:
+            return []
+        if not reason:
+            reason = str(component.get("reason") or "")
+    return [reason or "external_reviewer_not_ready"]
 
 
 def _worker_health_projection(
@@ -1012,7 +936,8 @@ def _worker_health_projection(
         observed = [
             value for value in (_parse_timestamp(item.get("observed_at")) for item in rows) if value
         ]
-        ready = bool(live) and not heartbeat_error
+        reasons = _worker_health_reasons(worker_kind, rows, live, heartbeat_error=heartbeat_error)
+        ready = not reasons
         result.append(
             {
                 "kind": worker_kind,
@@ -1027,19 +952,7 @@ def _worker_health_projection(
                 "last_observed_at": (
                     max(observed).isoformat().replace("+00:00", "Z") if observed else None
                 ),
-                "reasons": (
-                    ["health_lookup_failed"]
-                    if heartbeat_error
-                    else (
-                        []
-                        if ready
-                        else [
-                            f"{worker_kind}_heartbeat_stale"
-                            if rows
-                            else f"{worker_kind}_heartbeat_missing"
-                        ]
-                    )
-                ),
+                "reasons": reasons,
             }
         )
     return result
@@ -1053,18 +966,34 @@ def _tool_health_projection(
     components = review.get("components") if isinstance(review.get("components"), Mapping) else {}
     result: list[dict[str, Any]] = []
     for name in _TOOL_NAMES:
-        component = components.get(name) if isinstance(components, Mapping) else None
-        component = (
-            dict(component)
-            if isinstance(component, Mapping)
-            else _health_component(
-                enabled=False,
-                configured=False,
-                ready=False,
-                reasons=[],
-            )
-        )
         health = dict(tool_health.get(name) or {})
+        if name in _REMOTE_TOOL_NAMES:
+            enabled = bool(health.get("enabled"))
+            ready = enabled and bool(health.get("ready"))
+            status = "disabled" if not enabled else ("ready" if ready else "degraded")
+            reasons = (
+                [] if (not enabled or ready) else [str(health.get("reason") or "health_unknown")]
+            )
+            component = {
+                "enabled": enabled,
+                "configured": enabled,
+                "ready": ready,
+                "degraded": enabled and not ready,
+                "status": status,
+                "reasons": reasons,
+            }
+        else:
+            raw_component = components.get(name) if isinstance(components, Mapping) else None
+            component = (
+                dict(raw_component)
+                if isinstance(raw_component, Mapping)
+                else _health_component(
+                    enabled=False,
+                    configured=False,
+                    ready=False,
+                    reasons=[],
+                )
+            )
         result.append(
             {
                 "name": name,

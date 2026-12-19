@@ -204,4 +204,89 @@ describe("ReviewSummaryPanel", () => {
 
     expect(wrapper.emitted("openFinding")).toEqual([[detail.findings[0]]]);
   });
+
+  it("renders external review queue position, timing, degradation, and policy incompatibility", () => {
+    const detail = detailFixture();
+    detail.external_review = {
+      request_id: "req-ext-1",
+      attempt: 2,
+      reviewer_id: "external-reviewer-1",
+      policy_version_id: "policy-legacy-1",
+      phase: "degraded",
+      request_state: "terminal",
+      queue_position: 3,
+      queued_at: "2026-07-10T00:00:00Z",
+      started_at: "2026-07-10T00:01:00Z",
+      last_heartbeat_at: "2026-07-10T00:02:15Z",
+      finished_at: "2026-07-10T00:02:30Z",
+      deadline_at: "2026-07-10T00:35:00Z",
+      terminal_status: "degraded",
+      terminal_reason: "sandbox_timeout",
+      degradation_reasons: ["ocr_partial", "vulnerability_data_stale"],
+      policy_compatible: false,
+      incompatible_stages: ["clamav", "llm_package"],
+    };
+    detail.runs = [
+      {
+        id: "run-clamav",
+        artifact_id: "artifact-summary",
+        type: "clamav",
+        status: "succeeded",
+        attempt: 1,
+        advisory: false,
+        label: "确定性检查",
+        summary: "历史 ClamAV 扫描未命中",
+        tool_name: "clamscan",
+        tool_version: "1.0.0",
+        coverage: { target_status: "completed" },
+        created_at: "2026-07-10T00:00:00Z",
+      },
+      {
+        id: "run-archive-verify",
+        artifact_id: "artifact-summary",
+        type: "archive_verify",
+        status: "succeeded",
+        attempt: 1,
+        advisory: false,
+        label: "确定性检查",
+        summary: "归档校验通过",
+        tool_name: "archive-verify",
+        tool_version: "1.2",
+        coverage: { target_status: "completed" },
+        created_at: "2026-07-10T00:01:00Z",
+      },
+      {
+        id: "run-ocr",
+        artifact_id: "artifact-summary",
+        type: "ocr_deep_review",
+        status: "failed",
+        attempt: 1,
+        advisory: true,
+        label: "自动审查建议",
+        summary: "深度推理仅部分完成",
+        error_code: "ocr_partial",
+        model: "ocr-reasoner",
+        coverage: { target_status: "degraded" },
+        created_at: "2026-07-10T00:02:00Z",
+      },
+    ];
+
+    const wrapper = mount(ReviewSummaryPanel, { props: { detail, loading: false } });
+    const text = wrapper.text();
+
+    expect(text).toContain("外部审查状态");
+    expect(text).toContain("降级完成");
+    expect(text).toContain("第 3 位");
+    expect(text).toContain("1 分 30 秒");
+    expect(text).toContain("运行时沙盒超时");
+    expect(text).toContain("深度推理仅部分完成");
+    expect(text).toContain("漏洞库数据已过期");
+    expect(text).toContain("ClamAV（已退役）");
+    expect(text).toContain("LLM 包级（已退役）");
+    expect(text).toContain("ClamAV 病毒扫描（历史记录）");
+    expect(text).toContain("历史执行器");
+    expect(text).toContain("归档完整性校验");
+    expect(text).toContain("深度推理复核");
+    expect(text).toContain("ocr_partial");
+  });
 });

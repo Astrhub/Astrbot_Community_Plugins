@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Mapping
 from typing import Any
 
-from ..models import JobType, ReviewStatus
-from ..orchestration import ROUTING_STAGE_NAME
-from ..policy import parse_review_policy
+from ..models import JobType, ReviewStatus, TERMINAL_REVIEW_STATUSES
+from ..policy import parse_review_policy, policy_is_external_compatible
 from ..routing_evaluator import RouteKind, RoutingEvaluation, RoutingEvaluator
 from .base import StageContext, StageOutcome
+
+ROUTING_STAGE_NAME = "routing"
+_TERMINAL_STATUS_VALUES = frozenset(status.value for status in TERMINAL_REVIEW_STATUSES)
 
 
 class RoutingStage:
@@ -17,20 +21,52 @@ class RoutingStage:
         self.evaluator = evaluator or RoutingEvaluator()
 
     async def execute(self, context: StageContext) -> StageOutcome:
+        artifact_id = str(context.artifact["id"])
+        latest = await context.repository.get_artifact(artifact_id)
+        if latest is None:
+            return StageOutcome.terminal_failure(
+                "artifact_not_found",
+                "Artifact disappeared before automated routing",
+            )
+        context = context.with_snapshots(artifact=latest)
+
         invalid = _validate_snapshot(context)
         if invalid is not None:
             return invalid
         recovered = await _recovered_outcome(context, self.evaluator)
         if recovered is not None:
             return recovered
-        if context.artifact["review_status"] != ReviewStatus.SCANNING.value:
+
+        current_status = str(context.artifact.get("review_status") or "")
+        if current_status in _TERMINAL_STATUS_VALUES:
+            return StageOutcome.completed(
+                "Artifact already has a terminal review decision; automated routing skipped",
+                coverage={
+                    "stage_name": ROUTING_STAGE_NAME,
+                    "skipped": True,
+                    "observed_status": current_status,
+                },
+            )
+        if current_status != ReviewStatus.SCANNING.value:
             return StageOutcome.terminal_failure(
                 "artifact_not_scanning",
                 "Artifact is not ready for automated routing",
             )
+
+        active_request = await context.repository.get_active_external_review_request(artifact_id)
+        if active_request is not None:
+            return StageOutcome.completed(
+                "External review request is still active; automated routing deferred",
+                coverage={
+                    "stage_name": ROUTING_STAGE_NAME,
+                    "deferred": True,
+                    "active_request_id": str(active_request.get("request_id") or ""),
+                    "phase": str(active_request.get("phase") or ""),
+                },
+            )
+
         assert context.policy is not None
         policy = parse_review_policy(context.policy.get("policy") or {})
-        artifact_id = str(context.artifact["id"])
         runs = await context.repository.list_review_runs(artifact_id)
         findings = await context.repository.list_findings(artifact_id)
         evaluation = self.evaluator.evaluate(
@@ -39,6 +75,8 @@ class RoutingStage:
             runs=runs,
             findings=findings,
         )
+        evaluation = _enforce_policy_compatibility(evaluation, policy)
+
         run = await context.repository.create_review_run(
             {
                 "artifact_id": artifact_id,
@@ -51,7 +89,7 @@ class RoutingStage:
                 ),
                 "policy_version_id": context.artifact.get("policy_version_id"),
                 "input_sha256": evaluation.coverage_sha256,
-                "idempotency_key": (f"routing-run:{context.job['id']}:attempt-{context.attempt}"),
+                "idempotency_key": f"routing-run:{context.job['id']}:attempt-{context.attempt}",
                 "coverage": {"stage_name": ROUTING_STAGE_NAME},
             }
         )
@@ -60,7 +98,7 @@ class RoutingStage:
             return existing
 
         try:
-            routed = await self._apply_route(context, evaluation)
+            routed, already_decided = await self._apply_route(context, evaluation)
         except (ValueError, TypeError) as exc:
             await context.repository.complete_review_run(
                 str(run["id"]),
@@ -109,23 +147,36 @@ class RoutingStage:
             },
             automated_review_completed=True,
         )
-        await _emit_route_status(context, routed, evaluation)
+        if not already_decided:
+            await _emit_route_status(context, routed, evaluation)
         return StageOutcome.completed(evaluation.summary, coverage=coverage)
 
     async def _apply_route(
         self,
         context: StageContext,
         evaluation: RoutingEvaluation,
-    ) -> dict[str, Any] | None:
+    ) -> tuple[dict[str, Any] | None, bool]:
         artifact_id = str(context.artifact["id"])
-        policy_id = str(context.artifact["policy_version_id"])
+        latest = await context.repository.get_artifact(artifact_id)
+        if latest is None:
+            return None, False
+        if str(latest.get("review_status") or "") != ReviewStatus.SCANNING.value:
+            raise ValueError("artifact_not_scanning")
+        if await context.repository.get_active_external_review_request(artifact_id) is not None:
+            raise ValueError("external_review_active")
+
+        policy_id = str(latest["policy_version_id"])
         decision_key = (
             f"routing:{artifact_id}:{policy_id}:{evaluation.kind.value}:"
             f"{evaluation.coverage_sha256}"
         )
+        decisions = await context.repository.list_review_decisions(artifact_id)
+        if any(item.get("idempotency_key") == decision_key for item in decisions):
+            return latest, True
+
         metadata = {"routing": dict(evaluation.coverage)}
         if evaluation.kind is RouteKind.AUTO_REJECT:
-            return await context.repository.decide_artifact(
+            routed = await context.repository.decide_artifact(
                 artifact_id,
                 action="auto_reject",
                 target_status=ReviewStatus.REJECTED.value,
@@ -141,12 +192,18 @@ class RoutingStage:
                 risk_level=evaluation.risk_level,
                 rejection_code=evaluation.reason_codes[0],
             )
+            return routed, False
         if evaluation.kind is RouteKind.AUTO_APPROVE:
-            return await context.repository.auto_approve_artifact(
+            assert context.policy is not None
+            policy = parse_review_policy(context.policy.get("policy") or {})
+            compatible, _ = policy_is_external_compatible(policy)
+            if not compatible:
+                raise ValueError("artifact_policy_incompatible")
+            routed = await context.repository.auto_approve_artifact(
                 artifact_id,
                 reason=evaluation.summary,
-                expected_archive_sha256=context.artifact["archive_sha256"],
-                expected_version=str(context.artifact.get("version") or ""),
+                expected_archive_sha256=latest["archive_sha256"],
+                expected_version=str(latest.get("version") or ""),
                 idempotency_key=decision_key,
                 policy_version_id=policy_id,
                 input_run_ids=evaluation.input_run_ids,
@@ -155,11 +212,69 @@ class RoutingStage:
                 metadata=metadata,
                 risk_level=evaluation.risk_level,
             )
-        return await context.repository.transition_review_status(
+            return routed, False
+        routed = await context.repository.transition_review_status(
             artifact_id,
             ReviewStatus.PENDING_REVIEW.value,
             risk_level=evaluation.risk_level,
         )
+        return routed, False
+
+
+def _enforce_policy_compatibility(
+    evaluation: RoutingEvaluation,
+    policy: Any,
+) -> RoutingEvaluation:
+    if evaluation.kind is not RouteKind.AUTO_APPROVE:
+        return evaluation
+    compatible, incompatible = policy_is_external_compatible(policy)
+    if compatible:
+        return evaluation
+    reason_codes = tuple(
+        dict.fromkeys(
+            (
+                *(
+                    code
+                    for code in evaluation.reason_codes
+                    if code != "all_auto_approve_gates_passed"
+                ),
+                "artifact_policy_incompatible",
+            )
+        )
+    )
+    audit = {k: v for k, v in evaluation.coverage.items() if k != "coverage_sha256"}
+    audit.update(
+        {
+            "route": RouteKind.MANUAL_REVIEW.value,
+            "target_status": ReviewStatus.PENDING_REVIEW.value,
+            "reason_codes": list(reason_codes),
+            "complete": False,
+            "policy_compatible": False,
+            "incompatible_stages": list(incompatible),
+        }
+    )
+    canonical = json.dumps(
+        audit,
+        ensure_ascii=True,
+        allow_nan=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    coverage_sha256 = hashlib.sha256(canonical.encode()).hexdigest()
+    coverage = {**audit, "coverage_sha256": coverage_sha256}
+    return RoutingEvaluation(
+        kind=RouteKind.MANUAL_REVIEW,
+        target_status=ReviewStatus.PENDING_REVIEW.value,
+        reason_codes=reason_codes,
+        summary=f"候选版本策略包含已退役执行器，转为人工复核：{', '.join(incompatible)}",
+        risk_level=evaluation.risk_level,
+        complete=False,
+        version_match=evaluation.version_match,
+        input_run_ids=evaluation.input_run_ids,
+        input_fingerprints=evaluation.input_fingerprints,
+        coverage_sha256=coverage_sha256,
+        coverage=coverage,
+    )
 
 
 def _validate_snapshot(context: StageContext) -> StageOutcome | None:
@@ -206,11 +321,14 @@ async def _recovered_outcome(
     assert context.policy is not None
     policy = parse_review_policy(context.policy.get("policy") or {})
     findings = await context.repository.list_findings(str(context.artifact["id"]))
-    evaluation = evaluator.evaluate(
-        artifact=context.artifact,
-        policy=policy,
-        runs=runs,
-        findings=findings,
+    evaluation = _enforce_policy_compatibility(
+        evaluator.evaluate(
+            artifact=context.artifact,
+            policy=policy,
+            runs=runs,
+            findings=findings,
+        ),
+        policy,
     )
     job_run_prefix = f"routing-run:{context.job['id']}:"
     interrupted_run = next(

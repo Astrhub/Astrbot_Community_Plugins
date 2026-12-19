@@ -3,7 +3,8 @@ import { mount } from "@vue/test-utils";
 import { describe, expect, it } from "vite-plus/test";
 import { NCheckbox } from "naive-ui";
 import ReviewManualPanel from "./ReviewManualPanel.vue";
-import type { ArtifactDecision, PluginArtifact } from "@/types/artifacts";
+import type { ArtifactDecision, PluginArtifact, ReviewPolicyRecord } from "@/types/artifacts";
+import { createDefaultReviewPolicy } from "@/utils/reviewPolicy";
 
 const artifact: PluginArtifact = {
   id: "artifact-1",
@@ -78,5 +79,73 @@ describe("independent manual review", () => {
         expect(wrapper.find("img").exists()).toBe(false);
         wrapper.unmount();
       });
+  });
+
+  it("blocks retry_review on incompatible policy and lets core_admin trigger policy migration", async () => {
+    const activePolicy: ReviewPolicyRecord = {
+      id: "policy-active-2",
+      version: "policy-2026-08",
+      schema_version: "1",
+      status: "active",
+      is_default: true,
+      policy: createDefaultReviewPolicy(),
+      policy_sha256: "b".repeat(64),
+      base_policy_id: null,
+      created_by_nickname: "core",
+      validation_summary: {
+        valid: true,
+        schema_version: "1",
+        policy_sha256: "b".repeat(64),
+        readiness_checked: true,
+        issues: [],
+      },
+      validated_at: "2026-08-01T00:00:00Z",
+      activated_at: "2026-08-01T00:00:00Z",
+      retired_at: null,
+      created_at: "2026-08-01T00:00:00Z",
+      updated_at: "2026-08-01T00:00:00Z",
+    };
+
+    const wrapper = mount(ReviewManualPanel, {
+      props: {
+        artifact,
+        decisions: [],
+        externalReview: {
+          request_id: "req-legacy",
+          attempt: 1,
+          reviewer_id: "external-reviewer-1",
+          policy_version_id: "policy-legacy",
+          phase: "failed",
+          request_state: "terminal",
+          policy_compatible: false,
+          incompatible_stages: ["clamav"],
+        },
+        isAdmin: true,
+        isCoreAdmin: true,
+        activePolicy,
+        busy: false,
+        error: "",
+      },
+    });
+
+    expect(wrapper.text()).toContain("ClamAV（已退役）");
+    expect(wrapper.text()).toContain("policy-2026-08");
+    const retryBtn = wrapper
+      .findAll("button")
+      .find((node) => node.text() === "重跑当前提交包的自动审查")!;
+    await wrapper.find("textarea").setValue("尝试重跑");
+    wrapper.findComponent(NCheckbox).vm.$emit("update:checked", true);
+    await wrapper.vm.$nextTick();
+    expect(retryBtn.attributes("disabled")).toBeDefined();
+
+    await wrapper.get('input[placeholder="填写策略迁移原因"]').setValue("迁移至新外部审查策略");
+    const migrateBtn = wrapper
+      .findAll("button")
+      .find((node) => node.text() === "迁移至当前生效策略")!;
+    await migrateBtn.trigger("click");
+    expect(wrapper.emitted("migratePolicy")).toEqual([
+      [{ targetPolicyId: "policy-active-2", reason: "迁移至新外部审查策略" }],
+    ]);
+    wrapper.unmount();
   });
 });

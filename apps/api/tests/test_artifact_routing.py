@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-from copy import deepcopy
-from datetime import UTC, datetime
 import logging
+from copy import deepcopy
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -16,11 +16,9 @@ from app.artifacts.routing_evaluator import RouteKind, RoutingEvaluation, Routin
 from app.artifacts.stages import RoutingStage, StageContext, StageOutcomeKind
 from app.artifacts.storage import LocalArtifactStorage
 from app.store import InMemoryMarketStore
-from test_artifact_pipeline import VERSION_LOOKUP_SOURCE
-from test_static_scan_precision import _scan_sources
-
 
 POLICY_ID = "policy-routing-v1"
+SBOM_SHA = "e" * 64
 
 
 def _policy(
@@ -28,31 +26,42 @@ def _policy(
     auto_approve: bool = False,
     degraded_action: str = "manual_review",
     reject_at: str = "critical",
+    required_stages: list[str] | None = None,
+    dependency_enabled: bool = False,
+    egress_enabled: bool = False,
+    ocr_mode: str | None = None,
+    min_skip_confidence: float = 0.95,
 ) -> ReviewPolicyV1:
-    return ReviewPolicyV1.model_validate(
-        {
-            "schema_version": "1",
-            "required_stages": ["static", "runtime"],
-            "runtime_targets": [{"astrbot": "4.26.5", "python": "3.12"}],
-            "limits": {
-                "cpu": 1,
-                "memory_mb": 768,
-                "pids": 128,
-                "timeout_seconds": 120,
-            },
-            "network_profiles": {"install": "pypi-only-v1", "smoke": "none"},
-            "llm": {"enabled": False},
-            "malware": {"clamav": False},
-            "dependency": {"enabled": False},
-            "routing": {
-                "auto_approve": auto_approve,
-                "manual_review_at": "medium",
-                "deterministic_reject_at": reject_at,
-                "degraded_action": degraded_action,
-                "require_complete_coverage": True,
-            },
-        }
-    )
+    stages = list(required_stages or ["static", "runtime"])
+    payload: dict[str, Any] = {
+        "schema_version": "1",
+        "required_stages": stages,
+        "runtime_targets": (
+            [{"astrbot": "4.26.5", "python": "3.12"}] if "runtime" in stages else []
+        ),
+        "limits": {
+            "cpu": 1,
+            "memory_mb": 768,
+            "pids": 128,
+            "timeout_seconds": 120,
+        },
+        "network_profiles": {"install": "pypi-only-v1", "smoke": "none"},
+        "llm": {"enabled": False},
+        "malware": {"clamav": False},
+        "dependency": {"enabled": dependency_enabled or ("dependency" in stages)},
+        "routing": {
+            "auto_approve": auto_approve,
+            "manual_review_at": "medium",
+            "deterministic_reject_at": reject_at,
+            "degraded_action": degraded_action,
+            "require_complete_coverage": True,
+        },
+    }
+    if egress_enabled or "egress_observation" in stages:
+        payload["egress_observation"] = {"enabled": True}
+    if ocr_mode is not None:
+        payload["ocr"] = {"mode": ocr_mode, "min_skip_confidence": min_skip_confidence}
+    return ReviewPolicyV1.model_validate(payload)
 
 
 def _artifact(**updates: Any) -> dict[str, Any]:
@@ -80,11 +89,12 @@ def _runs() -> list[dict[str, Any]]:
             "type": "static",
             "status": "succeeded",
             "tool_name": "static",
-            "tool_version": "p1.1",
+            "tool_version": "static-v3",
             "policy_version_id": POLICY_ID,
             "coverage": {
                 "outcome": "completed",
                 "stage_name": "static",
+                "complete": True,
                 "risk_level": "none",
             },
         },
@@ -94,17 +104,47 @@ def _runs() -> list[dict[str, Any]]:
             "type": "runtime",
             "status": "succeeded",
             "tool_name": "runtime-runner",
-            "tool_version": "runtime-v1",
+            "tool_version": "probe-1.4.0",
             "policy_version_id": POLICY_ID,
             "astrbot_version": "4.26.5",
             "python_version": "3.12",
+            "dependency_snapshot_sha256": SBOM_SHA,
             "coverage": {
                 "outcome": "completed",
-                "stage_name": "runtime",
+                "stage_name": "runtime:4.26.5:python-3.12",
+                "sbom_sha256": SBOM_SHA,
                 "complete": True,
             },
         },
     ]
+
+
+def _dependency_run(
+    *,
+    run_id: str = "run-dependency",
+    astrbot: str = "4.26.5",
+    python: str = "3.12",
+    sbom_sha256: str = SBOM_SHA,
+) -> dict[str, Any]:
+    return {
+        "id": run_id,
+        "artifact_id": "artifact-routing-v1",
+        "type": "dependency",
+        "status": "succeeded",
+        "tool_name": "osv-dependency",
+        "tool_version": "osv-0.9",
+        "policy_version_id": POLICY_ID,
+        "astrbot_version": astrbot,
+        "python_version": python,
+        "dependency_snapshot_sha256": sbom_sha256,
+        "coverage": {
+            "outcome": "completed",
+            "stage_name": f"dependency:runtime:{astrbot}:python-{python}",
+            "target_stage_name": f"runtime:{astrbot}:python-{python}",
+            "sbom_sha256": sbom_sha256,
+            "complete": True,
+        },
+    }
 
 
 def _finding(
@@ -113,11 +153,12 @@ def _finding(
     deterministic: bool,
     source: str,
     fingerprint: str = "finding-risk",
+    run_id: str = "",
 ) -> dict[str, Any]:
     return {
         "id": f"id-{fingerprint}",
         "artifact_id": "artifact-routing-v1",
-        "run_id": "run-static" if deterministic else "run-llm",
+        "run_id": run_id or ("run-static" if deterministic else "run-triage"),
         "fingerprint": fingerprint,
         "severity": severity,
         "status": "open",
@@ -133,7 +174,7 @@ def _evaluate(
     artifact: dict[str, Any] | None = None,
     runs: list[dict[str, Any]] | None = None,
     findings: list[dict[str, Any]] | None = None,
-):
+) -> RoutingEvaluation:
     return RoutingEvaluator().evaluate(
         artifact=artifact or _artifact(),
         policy=policy or _policy(),
@@ -152,14 +193,271 @@ def test_clean_result_still_requires_manual_review_when_auto_approve_is_disabled
     assert len(result.coverage_sha256) == 64
 
 
-def test_clean_complete_runtime_policy_can_auto_approve() -> None:
-    result = _evaluate(policy=_policy(auto_approve=True))
+def test_clean_complete_runtime_and_dependency_policy_can_auto_approve() -> None:
+    policy = _policy(
+        auto_approve=True,
+        required_stages=["static", "archive_verify", "runtime", "dependency", "egress_observation"],
+        dependency_enabled=True,
+        egress_enabled=True,
+    )
+    runs = [
+        *_runs(),
+        _dependency_run(),
+        {
+            "id": "run-archive",
+            "artifact_id": "artifact-routing-v1",
+            "type": "archive_verify",
+            "status": "succeeded",
+            "policy_version_id": POLICY_ID,
+            "coverage": {"outcome": "completed", "stage_name": "archive_verify", "complete": True},
+        },
+        {
+            "id": "run-egress",
+            "artifact_id": "artifact-routing-v1",
+            "type": "egress_observation",
+            "status": "succeeded",
+            "policy_version_id": POLICY_ID,
+            "coverage": {
+                "outcome": "completed",
+                "stage_name": "egress_observation",
+                "complete": True,
+            },
+        },
+    ]
+    result = _evaluate(policy=policy, runs=runs)
 
     assert result.kind is RouteKind.AUTO_APPROVE
     assert result.target_status == ReviewStatus.APPROVED.value
     assert result.reason_codes == ("all_auto_approve_gates_passed",)
     assert result.complete is True
     assert result.version_match is True
+
+
+def test_paired_runtime_and_dependency_rejects_missing_or_mismatched_sbom() -> None:
+    policy = _policy(
+        auto_approve=True,
+        required_stages=["static", "runtime", "dependency"],
+        dependency_enabled=True,
+    )
+    # Missing paired runtime run -> dependency degraded with dependency_runtime_pair_missing.
+    missing_rt = _evaluate(policy=policy, runs=[_runs()[0], _dependency_run()])
+    assert missing_rt.kind is RouteKind.MANUAL_REVIEW
+    assert "required_stage_missing" in missing_rt.reason_codes
+    dep_unit = next(
+        unit for unit in missing_rt.coverage["required_units"] if unit["run_type"] == "dependency"
+    )
+    assert dep_unit["error_code"] == "dependency_runtime_pair_missing"
+
+    # Mismatched SBOM digest -> dependency degraded with dependency_sbom_mismatch.
+    mismatched = _evaluate(
+        policy=policy,
+        runs=[*_runs(), _dependency_run(sbom_sha256="f" * 64)],
+    )
+    assert mismatched.kind is RouteKind.MANUAL_REVIEW
+    assert "required_stage_degraded" in mismatched.reason_codes
+    dep_mismatch = next(
+        unit for unit in mismatched.coverage["required_units"] if unit["run_type"] == "dependency"
+    )
+    assert dep_mismatch["error_code"] == "dependency_sbom_mismatch"
+
+
+def test_archive_verify_and_egress_observation_deterministic_gates() -> None:
+    policy = _policy(
+        auto_approve=True,
+        degraded_action="fail_closed",
+        required_stages=["static", "archive_verify", "runtime", "egress_observation"],
+        egress_enabled=True,
+    )
+    blocked = _evaluate(
+        policy=policy,
+        runs=[
+            *_runs(),
+            {
+                "id": "run-archive",
+                "type": "archive_verify",
+                "status": "succeeded",
+                "policy_version_id": POLICY_ID,
+                "coverage": {
+                    "outcome": "blocked",
+                    "stage_name": "archive_verify",
+                    "complete": True,
+                },
+            },
+            {
+                "id": "run-egress",
+                "type": "egress_observation",
+                "status": "succeeded",
+                "policy_version_id": POLICY_ID,
+                "coverage": {
+                    "outcome": "completed",
+                    "stage_name": "egress_observation",
+                    "complete": True,
+                },
+            },
+        ],
+    )
+    assert blocked.kind is RouteKind.AUTO_REJECT
+    assert blocked.reason_codes == ("required_stage_blocked",)
+
+    degraded_egress = _evaluate(
+        policy=policy,
+        runs=[
+            *_runs(),
+            {
+                "id": "run-archive",
+                "type": "archive_verify",
+                "status": "succeeded",
+                "policy_version_id": POLICY_ID,
+                "coverage": {
+                    "outcome": "completed",
+                    "stage_name": "archive_verify",
+                    "complete": True,
+                },
+            },
+            {
+                "id": "run-egress",
+                "type": "egress_observation",
+                "status": "failed",
+                "policy_version_id": POLICY_ID,
+                "coverage": {
+                    "outcome": "degraded",
+                    "stage_name": "egress_observation",
+                    "complete": False,
+                },
+            },
+        ],
+    )
+    assert degraded_egress.kind is RouteKind.AUTO_REJECT
+    assert "policy_fail_closed" in degraded_egress.reason_codes
+
+
+def test_optional_ocr_skip_authorization_and_rejection() -> None:
+    policy = _policy(
+        auto_approve=True,
+        required_stages=["static", "archive_verify", "runtime", "triage_small_llm"],
+        ocr_mode="optional",
+        min_skip_confidence=0.95,
+    )
+
+    def base_runs(
+        *, triage_confidence: float = 0.98, suspicious: bool = False
+    ) -> list[dict[str, Any]]:
+        return [
+            *_runs(),
+            {
+                "id": "run-archive",
+                "type": "archive_verify",
+                "status": "succeeded",
+                "policy_version_id": POLICY_ID,
+                "coverage": {
+                    "outcome": "completed",
+                    "stage_name": "archive_verify",
+                    "complete": True,
+                },
+            },
+            {
+                "id": "run-triage",
+                "type": "triage_small_llm",
+                "status": "succeeded",
+                "policy_version_id": POLICY_ID,
+                "coverage": {
+                    "outcome": "completed",
+                    "stage_name": "triage_small_llm",
+                    "complete": True,
+                    "confidence": triage_confidence,
+                    "suspicious": suspicious,
+                },
+                "raw_result": {"confidence": triage_confidence, "suspicious": suspicious},
+            },
+            {
+                "id": "run-ocr",
+                "type": "ocr_deep_review",
+                "status": "cancelled",
+                "policy_version_id": POLICY_ID,
+                "coverage": {
+                    "outcome": "skipped",
+                    "stage_name": "ocr_deep_review",
+                    "complete": False,
+                },
+            },
+        ]
+
+    authorized = _evaluate(policy=policy, runs=base_runs(triage_confidence=0.98, suspicious=False))
+    assert authorized.kind is RouteKind.AUTO_APPROVE
+    assert authorized.complete is True
+
+    low_conf = _evaluate(policy=policy, runs=base_runs(triage_confidence=0.80, suspicious=False))
+    assert low_conf.kind is RouteKind.MANUAL_REVIEW
+    assert "ocr_skip_unauthorized" in low_conf.reason_codes
+
+    suspicious = _evaluate(policy=policy, runs=base_runs(triage_confidence=0.99, suspicious=True))
+    assert suspicious.kind is RouteKind.MANUAL_REVIEW
+    assert "ocr_skip_unauthorized" in suspicious.reason_codes
+
+    with_finding = _evaluate(
+        policy=policy,
+        runs=base_runs(triage_confidence=0.99, suspicious=False),
+        findings=[
+            _finding(
+                severity="low",
+                deterministic=True,
+                source="static",
+                fingerprint="low-static",
+                run_id="run-static",
+            )
+        ],
+    )
+    assert with_finding.kind is RouteKind.MANUAL_REVIEW
+    assert "ocr_skip_unauthorized" in with_finding.reason_codes
+
+
+def test_shadow_runtime_and_dependency_runs_are_excluded_from_routing() -> None:
+    policy = _policy(auto_approve=True)
+    runs = [
+        *_runs(),
+        {
+            "id": "run-shadow",
+            "artifact_id": "artifact-routing-v1",
+            "type": "runtime",
+            "status": "failed",
+            "tool_name": "runtime-shadow",
+            "policy_version_id": POLICY_ID,
+            "coverage": {
+                "outcome": "blocked",
+                "stage_name": "runtime:shadow",
+                "target_role": "shadow",
+                "complete": False,
+            },
+        },
+        {
+            "id": "run-dep-shadow",
+            "artifact_id": "artifact-routing-v1",
+            "type": "dependency",
+            "status": "failed",
+            "tool_name": "runtime-shadow",
+            "policy_version_id": POLICY_ID,
+            "coverage": {
+                "outcome": "failed",
+                "stage_name": "dependency:runtime:shadow",
+                "target_role": "shadow",
+                "complete": False,
+            },
+        },
+    ]
+    shadow_finding = _finding(
+        severity="critical",
+        deterministic=True,
+        source="runtime",
+        fingerprint="shadow-only-finding",
+        run_id="run-shadow",
+    )
+
+    result = _evaluate(policy=policy, runs=runs, findings=[shadow_finding])
+
+    assert result.kind is RouteKind.AUTO_APPROVE
+    assert "run-shadow" not in result.input_run_ids
+    assert "run-dep-shadow" not in result.input_run_ids
+    assert result.input_fingerprints == ()
 
 
 def test_runtime_matrix_uses_exact_run_versions_with_production_coverage_shape() -> None:
@@ -186,41 +484,78 @@ def test_runtime_matrix_uses_exact_run_versions_with_production_coverage_shape()
     assert "runtime:4.27.0:python-3.12" in missing_target.coverage["missing_units"]
 
 
-def test_only_deterministic_critical_can_auto_reject() -> None:
+def test_only_deterministic_critical_can_auto_reject_and_model_failure_is_advisory() -> None:
     deterministic = _evaluate(
         findings=[
             _finding(
                 severity="critical",
                 deterministic=True,
                 source="runtime",
+                run_id="run-runtime",
             )
         ]
     )
-    advisory_runs = _runs()
-    advisory_runs.append(
+    policy = _policy(
+        auto_approve=True,
+        degraded_action="fail_closed",
+        required_stages=[
+            "static",
+            "archive_verify",
+            "runtime",
+            "triage_small_llm",
+            "ocr_deep_review",
+        ],
+        ocr_mode="required",
+    )
+    advisory_runs = [
+        *_runs(),
         {
-            "id": "run-llm",
-            "artifact_id": "artifact-routing-v1",
-            "type": "llm_file",
+            "id": "run-archive",
+            "type": "archive_verify",
             "status": "succeeded",
-            "tool_name": "structured-llm",
-            "tool_version": "llm-v1",
+            "policy_version_id": POLICY_ID,
+            "coverage": {"outcome": "completed", "stage_name": "archive_verify", "complete": True},
+        },
+        {
+            "id": "run-triage",
+            "type": "triage_small_llm",
+            "status": "succeeded",
             "policy_version_id": POLICY_ID,
             "coverage": {
                 "outcome": "completed",
-                "stage_name": "llm_file:file:main",
+                "stage_name": "triage_small_llm",
                 "complete": True,
             },
-        }
-    )
-    advisory = _evaluate(
-        policy=_policy(auto_approve=True),
+        },
+        {
+            "id": "run-ocr",
+            "type": "ocr_deep_review",
+            "status": "failed",
+            "policy_version_id": POLICY_ID,
+            "coverage": {"outcome": "degraded", "stage_name": "ocr_deep_review", "complete": False},
+        },
+    ]
+    advisory_only = _evaluate(
+        policy=policy,
         runs=advisory_runs,
         findings=[
             _finding(
                 severity="critical",
                 deterministic=False,
                 source="llm",
+                run_id="run-triage",
+            )
+        ],
+    )
+    deterministic_with_degraded_model = _evaluate(
+        policy=policy,
+        runs=advisory_runs,
+        findings=[
+            _finding(
+                severity="critical",
+                deterministic=True,
+                source="static",
+                run_id="run-static",
             )
         ],
     )
@@ -228,8 +563,10 @@ def test_only_deterministic_critical_can_auto_reject() -> None:
     assert deterministic.kind is RouteKind.AUTO_REJECT
     assert deterministic.target_status == ReviewStatus.REJECTED.value
     assert deterministic.input_fingerprints == ("finding-risk",)
-    assert advisory.kind is RouteKind.MANUAL_REVIEW
-    assert "finding_requires_manual_review" in advisory.reason_codes
+    assert advisory_only.kind is RouteKind.MANUAL_REVIEW
+    assert "advisory_stage_degraded" in advisory_only.reason_codes
+    assert "finding_requires_manual_review" in advisory_only.reason_codes
+    assert deterministic_with_degraded_model.kind is RouteKind.AUTO_REJECT
 
 
 @pytest.mark.parametrize(
@@ -271,7 +608,9 @@ def test_incomplete_or_drifted_inputs_never_auto_approve(
     assert expected_reason in result.reason_codes
 
 
-def test_completed_import_graph_with_incomplete_coverage_only_blocks_when_llm_enabled() -> None:
+def test_completed_import_graph_with_incomplete_coverage_does_not_block_without_legacy_llm() -> (
+    None
+):
     policy_data = _policy(auto_approve=True).model_dump(mode="json")
     policy_data["required_stages"] = ["static", "diff", "import_graph", "runtime"]
     runs = [
@@ -315,51 +654,6 @@ def test_completed_import_graph_with_incomplete_coverage_only_blocks_when_llm_en
     )
     assert without_llm.kind is RouteKind.AUTO_APPROVE
     assert without_llm.reason_codes == ("all_auto_approve_gates_passed",)
-
-    policy_with_llm = deepcopy(policy_data)
-    policy_with_llm["required_stages"] = [
-        "static",
-        "diff",
-        "import_graph",
-        "runtime",
-        "llm_package",
-        "llm_file",
-        "llm_summary",
-    ]
-    policy_with_llm["llm"] = {
-        "enabled": True,
-        "model": "review-model",
-        "max_tokens": 4096,
-        "max_cost_microusd": 100_000,
-        "input_cost_microusd_per_million_tokens": 1_000_000,
-        "output_cost_microusd_per_million_tokens": 4_000_000,
-    }
-    runs_with_llm = [
-        *runs,
-        *[
-            {
-                "id": f"run-{stage}",
-                "artifact_id": "artifact-routing-v1",
-                "type": stage,
-                "status": "succeeded",
-                "tool_name": "structured-llm",
-                "tool_version": "llm-v1",
-                "policy_version_id": POLICY_ID,
-                "coverage": {
-                    "outcome": "completed",
-                    "stage_name": stage,
-                    "complete": True,
-                },
-            }
-            for stage in ("llm_package", "llm_file", "llm_summary")
-        ],
-    ]
-    with_llm = _evaluate(
-        policy=ReviewPolicyV1.model_validate(policy_with_llm),
-        runs=runs_with_llm,
-    )
-    assert with_llm.kind is RouteKind.MANUAL_REVIEW
-    assert "required_stage_incomplete" in with_llm.reason_codes
 
     degraded_runs = deepcopy(runs)
     degraded_runs[2]["status"] = "failed"
@@ -427,121 +721,36 @@ def test_finding_threshold_and_policy_snapshot_filter_are_explicit() -> None:
     assert cross_policy.input_fingerprints == ()
 
 
-@pytest.mark.parametrize("outcome", ["blocked", "degraded"])
-def test_llm_stage_failure_never_becomes_an_automatic_rejection(outcome: str) -> None:
-    policy_data = _policy(degraded_action="fail_closed").model_dump(mode="json")
-    policy_data["required_stages"].append("llm_package")
-    policy_data["llm"] = {
-        "enabled": True,
-        "model": "review-model",
-        "max_tokens": 4096,
-        "max_cost_microusd": 100_000,
-        "input_cost_microusd_per_million_tokens": 1_000_000,
-        "output_cost_microusd_per_million_tokens": 4_000_000,
-    }
-    runs = _runs()
-    runs.append(
-        {
-            "id": "run-llm-package",
-            "artifact_id": "artifact-routing-v1",
-            "type": "llm_package",
-            "status": "succeeded" if outcome == "blocked" else "failed",
-            "tool_name": "structured-llm",
-            "tool_version": "llm-v1",
-            "policy_version_id": POLICY_ID,
-            "coverage": {
-                "outcome": outcome,
-                "stage_name": "llm_package",
-                "complete": False,
-            },
-        }
+def test_py006_advisory_cannot_auto_approve_even_under_strict_policy() -> None:
+    advisory_hint = _finding(
+        severity="medium",
+        deterministic=False,
+        source="static",
+        fingerprint="py006-unconfirmed",
+        run_id="run-static",
     )
+    for active in (_policy(auto_approve=True), _policy(auto_approve=True, reject_at="high")):
+        isolated = _evaluate(policy=active, findings=[advisory_hint])
+        assert isolated.kind is RouteKind.MANUAL_REVIEW
+        assert isolated.reason_codes == ("finding_requires_manual_review",)
 
-    result = _evaluate(policy=ReviewPolicyV1.model_validate(policy_data), runs=runs)
-
-    assert result.kind is RouteKind.MANUAL_REVIEW
-    assert any(reason.startswith("advisory_stage_") for reason in result.reason_codes)
-
-
-@pytest.mark.parametrize("outcome", ["blocked", "degraded"])
-def test_category_stage_failure_is_always_advisory(outcome: str) -> None:
-    policy_data = _policy(degraded_action="fail_closed").model_dump(mode="json")
-    policy_data["required_stages"].append("category")
-    policy_data["category"] = {"enabled": True, "model": "category-model"}
-    runs = _runs()
-    runs.append(
-        {
-            "id": "run-category",
-            "artifact_id": "artifact-routing-v1",
-            "type": "category",
-            "status": "succeeded" if outcome == "blocked" else "failed",
-            "tool_name": "category",
-            "tool_version": "category-v1",
-            "policy_version_id": POLICY_ID,
-            "coverage": {
-                "outcome": outcome,
-                "stage_name": "category",
-                "complete": False,
-            },
-        }
+    confirmed = _finding(
+        severity="critical",
+        deterministic=True,
+        source="static",
+        fingerprint="py006-confirmed",
+        run_id="run-static",
     )
-
-    result = _evaluate(policy=ReviewPolicyV1.model_validate(policy_data), runs=runs)
-
-    assert result.kind is RouteKind.MANUAL_REVIEW
-    assert any(reason.startswith("advisory_stage_") for reason in result.reason_codes)
-
-
-def test_llm_file_failure_is_always_advisory() -> None:
-    policy_data = _policy(degraded_action="fail_closed").model_dump(mode="json")
-    policy_data["required_stages"].extend(["llm_package", "llm_file"])
-    policy_data["llm"] = {
-        "enabled": True,
-        "model": "review-model",
-        "max_tokens": 4096,
-        "max_cost_microusd": 100_000,
-        "input_cost_microusd_per_million_tokens": 1_000_000,
-        "output_cost_microusd_per_million_tokens": 4_000_000,
-    }
-    runs = _runs()
-    runs.extend(
-        [
-            {
-                "id": "run-llm-package",
-                "artifact_id": "artifact-routing-v1",
-                "type": "llm_package",
-                "status": "succeeded",
-                "policy_version_id": POLICY_ID,
-                "coverage": {
-                    "outcome": "completed",
-                    "stage_name": "llm_package",
-                    "complete": True,
-                },
-            },
-            {
-                "id": "run-llm-file",
-                "artifact_id": "artifact-routing-v1",
-                "type": "llm_file",
-                "status": "failed",
-                "policy_version_id": POLICY_ID,
-                "coverage": {
-                    "outcome": "degraded",
-                    "stage_name": "llm_file",
-                    "complete": False,
-                },
-            },
-        ]
+    assert (
+        _evaluate(policy=_policy(auto_approve=True), findings=[confirmed]).kind
+        is RouteKind.AUTO_REJECT
     )
-
-    result = _evaluate(policy=ReviewPolicyV1.model_validate(policy_data), runs=runs)
-
-    assert result.kind is RouteKind.MANUAL_REVIEW
-    assert "advisory_stage_degraded" in result.reason_codes
 
 
 async def _repository_fixture(
     *,
     auto_approve: bool = True,
+    retired_stage: bool = False,
 ) -> tuple[
     InMemoryArtifactRepository,
     dict[str, Any],
@@ -563,7 +772,13 @@ async def _repository_fixture(
     )
     store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.0.0"})
     repository = InMemoryArtifactRepository(store)
-    policy_model = _policy(auto_approve=auto_approve)
+    if retired_stage:
+        policy_dict = _policy(auto_approve=auto_approve).model_dump(mode="json")
+        policy_dict["required_stages"].append("clamav")
+        policy_dict["malware"] = {"clamav": True}
+        policy_model = ReviewPolicyV1.model_validate(policy_dict)
+    else:
+        policy_model = _policy(auto_approve=auto_approve)
     policy = await repository.create_review_policy(
         {
             "version": "routing-policy-v1",
@@ -603,6 +818,19 @@ async def _repository_fixture(
             "policy_version_id": policy["id"],
         }
         runs.append(await repository.create_review_run(current))
+    if retired_stage:
+        runs.append(
+            await repository.create_review_run(
+                {
+                    "id": "run-clamav",
+                    "artifact_id": artifact["id"],
+                    "type": "clamav",
+                    "status": "succeeded",
+                    "policy_version_id": policy["id"],
+                    "coverage": {"outcome": "completed", "stage_name": "clamav", "complete": True},
+                }
+            )
+        )
     current_artifact = await repository.get_artifact(artifact["id"])
     assert current_artifact is not None
     evaluation = RoutingEvaluator().evaluate(
@@ -643,6 +871,70 @@ def _stage_context(
         tools={},
         logger=logging.getLogger("test-routing"),
     )
+
+
+def test_routing_stage_defers_while_active_external_request_exists(tmp_path: Path) -> None:
+    async def scenario() -> tuple[Any, dict[str, Any]]:
+        repository, artifact, policy, _ = await _repository_fixture(auto_approve=True)
+        await repository.create_external_review_request(
+            {
+                "request_id": "xrv_active_defer",
+                "artifact_id": artifact["id"],
+                "attempt": 1,
+                "reviewer_id": "reviewer-lab-1",
+                "policy_version_id": policy["id"],
+                "source_snapshot": {"archive_sha256": artifact["archive_sha256"]},
+                "target_snapshot": {},
+                "request_body": b"{}",
+                "request_sha256": "c" * 64,
+                "queue_deadline_at": datetime.now(UTC) + timedelta(minutes=30),
+                "deadline_at": datetime.now(UTC) + timedelta(minutes=35),
+            }
+        )
+        outcome = await RoutingStage().execute(
+            _stage_context(
+                repository,
+                LocalArtifactStorage(tmp_path, "https://cdn.example.test"),
+                artifact,
+                policy,
+            )
+        )
+        current = await repository.get_artifact(artifact["id"])
+        assert current is not None
+        return outcome, current
+
+    outcome, artifact = asyncio.run(scenario())
+
+    assert outcome.kind is StageOutcomeKind.COMPLETED
+    assert outcome.coverage["deferred"] is True
+    assert outcome.coverage["active_request_id"] == "xrv_active_defer"
+    assert artifact["review_status"] == "scanning"
+
+
+def test_routing_stage_blocks_auto_approve_for_retired_policy_snapshot(tmp_path: Path) -> None:
+    async def scenario() -> tuple[Any, dict[str, Any], list[dict[str, Any]]]:
+        repository, artifact, policy, _ = await _repository_fixture(
+            auto_approve=True, retired_stage=True
+        )
+        outcome = await RoutingStage().execute(
+            _stage_context(
+                repository,
+                LocalArtifactStorage(tmp_path, "https://cdn.example.test"),
+                artifact,
+                policy,
+            )
+        )
+        current = await repository.get_artifact(artifact["id"])
+        assert current is not None
+        return outcome, current, await repository.list_review_decisions(artifact["id"])
+
+    outcome, artifact, decisions = asyncio.run(scenario())
+
+    assert outcome.kind is StageOutcomeKind.COMPLETED
+    assert outcome.coverage["route"] == "manual_review"
+    assert "artifact_policy_incompatible" in outcome.coverage["reason_codes"]
+    assert artifact["review_status"] == "pending_review"
+    assert decisions == []
 
 
 def test_atomic_auto_approve_is_idempotent_and_enqueues_existing_publish_job() -> None:
@@ -793,85 +1085,6 @@ def test_routing_stage_manual_path_records_run_without_automatic_decision(
     assert routing["status"] == "succeeded"
     assert routing["coverage"]["route"] == "manual_review"
     assert routing["coverage"]["reason_codes"] == ["auto_approve_disabled"]
-
-
-def test_py006_hint_cannot_auto_approve_or_override_independent_blockers(tmp_path: Path) -> None:
-    findings = [
-        {**item, "run_id": "run-static"}
-        for item in _scan_sources(tmp_path, main_source=VERSION_LOOKUP_SOURCE)
-    ]
-    hint = next(item for item in findings if item["rule_id"] == "PY006")
-    policy = _policy(auto_approve=True)
-    strict = _policy(auto_approve=True, reject_at="high")
-    for active in (policy, strict):
-        isolated = _evaluate(policy=active, findings=[hint])
-        assert isolated.kind is RouteKind.MANUAL_REVIEW
-        assert isolated.reason_codes == ("finding_requires_manual_review",)
-    assert _evaluate(policy=policy, findings=findings).kind is RouteKind.MANUAL_REVIEW
-    assert _evaluate(policy=strict, findings=findings).kind is RouteKind.AUTO_REJECT
-
-    async def route() -> None:
-        repository, artifact, snapshot, _ = await _repository_fixture(auto_approve=True)
-        await repository.replace_findings(artifact["id"], "run-static", findings)
-        context = _stage_context(
-            repository,
-            LocalArtifactStorage(tmp_path, "https://cdn.example.test"),
-            artifact,
-            snapshot,
-        )
-        await RoutingStage().execute(context)
-        current = await repository.get_artifact(artifact["id"])
-        assert current and current["review_status"] == "pending_review"
-        assert not await repository.list_review_decisions(artifact["id"])
-        assert not any(job["type"] == "publish" for job in repository.jobs.values())
-
-    asyncio.run(route())
-
-
-def test_py006_stream_and_local_version_check_route_to_manual_review(tmp_path: Path) -> None:
-    source = (
-        "import httpx, subprocess, sys\n"
-        "async def inspect_version():\n"
-        "    async with httpx.AsyncClient() as client:\n"
-        "        async with client.stream('GET', 'https://example.invalid/labels') as reply:\n"
-        "            label = await reply.aread()\n"
-        "    return subprocess.run([sys.executable, '--version'])\n"
-    )
-    findings = _scan_sources(tmp_path, main_source=source)
-    hint = next(item for item in findings if item["rule_id"] == "PY006")
-    assert (hint["severity"], hint["deterministic"], hint["line_start"]) == ("medium", False, 6)
-    evaluation = _evaluate(
-        policy=_policy(auto_approve=True), findings=[{**hint, "run_id": "run-static"}]
-    )
-    assert evaluation.kind is RouteKind.MANUAL_REVIEW
-    assert evaluation.reason_codes == ("finding_requires_manual_review",)
-
-
-def test_py006_budget_keeps_http_clients_but_not_local_lookups(tmp_path: Path) -> None:
-    padding = "".join(f"{i}\n" for i in range(10_001))
-    local_check = "import subprocess\nsubprocess.run(['python', '--version'])\n"
-    cases = {
-        "configured.py": (
-            "import httpx\ndef labels(url):\n"
-            "    with httpx.Client() as client:\n        return client.get(url).text\n"
-        ),
-        "local.py": "import httpx\nclient = httpx.Client()\nlabels = {}\nlabels.get('label')\n",
-        "file_uri.py": (
-            "from urllib.request import urlopen\npath = 'file:///labels.txt'\nurlopen(path)\n"
-        ),
-    }
-    findings = _scan_sources(
-        tmp_path, extra_files={path: padding + src + local_check for path, src in cases.items()}
-    )
-    hints = [item for item in findings if item["rule_id"] == "PY006"]
-    assert [(item["file_path"], item["severity"], item["deterministic"]) for item in hints] == [
-        ("configured.py", "medium", False)
-    ]
-    assert "预算上限" in hints[0]["evidence_excerpt"]
-    route = _evaluate(
-        policy=_policy(auto_approve=True), findings=[{**hints[0], "run_id": "run-static"}]
-    )
-    assert route.kind is RouteKind.MANUAL_REVIEW
 
 
 def test_routing_stage_auto_rejects_deterministic_critical_with_audit_inputs(

@@ -1,7 +1,11 @@
 import type {
   ArtifactPublicationStatus,
+  ArtifactReviewRunType,
   ArtifactReviewStatus,
   ArtifactRiskLevel,
+  AuthorRereviewMode,
+  ExternalReviewPhase,
+  ExternalReviewRequestState,
 } from "@/types/artifacts";
 
 export const REVIEW_STATUS_LABELS: Record<ArtifactReviewStatus, string> = {
@@ -33,6 +37,130 @@ export const RISK_LABELS: Record<ArtifactRiskLevel, string> = {
   high: "高风险",
   critical: "严重风险",
 };
+
+export const LEGACY_REVIEW_RUN_TYPES = new Set<ArtifactReviewRunType>([
+  "clamav",
+  "category",
+  "llm_package",
+  "llm_file",
+  "llm_summary",
+]);
+
+export const REVIEW_RUN_TYPE_LABELS: Record<ArtifactReviewRunType, string> = {
+  precheck: "基础预检",
+  archive_verify: "归档完整性校验",
+  static: "静态分析",
+  diff: "版本 Diff",
+  import_graph: "导入依赖图",
+  yara: "YARA 规则扫描",
+  runtime: "沙盒运行时",
+  dependency: "依赖安全检查",
+  egress_observation: "外连行为观测",
+  triage_small_llm: "小模型初筛",
+  ocr_deep_review: "深度推理复核",
+  routing: "自动路由决策",
+  clamav: "ClamAV 病毒扫描（历史记录）",
+  category: "分类补全（历史记录）",
+  llm_package: "LLM 包级审查（历史记录）",
+  llm_file: "LLM 文件级审查（历史记录）",
+  llm_summary: "LLM 汇总审查（历史记录）",
+};
+
+export const EXTERNAL_REVIEW_PHASE_LABELS: Record<ExternalReviewPhase, string> = {
+  pending_dispatch: "待派发",
+  queued: "远端排队中",
+  running: "远端执行中",
+  completed: "已完成",
+  degraded: "降级完成",
+  failed: "执行失败",
+  queue_timeout: "排队超时",
+  execution_timeout: "执行超时",
+  external_review_timeout: "远端失联超时",
+  cancelled: "已取消",
+};
+
+export const EXTERNAL_REVIEW_STATE_LABELS: Record<ExternalReviewRequestState, string> = {
+  active: "进行中",
+  terminal: "已终结",
+  superseded: "已被替代",
+  cancelled: "已取消",
+};
+
+export const AUTHOR_REREVIEW_MODE_LABELS: Record<AuthorRereviewMode, string> = {
+  git_refresh: "重新拉取仓库源码",
+  reuse_existing: "复用当前原包",
+  upload_new: "上传新 ZIP",
+};
+
+export const EXTERNAL_REVIEW_REASON_LABELS: Record<string, string> = {
+  source_unavailable: "源码包不可用或已失效",
+  source_size_mismatch: "源码包大小与记录不符",
+  source_digest_mismatch: "源码包摘要与记录不符",
+  source_tree_mismatch: "源码文件树摘要与记录不符",
+  sandbox_timeout: "运行时沙盒超时",
+  runtime_target_incomplete: "运行时目标覆盖不完整",
+  sbom_missing: "缺少运行时 SBOM 清单",
+  vulnerability_data_stale: "漏洞库数据已过期",
+  llm_unavailable: "推理模型服务不可用",
+  ocr_budget_exhausted: "深度推理预算已耗尽",
+  ocr_timeout: "深度推理超时",
+  ocr_partial: "深度推理仅部分完成",
+  reviewer_internal_error: "远端审查器内部异常",
+  reviewer_busy: "远端审查队列繁忙",
+  reviewer_restarting: "远端审查器正在重启",
+  queue_timeout: "远端排队超时",
+  execution_timeout: "远端执行超时",
+  external_review_timeout: "远端心跳失联超时",
+  manual_decided: "人工审查已提前决定",
+  superseded: "已有更新的审查请求替代",
+  cancelled: "审查请求已取消",
+  policy_incompatible: "绑定策略包含已退役阶段",
+};
+
+export function reviewRunTypeLabel(type: string): string {
+  return REVIEW_RUN_TYPE_LABELS[type as ArtifactReviewRunType] || type;
+}
+
+export function isLegacyReviewRunType(type: string): boolean {
+  return LEGACY_REVIEW_RUN_TYPES.has(type as ArtifactReviewRunType);
+}
+
+export function externalReviewPhaseLabel(phase: string): string {
+  return EXTERNAL_REVIEW_PHASE_LABELS[phase as ExternalReviewPhase] || phase;
+}
+
+export function externalReviewPhaseTagType(
+  phase: ExternalReviewPhase,
+): "default" | "info" | "success" | "warning" | "error" {
+  if (phase === "completed") return "success";
+  if (
+    phase === "failed" ||
+    phase === "queue_timeout" ||
+    phase === "execution_timeout" ||
+    phase === "external_review_timeout"
+  ) {
+    return "error";
+  }
+  if (phase === "degraded") return "warning";
+  if (phase === "cancelled") return "default";
+  return "info";
+}
+
+export function externalReviewReasonLabel(reason: string): string {
+  return EXTERNAL_REVIEW_REASON_LABELS[reason] || reason;
+}
+
+export function formatDurationBetween(start?: string | null, end?: string | null): string {
+  if (!start || !end) return "—";
+  const startMs = new Date(start).getTime();
+  const endMs = new Date(end).getTime();
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) return "—";
+  const seconds = Math.round((endMs - startMs) / 1000);
+  if (seconds < 60) return `${seconds} 秒`;
+  const minutes = Math.floor(seconds / 60);
+  const remainSeconds = seconds % 60;
+  return remainSeconds ? `${minutes} 分 ${remainSeconds} 秒` : `${minutes} 分`;
+}
 
 export function reviewTagType(
   status: ArtifactReviewStatus,

@@ -9,7 +9,7 @@ import os
 import secrets
 import sqlite3
 import tempfile
-from collections.abc import AsyncIterable, Iterable, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Iterable, Mapping
 from pathlib import Path
 
 from .models import (
@@ -249,9 +249,17 @@ class SqliteObjectStorageDriver:
         source_namespace: str = "",
         target_namespace: str = "",
         expected_sha256: str = "",
+        expected_size_bytes: int | None = None,
         content_type: str = "",
         if_absent: bool = True,
     ) -> StoredObject:
+        if expected_size_bytes is not None:
+            if (
+                not isinstance(expected_size_bytes, int)
+                or isinstance(expected_size_bytes, bool)
+                or expected_size_bytes < 0
+            ):
+                raise ObjectStorageError("object_size_mismatch", "Object size is invalid")
         validate_object_key(source_key)
         validate_object_key(target_key)
         src_ns = validate_namespace(source_namespace)
@@ -263,9 +271,33 @@ class SqliteObjectStorageDriver:
             dst_ns,
             target_key,
             expected_sha256,
+            expected_size_bytes,
             content_type,
             if_absent,
         )
+
+    async def stream_object(
+        self,
+        key: str,
+        *,
+        namespace: str = "",
+        chunk_size: int = DEFAULT_CHUNK_SIZE,
+    ) -> AsyncIterator[bytes]:
+        validate_object_key(key)
+        normalized_ns = validate_namespace(namespace)
+        row = await asyncio.to_thread(self._stat_row_sync, normalized_ns, key)
+        if row is None:
+            raise ObjectStorageError("object_missing", "Object not found")
+        object_id = str(row["id"])
+        total_chunks = int(row["chunk_count"])
+        batch_chunks = max(1, (max(1024, int(chunk_size)) + self.chunk_size - 1) // self.chunk_size)
+        for start_chunk in range(0, total_chunks, batch_chunks):
+            end_chunk = min(total_chunks - 1, start_chunk + batch_chunks - 1)
+            parts = await asyncio.to_thread(
+                self._read_chunk_batch_sync, object_id, start_chunk, end_chunk
+            )
+            for part in parts:
+                yield part
 
     async def delete_object(self, key: str, *, namespace: str = "") -> None:
         validate_object_key(key)
@@ -386,7 +418,10 @@ class SqliteObjectStorageDriver:
             ).fetchone()
             if existing is not None:
                 if if_absent:
-                    if str(existing["sha256"]) == sha256:
+                    if (
+                        str(existing["sha256"]) == sha256
+                        and int(existing["size_bytes"]) == size_bytes
+                    ):
                         return self._row_to_stored(existing)
                     raise ObjectStorageError(
                         "object_key_conflict", "Object already exists with different content"
@@ -436,15 +471,35 @@ class SqliteObjectStorageDriver:
             metadata=metadata,
         )
 
-    def _stat_sync(self, namespace: str, key: str) -> StoredObject | None:
+    def _stat_row_sync(self, namespace: str, key: str) -> sqlite3.Row | None:
         with self._connect() as conn:
-            row = conn.execute(
+            return conn.execute(
                 """
                 SELECT * FROM storage_blob_objects
                  WHERE profile_id = ? AND namespace = ? AND object_key = ?
                 """,
                 (self.profile_id, namespace, key),
             ).fetchone()
+
+    def _read_chunk_batch_sync(
+        self,
+        object_id: str,
+        start_chunk: int,
+        end_chunk: int,
+    ) -> list[bytes]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT data FROM storage_blob_chunks
+                 WHERE object_id = ? AND chunk_index BETWEEN ? AND ?
+                 ORDER BY chunk_index ASC
+                """,
+                (object_id, start_chunk, end_chunk),
+            ).fetchall()
+        return [bytes(row["data"]) for row in rows]
+
+    def _stat_sync(self, namespace: str, key: str) -> StoredObject | None:
+        row = self._stat_row_sync(namespace, key)
         return self._row_to_stored(row) if row is not None else None
 
     def _read_sync(
@@ -579,6 +634,7 @@ class SqliteObjectStorageDriver:
         target_namespace: str,
         target_key: str,
         expected_sha256: str,
+        expected_size_bytes: int | None,
         content_type: str,
         if_absent: bool,
     ) -> StoredObject:
@@ -595,7 +651,9 @@ class SqliteObjectStorageDriver:
             ).fetchone()
             if src is None:
                 raise ObjectStorageError("object_missing", "Source object not found")
+            src_size = int(src["size_bytes"])
             src_sha = str(src["sha256"])
+            validate_expected_size(expected_size_bytes, src_size)
             validate_expected_sha256(expected_sha256, src_sha)
             existing = conn.execute(
                 """
@@ -606,7 +664,10 @@ class SqliteObjectStorageDriver:
             ).fetchone()
             if existing is not None:
                 if if_absent:
-                    if str(existing["sha256"]) == src_sha:
+                    if (
+                        str(existing["sha256"]) == src_sha
+                        and int(existing["size_bytes"]) == src_size
+                    ):
                         return self._row_to_stored(existing)
                     raise ObjectStorageError(
                         "object_key_conflict", "Object already exists with different content"
@@ -627,7 +688,7 @@ class SqliteObjectStorageDriver:
                     self.profile_id,
                     target_namespace,
                     target_key,
-                    int(src["size_bytes"]),
+                    src_size,
                     src_sha,
                     resolved_type,
                     str(src["metadata_json"]),
@@ -650,6 +711,15 @@ class SqliteObjectStorageDriver:
                 "SELECT * FROM storage_blob_objects WHERE id = ?",
                 (new_id,),
             ).fetchone()
+            if (
+                created is None
+                or int(created["size_bytes"]) != src_size
+                or str(created["sha256"]) != src_sha
+            ):
+                raise ObjectStorageError(
+                    "copy_verification_failed",
+                    "Copied object digest or size does not match source",
+                )
         return self._row_to_stored(created)
 
     def _delete_sync(self, namespace: str, key: str) -> None:

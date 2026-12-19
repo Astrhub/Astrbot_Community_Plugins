@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -18,11 +20,18 @@ from .author_rereview_mail import suppress_review_email
 from .author_rereview_observation import accept_observation
 from .manual_review import REVIEW_JOB_TYPES
 from .models import new_domain_id
+from .quarantine_cleanup import quarantine_lock_id
 from .repository import PgArtifactRepository
 from .whitelist import matches_authorized_repository, precheck_job
 
 WINDOW_LIMIT = 5
 FETCH_SECONDS = 240
+REREVIEW_MODES = frozenset({"git_refresh", "reuse_existing", "upload_new"})
+
+
+def rereview_request_digest(**fields: Any) -> str:
+    canonical = json.dumps(fields, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _matches_rereview_subscription(
@@ -103,6 +112,7 @@ async def _locked_target(
     target_id: str,
     consent: Consent,
     *,
+    mode: str = "git_refresh",
     actor_proof: Mapping[str, Any] | None = None,
 ) -> asyncpg.Record:
     row = await db.fetchrow(
@@ -175,6 +185,14 @@ async def _locked_target(
     ref = consent.ref
     if parse_repository_ref(row["source_repo"]).normalized_repo != ref.normalized_repo:
         raise cdn_error("repository_changed", "旧审查记录不属于当前登记仓库")
+    if mode != "git_refresh":
+        user_id = await db.fetchval(
+            "SELECT id FROM market_users WHERE id=$1 AND (muted_until IS NULL OR muted_until<=now()) FOR SHARE",
+            consent.actor_id,
+        )
+        if not user_id:
+            raise cdn_error("user_muted", "账号不可提交插件版本", 403)
+        return row
     if uses_installation(consent.authorization):
         user_id = await db.fetchval(
             "SELECT id FROM market_users WHERE id=$1 AND (muted_until IS NULL OR muted_until<=now()) FOR SHARE",
@@ -226,6 +244,23 @@ async def _locked_target(
     return row
 
 
+def _validate_target_source_type(row: Mapping[str, Any], mode: str) -> None:
+    if mode not in REREVIEW_MODES:
+        raise cdn_error("invalid_rereview_mode", "不支持的重审模式", 400)
+    data = dict(row)
+    source_type = str(data.get("source_type") or "")
+    if mode == "git_refresh":
+        if source_type not in {"github", "git"}:
+            raise cdn_error(
+                "invalid_rereview_mode", "手工上传 ZIP 版本必须显式使用 ZIP 重审模式", 400
+            )
+        return
+    if source_type != "upload":
+        raise cdn_error("invalid_rereview_mode", "Git 来源版本不支持 ZIP 重审模式", 400)
+    if str(data.get("source_commit_sha") or ""):
+        raise cdn_error("invalid_rereview_mode", "ZIP 重审目标不能包含 Git 提交哈希", 400)
+
+
 async def _require_replaceable(db: asyncpg.Connection, row: asyncpg.Record) -> None:
     if (
         row["review_status"] in {"approved", "withdrawn"}
@@ -268,14 +303,20 @@ class AuthorRereviewStore:
         target_id: str,
         key: UUID,
         *,
+        mode: str = "git_refresh",
+        request_sha256: str = "",
         actor_proof: Mapping[str, Any] | None = None,
     ) -> tuple[str, dict | None]:
+        if mode not in REREVIEW_MODES:
+            raise cdn_error("invalid_rereview_mode", "不支持的重审模式", 400)
         async with self.pool.acquire() as db, db.transaction():
             await db.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
                 f"author_rereview:{consent.actor_id}",
             )
-            target = await _locked_target(db, target_id, consent, actor_proof=actor_proof)
+            target = await _locked_target(
+                db, target_id, consent, mode=mode, actor_proof=actor_proof
+            )
             await db.execute(
                 """UPDATE author_rereview_requests SET state='failed', result='{"code":"rereview_expired"}'
                     WHERE plugin_id=$1 AND state='fetching'
@@ -289,13 +330,27 @@ class AuthorRereviewStore:
                 key,
             )
             if prior:
-                if prior["target_id"] != target_id:
-                    raise cdn_error("idempotency_key_conflict", "请求标识已用于其他版本")
+                prior_data = dict(prior)
+                prior_mode = str(prior_data.get("mode") or "git_refresh")
+                prior_sha = str(prior_data.get("request_sha256") or "")
+                if (
+                    prior["target_id"] != target_id
+                    or prior_mode != mode
+                    or (prior_sha and prior_sha != request_sha256)
+                ):
+                    raise cdn_error(
+                        "idempotency_key_conflict",
+                        "请求标识已用于其他版本、模式或包内容",
+                        409,
+                    )
                 if prior["state"] == "completed":
-                    return prior["id"], prior["result"]
+                    cached = dict(prior["result"] or {})
+                    cached.setdefault("mode", prior_mode)
+                    return prior["id"], cached
                 if prior["state"] == "failed":
                     raise cdn_error(prior["result"]["code"], "上次请求未完成，请发起新的重审请求")
-                raise cdn_error("rereview_in_progress", "这个请求正在拉取源码，请稍后刷新")
+                raise cdn_error("rereview_in_progress", "这个请求正在处理，请稍后刷新")
+            _validate_target_source_type(target, mode)
             await _require_replaceable(db, target)
             retry_after = await quota_retry_after(db, consent.actor_id)
             if retry_after:
@@ -309,21 +364,25 @@ class AuthorRereviewStore:
                 "SELECT id FROM author_rereview_requests WHERE plugin_id=$1 AND state='fetching'",
                 consent.plugin_id,
             ):
-                raise cdn_error("rereview_in_progress", "这个插件正在拉取源码，请稍后刷新")
+                raise cdn_error("rereview_in_progress", "这个插件正在处理重审请求，请稍后刷新")
             request_id = new_domain_id("rereview")
+            cdn_meta = target["cdn"] if isinstance(target["cdn"], Mapping) else {}
+            listing_fetched_at = cdn_meta.get("github_sync_fetched_at")
             await db.execute(
                 """INSERT INTO author_rereview_requests (
-                       id, actor_id, request_key, plugin_id, target_id, state,
-                       listing_version, listing_version_updated_at, listing_fetched_at
-                   ) VALUES ($1,$2,$3,$4,$5,'fetching',$6,$7,$8)""",
+                       id, actor_id, request_key, plugin_id, target_id, mode, request_sha256,
+                       state, listing_version, listing_version_updated_at, listing_fetched_at
+                   ) VALUES ($1,$2,$3,$4,$5,$6,$7,'fetching',$8,$9,$10)""",
                 request_id,
                 consent.actor_id,
                 key,
                 consent.plugin_id,
                 target_id,
-                target["repo_version"],
+                mode,
+                request_sha256,
+                str(target["repo_version"] or ""),
                 target["version_updated_at"],
-                target["cdn"].get("github_sync_fetched_at"),
+                str(listing_fetched_at) if listing_fetched_at is not None else None,
             )
             return request_id, None
 
@@ -336,12 +395,21 @@ class AuthorRereviewStore:
         )
 
     async def find_source(
-        self, plugin_id: str, digest: str, size: int, commit: str, branch: str, *, db=None
+        self,
+        plugin_id: str,
+        digest: str,
+        size: int,
+        commit: str = "",
+        branch: str = "",
+        *,
+        source_type: str | None = None,
+        db=None,
     ) -> asyncpg.Record | None:
         return await (db or self.pool).fetchrow(
             """SELECT a.* FROM plugin_artifacts a WHERE plugin_id=$1
                   AND archive_sha256=$2 AND size_bytes=$3
-                ORDER BY (source_commit_sha=$4 AND source_ref=$5) DESC,
+                ORDER BY ($6::text IS NOT NULL AND source_type=$6) DESC,
+                         (source_commit_sha=$4 AND source_ref=$5) DESC,
                          (review_status IN ('quarantined','prechecking','scanning','pending_review')) DESC,
                          created_at DESC, id DESC LIMIT 1"""
             + (" FOR NO KEY UPDATE NOWAIT" if db else ""),
@@ -350,6 +418,7 @@ class AuthorRereviewStore:
             size,
             commit,
             branch,
+            source_type,
         )
 
     async def finish(
@@ -361,11 +430,31 @@ class AuthorRereviewStore:
         tree: str,
         reuse: Mapping | None,
         *,
+        mode: str = "git_refresh",
         actor_proof: Mapping[str, Any] | None = None,
     ) -> dict:
+        if mode not in REREVIEW_MODES:
+            raise cdn_error("invalid_rereview_mode", "不支持的重审模式", 400)
         observed_sha = candidate["archive_sha256"]
+        lock_keys = sorted(
+            {
+                key
+                for key in (
+                    str(candidate.get("quarantine_key") or ""),
+                    str(reuse["quarantine_key"] or "") if reuse else "",
+                )
+                if key
+            }
+        )
         async with self.pool.acquire() as db, db.transaction():
-            target = await _locked_target(db, target_id, consent, actor_proof=actor_proof)
+            for lock_key in lock_keys:
+                await db.execute(
+                    "SELECT pg_advisory_xact_lock($1::bigint)",
+                    quarantine_lock_id(lock_key),
+                )
+            target = await _locked_target(
+                db, target_id, consent, mode=mode, actor_proof=actor_proof
+            )
             reservation = await db.fetchrow(
                 """SELECT * FROM author_rereview_requests WHERE id=$1 AND target_id=$2 AND state='fetching'
                     AND started_at > statement_timestamp() - $3 * interval '1 second' FOR UPDATE""",
@@ -374,7 +463,11 @@ class AuthorRereviewStore:
                 FETCH_SECONDS,
             )
             if not reservation:
-                raise cdn_error("rereview_expired", "取包请求已过期，请重新拉取源码")
+                raise cdn_error("rereview_expired", "取包请求已过期，请重新发起重审")
+            reservation_mode = str(dict(reservation).get("mode") or "git_refresh")
+            if reservation_mode != mode:
+                raise cdn_error("idempotency_key_conflict", "重审模式与预留请求不一致", 409)
+            _validate_target_source_type(target, mode)
             await _require_replaceable(db, target)
             if (
                 target["plugin_name"]
@@ -395,6 +488,7 @@ class AuthorRereviewStore:
                 candidate["size_bytes"],
                 candidate["source_commit_sha"],
                 candidate["source_ref"],
+                source_type=candidate["source_type"],
                 db=db,
             )
             if (same and same["id"]) != (reuse and reuse["id"]):
@@ -412,7 +506,7 @@ class AuthorRereviewStore:
                 target["current_artifact_id"],
                 consent.plugin_id,
             )
-            in_progress = same and await _review_in_progress(db, same)
+            in_progress = bool(same) and await _review_in_progress(db, same)
             merge = in_progress and _same_review_target(same, candidate, stable_id, consent)
             if merge:
                 candidate_id = same["id"]
@@ -420,7 +514,21 @@ class AuthorRereviewStore:
             else:
                 candidate_id = candidate["id"]
                 outcome = "rescanned" if same else "new_candidate"
-                if same:
+                if mode == "reuse_existing":
+                    expected_root_id = str(target["archive_root_id"] or target["id"])
+                    if (
+                        observed_sha != target["archive_sha256"]
+                        or int(candidate["size_bytes"]) != int(target["size_bytes"])
+                        or str(candidate["quarantine_key"]) != str(target["quarantine_key"])
+                    ):
+                        raise cdn_error(
+                            "rereview_source_changed", "原隔离包记录已变化，请刷新工作台"
+                        )
+                    candidate.update(
+                        archive_root_id=expected_root_id,
+                        quarantine_key=target["quarantine_key"],
+                    )
+                elif same:
                     candidate.update(
                         archive_root_id=same["archive_root_id"] or same["id"],
                         quarantine_key=same["quarantine_key"],
@@ -430,11 +538,13 @@ class AuthorRereviewStore:
                 if not inserted:
                     raise cdn_error("rereview_source_changed", "相同源码刚刚进入审查，请刷新工作台")
                 await self.repository._insert_initial_job(db, precheck_job(candidate_id), None)
-            await accept_observation(
-                db, target, reservation, candidate, candidate_id, consent.generation
-            )
+            if mode == "git_refresh":
+                await accept_observation(
+                    db, target, reservation, candidate, candidate_id, consent.generation
+                )
             result = {
                 "outcome": outcome,
+                "mode": mode,
                 "artifact_id": candidate_id,
                 "previous_artifact_id": target_id,
                 "previous_normalized_version": target["normalized_version"],
@@ -458,10 +568,13 @@ class AuthorRereviewStore:
                 target["review_status"],
                 "withdrawn" if candidate_id != target_id else target["review_status"],
                 evidence,
+                mode=mode,
             )
             if candidate_id != target_id:
                 status = same["review_status"] if merge else "quarantined"
-                await _audit(db, candidate_id, consent.actor_id, status, status, evidence)
+                await _audit(
+                    db, candidate_id, consent.actor_id, status, status, evidence, mode=mode
+                )
             await db.execute(
                 """INSERT INTO outbox_events (id,event_type,aggregate_type,aggregate_id,recipient_user_id,payload,dedupe_key)
                    VALUES ($1,'artifact_author_rereview','artifact',$2,$3,$4::jsonb,$5)""",
@@ -482,9 +595,40 @@ class AuthorRereviewStore:
 def _same_review_target(
     same: Mapping, candidate: Mapping, stable_id: str | None, consent: Consent
 ) -> bool:
-    submitted = same["submitted_by_snapshot"]
+    same_data = dict(same)
+    submitted = same_data.get("submitted_by_snapshot") or {}
     previous = submitted.get("repository_authorization") or {}
     snapshot = submitted.get("review_snapshot") or {}
+    if candidate["source_type"] == "upload":
+        same_version = (
+            same_data.get("normalized_version")
+            or snapshot.get("normalized_package_version")
+            or candidate["normalized_version"]
+        )
+        snapshot_generation = snapshot.get("cdn_generation")
+        return (
+            same_data.get("submitted_by") == consent.actor_id
+            and same_data.get("source_type") == "upload"
+            and same_data.get("source_repo") == candidate["source_repo"]
+            and same_data.get("archive_sha256") == candidate["archive_sha256"]
+            and same_data.get("size_bytes") == candidate["size_bytes"]
+            and not str(same_data.get("source_commit_sha") or "")
+            and not str(same_data.get("source_ref") or "")
+            and not submitted.get("github_release")
+            and (
+                not same_data.get("base_artifact_id")
+                or same_data.get("base_artifact_id") == stable_id
+            )
+            and snapshot.get("source_target") is None
+            and snapshot_generation in (None, consent.generation)
+            and same_version == candidate["normalized_version"]
+            and snapshot.get("archive_sha256") in (None, same_data.get("archive_sha256"))
+            and (
+                not previous
+                or previous.get("plugin_owner_user_id")
+                in (None, str(consent.owner_user_id or consent.actor_id))
+            )
+        )
     return (
         same["submitted_by"] == consent.actor_id
         and same["source_type"] == candidate["source_type"]
@@ -528,6 +672,8 @@ async def _review_in_progress(db, row) -> bool:
         """SELECT EXISTS(SELECT 1 FROM artifact_jobs WHERE artifact_id=$1 AND type=ANY($2::text[])
                     AND status IN ('queued','running') AND superseded_at IS NULL
                     AND stage_name IS DISTINCT FROM 'runtime:shadow')
+               OR EXISTS(SELECT 1 FROM external_review_requests
+                         WHERE artifact_id=$1 AND request_state='active')
                OR EXISTS(SELECT 1 FROM runtime_dispatches d JOIN review_runs r ON r.id=d.run_id
                          WHERE d.artifact_id=$1 AND d.status IN ('queued','running') AND r.tool_name <> 'runtime-shadow')""",
         row["id"],
@@ -548,6 +694,13 @@ async def _withdraw(db, target_id: str) -> None:
         list(REVIEW_JOB_TYPES),
     )
     await db.execute(
+        """UPDATE external_review_requests
+              SET request_state='cancelled', phase='cancelled', terminal_status='cancelled',
+                  terminal_reason='superseded_by_author_rereview', finished_at=now(), updated_at=now()
+            WHERE artifact_id=$1 AND request_state='active'""",
+        target_id,
+    )
+    await db.execute(
         """UPDATE review_runs SET status='cancelled', completed_at=now(), error_code='author_rereview'
             WHERE artifact_id=$1 AND status IN ('queued','running')""",
         target_id,
@@ -564,12 +717,24 @@ async def _withdraw(db, target_id: str) -> None:
 
 
 async def _audit(
-    db, artifact_id: str, actor_id: str, before: str, after: str, evidence: dict
+    db,
+    artifact_id: str,
+    actor_id: str,
+    before: str,
+    after: str,
+    evidence: dict,
+    *,
+    mode: str = "git_refresh",
 ) -> None:
+    reasons = {
+        "git_refresh": "所有者从登记仓库默认分支重新拉取源码",
+        "reuse_existing": "所有者复用现有隔离包重新发起审查",
+        "upload_new": "所有者上传新 ZIP 重新发起审查",
+    }
     await db.execute(
         """INSERT INTO review_decisions (id, artifact_id, reviewer_user_id, action, from_status, to_status,
                    reason, reviewer_nickname, source, idempotency_key, metadata, policy_version_id, policy_version)
-           SELECT $1,a.id,$2,'author_rereview',$3,$4,'所有者从登记仓库默认分支重新拉取源码',
+           SELECT $1,a.id,$2,'author_rereview',$3,$4,$8,
                   '插件所有者','system',$5,$6::jsonb,a.policy_version_id,COALESCE(p.version,'p1')
              FROM plugin_artifacts a LEFT JOIN review_policies p ON p.id=a.policy_version_id WHERE a.id=$7""",
         new_domain_id("decision"),
@@ -579,4 +744,5 @@ async def _audit(
         f"{evidence['request_id']}:{artifact_id}",
         evidence,
         artifact_id,
+        reasons.get(mode, reasons["git_refresh"]),
     )

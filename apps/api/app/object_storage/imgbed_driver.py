@@ -9,7 +9,7 @@ import os
 import re
 import tempfile
 import zipfile
-from collections.abc import AsyncIterable, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -311,6 +311,7 @@ class ImgBedObjectStorageDriver:
                     key=key,
                     namespace=normalized_ns,
                     full_path=full_path,
+                    expected_size_bytes=size_bytes,
                     expected_sha256=sha256,
                 )
                 if existing is not None:
@@ -574,9 +575,17 @@ class ImgBedObjectStorageDriver:
         source_namespace: str = "",
         target_namespace: str = "",
         expected_sha256: str = "",
+        expected_size_bytes: int | None = None,
         content_type: str = "",
         if_absent: bool = True,
     ) -> StoredObject:
+        if expected_size_bytes is not None:
+            if (
+                not isinstance(expected_size_bytes, int)
+                or isinstance(expected_size_bytes, bool)
+                or expected_size_bytes < 0
+            ):
+                raise ObjectStorageError("object_size_mismatch", "Object size is invalid")
         validate_object_key(source_key)
         validate_object_key(target_key)
         descriptor, temp_name = tempfile.mkstemp(prefix="imgbed-copy-", suffix=".tmp")
@@ -588,8 +597,9 @@ class ImgBedObjectStorageDriver:
                 temporary,
                 namespace=source_namespace,
             )
+            validate_expected_size(expected_size_bytes, source.size_bytes)
             validate_expected_sha256(expected_sha256, source.sha256)
-            return await self.put_object(
+            copied = await self.put_object(
                 target_key,
                 _file_chunk_stream(temporary),
                 namespace=target_namespace,
@@ -597,8 +607,47 @@ class ImgBedObjectStorageDriver:
                 expected_sha256=source.sha256,
                 if_absent=if_absent,
             )
+            if copied.size_bytes != source.size_bytes or copied.sha256 != source.sha256:
+                raise ObjectStorageError(
+                    "copy_verification_failed",
+                    "Copied object digest or size does not match source",
+                )
+            validate_expected_size(expected_size_bytes, copied.size_bytes)
+            validate_expected_sha256(expected_sha256, copied.sha256)
+            return copied
         finally:
             temporary.unlink(missing_ok=True)
+
+    async def stream_object(
+        self,
+        key: str,
+        *,
+        namespace: str = "",
+        chunk_size: int = STREAM_CHUNK_SIZE,
+    ) -> AsyncIterator[bytes]:
+        validate_object_key(key)
+        normalized_ns = validate_namespace(namespace)
+        full_path = self._full_path(key, normalized_ns)
+        self._assert_within_upload_folder(full_path)
+        url = self._file_url(full_path)
+        await self._guard_runtime_dns()
+        client = await self._ensure_client()
+        read_size = max(1024, int(chunk_size))
+        try:
+            async with client.stream("GET", url, follow_redirects=False) as response:
+                if response.status_code == 404:
+                    raise ObjectStorageError("object_missing", "Object not found")
+                if response.status_code != 200:
+                    raise _imgbed_status_error("imgbed_get_failed", response)
+                async for chunk in response.aiter_bytes(read_size):
+                    if chunk:
+                        yield chunk
+        except ObjectStorageError:
+            raise
+        except httpx.HTTPError as exc:
+            raise ObjectStorageError(
+                "imgbed_network_error", f"ImgBed GET failed: {exc}", retryable=True
+            ) from exc
 
     async def delete_object(self, key: str, *, namespace: str = "") -> None:
         if "delete" not in self.scopes:
@@ -948,6 +997,7 @@ class ImgBedObjectStorageDriver:
         key: str,
         namespace: str,
         full_path: str,
+        expected_size_bytes: int,
         expected_sha256: str,
     ) -> StoredObject | None:
         stat = await self.stat_object(key, namespace=namespace)
@@ -969,7 +1019,7 @@ class ImgBedObjectStorageDriver:
             return None
         existing_bytes = await self._read_by_src(f"/file/{full_path}")
         existing_sha = hashlib.sha256(existing_bytes).hexdigest()
-        if existing_sha == expected_sha256:
+        if existing_sha == expected_sha256 and len(existing_bytes) == expected_size_bytes:
             return StoredObject(
                 profile_id=self.profile_id,
                 backend=self.backend.value,

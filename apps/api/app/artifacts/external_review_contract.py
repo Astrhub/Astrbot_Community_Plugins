@@ -73,7 +73,7 @@ _SHA256 = re.compile(r"^[a-f0-9]{64}$")
 _ERROR_CODE = re.compile(r"^[a-z][a-z0-9_]{0,95}$")
 _NONCE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 _SIGNATURE_TOKEN = re.compile(r"^[A-Za-z0-9_-]{86}$")
-_META_KEY = re.compile(r"^[^\x00-\x1f\x7f]{1,64}$")
+_META_KEY = re.compile(rf"^[^\x00-\x1f\x7f]{{1,{MAX_META_KEY_LENGTH}}}$")
 _HOSTNAME = re.compile(r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")
 _TOOL_NAME = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 _CATEGORY_ID = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
@@ -132,7 +132,6 @@ TERMINAL_REPORT_STATUSES = frozenset(
 )
 PER_TARGET_CHECKS = frozenset({CheckId.RUNTIME, CheckId.OSV_DEPENDENCY})
 MODEL_CHECKS = frozenset({CheckId.TRIAGE_SMALL_LLM, CheckId.OCR_DEEP_REVIEW})
-PAIRED_CHECKS = frozenset({CheckId.RUNTIME, CheckId.OSV_DEPENDENCY})
 # Worst status first; a per-target check takes the worst status of its target results.
 _CHECK_STATUS_ORDER = (
     CheckStatus.FAILED,
@@ -352,15 +351,9 @@ class RuntimeSelection(ContractModel):
 
 class OcrPolicy(ContractModel):
     mode: Literal["disabled", "optional", "required"]
-    max_images: int = Field(default=50, ge=0, le=500)
-    max_pages: int = Field(default=200, ge=0, le=5000)
-    budget_microusd: int = Field(default=0, ge=0, le=10_000_000)
-
-    @model_validator(mode="after")
-    def validate_budget(self) -> Self:
-        if self.mode != "disabled" and self.budget_microusd <= 0:
-            raise ValueError("enabled OCR review requires a positive budget")
-        return self
+    max_tokens_budget: Literal[30000] = 30000
+    review_effort: Literal["low"] = "low"
+    min_skip_confidence: float = Field(default=0.95, ge=0, le=1, allow_inf_nan=False)
 
 
 class EgressObservationPolicy(ContractModel):
@@ -433,7 +426,7 @@ class TechnicalContext(ContractModel):
     def validate_required_checks(cls, value: tuple[CheckId, ...]) -> tuple[CheckId, ...]:
         if len(set(value)) != len(value):
             raise ValueError("required_checks cannot contain duplicates")
-        if (set(value) & PAIRED_CHECKS) and not (PAIRED_CHECKS <= set(value)):
+        if (set(value) & PER_TARGET_CHECKS) and not (PER_TARGET_CHECKS <= set(value)):
             raise ValueError("runtime and osv_dependency are verified as a pair")
         return value
 
@@ -467,8 +460,8 @@ class TechnicalContext(ContractModel):
             raise ValueError("per-target checks require at least one non-shadow runtime target")
         if not (required & PER_TARGET_CHECKS) and self.runtime_targets:
             raise ValueError("runtime targets require the runtime and osv_dependency checks")
-        if CheckId.OCR_DEEP_REVIEW in required and self.ocr_policy.mode == "disabled":
-            raise ValueError("a required OCR review needs an enabled OCR policy")
+        if (self.ocr_policy.mode == "required") != (CheckId.OCR_DEEP_REVIEW in required):
+            raise ValueError("a required OCR policy and a required OCR check are equivalent")
         if CheckId.EGRESS_OBSERVATION in required and not self.egress_observation.enabled:
             raise ValueError("a required egress observation needs the policy enabled")
         return self
@@ -641,25 +634,18 @@ class ReportFinding(ContractModel):
             raise ValueError("deterministic checks report deterministic findings")
         if self.event_id is not None and self.check_id is not CheckId.EGRESS_OBSERVATION:
             raise ValueError("only egress findings carry an event ID")
+        if self.rule_id == "EGRESS001" and (
+            self.check_id is not CheckId.EGRESS_OBSERVATION or not self.event_id
+        ):
+            raise ValueError("EGRESS001 findings reference an observed egress event")
         return self
 
 
-class CheckResultBase(ContractModel):
-    status: CheckStatus
-    duration_ms: int = Field(default=0, ge=0, le=7_200_000)
-    version: str = Field(min_length=1, max_length=64)
-    reason: ErrorCode = ""
-
-    @model_validator(mode="after")
-    def validate_status(self) -> Self:
-        if (self.status is not CheckStatus.COMPLETED) != bool(self.reason):
-            raise ValueError("only checks that did not complete carry a reason")
-        return self
-
-
-class ArchiveVerifyCheck(CheckResultBase):
-    id: Literal[CheckId.ARCHIVE_VERIFY]
+class EvidenceBase(ContractModel):
     meta: Meta = Field(default_factory=Meta)
+
+
+class ArchiveVerifyEvidence(EvidenceBase):
     scope: Literal["full", "incremental", "unverified"]
     archive_sha256: str | None = None
     tree_sha256: str | None = None
@@ -673,17 +659,6 @@ class ArchiveVerifyCheck(CheckResultBase):
     @classmethod
     def validate_digests(cls, value: str | None) -> str | None:
         return _validate_sha256(value) if value is not None else None
-
-    @model_validator(mode="after")
-    def verify_completed(self) -> Self:
-        if self.status is CheckStatus.COMPLETED and (
-            not self.archive_sha256
-            or not self.tree_sha256
-            or self.archive_size_bytes is None
-            or self.scope == "unverified"
-        ):
-            raise ValueError("completed archive verification carries measured digests and a scope")
-        return self
 
 
 class StaticEvidence(ContractModel):
@@ -703,24 +678,12 @@ class ImportGraphEvidence(ContractModel):
     entrypoints: tuple[MemberPath, ...] = Field(default=(), max_length=32)
 
 
-class StaticAstGraphCheck(CheckResultBase):
-    """Static rules and the Python import graph are reported as two separate evidences."""
-
-    id: Literal[CheckId.STATIC_AST_GRAPH]
-    meta: Meta = Field(default_factory=Meta)
+class StaticAstGraphEvidence(EvidenceBase):
     static: StaticEvidence
     import_graph: ImportGraphEvidence
 
-    @model_validator(mode="after")
-    def verify_completed(self) -> Self:
-        if self.status is CheckStatus.COMPLETED and not self.import_graph.complete:
-            raise ValueError("completed static evidence requires a complete import graph")
-        return self
 
-
-class YaraOfflineCheck(CheckResultBase):
-    id: Literal[CheckId.YARA_OFFLINE]
-    meta: Meta = Field(default_factory=Meta)
+class YaraOfflineEvidence(EvidenceBase):
     ruleset_version: str = Field(default="", max_length=128)
     ruleset_sha256: str = ""
     ruleset_activated_at: Timestamp | None = None
@@ -732,21 +695,8 @@ class YaraOfflineCheck(CheckResultBase):
     def validate_ruleset_digest(cls, value: str) -> str:
         return _validate_sha256(value, allow_empty=True)
 
-    @model_validator(mode="after")
-    def verify_completed(self) -> Self:
-        if self.status is CheckStatus.COMPLETED and not (
-            self.ruleset_version and self.ruleset_sha256 and self.ruleset_activated_at
-        ):
-            raise ValueError("completed YARA evidence identifies its ruleset")
-        return self
 
-
-class RuntimeCheck(CheckResultBase):
-    """Install, smoke and network evidence of one runtime target."""
-
-    id: Literal[CheckId.RUNTIME]
-    meta: Meta = Field(default_factory=Meta)
-    target: RuntimeTargetRef
+class RuntimeEvidence(EvidenceBase):
     astrbot_version: str = Field(default="", max_length=32)
     python_version: str = Field(default="", max_length=16)
     resolved_python_version: str = Field(default="", max_length=16)
@@ -774,27 +724,8 @@ class RuntimeCheck(CheckResultBase):
     def validate_sbom_digest(cls, value: str | None) -> str | None:
         return _validate_sha256(value) if value is not None else None
 
-    @model_validator(mode="after")
-    def verify_completed(self) -> Self:
-        if self.status is CheckStatus.COMPLETED and (
-            self.install != "passed"
-            or self.smoke != "passed"
-            or self.network != "passed"
-            or not self.container_image_digest
-            or not self.astrbot_version
-            or not self.resolved_python_version
-            or self.sbom_sha256 is None
-        ):
-            raise ValueError("completed runtime evidence requires every probe to pass")
-        return self
 
-
-class OsvDependencyCheck(CheckResultBase):
-    """Dependency audit of one runtime target against a pinned advisory snapshot."""
-
-    id: Literal[CheckId.OSV_DEPENDENCY]
-    meta: Meta = Field(default_factory=Meta)
-    target: RuntimeTargetRef
+class OsvDependencyEvidence(EvidenceBase):
     astrbot_version: str = Field(default="", max_length=32)
     python_version: str = Field(default="", max_length=16)
     advisory_source: str = Field(default="", max_length=128)
@@ -825,17 +756,6 @@ class OsvDependencyCheck(CheckResultBase):
     def validate_sbom_digest(cls, value: str | None) -> str | None:
         return _validate_sha256(value) if value is not None else None
 
-    @model_validator(mode="after")
-    def verify_completed(self) -> Self:
-        if self.status is CheckStatus.COMPLETED and not (
-            self.advisory_source
-            and self.advisory_generated_at is not None
-            and self.advisory_sha256
-            and self.sbom_sha256 is not None
-        ):
-            raise ValueError("completed dependency evidence identifies its advisory snapshot")
-        return self
-
 
 class EgressEvent(ContractModel):
     event_id: str = Field(min_length=1, max_length=128)
@@ -847,11 +767,7 @@ class EgressEvent(ContractModel):
     observed_at: Timestamp
 
 
-class EgressObservationCheck(CheckResultBase):
-    """Observed network egress; declared domains never grant access by themselves."""
-
-    id: Literal[CheckId.EGRESS_OBSERVATION]
-    meta: Meta = Field(default_factory=Meta)
+class EgressObservationEvidence(EvidenceBase):
     install_profile: str = Field(min_length=1, max_length=64)
     observed_domain_count: int = Field(default=0, ge=0, le=500)
     violation_count: int = Field(default=0, ge=0, le=100_000)
@@ -865,10 +781,18 @@ class EgressObservationCheck(CheckResultBase):
             raise ValueError("egress event IDs are unique within a report")
         return value
 
+    @model_validator(mode="after")
+    def validate_counts(self) -> Self:
+        if len(self.events) > self.event_count:
+            raise ValueError("events cannot exceed event_count")
+        if self.violation_count > self.event_count:
+            raise ValueError("violation_count cannot exceed event_count")
+        if sum(1 for event in self.events if not event.allowed) > self.violation_count:
+            raise ValueError("denied events cannot exceed violation_count")
+        return self
 
-class TriageSmallLlmCheck(CheckResultBase):
-    id: Literal[CheckId.TRIAGE_SMALL_LLM]
-    meta: Meta = Field(default_factory=Meta)
+
+class TriageSmallLlmEvidence(EvidenceBase):
     model: str = Field(default="", max_length=128)
     prompt_version: str = Field(default="", max_length=64)
     deterministic: Literal[False] = False
@@ -878,16 +802,147 @@ class TriageSmallLlmCheck(CheckResultBase):
     truncated: bool = False
 
 
-class OcrDeepReviewCheck(CheckResultBase):
-    id: Literal[CheckId.OCR_DEEP_REVIEW]
-    meta: Meta = Field(default_factory=Meta)
+class OcrDeepReviewEvidence(EvidenceBase):
     model: str = Field(default="", max_length=128)
     prompt_version: str = Field(default="", max_length=64)
     deterministic: Literal[False] = False
-    image_count: int = Field(default=0, ge=0, le=500)
-    page_count: int = Field(default=0, ge=0, le=5000)
-    cost_microusd: int = Field(default=0, ge=0, le=10_000_000)
+    command: Literal["scan", "review"] | None = None
+    input_tokens: int = Field(default=0, ge=0, le=10_000_000)
+    output_tokens: int = Field(default=0, ge=0, le=10_000_000)
+    expected_files: int = Field(default=0, ge=0, le=5000)
+    reviewed_files: int = Field(default=0, ge=0, le=5000)
+    partial: bool = False
     budget_exhausted: bool = False
+
+
+class CheckResultBase(ContractModel):
+    id: CheckId
+    status: CheckStatus
+    duration_ms: int = Field(default=0, ge=0, le=7_200_000)
+    version: str = Field(min_length=1, max_length=64)
+    reason: ErrorCode = ""
+    evidence: EvidenceBase
+
+    @model_validator(mode="after")
+    def validate_status(self) -> Self:
+        if (self.status is not CheckStatus.COMPLETED) != bool(self.reason):
+            raise ValueError("only checks that did not complete carry a reason")
+        return self
+
+
+class ArchiveVerifyCheck(CheckResultBase):
+    id: Literal[CheckId.ARCHIVE_VERIFY]
+    evidence: ArchiveVerifyEvidence
+
+    @model_validator(mode="after")
+    def verify_completed(self) -> Self:
+        if self.status is CheckStatus.COMPLETED and (
+            not self.evidence.archive_sha256
+            or not self.evidence.tree_sha256
+            or self.evidence.archive_size_bytes is None
+            or self.evidence.scope == "unverified"
+        ):
+            raise ValueError("completed archive verification carries measured digests and a scope")
+        return self
+
+
+class StaticAstGraphCheck(CheckResultBase):
+    """Static rules and the Python import graph are reported as two separate evidences."""
+
+    id: Literal[CheckId.STATIC_AST_GRAPH]
+    evidence: StaticAstGraphEvidence
+
+    @model_validator(mode="after")
+    def verify_completed(self) -> Self:
+        if self.status is CheckStatus.COMPLETED and not self.evidence.import_graph.complete:
+            raise ValueError("completed static evidence requires a complete import graph")
+        return self
+
+
+class YaraOfflineCheck(CheckResultBase):
+    id: Literal[CheckId.YARA_OFFLINE]
+    evidence: YaraOfflineEvidence
+
+    @model_validator(mode="after")
+    def verify_completed(self) -> Self:
+        if self.status is CheckStatus.COMPLETED and not (
+            self.evidence.ruleset_version
+            and self.evidence.ruleset_sha256
+            and self.evidence.ruleset_activated_at
+        ):
+            raise ValueError("completed YARA evidence identifies its ruleset")
+        return self
+
+
+class RuntimeCheck(CheckResultBase):
+    """Install, smoke and network evidence of one runtime target."""
+
+    id: Literal[CheckId.RUNTIME]
+    evidence: RuntimeEvidence
+    target: RuntimeTargetRef
+
+    @model_validator(mode="after")
+    def verify_completed(self) -> Self:
+        if self.status is CheckStatus.COMPLETED and (
+            self.evidence.install != "passed"
+            or self.evidence.smoke != "passed"
+            or self.evidence.network != "passed"
+            or not self.evidence.container_image_digest
+            or not self.evidence.astrbot_version
+            or not self.evidence.resolved_python_version
+            or self.evidence.sbom_sha256 is None
+        ):
+            raise ValueError("completed runtime evidence requires every probe to pass")
+        return self
+
+
+class OsvDependencyCheck(CheckResultBase):
+    """Dependency audit of one runtime target against a pinned advisory snapshot."""
+
+    id: Literal[CheckId.OSV_DEPENDENCY]
+    evidence: OsvDependencyEvidence
+    target: RuntimeTargetRef
+
+    @model_validator(mode="after")
+    def verify_completed(self) -> Self:
+        if self.status is CheckStatus.COMPLETED and not (
+            self.evidence.advisory_source
+            and self.evidence.advisory_generated_at is not None
+            and self.evidence.advisory_sha256
+            and self.evidence.sbom_sha256 is not None
+        ):
+            raise ValueError("completed dependency evidence identifies its advisory snapshot")
+        return self
+
+
+class EgressObservationCheck(CheckResultBase):
+    """Observed network egress; declared domains never grant access by themselves."""
+
+    id: Literal[CheckId.EGRESS_OBSERVATION]
+    evidence: EgressObservationEvidence
+
+
+class TriageSmallLlmCheck(CheckResultBase):
+    id: Literal[CheckId.TRIAGE_SMALL_LLM]
+    evidence: TriageSmallLlmEvidence
+
+
+class OcrDeepReviewCheck(CheckResultBase):
+    id: Literal[CheckId.OCR_DEEP_REVIEW]
+    evidence: OcrDeepReviewEvidence
+
+    @model_validator(mode="after")
+    def verify_completed(self) -> Self:
+        if self.status is CheckStatus.COMPLETED and (
+            self.evidence.command is None
+            or not self.evidence.model
+            or self.evidence.expected_files <= 0
+            or self.evidence.reviewed_files != self.evidence.expected_files
+            or self.evidence.partial
+            or self.evidence.budget_exhausted
+        ):
+            raise ValueError("completed OCR review reports its command and a complete file set")
+        return self
 
 
 CheckResult = Annotated[
@@ -901,17 +956,6 @@ CheckResult = Annotated[
     | OcrDeepReviewCheck,
     Field(discriminator="id"),
 ]
-
-_CHECK_RESULT_MODELS: tuple[type[BaseModel], ...] = (
-    ArchiveVerifyCheck,
-    StaticAstGraphCheck,
-    YaraOfflineCheck,
-    RuntimeCheck,
-    OsvDependencyCheck,
-    EgressObservationCheck,
-    TriageSmallLlmCheck,
-    OcrDeepReviewCheck,
-)
 
 
 class TargetCoverage(ContractModel):
@@ -1087,6 +1131,8 @@ class ReviewReport(ContractModel):
             raise ValueError("degraded reports name a degraded check or an error code")
         self._validate_check_uniqueness(checks)
         self._validate_coverage_buckets(checks, self.coverage)
+        self._validate_target_coverage(checks, self.coverage)
+        self._validate_egress_findings(self.findings or (), checks)
         if self.status is ReportStatus.COMPLETED:
             required = set(self.coverage.required_checks)
             for check in checks:
@@ -1138,6 +1184,36 @@ class ReviewReport(ContractModel):
                 reported.add(name)
         if reported != set(worst):
             raise ValueError("every reported check appears in a coverage bucket")
+
+    @staticmethod
+    def _validate_target_coverage(
+        checks: tuple[CheckResult, ...], coverage: ReportCoverage
+    ) -> None:
+        grouped: dict[RuntimeTargetRef, dict[CheckId, CheckStatus]] = {}
+        for check in checks:
+            if isinstance(check, (RuntimeCheck, OsvDependencyCheck)):
+                grouped.setdefault(check.target, {})[check.id] = check.status
+        for statuses in grouped.values():
+            if statuses.keys() != PER_TARGET_CHECKS:
+                raise ValueError("runtime and dependency results are reported together per target")
+        expected = {item.target: item.checks for item in coverage.targets}
+        if grouped != expected:
+            raise ValueError("runtime check results match coverage targets exactly")
+
+    @staticmethod
+    def _validate_egress_findings(
+        findings: tuple[ReportFinding, ...], checks: tuple[CheckResult, ...]
+    ) -> None:
+        denied = {
+            event.event_id
+            for check in checks
+            if isinstance(check, EgressObservationCheck)
+            for event in check.evidence.events
+            if not event.allowed
+        }
+        for finding in findings:
+            if finding.rule_id == "EGRESS001" and finding.event_id not in denied:
+                raise ValueError("EGRESS001 findings reference a denied event of an egress check")
 
 
 class ReviewerHeartbeat(ContractModel):
@@ -1359,7 +1435,6 @@ __all__ = [
     "OcrDeepReviewCheck",
     "OcrPolicy",
     "OsvDependencyCheck",
-    "PAIRED_CHECKS",
     "PER_TARGET_CHECKS",
     "PROTOCOL_HEADER",
     "ProtocolError",
@@ -1382,6 +1457,7 @@ __all__ = [
     "SIGNATURE_LABEL",
     "SIGNATURE_PREFIX",
     "StaticAstGraphCheck",
+    "StaticAstGraphEvidence",
     "StaticEvidence",
     "TriageSmallLlmCheck",
     "YaraOfflineCheck",

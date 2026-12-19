@@ -15,7 +15,7 @@ from .author_rereview_mail import QUIET_REVIEW_EVENTS, review_email_delivery
 from .mail import send_artifact_status_email
 from .mail_settings import notification_settings
 from .repository import ArtifactRepository
-from .structured_llm import redact_llm_text
+from .redaction import redact_llm_text
 
 LOGGER = logging.getLogger(__name__)
 EMAIL_PATTERN = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")

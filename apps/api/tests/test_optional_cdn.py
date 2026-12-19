@@ -22,7 +22,11 @@ from app.config import load_settings
 from app.github_authorization import verify_publication_access
 from app.store import InMemoryMarketStore
 from github_access_helpers import install_github_access_double
-from test_artifact_pipeline import byte_stream, plugin_zip
+from test_artifact_pipeline import (
+    _activate_compatible_policy,
+    byte_stream,
+    plugin_zip,
+)
 from test_github_authorization import repo as github_repo
 from test_manual_publication_authorization import manual_fixture
 from test_publication_authorization import setup_runner
@@ -142,6 +146,18 @@ def test_in_memory_due_github_sync_includes_submitted_cdn_request(market):
     subscriptions.rows[plugin["id"]]["state"] = "error"
     request["state"] = "error"
     assert store.list_due_github_sync_plugins(10) == []
+    subscriptions.rows[plugin["id"]]["state"] = "queued"
+    request["state"] = "queued"
+    plain = submit(
+        client,
+        name="astrbot_plugin_plain",
+        repo="https://github.com/alice/astrbot_plugin_plain",
+    ).json()
+    store.update_plugin_metadata(plain["id"], {"github_next_sync_at": "2000-01-02T00:00:00Z"})
+    assert [item["id"] for item in store.list_due_github_sync_plugins(1)] == [plugin["id"]]
+    assert [item["id"] for item in store.list_due_github_sync_plugins(1, include_cdn=False)] == [
+        plain["id"]
+    ]
 
 
 def test_postgres_due_github_sync_includes_submitted_cdn_request():
@@ -186,9 +202,27 @@ def test_postgres_due_github_sync_includes_submitted_cdn_request():
             assert [item["id"] for item in due] == ["plugin-1"]
 
             await connection.execute(
+                """INSERT INTO market_plugins (
+                    id, name, display_name, desc_text, author, repo,
+                    owner_user_id, owner_github_login, status, metadata
+                ) VALUES (
+                    'plugin-2', 'astrbot_plugin_plain', 'Plain', 'Plain fixture', 'Alice',
+                    'https://github.com/alice/astrbot_plugin_plain',
+                    'owner-1', 'alice', 'listed',
+                    '{"github_next_sync_at":"2000-01-02T00:00:00Z"}'::jsonb
+                )"""
+            )
+            due = await store.list_due_github_sync_plugins(1)
+            assert [item["id"] for item in due] == ["plugin-1"]
+            due = await store.list_due_github_sync_plugins(1, include_cdn=False)
+            assert [item["id"] for item in due] == ["plugin-2"]
+
+            await connection.execute(
                 "UPDATE plugin_cdn_subscriptions SET state='error' WHERE plugin_id='plugin-1'"
             )
-            assert await store.list_due_github_sync_plugins(10) == []
+            assert [item["id"] for item in await store.list_due_github_sync_plugins(10)] == [
+                "plugin-2"
+            ]
         finally:
             await transaction.rollback()
             await connection.close()
@@ -449,6 +483,7 @@ def test_direct_github_precheck_sync_reuses_artifact_and_jobs(market):
     assert response.status_code == 202
     artifact_id = response.json()["artifact"]["id"]
     repository = app.state.artifact_runtime.repository
+    asyncio.run(_activate_compatible_policy(repository))
     submitted = asyncio.run(repository.get_artifact(artifact_id))
     snapshot = submitted["submitted_by_snapshot"]["review_snapshot"]
     assert snapshot["observed_version"] is None
@@ -798,8 +833,9 @@ def test_disable_or_toggle_during_publish_cannot_expose_old_job_or_send_failure_
         copied = []
         publish = storage.publish_if_absent
 
-        async def copy_then_disable(source_key, published_key, digest):
-            result = await publish(source_key, published_key, digest)
+        async def copy_then_disable(source_key, published_key, digest, **kwargs):
+            assert kwargs.get("expected_size_bytes") == saved.size_bytes
+            result = await publish(source_key, published_key, digest, **kwargs)
             copied.append(result.key)
             await disable()
             return result

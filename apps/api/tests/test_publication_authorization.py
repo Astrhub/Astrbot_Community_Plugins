@@ -88,7 +88,8 @@ def test_repository_change_during_storage_copy_cannot_publish_to_the_new_reposit
         "owner_user_id": "owner",
     }
 
-    async def copy(*_):
+    async def copy(*_args, **kwargs):
+        assert kwargs.get("expected_size_bytes") == 10
         store.state["plugins"][0]["repo"] = "https://github.com/org/other"
         return SimpleNamespace(size_bytes=10, sha256="a" * 64)
 

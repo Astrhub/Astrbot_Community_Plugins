@@ -5,14 +5,17 @@ import hashlib
 import io
 import logging
 import zipfile
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from packaging.version import Version
 
-from app.artifacts.advisory import LocalDependencyAdvisoryProvider
 from app.artifacts.archive import ArchivePrechecker
+from app.artifacts.diff import DIFF_TOOL_VERSION
+from app.artifacts.external_review_contract import ReviewReport, ReviewRequest
+from app.artifacts.external_review_evidence import materialize_review_report
 from app.artifacts.metadata_runtime import (
     INDEX_URL,
     MINIMUM_STAGE,
@@ -23,25 +26,44 @@ from app.artifacts.metadata_runtime import (
     precheck_selection,
     select_runtime,
 )
-from app.artifacts.orchestration import ReviewOrchestrator, StageToolSnapshot
+from app.artifacts.orchestration import ReviewOrchestrator
 from app.artifacts.policy import parse_review_policy, review_policy_sha256
 from app.artifacts.repository import InMemoryArtifactRepository
 from app.artifacts.routing_evaluator import RouteKind, RoutingEvaluator
-from app.artifacts.runner_contract import build_runtime_dispatch_result, runtime_result_object_key
-from app.artifacts.runtime_dispatch import RuntimeDispatchController
-from app.artifacts.stages import DependencyStage, RuntimeDispatchStage, StageContext
+from app.artifacts.stages import DiffGraphStage, StageContext
 from app.artifacts.stages.precheck import PrecheckStage
 from app.artifacts.storage import LocalArtifactStorage
 from app.config import load_settings
-from app.runtime_runner.queue import RunnerTerminalStatus, RuntimeRunnerQueue
+from app.store import InMemoryMarketStore
+from test_artifact_orchestration import _external_settings
 from test_artifact_pipeline import byte_stream, plugin_zip
-from test_dependency_stages import advisory_snapshot, build_result, policy_payload
 
 DIGEST = "sha256:" + "d" * 64
 CONFIG = MetadataRuntimePolicy(mode="minimum", astrbot="4.30.3", python="3.12")
 INDEX = ReleaseIndex(
     tuple(map(Version, ["4.10.0", "4.16.0", "4.16.2", "4.26.6", "4.30.3"])), "123", "c" * 64
 )
+
+
+def _runtime_policy_payload(*, targets: list[dict[str, str]] | None = None) -> dict:
+    return {
+        "schema_version": "1",
+        "required_stages": ["static", "diff", "archive_verify", "runtime", "dependency"],
+        "runtime_targets": (
+            [{"astrbot": "4.26.5", "python": "3.12"}] if targets is None else targets
+        ),
+        "limits": {
+            "cpu": 1,
+            "memory_mb": 768,
+            "pids": 128,
+            "timeout_seconds": 120,
+        },
+        "network_profiles": {"install": "pypi-only-v1", "smoke": "none"},
+        "llm": {"enabled": False},
+        "malware": {"clamav": False},
+        "dependency": {"enabled": True, "max_severity": "high", "max_data_age_hours": 24},
+        "routing": {"auto_approve": False, "manual_review_at": "low"},
+    }
 
 
 @pytest.mark.parametrize(
@@ -125,11 +147,28 @@ def test_pypi_directory_coalesces_requests_and_filters_files(monkeypatch):
 @pytest.mark.parametrize(
     ("mode", "plugin_changed"), [("shadow", False), ("minimum", False), ("minimum", True)]
 )
-def test_zip_snapshot_drives_dispatch_dependency_and_route(tmp_path, mode, plugin_changed):
+def test_zip_snapshot_drives_external_dispatch_materialization_and_route(
+    tmp_path, mode, plugin_changed
+):
     async def scenario():
-        repo = InMemoryArtifactRepository()
+        store = InMemoryMarketStore()
+        owner = store.upsert_github_user({"id": "u-1", "login": "alice", "name": "Alice"})
+        plugin = store.register_plugin(
+            owner,
+            {
+                "name": "astrbot_plugin_demo",
+                "display_name": "Demo",
+                "desc": "Demo plugin",
+                "author": "Alice",
+                "repo": "https://github.com/alice/astrbot_plugin_demo",
+                "tags": [],
+                "category": "other",
+            },
+        )
+        plugin = store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.2.3"})
+        repo = InMemoryArtifactRepository(store=store)
         storage = LocalArtifactStorage(tmp_path, "https://cdn.example.test")
-        policy_data = policy_payload(targets=[{"astrbot": "4.16.0", "python": "3.12"}])
+        policy_data = _runtime_policy_payload(targets=[{"astrbot": "4.16.0", "python": "3.12"}])
         policy_data["routing"].update(auto_approve=True, degraded_action="fail_closed")
         policy_data["metadata_runtime"] = {**CONFIG.model_dump(), "mode": mode}
         policy = await repo.create_review_policy(
@@ -158,14 +197,15 @@ def test_zip_snapshot_drives_dispatch_dependency_and_route(tmp_path, mode, plugi
         artifact = await repo.create_artifact(
             {
                 "id": "artifact_01",
-                "plugin_id": "astrbot_plugin_demo",
+                "plugin_id": plugin["id"],
                 "source_type": "upload",
-                "source_repo": "https://github.com/alice/astrbot_plugin_demo",
+                "source_repo": plugin["repo"],
                 "version": "v1.2.3",
-                "repo_version": "v1.2.3",
+                "normalized_version": "1.2.3",
                 "size_bytes": len(data),
                 "quarantine_key": stored.key,
                 "archive_sha256": hashlib.sha256(data).hexdigest(),
+                "submitted_by": owner["id"],
                 "policy_version_id": policy["id"],
             }
         )
@@ -186,6 +226,7 @@ def test_zip_snapshot_drives_dispatch_dependency_and_route(tmp_path, mode, plugi
         pre = await precheck.execute(ctx({"id": "pre", "type": "precheck", "attempts": 1}))
         assert pre.kind.value == "completed"
         artifact = await repo.get_artifact(artifact["id"])
+        assert artifact is not None
         runs = await repo.list_review_runs(artifact["id"])
         snapshot = precheck_selection(runs, policy["id"])
         assert snapshot["constraint"] == ">=4.16.0" and snapshot["index_sha256"] == INDEX.sha256
@@ -206,95 +247,334 @@ def test_zip_snapshot_drives_dispatch_dependency_and_route(tmp_path, mode, plugi
             )
         )
         assert all(r["raw_result"]["runtime_selection"] == snapshot for r in retries)
-        await repo.create_review_run(
+
+        diff_stage = DiffGraphStage()
+        diff_outcome = await diff_stage.execute(
+            ctx(
+                {
+                    "id": "diff-job",
+                    "type": "diff_graph",
+                    "policy_version_id": policy["id"],
+                    "payload": {"stage": "diff", "tool_version": DIFF_TOOL_VERSION},
+                    "attempts": 1,
+                }
+            )
+        )
+        assert diff_outcome.kind.value == "completed"
+
+        ext_settings = _external_settings()
+        orchestrator = ReviewOrchestrator(repo, external_review_settings=ext_settings)
+        await orchestrator.reconcile(artifact["id"])
+        req_row = (await repo.list_external_review_requests(artifact["id"]))[0]
+        wire_req = ReviewRequest.model_validate_json(req_row["request_body"])
+        dynamic_name = SHADOW_STAGE if mode == "shadow" else MINIMUM_STAGE
+        target_names = {t.name for t in wire_req.technical_context.runtime_targets}
+        assert target_names == (
+            {SHADOW_STAGE, "runtime:4.16.0:python-3.12"} if mode == "shadow" else {MINIMUM_STAGE}
+        )
+        assert wire_req.technical_context.runtime_selection is not None
+        assert wire_req.technical_context.runtime_selection.astrbot == "4.16.0"
+
+        now = datetime.now(UTC)
+        sbom_sha = "f" * 64
+        targets_payload: list[dict] = []
+        checks_payload: list[dict] = [
             {
+                "id": "archive_verify",
+                "status": "completed",
+                "duration_ms": 20,
+                "version": "archive-verify-1.0.0",
+                "reason": "",
+                "evidence": {
+                    "meta": {},
+                    "scope": "full",
+                    "archive_sha256": artifact["archive_sha256"],
+                    "tree_sha256": artifact["tree_sha256"],
+                    "archive_size_bytes": artifact["size_bytes"],
+                    "changed_path_count": 0,
+                    "changed_paths": [],
+                },
+            },
+            {
+                "id": "static_ast_graph",
+                "status": "completed",
+                "duration_ms": 40,
+                "version": "static-v3",
+                "reason": "",
+                "evidence": {
+                    "meta": {},
+                    "static": {
+                        "ruleset_version": "py-rules-v3",
+                        "scanned_file_count": 3,
+                        "finding_count": 0,
+                        "entrypoints": ["main.py"],
+                    },
+                    "import_graph": {
+                        "tool_version": "import-graph-v2",
+                        "complete": True,
+                        "node_count": 1,
+                        "edge_count": 0,
+                        "reachable_path_count": 1,
+                        "unreachable_path_count": 0,
+                        "entrypoints": ["main.py"],
+                    },
+                },
+            },
+        ]
+        findings_payload: list[dict] = []
+        for target in wire_req.technical_context.runtime_targets:
+            target_dict = target.model_dump(mode="json")
+            if target.role == "shadow":
+                checks_payload.append(
+                    {
+                        "id": "runtime",
+                        "status": "failed",
+                        "duration_ms": 100,
+                        "version": "runtime-v1",
+                        "reason": "runtime_image_unavailable",
+                        "target": target_dict,
+                        "evidence": {
+                            "meta": {},
+                            "install": "skipped",
+                            "smoke": "skipped",
+                            "network": "unknown",
+                            "container_image_digest": target.image_digest or DIGEST,
+                            "astrbot_version": target.astrbot,
+                            "python_version": target.python,
+                            "resolved_python_version": target.python,
+                            "install_profile": "pypi-only-v1",
+                            "smoke_profile": "none",
+                        },
+                    }
+                )
+                checks_payload.append(
+                    {
+                        "id": "osv_dependency",
+                        "status": "skipped",
+                        "duration_ms": 0,
+                        "version": "osv-v1",
+                        "reason": "upstream_runtime_failed",
+                        "target": target_dict,
+                        "evidence": {
+                            "meta": {},
+                            "package_count": 0,
+                            "advisory_source": "",
+                            "advisory_sha256": "",
+                            "sbom_sha256": sbom_sha,
+                        },
+                    }
+                )
+                targets_payload.append(
+                    {
+                        "target": target_dict,
+                        "checks": {"runtime": "failed", "osv_dependency": "skipped"},
+                    }
+                )
+                continue
+
+            checks_payload.append(
+                {
+                    "id": "runtime",
+                    "status": "completed",
+                    "duration_ms": 150,
+                    "version": "runtime-v1",
+                    "reason": "",
+                    "target": target_dict,
+                    "evidence": {
+                        "meta": {},
+                        "install": "passed",
+                        "smoke": "passed",
+                        "network": "passed",
+                        "violation_count": 0,
+                        "container_image_digest": target.image_digest or DIGEST,
+                        "astrbot_version": target.astrbot,
+                        "python_version": target.python,
+                        "resolved_python_version": f"{target.python}.7",
+                        "install_profile": "pypi-only-v1",
+                        "smoke_profile": "none",
+                        "sbom_sha256": sbom_sha,
+                    },
+                }
+            )
+            bad_core = plugin_changed and target.role == "minimum"
+            checks_payload.append(
+                {
+                    "id": "osv_dependency",
+                    "status": "blocked" if bad_core else "completed",
+                    "duration_ms": 60,
+                    "version": "osv-v1",
+                    "reason": "core_dependency_modified" if bad_core else "",
+                    "target": target_dict,
+                    "evidence": {
+                        "meta": {},
+                        "advisory_source": "osv-mirror-2026-12",
+                        "advisory_generated_at": (now - timedelta(hours=1)).isoformat(),
+                        "advisory_sha256": "1" * 64,
+                        "sbom_sha256": sbom_sha,
+                        "package_count": 1,
+                        "vulnerability_count": 1 if mode == "shadow" else 0,
+                        "dependency_conflict_count": 1 if bad_core else 0,
+                    },
+                }
+            )
+            if bad_core:
+                findings_payload.append(
+                    {
+                        "check_id": "osv_dependency",
+                        "target": target_dict,
+                        "rule_id": "DEP003",
+                        "severity": "critical",
+                        "category": "dependency_conflict",
+                        "deterministic": True,
+                        "message": "Plugin installation modified core packages",
+                        "path": "requirements.txt",
+                        "line_start": 1,
+                        "line_end": 1,
+                    }
+                )
+            elif mode == "shadow":
+                findings_payload.append(
+                    {
+                        "check_id": "osv_dependency",
+                        "target": target_dict,
+                        "rule_id": "DEP001",
+                        "severity": "high",
+                        "category": "dependency_vulnerability",
+                        "deterministic": True,
+                        "message": "High advisory in fixed runtime target",
+                        "path": "requirements.txt",
+                        "line_start": 1,
+                        "line_end": 1,
+                    }
+                )
+            targets_payload.append(
+                {
+                    "target": target_dict,
+                    "checks": {
+                        "runtime": "completed",
+                        "osv_dependency": "blocked" if bad_core else "completed",
+                    },
+                }
+            )
+
+        has_non_shadow_block = any(c["status"] == "blocked" for c in checks_payload)
+        has_shadow_failure = any(
+            c.get("target", {}).get("role") == "shadow" and c["status"] == "failed"
+            for c in checks_payload
+        )
+        status_rank = {"failed": 0, "blocked": 1, "degraded": 2, "skipped": 3, "completed": 4}
+        worst_by_check: dict[str, str] = {}
+        for c in checks_payload:
+            cid = str(c["id"])
+            st = str(c["status"])
+            if cid not in worst_by_check or status_rank[st] < status_rank[worst_by_check[cid]]:
+                worst_by_check[cid] = st
+        buckets: dict[str, list[str]] = {
+            "completed": [],
+            "blocked": [],
+            "skipped": [],
+            "degraded": [],
+            "failed": [],
+        }
+        for cid, st in sorted(worst_by_check.items()):
+            buckets[st].append(cid)
+        required_checks = ["archive_verify", "static_ast_graph", "runtime", "osv_dependency"]
+        report = ReviewReport.model_validate(
+            {
+                "schema_version": "1.2",
+                "request_id": req_row["request_id"],
+                "attempt": req_row["attempt"],
                 "artifact_id": artifact["id"],
-                "type": "static",
-                "status": "succeeded",
                 "policy_version_id": policy["id"],
-                "coverage": {"outcome": "completed", "stage_name": "static"},
+                "archive_sha256": artifact["archive_sha256"],
+                "sequence": 1,
+                "status": "degraded"
+                if has_shadow_failure
+                else ("failed" if has_non_shadow_block else "completed"),
+                "error_code": "runtime_image_unavailable"
+                if has_shadow_failure
+                else ("core_dependency_modified" if has_non_shadow_block else ""),
+                "engine": {
+                    "name": "astrbot-external-reviewer",
+                    "version": "1.2.0",
+                    "snapshot": {"meta": {}},
+                },
+                "started_at": (now - timedelta(seconds=10)).isoformat(),
+                "completed_at": now.isoformat(),
+                "source_verification": {
+                    "archive_sha256": artifact["archive_sha256"],
+                    "tree_sha256": artifact["tree_sha256"],
+                    "archive_size_bytes": artifact["size_bytes"],
+                    "scope": "full",
+                },
+                "checks": checks_payload,
+                "coverage": {
+                    "required_checks": required_checks,
+                    "completed": buckets["completed"],
+                    "blocked": buckets["blocked"],
+                    "skipped": buckets["skipped"],
+                    "degraded": buckets["degraded"],
+                    "failed": buckets["failed"],
+                    "complete": set(required_checks) <= set(buckets["completed"]),
+                    "targets": targets_payload,
+                },
+                "findings": findings_payload,
+                "suggested_category": "other",
+                "risk_level": "critical"
+                if plugin_changed
+                else ("high" if mode == "shadow" else "info"),
+                "recommendation": "reject" if plugin_changed else "manual_review",
+                "summary": "Metadata runtime report",
+                "key_points": ["Checked runtime target"],
             }
         )
-        controller = RuntimeDispatchController(repo, storage)
-        # A worker restart after precheck may load a different current image digest.
-        stage = RuntimeDispatchStage(controller, image_digest="sha256:" + "e" * 64)
-        provider = LocalDependencyAdvisoryProvider(advisory_snapshot())
-        dag = ReviewOrchestrator(
-            repo,
-            tool_snapshots={
-                "runtime": StageToolSnapshot(stage.version),
-                "dependency": StageToolSnapshot(provider.version),
-            },
+        evidence = materialize_review_report(
+            report=report,
+            request_row=req_row,
+            artifact=artifact,
+            policy=parse_review_policy(policy_data),
+            artifact_files=await repo.list_artifact_files(artifact["id"]),
+            precheck_selection_data=snapshot,
         )
-        await dag.reconcile(artifact["id"])
-        jobs = [
-            j
-            for j in await repo.list_artifact_jobs(artifact["id"])
-            if j["type"] == "runtime_dispatch"
-        ]
-        dynamic_name = SHADOW_STAGE if mode == "shadow" else MINIMUM_STAGE
-        assert {j["stage_name"] for j in jobs} == (
-            {dynamic_name, "runtime:4.16.0:python-3.12"} if mode == "shadow" else {dynamic_name}
+        await repo.apply_external_review_report(
+            request_id=req_row["request_id"],
+            attempt=req_row["attempt"],
+            sequence=report.sequence,
+            status=report.status.value,
+            raw_body=report.model_dump_json().encode("utf-8"),
+            body_sha256="2" * 64,
+            report=report.model_dump(mode="json"),
+            evidence=evidence,
+            now=now,
         )
-        for j in jobs:
-            assert (await stage.execute(ctx(j))).kind.value == "completed"
-        queue = RuntimeRunnerQueue(repo, runner_id="test")
-        shadow_work = None
-        for work in await queue.claim(limit=len(jobs), lease_seconds=60):
-            request = work.request
-            if request.metadata_probe:
-                assert request.target.model_dump(mode="json") == snapshot["target"]
-            if mode == "shadow" and request.metadata_probe:
-                # This optional result is still outstanding when dependency starts.
-                shadow_work = work
-                continue
-            result, sbom = build_result(request, b"", work.attempt)
-            document = result.model_dump(mode="json")
-            if request.metadata_probe:
-                document["install"]["plugin_packages"] = ["demo-lib"] if plugin_changed else []
-                if plugin_changed:
-                    document["install"]["core_after_sha256"] = "e" * 64
-            result = build_runtime_dispatch_result(document)
-            await storage.put_text_content(result.install.sbom_key, sbom)
-            await storage.put_text_content(
-                runtime_result_object_key(request, work.attempt, result.result_sha256),
-                result.model_dump_json().encode(),
+
+        visible_runs = await repo.list_review_runs(artifact["id"])
+        assert all(r["tool_name"] != "runtime-shadow" for r in visible_runs)
+        all_runs = await repo.list_review_runs(artifact["id"], include_shadow=True)
+        if mode == "shadow":
+            assert any(
+                r["coverage"].get("stage_name") == SHADOW_STAGE and r["status"] == "failed"
+                for r in all_runs
             )
-            await queue.complete_result(work, result)
-            await controller.collect(work.dispatch_id)
-        await dag.reconcile(artifact["id"])
-        depjob = next(
-            j
-            for j in await repo.list_artifact_jobs(artifact["id"])
-            if j["type"] == "dependency_scan"
-        )
-        dep = await DependencyStage(provider, storage).execute(ctx(depjob))
-        blocking = mode == "shadow" or plugin_changed
-        assert dep.kind.value == ("blocked" if blocking else "completed")
-        findings = await repo.list_findings(artifact["id"])
-        assert findings and all(f["deterministic"] == blocking for f in findings)
-        if shadow_work:
-            await queue.complete_failure(
-                shadow_work,
-                status=RunnerTerminalStatus.FAILED,
-                error_code="runtime_image_unavailable",
-                error_message="Image unavailable",
+        else:
+            assert any(
+                r["coverage"].get("stage_name") == dynamic_name
+                and r["coverage"].get("result_valid") is True
+                for r in visible_runs
             )
-            await controller.collect(shadow_work.dispatch_id)
-            assert findings == await repo.list_findings(artifact["id"])
-            shadow_report = repo.runs[shadow_work.run_id]
-            assert shadow_report["coverage"]["outcome"] == "degraded"
-            assert shadow_report["raw_result"]["shadow_findings"]
-            assert all(
-                r["id"] != shadow_work.run_id for r in await repo.list_review_runs(artifact["id"])
-            )
+
         evaluation = RoutingEvaluator().evaluate(
             artifact=artifact,
             policy=parse_review_policy(policy_data),
-            runs=await repo.list_review_runs(artifact["id"], include_shadow=True),
-            findings=findings,
+            runs=all_runs,
+            findings=await repo.list_findings(artifact["id"]),
         )
-        assert evaluation.kind == (RouteKind.AUTO_REJECT if blocking else RouteKind.MANUAL_REVIEW)
+        expected_kind = (
+            RouteKind.AUTO_REJECT
+            if plugin_changed
+            else (RouteKind.MANUAL_REVIEW if mode == "shadow" else RouteKind.AUTO_APPROVE)
+        )
+        assert evaluation.kind == expected_kind
 
     asyncio.run(scenario())
 
@@ -303,7 +583,7 @@ def test_zip_snapshot_drives_dispatch_dependency_and_route(tmp_path, mode, plugi
 def test_fail_closed_accounts_for_causal_skips_without_suppressing_independent_risk(independent):
     from test_artifact_routing import _artifact, _runs
 
-    data = policy_payload()
+    data = _runtime_policy_payload()
     data["metadata_runtime"] = CONFIG.model_dump()
     data["routing"].update(auto_approve=True, degraded_action="fail_closed")
     artifact = _artifact(repo_version="v1.0.0")
@@ -317,6 +597,20 @@ def test_fail_closed_accounts_for_causal_skips_without_suppressing_independent_r
             "status": "succeeded",
             "type": "precheck",
             "raw_result": {"runtime_selection": selection},
+        },
+        {
+            "id": "run-diff",
+            "policy_version_id": policy_id,
+            "status": "succeeded",
+            "type": "diff",
+            "coverage": {"stage_name": "diff", "outcome": "completed", "complete": True},
+        },
+        {
+            "id": "run-arch",
+            "policy_version_id": policy_id,
+            "status": "succeeded",
+            "type": "archive_verify",
+            "coverage": {"stage_name": "archive_verify", "outcome": "completed", "complete": True},
         },
         {
             "id": "rt",
@@ -362,7 +656,7 @@ def test_fail_closed_accounts_for_causal_skips_without_suppressing_independent_r
 def test_runtime_without_snapshot_cannot_approve():
     from test_artifact_routing import _artifact, _runs
 
-    data = policy_payload()
+    data = _runtime_policy_payload()
     data["required_stages"] = ["static", "runtime"]
     data["dependency"]["enabled"] = False
     data["routing"]["auto_approve"] = True

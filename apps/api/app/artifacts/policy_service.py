@@ -4,16 +4,21 @@ import hashlib
 import json
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from pydantic import ValidationError
 
 from ..auth import is_core_admin
 from .models import ArtifactErrorCode, ReviewPolicyEventAction, ReviewPolicyStatus
+from .observability import timestamp as parse_heartbeat_timestamp
 from .policy import (
+    ReviewPolicyStage,
     ReviewPolicyV1,
     parse_review_policy,
+    policy_is_external_compatible,
     policy_matches_sha256,
+    retired_policy_issues,
     review_policy_sha256,
 )
 from .repository import ArtifactRepository
@@ -44,9 +49,13 @@ class ReviewPolicyService:
         repository: ArtifactRepository,
         readiness_validator: Callable[[ReviewPolicyV1], Awaitable[Sequence[Mapping[str, str]]]]
         | None = None,
+        *,
+        readiness_checker: Callable[[ReviewPolicyV1], Awaitable[Sequence[Mapping[str, str]]]]
+        | None = None,
     ) -> None:
         self.repository = repository
-        self.readiness_validator = readiness_validator
+        self.readiness_validator = readiness_checker or readiness_validator
+        self.readiness_checker = self.readiness_validator
 
     async def create_draft(
         self,
@@ -68,6 +77,12 @@ class ReviewPolicyService:
         )
         normalized_reason = _reason(reason, required=False)
         parsed = parse_review_policy(policy)
+        retired_issues = retired_policy_issues(parsed)
+        if retired_issues:
+            raise ReviewPolicyServiceError(
+                ArtifactErrorCode.REVIEW_POLICY_INVALID,
+                "; ".join(item["message"] for item in retired_issues),
+            )
         policy_payload = parsed.model_dump(mode="json")
         policy_sha256 = review_policy_sha256(parsed)
 
@@ -257,11 +272,20 @@ class ReviewPolicyService:
         normalized_artifact_id = _request_identifier(artifact_id, "artifact_id")
         normalized_target_id = _request_identifier(target_policy_id, "target_policy_id")
         target = await self._require_policy(normalized_target_id)
-        if str(target.get("status") or "") not in {
-            ReviewPolicyStatus.ACTIVE.value,
-            ReviewPolicyStatus.RETIRED.value,
-        } or not bool((target.get("validation_summary") or {}).get("valid")):
+        if str(target.get("status") or "") != ReviewPolicyStatus.ACTIVE.value or not bool(
+            (target.get("validation_summary") or {}).get("valid")
+        ):
             raise ReviewPolicyServiceError(ArtifactErrorCode.REVIEW_POLICY_INVALID)
+        try:
+            target_policy = parse_review_policy(target.get("policy") or {})
+        except ValidationError as exc:
+            raise ReviewPolicyServiceError(ArtifactErrorCode.REVIEW_POLICY_INVALID) from exc
+        compatible, incompatible = policy_is_external_compatible(target_policy)
+        if not compatible:
+            raise ReviewPolicyServiceError(
+                ArtifactErrorCode.ARTIFACT_POLICY_INCOMPATIBLE,
+                f"Target policy uses retired stages: {', '.join(incompatible)}",
+            )
         try:
             migrated = await self.repository.migrate_artifact_policy(
                 normalized_artifact_id,
@@ -388,12 +412,186 @@ def review_policy_validation_summary(policy: Mapping[str, Any]) -> dict[str, Any
                     "message": "Stored policy hash does not match the canonical payload",
                 }
             )
+        issues.extend(retired_policy_issues(parsed))
     return {
         "valid": not issues,
         "schema_version": str(policy.get("schema_version") or ""),
         "policy_sha256": str(policy.get("policy_sha256") or ""),
         "issues": issues,
     }
+
+
+async def check_external_reviewer_readiness(
+    repository: ArtifactRepository,
+    policy: ReviewPolicyV1,
+    *,
+    now: datetime | None = None,
+) -> list[dict[str, str]]:
+    """Verify live external_reviewer heartbeats, required capabilities, and ruleset freshness."""
+
+    issues = retired_policy_issues(policy)
+    if issues:
+        return issues
+
+    list_heartbeats = getattr(repository, "list_review_worker_heartbeats", None)
+    if list_heartbeats is None:
+        return [
+            {
+                "path": "tools.external_reviewer",
+                "code": "external_reviewer_heartbeat_unavailable",
+                "message": "External reviewer heartbeat storage is unavailable",
+            }
+        ]
+    heartbeats = list(await list_heartbeats(100))
+    reviewer_rows = [
+        row for row in heartbeats if str(row.get("worker_kind") or "") == "external_reviewer"
+    ]
+    live_rows = [row for row in reviewer_rows if row.get("live") is True]
+    if not live_rows:
+        code = (
+            "external_reviewer_heartbeat_stale"
+            if reviewer_rows
+            else "external_reviewer_heartbeat_missing"
+        )
+        return [
+            {
+                "path": "tools.external_reviewer",
+                "code": code,
+                "message": "No live external reviewer instance is available",
+            }
+        ]
+
+    ready_reviewers = [
+        row
+        for row in live_rows
+        if isinstance(row.get("components"), Mapping)
+        and isinstance(row["components"].get("reviewer"), Mapping)
+        and row["components"]["reviewer"].get("ready") is True
+    ]
+    if not ready_reviewers:
+        reason = ""
+        for row in live_rows:
+            components = row.get("components")
+            reviewer_comp = components.get("reviewer") if isinstance(components, Mapping) else None
+            if isinstance(reviewer_comp, Mapping) and reviewer_comp.get("reason"):
+                reason = str(reviewer_comp["reason"])
+                break
+        return [
+            {
+                "path": "tools.external_reviewer",
+                "code": reason or "external_reviewer_not_ready",
+                "message": "External reviewer reported not ready",
+            }
+        ]
+
+    moment = (now or datetime.now(UTC)).astimezone(UTC)
+    required_components = _required_external_components(policy)
+    for component_name in required_components:
+        matched_component = _best_component_state(ready_reviewers, component_name)
+        if matched_component is None:
+            continue
+        if matched_component.get("ready") is not True:
+            issues.append(
+                {
+                    "path": f"tools.{component_name}",
+                    "code": str(matched_component.get("reason") or f"{component_name}_not_ready"),
+                    "message": f"External reviewer capability {component_name} is not ready",
+                }
+            )
+            continue
+
+    freshness_targets: list[tuple[str, int]] = []
+    if policy.malware.yara_ruleset or ReviewPolicyStage.YARA in policy.required_stages:
+        freshness_targets.append(("yara_offline", policy.malware.max_database_age_hours))
+    if policy.dependency.enabled or ReviewPolicyStage.DEPENDENCY in policy.required_stages:
+        freshness_targets.append(("osv_dependency", policy.dependency.max_data_age_hours))
+
+    for component_name, max_age_hours in freshness_targets:
+        updated_at = _latest_component_data_timestamp(ready_reviewers, component_name)
+        if updated_at is None:
+            issues.append(
+                {
+                    "path": f"tools.{component_name}",
+                    "code": f"{component_name}_data_unknown",
+                    "message": f"Freshness timestamp is missing for {component_name}",
+                }
+            )
+        elif updated_at > moment + timedelta(minutes=5) or (
+            moment - updated_at > timedelta(hours=max_age_hours)
+        ):
+            issues.append(
+                {
+                    "path": f"tools.{component_name}",
+                    "code": f"{component_name}_data_stale",
+                    "message": f"Ruleset or advisory data for {component_name} is stale",
+                }
+            )
+    return issues
+
+
+def _required_external_components(policy: ReviewPolicyV1) -> tuple[str, ...]:
+    required = set(policy.required_stages)
+    components: list[str] = []
+    if ReviewPolicyStage.ARCHIVE_VERIFY in required:
+        components.append("archive_verify")
+    if ReviewPolicyStage.STATIC in required or ReviewPolicyStage.IMPORT_GRAPH in required:
+        components.append("static_ast_graph")
+    if ReviewPolicyStage.YARA in required or policy.malware.yara_ruleset:
+        components.append("yara_offline")
+    if ReviewPolicyStage.RUNTIME in required:
+        components.append("runtime")
+    if ReviewPolicyStage.DEPENDENCY in required or policy.dependency.enabled:
+        components.append("osv_dependency")
+    if ReviewPolicyStage.EGRESS_OBSERVATION in required or (
+        policy.egress_observation is not None and policy.egress_observation.enabled
+    ):
+        components.append("egress_observation")
+    if ReviewPolicyStage.TRIAGE_SMALL_LLM in required:
+        components.append("triage_small_llm")
+    if ReviewPolicyStage.OCR_DEEP_REVIEW in required or (
+        policy.ocr is not None and policy.ocr.mode == "required"
+    ):
+        components.append("ocr_deep_review")
+    return tuple(components)
+
+
+def _best_component_state(
+    rows: Sequence[Mapping[str, Any]],
+    component_name: str,
+) -> Mapping[str, Any] | None:
+    candidates: list[Mapping[str, Any]] = []
+    for row in rows:
+        components = row.get("components")
+        if not isinstance(components, Mapping):
+            continue
+        component = components.get(component_name)
+        if isinstance(component, Mapping):
+            candidates.append(component)
+    if not candidates:
+        return None
+    for component in candidates:
+        if component.get("ready") is True:
+            return component
+    return candidates[0]
+
+
+def _latest_component_data_timestamp(
+    rows: Sequence[Mapping[str, Any]],
+    component_name: str,
+) -> datetime | None:
+    timestamps: list[datetime] = []
+    for row in rows:
+        components = row.get("components")
+        if isinstance(components, Mapping):
+            component = components.get(component_name)
+            if isinstance(component, Mapping):
+                parsed = parse_heartbeat_timestamp(component.get("data_updated_at"))
+                if parsed is not None:
+                    timestamps.append(parsed)
+        fallback = parse_heartbeat_timestamp(row.get("ruleset_updated_at"))
+        if fallback is not None:
+            timestamps.append(fallback)
+    return max(timestamps) if timestamps else None
 
 
 def redacted_policy_diff(

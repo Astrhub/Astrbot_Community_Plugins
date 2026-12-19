@@ -12,7 +12,9 @@ from app.artifacts.policy import (
     ReviewPolicyStage,
     ReviewPolicyV1,
     canonical_policy_json,
+    policy_is_external_compatible,
     policy_matches_sha256,
+    retired_policy_issues,
     review_policy_json_schema,
     review_policy_sha256,
 )
@@ -353,3 +355,45 @@ def test_stored_policy_hash_survives_category_renaming() -> None:
     assert policy_matches_sha256(policy, legacy_hash)
     assert policy_matches_sha256(policy, review_policy_sha256(policy))
     assert not policy_matches_sha256(policy, "0" * 64)
+
+
+def test_external_compatibility_distinguishes_historical_and_new_policies() -> None:
+    historical = ReviewPolicyV1.model_validate(policy_payload())
+    compatible, incompatible = policy_is_external_compatible(historical)
+    assert compatible is False
+    assert set(incompatible) == {"malware.clamav"}
+    assert [issue["code"] for issue in retired_policy_issues(historical)] == [
+        "retired_policy_clamav"
+    ]
+
+    modern_doc = {
+        "schema_version": "1",
+        "required_stages": [
+            "static",
+            "diff",
+            "archive_verify",
+            "yara",
+            "runtime",
+            "dependency",
+            "egress_observation",
+            "triage_small_llm",
+            "ocr_deep_review",
+        ],
+        "runtime_targets": [{"astrbot": "4.26.5", "python": "3.12"}],
+        "limits": {
+            "cpu": 1,
+            "memory_mb": 768,
+            "pids": 128,
+            "timeout_seconds": 120,
+        },
+        "network_profiles": {"install": "pypi-only-v1", "smoke": "none"},
+        "llm": {"enabled": False},
+        "malware": {"clamav": False, "yara_ruleset": "market-v1"},
+        "dependency": {"enabled": True, "max_severity": "high"},
+        "ocr": {"mode": "required", "min_skip_confidence": 0.95},
+        "egress_observation": {"enabled": True},
+        "routing": {"auto_approve": True, "manual_review_at": "low"},
+    }
+    modern = ReviewPolicyV1.model_validate(modern_doc)
+    assert policy_is_external_compatible(modern) == (True, [])
+    assert retired_policy_issues(modern) == []

@@ -14,14 +14,22 @@ import {
 import { CodeSlashOutline } from "@vicons/ionicons5";
 import type { ArtifactDetail, ArtifactFinding } from "@/types/artifacts";
 import {
+  EXTERNAL_REVIEW_STATE_LABELS,
   PUBLICATION_STATUS_LABELS,
   REVIEW_STATUS_LABELS,
   RISK_LABELS,
+  externalReviewPhaseLabel,
+  externalReviewPhaseTagType,
+  externalReviewReasonLabel,
   formatArtifactTime,
   formatBytes,
+  formatDurationBetween,
+  isLegacyReviewRunType,
+  reviewRunTypeLabel,
   reviewTagType,
   riskTagType,
 } from "@/utils/artifacts";
+import { reviewPolicyStageLabel } from "@/utils/reviewPolicy";
 import { resolvePluginCredits } from "@/utils/pluginCredits";
 
 const props = defineProps<{
@@ -52,6 +60,29 @@ const sortedFindings = computed(() => {
   return [...(props.detail?.findings || [])].sort(
     (left, right) => order[right.severity] - order[left.severity],
   );
+});
+
+const externalReview = computed(() => props.detail?.external_review ?? null);
+const policyIncompatible = computed(
+  () =>
+    props.detail?.policy_compatible === false || externalReview.value?.policy_compatible === false,
+);
+const incompatibleStages = computed(() => {
+  const topLevel = props.detail?.incompatible_stages || [];
+  if (topLevel.length) return topLevel;
+  return externalReview.value?.incompatible_stages || [];
+});
+
+const externalExecutionDuration = computed(() => {
+  const review = externalReview.value;
+  if (!review) return "—";
+  if (review.started_at && review.finished_at) {
+    return formatDurationBetween(review.started_at, review.finished_at);
+  }
+  if (review.queued_at && review.finished_at) {
+    return formatDurationBetween(review.queued_at, review.finished_at);
+  }
+  return "—";
 });
 
 const routingCoverage = computed(() => {
@@ -103,6 +134,26 @@ function runTool(run: ArtifactDetail["runs"][number]): string {
   const name = run.tool_name || run.model || "未记录工具";
   const version = run.tool_version || "";
   return version ? `${name} ${version}` : name;
+}
+
+function runStatusLabel(status: ArtifactDetail["runs"][number]["status"]): string {
+  return {
+    queued: "排队中",
+    running: "执行中",
+    succeeded: "已完成",
+    failed: "失败",
+    timed_out: "超时",
+    cancelled: "已取消",
+  }[status];
+}
+
+function isShadowRun(run: ArtifactDetail["runs"][number]): boolean {
+  const coverage = asRecord(run.coverage);
+  return (
+    coverage.stage_name === "runtime:shadow" ||
+    run.label === "影子检查（不参与审核）" ||
+    run.tool_name === "runtime-shadow"
+  );
 }
 </script>
 
@@ -192,14 +243,112 @@ function runTool(run: ArtifactDetail["runs"][number]): string {
           {{ routingCoverage.target_status || detail.artifact.review_status }}
           <template v-if="routeReasons.length"> · {{ routeReasons.join("、") }}</template>
         </NAlert>
+        <NAlert
+          v-if="!externalReview && policyIncompatible"
+          class="version-warning"
+          type="warning"
+          :bordered="false"
+        >
+          当前绑定策略包含已退役阶段<template v-if="incompatibleStages.length"
+            >（{{ incompatibleStages.map(reviewPolicyStageLabel).join("、") }}）</template
+          >，不能按新外部审查路径直接重派；需由核心管理员先迁移至现行生效策略。
+        </NAlert>
+      </NCard>
+
+      <NCard v-if="externalReview" title="外部审查状态" size="small">
+        <template #header-extra>
+          <div class="summary-tags">
+            <NTag :type="externalReviewPhaseTagType(externalReview.phase)">
+              {{ externalReviewPhaseLabel(externalReview.phase) }}
+            </NTag>
+            <NTag size="small" :bordered="false">
+              {{ EXTERNAL_REVIEW_STATE_LABELS[externalReview.request_state] }}
+            </NTag>
+          </div>
+        </template>
+        <NDescriptions label-placement="left" :column="2" bordered size="small">
+          <NDescriptionsItem label="请求编号">
+            <code>{{ externalReview.request_id }}</code> · 第 {{ externalReview.attempt }} 次尝试
+          </NDescriptionsItem>
+          <NDescriptionsItem label="审查器与策略">
+            {{ externalReview.reviewer_id || "—" }} ·
+            {{ externalReview.policy_version_id || "—" }}
+          </NDescriptionsItem>
+          <NDescriptionsItem label="排队位置">
+            <template v-if="externalReview.queue_position != null">
+              第 {{ externalReview.queue_position }} 位
+            </template>
+            <template v-else>—</template>
+          </NDescriptionsItem>
+          <NDescriptionsItem label="执行耗时">
+            {{ externalExecutionDuration }}
+          </NDescriptionsItem>
+          <NDescriptionsItem label="排队时间">
+            {{ formatArtifactTime(externalReview.queued_at) }}
+          </NDescriptionsItem>
+          <NDescriptionsItem label="开始时间">
+            {{ formatArtifactTime(externalReview.started_at) }}
+          </NDescriptionsItem>
+          <NDescriptionsItem label="最近心跳">
+            {{ formatArtifactTime(externalReview.last_heartbeat_at) }}
+          </NDescriptionsItem>
+          <NDescriptionsItem label="完成时间">
+            {{ formatArtifactTime(externalReview.finished_at) }}
+          </NDescriptionsItem>
+          <NDescriptionsItem label="总截止时间">
+            {{ formatArtifactTime(externalReview.deadline_at) }}
+          </NDescriptionsItem>
+          <NDescriptionsItem label="终结状态">
+            {{ externalReview.terminal_status || "—" }}
+          </NDescriptionsItem>
+        </NDescriptions>
+        <NAlert
+          v-if="externalReview.policy_compatible === false"
+          class="version-warning"
+          type="warning"
+          :bordered="false"
+        >
+          当前绑定策略包含已退役阶段<template v-if="externalReview.incompatible_stages?.length"
+            >（{{
+              externalReview.incompatible_stages.map(reviewPolicyStageLabel).join("、")
+            }}）</template
+          >，不能按新外部审查路径直接重派；需由核心管理员先迁移至现行生效策略。
+        </NAlert>
+        <NAlert
+          v-if="externalReview.terminal_reason"
+          class="version-warning"
+          :type="externalReview.phase === 'completed' ? 'info' : 'error'"
+          :bordered="false"
+        >
+          终结原因：{{ externalReviewReasonLabel(externalReview.terminal_reason) }}（{{
+            externalReview.terminal_reason
+          }}）
+        </NAlert>
+        <NAlert
+          v-if="externalReview.degradation_reasons?.length"
+          class="version-warning"
+          type="warning"
+          :bordered="false"
+        >
+          降级原因：{{
+            externalReview.degradation_reasons.map(externalReviewReasonLabel).join("、")
+          }}
+        </NAlert>
       </NCard>
 
       <NCard title="自动审查运行" size="small">
         <div v-if="detail.runs.length" class="run-list">
           <article v-for="run in detail.runs" :key="run.id" class="run-item">
             <div class="run-item__title">
-              <strong>{{ run.type }}</strong>
-              <NTag size="small" :type="run.advisory ? 'warning' : 'default'">
+              <strong>{{ reviewRunTypeLabel(run.type) }}</strong>
+              <code class="run-item__type">{{ run.type }}</code>
+              <NTag v-if="isLegacyReviewRunType(run.type)" size="small" :bordered="false">
+                历史执行器
+              </NTag>
+              <NTag
+                size="small"
+                :type="isShadowRun(run) ? 'default' : run.advisory ? 'warning' : 'default'"
+              >
                 {{ run.label }}
               </NTag>
               <NTag
@@ -207,12 +356,12 @@ function runTool(run: ArtifactDetail["runs"][number]): string {
                 :type="
                   run.status === 'succeeded'
                     ? 'success'
-                    : run.status === 'failed'
+                    : run.status === 'failed' || run.status === 'timed_out'
                       ? 'error'
                       : 'info'
                 "
               >
-                {{ run.status }}
+                {{ runStatusLabel(run.status) }}
               </NTag>
             </div>
             <p>{{ run.summary || "暂无摘要" }}</p>
@@ -221,8 +370,14 @@ function runTool(run: ArtifactDetail["runs"][number]): string {
               <span>{{ runTarget(run) }}</span>
               <span v-if="showRunAstrbotVersion(run)">AstrBot {{ run.astrbot_version }}</span>
               <span v-if="run.python_version">Python {{ run.python_version }}</span>
+              <span v-if="run.error_code">错误码 {{ run.error_code }}</span>
             </div>
-            <small>{{ formatArtifactTime(run.completed_at || run.created_at) }}</small>
+            <small>
+              {{ formatArtifactTime(run.completed_at || run.created_at) }}
+              <template v-if="run.started_at && run.completed_at">
+                · 耗时 {{ formatDurationBetween(run.started_at, run.completed_at) }}
+              </template>
+            </small>
           </article>
         </div>
         <NEmpty v-else description="自动审查尚未开始" />
@@ -326,6 +481,11 @@ function runTool(run: ArtifactDetail["runs"][number]): string {
 
 .run-item small,
 .finding-item__suggestion {
+  color: var(--text-secondary);
+}
+
+.run-item__type {
+  font-size: 12px;
   color: var(--text-secondary);
 }
 

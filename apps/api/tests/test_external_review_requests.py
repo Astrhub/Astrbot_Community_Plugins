@@ -20,6 +20,7 @@ from app.artifacts.repository import InMemoryArtifactRepository
 from app.artifacts.runtime import _tool_health_projection, _worker_health_projection
 from app.schema_migrations import apply_schema_migrations, discover_schema_migrations
 from app.store import SCHEMA_SQL
+from test_advanced_artifact_postgres import database_url
 
 NOW = datetime(2026, 12, 19, 12, 0, tzinfo=UTC)
 
@@ -95,35 +96,35 @@ def test_heartbeat_normalization_accepts_external_reviewer_fields() -> None:
     assert normalized["sampled_at"] == "2026-12-19T03:05:40Z"
     assert normalized["ruleset_updated_at"] == "2026-12-01T00:00:00Z"
 
+    valid = {
+        "worker_kind": "external_reviewer",
+        "worker_id": "reviewer-lab-1",
+        "components": {
+            "reviewer": {"ready": True, "reason": "", "version": "", "data_updated_at": ""}
+        },
+        "ttl_seconds": 60,
+        "capacity": 1,
+        "active_count": 1,
+        "sampled_at": "2026-12-19T03:05:40Z",
+        "heartbeat_id": "hb-01",
+    }
+    with pytest.raises(ValueError, match="review_worker_heartbeat_invalid"):
+        normalize_worker_heartbeat(**{**valid, "queue_length": 100_001})
+    with pytest.raises(ValueError, match="review_worker_heartbeat_invalid"):
+        normalize_worker_heartbeat(**{**valid, "tool_versions": {"bad-name": "v1"}})
     with pytest.raises(ValueError, match="review_worker_heartbeat_invalid"):
         normalize_worker_heartbeat(
-            worker_kind="external_reviewer",
-            worker_id="reviewer-lab-1",
-            components={"reviewer": {"ready": True, "reason": "", "version": "", "data_updated_at": ""}},
-            ttl_seconds=60,
-            capacity=1,
-            active_count=1,
-            queue_length=100_001,
+            **{
+                **valid,
+                "components": {
+                    "clamav": {"ready": True, "reason": "", "version": "", "data_updated_at": ""}
+                },
+            }
         )
     with pytest.raises(ValueError, match="review_worker_heartbeat_invalid"):
-        normalize_worker_heartbeat(
-            worker_kind="external_reviewer",
-            worker_id="reviewer-lab-1",
-            components={"reviewer": {"ready": True, "reason": "", "version": "", "data_updated_at": ""}},
-            ttl_seconds=60,
-            capacity=1,
-            active_count=1,
-            tool_versions={"bad-name": "v1"},
-        )
+        normalize_worker_heartbeat(**{**valid, "sampled_at": ""})
     with pytest.raises(ValueError, match="review_worker_heartbeat_invalid"):
-        normalize_worker_heartbeat(
-            worker_kind="external_reviewer",
-            worker_id="reviewer-lab-1",
-            components={"clamav": {"ready": True, "reason": "", "version": "", "data_updated_at": ""}},
-            ttl_seconds=60,
-            capacity=1,
-            active_count=1,
-        )
+        normalize_worker_heartbeat(**{**valid, "heartbeat_id": ""})
 
 
 def test_worker_projection_reports_queue_separately_and_lists_external_reviewer() -> None:
@@ -147,12 +148,97 @@ def test_worker_projection_reports_queue_separately_and_lists_external_reviewer(
             "observed_at": NOW.isoformat(),
         },
     ]
-    workers = {item["kind"]: item for item in _worker_health_projection(heartbeats, heartbeat_error=False)}
+    workers = {
+        item["kind"]: item for item in _worker_health_projection(heartbeats, heartbeat_error=False)
+    }
 
     assert set(workers) == {"artifact_worker", "external_reviewer", "runtime_runner"}
     assert workers["external_reviewer"]["active_count"] == 1
     assert workers["external_reviewer"]["queue_length"] == 3
     assert workers["runtime_runner"]["reasons"] == ["runtime_runner_heartbeat_missing"]
+
+
+def _reviewer_heartbeat(ready: bool, *, live: bool = True, reason: str = "") -> dict:
+    return {
+        "worker_kind": "external_reviewer",
+        "worker_id": "reviewer-1",
+        "live": live,
+        "capacity": 1,
+        "active_count": 1,
+        "queue_length": 2,
+        "observed_at": NOW.isoformat(),
+        "components": {
+            "reviewer": {
+                "ready": ready,
+                "reason": reason,
+                "version": "reviewer-v1",
+                "data_updated_at": "",
+            }
+        },
+    }
+
+
+def test_external_reviewer_projection_requires_live_ready_reviewer_component() -> None:
+    def project(heartbeats):
+        workers = _worker_health_projection(heartbeats, heartbeat_error=False)
+        return {item["kind"]: item for item in workers}["external_reviewer"]
+
+    ready = project([_reviewer_heartbeat(True)])
+    assert ready["ready"] is True and ready["status"] == "ready"
+    assert ready["reasons"] == []
+    assert ready["active_count"] == 1 and ready["queue_length"] == 2
+
+    mixed = project(
+        [
+            {**_reviewer_heartbeat(False, reason="reviewer_warming_up"), "worker_id": "r1"},
+            {**_reviewer_heartbeat(True), "worker_id": "r2"},
+        ]
+    )
+    assert mixed["ready"] is True and mixed["reasons"] == []
+    assert mixed["live_instances"] == 2 and mixed["active_count"] == 2
+    assert mixed["queue_length"] == 4
+
+    missing = project(
+        [
+            {
+                "worker_kind": "external_reviewer",
+                "worker_id": "reviewer-1",
+                "live": True,
+                "capacity": 1,
+                "active_count": 1,
+                "queue_length": 2,
+                "observed_at": NOW.isoformat(),
+            }
+        ]
+    )
+    assert missing["ready"] is False and missing["status"] == "degraded"
+    assert missing["reasons"] == ["external_reviewer_not_ready"]
+    assert missing["active_count"] == 1 and missing["queue_length"] == 2
+
+    not_ready = project([_reviewer_heartbeat(False, reason="reviewer_warming_up")])
+    assert not_ready["ready"] is False
+    assert not_ready["reasons"] == ["reviewer_warming_up"]
+
+    unnamed = project([_reviewer_heartbeat(False)])
+    assert unnamed["reasons"] == ["external_reviewer_not_ready"]
+
+    expired = project(
+        [
+            _reviewer_heartbeat(False, reason="reviewer_offline", live=False),
+            _reviewer_heartbeat(True, live=False),
+        ]
+    )
+    assert expired["live_instances"] == 0
+    assert expired["ready"] is False
+    assert expired["reasons"] == ["external_reviewer_heartbeat_stale"]
+    assert expired["active_count"] == 0 and expired["queue_length"] == 0
+
+    failed = {
+        item["kind"]: item
+        for item in _worker_health_projection([_reviewer_heartbeat(True)], heartbeat_error=True)
+    }
+    assert failed["external_reviewer"]["reasons"] == ["health_lookup_failed"]
+    assert failed["artifact_worker"]["reasons"] == ["health_lookup_failed"]
 
 
 def test_tool_projection_lists_remote_tools_without_worker_identity() -> None:
@@ -195,10 +281,14 @@ def test_tool_projection_lists_remote_tools_without_worker_identity() -> None:
         "triage_small_llm",
         "ocr_deep_review",
     ]
-    assert {item["name"]: item for item in tools}["archive_verify"]["version"] == "archive-verify-v1"
+    assert {item["name"]: item for item in tools}["archive_verify"][
+        "version"
+    ] == "archive-verify-v1"
 
 
-def test_in_memory_external_review_request_and_reports_are_unique_per_artifact_and_sequence() -> None:
+def test_in_memory_external_review_request_and_reports_are_unique_per_artifact_and_sequence() -> (
+    None
+):
     repository = InMemoryArtifactRepository()
 
     async def scenario() -> dict:
@@ -272,6 +362,178 @@ def test_in_memory_external_review_request_and_reports_are_unique_per_artifact_a
     assert result["second"]["attempt"] == 2
 
 
+def test_in_memory_external_review_replays_validate_identity_and_reports() -> None:
+    repository = InMemoryArtifactRepository()
+
+    async def scenario() -> None:
+        first = await repository.create_external_review_request(
+            _request_payload("xrv_1", "artifact-1")
+        )
+        replay = await repository.create_external_review_request(
+            _request_payload("xrv_1", "artifact-1")
+        )
+        assert replay == first
+        with pytest.raises(ValueError, match="idempotency_key_conflict"):
+            await repository.create_external_review_request(_request_payload("xrv_1", "artifact-2"))
+        with pytest.raises(ValueError, match="runtime_dispatch_conflict"):
+            await repository.create_external_review_request(_request_payload("xrv_2", "artifact-1"))
+        await repository.update_external_review_request(
+            "xrv_1",
+            expected_state="active",
+            fields={
+                "request_state": "superseded",
+                "superseded_reason": "retryable_failure",
+                "finished_at": NOW,
+            },
+        )
+        with pytest.raises(ValueError, match="runtime_dispatch_conflict"):
+            await repository.create_external_review_request(_request_payload("xrv_3", "artifact-1"))
+        second = await repository.create_external_review_request(
+            _request_payload("xrv_2", "artifact-1", attempt=2)
+        )
+        assert second["attempt"] == 2
+        body = b'{"sequence":1}'
+        stored, created = await repository.store_external_review_report(
+            _report_payload("xrv_2", "artifact-1", sequence=1, body=body)
+        )
+        assert created is True
+        replay_report, created_again = await repository.store_external_review_report(
+            _report_payload("xrv_2", "artifact-1", sequence=1, body=body)
+        )
+        assert replay_report == stored and created_again is False
+        with pytest.raises(ValueError, match="idempotency_key_conflict"):
+            await repository.store_external_review_report(
+                _report_payload("xrv_2", "artifact-2", sequence=1, body=body)
+            )
+        forged = _report_payload("xrv_2", "artifact-1", sequence=1, body=body)
+        with pytest.raises(ValueError, match="idempotency_key_conflict"):
+            await repository.store_external_review_report(
+                {**forged, "body": b'{"sequence":1,"different":true}'}
+            )
+        changed_summary = _report_payload("xrv_2", "artifact-1", sequence=1, body=body)
+        changed_summary["status"] = "completed"
+        with pytest.raises(ValueError, match="idempotency_key_conflict"):
+            await repository.store_external_review_report(changed_summary)
+        with pytest.raises(ValueError, match="external_review_update_invalid"):
+            await repository.update_external_review_request(
+                "xrv_2",
+                expected_state="active",
+                fields={"phase": "queued", "queue_deadline_at": NOW},
+            )
+        unchanged = await repository.get_external_review_request("xrv_2")
+        assert unchanged and unchanged["phase"] == "pending_dispatch"
+        with pytest.raises(ValueError, match="external_review_update_invalid"):
+            await repository.update_external_review_request(
+                "xrv_2", expected_state="active", fields={}
+            )
+
+    asyncio.run(scenario())
+
+
+_HEARTBEAT_BASE = {
+    "worker_kind": "external_reviewer",
+    "worker_id": "reviewer-1",
+    "components": {
+        "reviewer": {"ready": True, "reason": "", "version": "v1", "data_updated_at": ""}
+    },
+    "ttl_seconds": 60,
+    "capacity": 1,
+    "active_count": 1,
+    "instance_id": "instance-1",
+    "tool_versions": {"static": "v1"},
+    "ruleset_updated_at": "2026-12-01T00:00:00Z",
+}
+
+
+async def _send_heartbeat(
+    repository, *, heartbeat_id: str, sampled_at: str, queue_length: int
+) -> dict:
+    return await repository.upsert_review_worker_heartbeat(
+        **_HEARTBEAT_BASE,
+        heartbeat_id=heartbeat_id,
+        sampled_at=sampled_at,
+        queue_length=queue_length,
+    )
+
+
+async def _exercise_heartbeat_replay(repository) -> None:
+    first = await _send_heartbeat(
+        repository,
+        heartbeat_id="hb-1",
+        sampled_at="2026-12-19T03:05:40+08:00",
+        queue_length=2,
+    )
+    assert first["applied"] is True
+    stored = (await repository.list_review_worker_heartbeats())[0]
+    assert stored["heartbeat_id"] == "hb-1"
+    assert stored["sampled_at"] == "2026-12-18T19:05:40Z"
+    assert stored["ruleset_updated_at"] == "2026-12-01T00:00:00Z"
+    assert stored["queue_length"] == 2
+    assert stored["expires_at"]
+
+    for heartbeat_id, sampled_at, queue_length, expected_reason in (
+        ("hb-1", "2026-12-19T03:06:40+08:00", 9, "replayed"),
+        ("hb-2", "2026-12-19T03:05:40+08:00", 7, "stale_sample"),
+        ("hb-3", "2026-12-19T03:04:40+08:00", 5, "stale_sample"),
+    ):
+        rejected = await _send_heartbeat(
+            repository,
+            heartbeat_id=heartbeat_id,
+            sampled_at=sampled_at,
+            queue_length=queue_length,
+        )
+        assert rejected == {"applied": False, "reason": expected_reason}
+        assert await repository.list_review_worker_heartbeats() == [stored]
+
+    fresh = await _send_heartbeat(
+        repository,
+        heartbeat_id="hb-4",
+        sampled_at="2026-12-19T03:07:40+08:00",
+        queue_length=4,
+    )
+    assert fresh["applied"] is True
+    updated = (await repository.list_review_worker_heartbeats())[0]
+    assert updated["heartbeat_id"] == "hb-4"
+    assert updated["sampled_at"] == "2026-12-18T19:07:40Z"
+    assert updated["queue_length"] == 4
+
+    legacy = await repository.upsert_review_worker_heartbeat(
+        worker_kind="artifact_worker",
+        worker_id="worker-1",
+        components={
+            "artifact_worker": {"ready": True, "reason": "", "version": "", "data_updated_at": ""}
+        },
+        ttl_seconds=30,
+        capacity=2,
+        active_count=1,
+    )
+    assert legacy["worker_kind"] == "artifact_worker"
+    assert "applied" not in legacy
+    assert len(await repository.list_review_worker_heartbeats()) == 2
+
+
+def test_external_reviewer_heartbeat_rejects_replay_and_stale_sample_against_postgres() -> None:
+    asyncio.run(_run_heartbeat_replay_scenario(database_url()))
+
+
+async def _run_heartbeat_replay_scenario(url: str) -> None:
+    from app.artifacts.repository import PgArtifactRepository
+    from test_advanced_artifact_postgres import RepositoryStore, begin_isolated_schema
+
+    connection, transaction = await begin_isolated_schema(url)
+    try:
+        await apply_schema_migrations(connection, discover_schema_migrations())
+        repository = PgArtifactRepository(RepositoryStore(connection))
+        await _exercise_heartbeat_replay(repository)
+    finally:
+        await transaction.rollback()
+        await connection.close()
+
+
+def test_external_reviewer_heartbeat_rejects_replay_and_stale_sample_in_memory() -> None:
+    asyncio.run(_exercise_heartbeat_replay(InMemoryArtifactRepository()))
+
+
 def test_migration_027_applies_cleanly_and_enforces_unique_active_request() -> None:
     database_url = os.getenv("ASTRBOT_TEST_DATABASE_URL", "")
     if not database_url:
@@ -293,8 +555,11 @@ async def _run_migration_scenario(url: str) -> None:
         await connection.execute("SET LOCAL search_path TO pg_temp")
         await connection.execute(SCHEMA_SQL)
         migrations = discover_schema_migrations()
-        assert migrations[-1].version == "20261219_027_external_review_requests"
-        await apply_schema_migrations(connection, migrations[:-1])
+        assert [item.version for item in migrations[-2:]] == [
+            "20261219_027_external_review_requests",
+            "20261219_028_author_rereview_modes",
+        ]
+        await apply_schema_migrations(connection, migrations[:-2])
         await connection.execute(
             """
             INSERT INTO market_users (id, github_id, github_login, github_name, role)
@@ -345,10 +610,10 @@ async def _run_migration_scenario(url: str) -> None:
             )
             """
         )
-        assert await apply_schema_migrations(connection, migrations) == [
+        assert await apply_schema_migrations(connection, migrations[:-1]) == [
             "20261219_027_external_review_requests"
         ]
-        assert await apply_schema_migrations(connection, migrations) == []
+        assert await apply_schema_migrations(connection, migrations[:-1]) == []
 
         # Widened worker_kind accepts external_reviewer while legacy rows stay readable.
         await connection.execute(
@@ -469,6 +734,55 @@ async def _run_migration_scenario(url: str) -> None:
             b"{}",
             "b" * 64,
         )
+
+        # Migration 028 preserves existing author_rereview_requests rows and enforces mode/hash checks.
+        await connection.execute(
+            """
+            INSERT INTO author_rereview_requests (
+                id, actor_id, request_key, plugin_id, target_id,
+                listing_version, listing_version_updated_at, state
+            ) VALUES (
+                'legacy-req-1', 'owner-1', '00000000-0000-0000-0000-000000000001',
+                'plugin-1', 'artifact-1', 'v1.0.0', now(), 'completed'
+            )
+            """
+        )
+        assert await apply_schema_migrations(connection, migrations) == [
+            "20261219_028_author_rereview_modes"
+        ]
+        assert await apply_schema_migrations(connection, migrations) == []
+        legacy_row = await connection.fetchrow(
+            "SELECT mode, request_sha256 FROM author_rereview_requests WHERE id = 'legacy-req-1'"
+        )
+        assert legacy_row is not None
+        assert legacy_row["mode"] == "git_refresh"
+        assert legacy_row["request_sha256"] == ""
+        with pytest.raises(asyncpg.CheckViolationError):
+            async with connection.transaction():
+                await connection.execute(
+                    """
+                    INSERT INTO author_rereview_requests (
+                        id, actor_id, request_key, plugin_id, target_id,
+                        listing_version, listing_version_updated_at, state, mode
+                    ) VALUES (
+                        'bad-mode', 'owner-1', '00000000-0000-0000-0000-000000000002',
+                        'plugin-1', 'artifact-1', 'v1.0.0', now(), 'completed', 'invalid_mode'
+                    )
+                    """
+                )
+        with pytest.raises(asyncpg.CheckViolationError):
+            async with connection.transaction():
+                await connection.execute(
+                    """
+                    INSERT INTO author_rereview_requests (
+                        id, actor_id, request_key, plugin_id, target_id,
+                        listing_version, listing_version_updated_at, state, mode, request_sha256
+                    ) VALUES (
+                        'bad-hash', 'owner-1', '00000000-0000-0000-0000-000000000003',
+                        'plugin-1', 'artifact-1', 'v1.0.0', now(), 'completed', 'upload_new', 'not-sha'
+                    )
+                    """
+                )
     finally:
         await transaction.rollback()
         await connection.close()

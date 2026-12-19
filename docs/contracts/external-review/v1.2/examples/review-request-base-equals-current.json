@@ -75,9 +75,9 @@
     ],
     "ocr_policy": {
       "mode": "optional",
-      "max_images": 50,
-      "max_pages": 200,
-      "budget_microusd": 500
+      "max_tokens_budget": 30000,
+      "review_effort": "low",
+      "min_skip_confidence": 0.95
     },
     "egress_observation": {
       "enabled": true,

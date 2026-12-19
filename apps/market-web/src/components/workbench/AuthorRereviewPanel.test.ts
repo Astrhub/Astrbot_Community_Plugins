@@ -22,9 +22,9 @@ const artifact: PluginArtifact = {
   updated_at: "2026-12-09T00:00:00Z",
 };
 
-function panel(userId: string, row = artifact) {
+function panel(userId: string, row = artifact, managedPluginIds: string[] = []) {
   return mount(AuthorRereviewPanel, {
-    props: { artifact: row, userId, busy: false },
+    props: { artifact: row, userId, managedPluginIds, busy: false },
     global: { plugins: [createPinia()] },
   });
 }
@@ -32,10 +32,14 @@ function panel(userId: string, row = artifact) {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("owner source review", () => {
-  it("requires ownership, regardless of who submitted the archive", async () => {
+  it("requires ownership or active collaborator grant, regardless of who submitted the archive", async () => {
     const wrapper = panel("moderator");
     expect(wrapper.find("button").exists()).toBe(false);
-    await wrapper.setProps({ userId: "publisher" });
+    await wrapper.setProps({ managedPluginIds: ["plugin-1"] });
+    expect(wrapper.text()).toContain("协管权限");
+    expect(wrapper.get("button").text()).toContain("重新拉源码审查");
+
+    await wrapper.setProps({ userId: "publisher", managedPluginIds: [] });
     expect(wrapper.get("button").text()).toContain("重新拉源码审查");
     expect(wrapper.text()).toContain("所有插件合计每 3600 秒最多 5 次");
     await wrapper.setProps({ artifact: { ...artifact, review_status: "approved" } });
@@ -71,6 +75,85 @@ describe("owner source review", () => {
     expect(wrapper.emitted("completed")).toEqual([[result]]);
     expect(wrapper.text()).toContain("没有重复排队");
     expect(wrapper.text()).toContain(result.source_commit_sha.slice(0, 12));
+    wrapper.unmount();
+  });
+
+  it("offers reuse_existing and upload_new ZIP rereview modes without implicitly pulling Git", async () => {
+    const uploadArtifact: PluginArtifact = { ...artifact, id: "zip-old", source_type: "upload" };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json(
+          {
+            outcome: "rescanned",
+            mode: "reuse_existing",
+            previous_artifact_id: "zip-old",
+            artifact_id: "zip-next-1",
+            previous_normalized_version: "1",
+            normalized_version: "1",
+            source_commit_sha: "",
+          },
+          { status: 202 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        Response.json(
+          {
+            outcome: "new_candidate",
+            mode: "upload_new",
+            previous_artifact_id: "zip-old",
+            artifact_id: "zip-next-2",
+            previous_normalized_version: "1",
+            normalized_version: "1.0.1",
+            source_commit_sha: "",
+          },
+          { status: 202 },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    const wrapper = panel("publisher", uploadArtifact);
+
+    expect(wrapper.text()).toContain("作者 ZIP 重审");
+    expect(wrapper.text()).toContain("不会隐式拉取仓库");
+    const reuseBtn = wrapper
+      .findAll("button")
+      .find((node) => node.text().includes("复用当前原包重审"))!;
+    const uploadBtn = wrapper
+      .findAll("button")
+      .find((node) => node.text().includes("上传新 ZIP 重审"))!;
+    expect(uploadBtn.attributes("disabled")).toBeDefined();
+
+    await reuseBtn.trigger("click");
+    await flushPromises();
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      expect.stringMatching(/\/zip-old\/author-rereview$/),
+      expect.objectContaining({
+        method: "POST",
+        body: expect.stringContaining('"mode":"reuse_existing"'),
+      }),
+    );
+    expect(wrapper.text()).toContain("已复用当前原包");
+
+    const fileInput = wrapper.get('input[type="file"]');
+    const nextFile = new File(["zip"], "updated.zip", { type: "application/zip" });
+    Object.defineProperty(fileInput.element, "files", { value: [nextFile], configurable: true });
+    await fileInput.trigger("change");
+    await flushPromises();
+    expect(uploadBtn.attributes("disabled")).toBeUndefined();
+
+    await uploadBtn.trigger("click");
+    await flushPromises();
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      expect.stringMatching(/\/plugins\/plugin-1\/artifacts\/upload$/),
+      expect.objectContaining({ method: "POST" }),
+    );
+    const form = fetchMock.mock.calls[1]?.[1]?.body as FormData;
+    expect(form.get("mode")).toBe("upload_new");
+    expect(form.get("target_artifact_id")).toBe("zip-old");
+    expect(form.get("file")).toBe(nextFile);
+    expect(wrapper.emitted("completed")).toHaveLength(2);
     wrapper.unmount();
   });
 

@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 
+import pytest
 from fastapi.testclient import TestClient
 
+from app.artifacts.policy import review_policy_sha256
 from app.artifacts.routes import _policy_envelope
 from app.auth import hash_password
 from app.config import load_settings
@@ -30,7 +33,7 @@ def _policy_payload(*, runtime: bool = False) -> dict:
     }
 
 
-def _client() -> TestClient:
+def _client(*, maintenance: bool = False) -> TestClient:
     settings = load_settings(
         {
             "ARTIFACTS_ENABLED": "true",
@@ -42,6 +45,7 @@ def _client() -> TestClient:
             "DATABASE_URL": "postgresql://example.invalid/market",
             "REDIS_URL": "redis://example.invalid/0",
             "GITHUB_METADATA_SYNC_ENABLED": "false",
+            "ARTIFACT_REVIEW_MAINTENANCE": "true" if maintenance else "false",
         }
     )
     store = InMemoryMarketStore()
@@ -59,6 +63,47 @@ def _login(client: TestClient, username: str, password: str) -> None:
     assert response.status_code == 200, response.text
 
 
+def _register_external_reviewer_heartbeat(
+    client: TestClient,
+    *,
+    runtime_ready: bool = True,
+    runtime_reason: str = "",
+) -> None:
+    repository = client.app.state.artifact_runtime.repository
+    asyncio.run(
+        repository.upsert_review_worker_heartbeat(
+            worker_kind="external_reviewer",
+            worker_id="reviewer-route-test",
+            components={
+                "reviewer": {
+                    "ready": True,
+                    "reason": "",
+                    "version": "reviewer-v1",
+                    "data_updated_at": "",
+                },
+                "static_ast_graph": {
+                    "ready": True,
+                    "reason": "",
+                    "version": "ast-v1",
+                    "data_updated_at": "",
+                },
+                "runtime": {
+                    "ready": runtime_ready,
+                    "reason": runtime_reason,
+                    "version": "runtime-v1",
+                    "data_updated_at": "",
+                },
+            },
+            ttl_seconds=60,
+            capacity=4,
+            active_count=0,
+            queue_length=0,
+            sampled_at=datetime.now(UTC).isoformat(),
+            heartbeat_id="hb-policy-route-1" if runtime_ready else "hb-policy-route-2",
+        )
+    )
+
+
 def _create_static_policy(client: TestClient) -> dict:
     response = client.post(
         "/v1/core-admin/review-policies",
@@ -73,8 +118,12 @@ def _create_static_policy(client: TestClient) -> dict:
     return response.json()["policy"]
 
 
-def test_policy_routes_enforce_roles_idempotency_and_active_snapshot() -> None:
-    with _client() as client:
+@pytest.mark.parametrize("maintenance", [False, True])
+def test_policy_routes_enforce_roles_idempotency_and_active_snapshot(
+    maintenance: bool,
+) -> None:
+    with _client(maintenance=maintenance) as client:
+        _register_external_reviewer_heartbeat(client)
         assert client.get("/v1/admin/review-policies/active").status_code == 401
         _login(client, "author", "user-pass-123")
         assert client.get("/v1/admin/review-policies/active").status_code == 403
@@ -165,10 +214,23 @@ def test_policy_routes_enforce_roles_idempotency_and_active_snapshot() -> None:
         assert client.get("/v1/core-admin/review-policies").status_code == 403
 
 
-def test_policy_activation_fails_visible_without_required_runtime_runner() -> None:
+def test_policy_activation_fails_visible_without_required_external_reviewer_or_runtime() -> None:
     with _client() as client:
         _login(client, "coreadmin", "core-pass-123")
         static = _create_static_policy(client)
+        unready = client.post(
+            f"/v1/core-admin/review-policies/{static['id']}/validate",
+            json={"idempotency_key": "validate-no-heartbeat"},
+        )
+        assert unready.status_code == 200
+        assert {
+            (item["path"], item["code"])
+            for item in unready.json()["policy"]["validation_summary"]["issues"]
+        } == {("tools.external_reviewer", "external_reviewer_heartbeat_missing")}
+
+        _register_external_reviewer_heartbeat(
+            client, runtime_ready=False, runtime_reason="runtime_container_missing"
+        )
         active = client.post(
             f"/v1/core-admin/review-policies/{static['id']}/activate",
             json={"reason": "Activate base", "idempotency_key": "activate-base"},
@@ -190,7 +252,9 @@ def test_policy_activation_fails_visible_without_required_runtime_runner() -> No
         assert validation.status_code == 200
         summary = validation.json()["policy"]["validation_summary"]
         assert summary["valid"] is False
-        assert {item["path"] for item in summary["issues"]} == {"tools.runtime"}
+        assert {(item["path"], item["code"]) for item in summary["issues"]} == {
+            ("tools.runtime", "runtime_container_missing")
+        }
 
         rejected = client.post(
             f"/v1/core-admin/review-policies/{runtime_draft['id']}/activate",
@@ -207,12 +271,14 @@ def test_policy_activation_fails_visible_without_required_runtime_runner() -> No
 
 def test_core_health_and_metrics_are_typed_bounded_and_redacted() -> None:
     with _client() as client:
+        _register_external_reviewer_heartbeat(client)
         _login(client, "coreadmin", "core-pass-123")
         draft = _create_static_policy(client)
-        client.post(
+        activated = client.post(
             f"/v1/core-admin/review-policies/{draft['id']}/activate",
             json={"reason": "Health fixture", "idempotency_key": "health-activate"},
         )
+        assert activated.status_code == 200
         response = client.get("/v1/core-admin/review-tools/health")
 
     assert response.status_code == 200, response.text
@@ -285,3 +351,67 @@ def test_policy_envelope_diff_lookup_is_best_effort_after_mutation() -> None:
     assert result["policy"]["id"] == "policy-draft"
     assert result["diff"]["before_sha256"] == ""
     assert result["diff"]["path_count"] > 0
+
+
+def test_retired_policies_are_readable_via_get_but_rejected_on_mutations() -> None:
+    legacy_payload = {
+        **_policy_payload(),
+        "required_stages": ["static", "clamav", "llm_package"],
+        "malware": {"clamav": True},
+        "llm": {
+            "enabled": True,
+            "model": "legacy-model",
+            "max_tokens": 1000,
+            "max_cost_microusd": 1000,
+            "input_cost_microusd_per_million_tokens": 1000,
+            "output_cost_microusd_per_million_tokens": 1000,
+        },
+    }
+
+    with _client() as client:
+        _register_external_reviewer_heartbeat(client)
+        repo = client.app.state.artifact_runtime.repository
+        legacy_row = asyncio.run(
+            repo.create_review_policy(
+                {
+                    "version": "legacy-retired-v1",
+                    "schema_version": "1",
+                    "status": "retired",
+                    "is_default": True,
+                    "policy": legacy_payload,
+                    "policy_sha256": review_policy_sha256(legacy_payload),
+                    "validation_summary": {"valid": True},
+                }
+            )
+        )
+
+        _login(client, "coreadmin", "core-pass-123")
+        listed = client.get("/v1/core-admin/review-policies?limit=10&offset=0")
+        assert listed.status_code == 200
+        assert [item["id"] for item in listed.json()["items"]] == [legacy_row["id"]]
+
+        created = client.post(
+            "/v1/core-admin/review-policies",
+            json={
+                "version": "new-clamav-denied-v1",
+                "policy": legacy_payload,
+                "idempotency_key": "create-retired-denied",
+            },
+        )
+        assert created.status_code == 400
+        assert created.json()["code"] == "review_policy_invalid"
+
+        validated = client.post(
+            f"/v1/core-admin/review-policies/{legacy_row['id']}/validate",
+            json={"idempotency_key": "validate-retired"},
+        )
+        assert validated.status_code == 200
+        assert validated.json()["policy"]["validation_summary"]["valid"] is False
+
+        for action, key in (("activate", "act-retired"), ("rollback", "rb-retired")):
+            resp = client.post(
+                f"/v1/core-admin/review-policies/{legacy_row['id']}/{action}",
+                json={"reason": "Should fail", "idempotency_key": key},
+            )
+            assert resp.status_code == 400
+            assert resp.json()["code"] == "review_policy_invalid"

@@ -204,3 +204,85 @@ def test_protocol_limits_match_the_frozen_values() -> None:
     assert contract.DEFAULT_EXECUTION_TIMEOUT_SECONDS == 300
     assert contract.DEFAULT_HEARTBEAT_INTERVAL_SECONDS == 15
     assert contract.DEFAULT_HEARTBEAT_STALE_SECONDS == 60
+
+
+def _completed_report() -> dict[str, Any]:
+    return _read_json("examples/review-report-completed.json")
+
+
+def _check(report: dict[str, Any], check_id: str) -> dict[str, Any]:
+    return next(item for item in report["checks"] if item["id"] == check_id)
+
+
+def _completed_ocr_report() -> dict[str, Any]:
+    report = _completed_report()
+    ocr = _check(report, "ocr_deep_review")
+    ocr.update(status="completed", reason="")
+    ocr["evidence"].update(command="review", model="ocr-model", expected_files=2, reviewed_files=2)
+    report["coverage"]["skipped"].remove("ocr_deep_review")
+    report["coverage"]["completed"].append("ocr_deep_review")
+    return report
+
+
+def test_runtime_targets_must_pair_checks_and_match_coverage() -> None:
+    report = _completed_report()
+    del report["checks"][8]
+    with pytest.raises(ValidationError):
+        contract.ReviewReport.model_validate(report)
+    report = _completed_report()
+    report["coverage"]["targets"][0]["checks"]["runtime"] = "failed"
+    with pytest.raises(ValidationError):
+        contract.ReviewReport.model_validate(report)
+
+
+def test_meta_only_lives_on_evidence_objects() -> None:
+    report = _completed_report()
+    report["checks"][0]["meta"] = {"note": "x"}
+    with pytest.raises(ValidationError):
+        contract.ReviewReport.model_validate(report)
+    report = _completed_report()
+    _check(report, "static_ast_graph")["evidence"]["static"]["meta"] = {"note": "x"}
+    with pytest.raises(ValidationError):
+        contract.ReviewReport.model_validate(report)
+    report = _completed_report()
+    _check(report, "yara_offline")["evidence"]["meta"] = {"note": "short scalar"}
+    contract.ReviewReport.model_validate(report)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("partial", True),
+        ("budget_exhausted", True),
+        ("reviewed_files", 1),
+        ("expected_files", 0),
+        ("command", None),
+    ],
+)
+def test_completed_ocr_review_requires_a_full_successful_run(field: str, value: Any) -> None:
+    report = _completed_ocr_report()
+    contract.ReviewReport.model_validate(report)
+    _check(report, "ocr_deep_review")["evidence"][field] = value
+    with pytest.raises(ValidationError):
+        contract.ReviewReport.model_validate(report)
+
+
+def test_egress_finding_requires_a_denied_event() -> None:
+    report = _completed_report()
+    report["findings"].append(
+        {
+            "check_id": "egress_observation",
+            "rule_id": "EGRESS001",
+            "severity": "info",
+            "category": "network",
+            "message": "Denied egress.",
+            "deterministic": True,
+            "event_id": "evt_01",
+        }
+    )
+    with pytest.raises(ValidationError):
+        contract.ReviewReport.model_validate(report)
+    evidence = _check(report, "egress_observation")["evidence"]
+    evidence["events"][0]["allowed"] = False
+    evidence["violation_count"] = 1
+    contract.ReviewReport.model_validate(report)

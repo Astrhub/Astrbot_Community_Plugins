@@ -14,7 +14,7 @@ from app.config import load_settings
 from app.git_sources.models import ResolvedGitArchiveSource
 from app.main import create_app
 from app.store import InMemoryMarketStore
-from test_artifact_pipeline import byte_stream, plugin_zip
+from test_artifact_pipeline import _activate_compatible_policy, byte_stream, plugin_zip
 from tests.github_access_helpers import install_github_access_double
 
 
@@ -226,6 +226,7 @@ def test_direct_submission_defers_version_to_precheck_and_reuses_same_zip(
         assert response.status_code == 202, response.text
         artifact_id = response.json()["artifact"]["id"]
         repository = app.state.artifact_runtime.repository
+        asyncio.run(_activate_compatible_policy(repository))
         submitted = asyncio.run(repository.get_artifact(artifact_id))
         snapshot = submitted["submitted_by_snapshot"]["review_snapshot"]
         assert snapshot["observed_version"] is None

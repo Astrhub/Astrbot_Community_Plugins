@@ -65,6 +65,10 @@ def normalize_worker_heartbeat(
         raise ValueError("review_worker_heartbeat_invalid")
     if not 0 <= int(queue_length) <= _MAX_QUEUE_LENGTH:
         raise ValueError("review_worker_heartbeat_invalid")
+    if normalized_kind == "external_reviewer" and (
+        timestamp(sampled_at) is None or not str(heartbeat_id or "").strip()
+    ):
+        raise ValueError("review_worker_heartbeat_invalid")
     allowed_components = WORKER_COMPONENTS[normalized_kind]
     if not isinstance(components, Mapping) or not components:
         raise ValueError("review_worker_heartbeat_invalid")

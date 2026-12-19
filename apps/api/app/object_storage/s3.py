@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import os
 import tempfile
-from collections.abc import AsyncIterable, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -110,6 +110,7 @@ class S3ObjectStorageDriver:
                 object_key,
                 payload,
                 sha256=sha256,
+                size_bytes=len(payload),
                 content_type=resolved_type,
                 if_absent=if_absent,
                 extra_metadata=extra_metadata,
@@ -123,6 +124,7 @@ class S3ObjectStorageDriver:
                     object_key,
                     temporary,
                     sha256=sha256,
+                    size_bytes=size,
                     content_type=resolved_type,
                     if_absent=if_absent,
                     extra_metadata=extra_metadata,
@@ -296,9 +298,17 @@ class S3ObjectStorageDriver:
         source_namespace: str = "",
         target_namespace: str = "",
         expected_sha256: str = "",
+        expected_size_bytes: int | None = None,
         content_type: str = "",
         if_absent: bool = True,
     ) -> StoredObject:
+        if expected_size_bytes is not None:
+            if (
+                not isinstance(expected_size_bytes, int)
+                or isinstance(expected_size_bytes, bool)
+                or expected_size_bytes < 0
+            ):
+                raise ObjectStorageError("object_size_mismatch", "Object size is invalid")
         temporary = _temporary_path(prefix="s3-copy-", suffix=".tmp")
         try:
             source = await self.download_to_path(
@@ -306,6 +316,7 @@ class S3ObjectStorageDriver:
                 temporary,
                 namespace=source_namespace,
             )
+            validate_expected_size(expected_size_bytes, source.size_bytes)
             validate_expected_sha256(expected_sha256, source.sha256)
             normalized_dst_ns, target_object_key = self._full_key(target_key, target_namespace)
             resolved_type = guess_content_type(target_key, content_type)
@@ -314,23 +325,67 @@ class S3ObjectStorageDriver:
                 target_object_key,
                 temporary,
                 sha256=source.sha256,
+                size_bytes=source.size_bytes,
                 content_type=resolved_type,
                 if_absent=if_absent,
                 extra_metadata={},
             )
+            head = await asyncio.to_thread(
+                self._head_object, target_object_key, target_key, normalized_dst_ns
+            )
+            if (
+                head is None
+                or head.size_bytes != source.size_bytes
+                or (head.sha256 and head.sha256 != source.sha256)
+            ):
+                raise ObjectStorageError(
+                    "copy_verification_failed",
+                    "Copied object digest or size does not match source",
+                )
+            validate_expected_size(expected_size_bytes, head.size_bytes)
+            if head.sha256:
+                validate_expected_sha256(expected_sha256, head.sha256)
             return StoredObject(
                 profile_id=self.profile_id,
                 backend=self.backend.value,
                 namespace=normalized_dst_ns,
                 key=target_key,
-                size_bytes=source.size_bytes,
-                sha256=source.sha256,
+                size_bytes=head.size_bytes,
+                sha256=head.sha256 or source.sha256,
                 content_type=resolved_type,
                 public_url=self._optional_public_url(target_object_key),
-                metadata={"sha256": source.sha256},
+                metadata={"sha256": head.sha256 or source.sha256},
             )
         finally:
             temporary.unlink(missing_ok=True)
+
+    async def stream_object(
+        self,
+        key: str,
+        *,
+        namespace: str = "",
+        chunk_size: int = COPY_CHUNK_SIZE,
+    ) -> AsyncIterator[bytes]:
+        _, object_key = self._full_key(key, namespace)
+        read_size = max(1024, int(chunk_size))
+        try:
+            response = await asyncio.to_thread(
+                self.client.get_object,
+                Bucket=self.bucket,
+                Key=object_key,
+            )
+        except ClientError as exc:
+            if _is_not_found(exc):
+                raise ObjectStorageError("object_missing", "Object not found") from exc
+            raise
+        body = response["Body"]
+        try:
+            while chunk := await asyncio.to_thread(body.read, read_size):
+                yield chunk
+        finally:
+            close = getattr(body, "close", None)
+            if close:
+                close()
 
     async def delete_object(self, key: str, *, namespace: str = "") -> None:
         _, object_key = self._full_key(key, namespace)
@@ -391,6 +446,7 @@ class S3ObjectStorageDriver:
         path: Path,
         *,
         sha256: str,
+        size_bytes: int,
         content_type: str,
         if_absent: bool,
         extra_metadata: Mapping[str, str],
@@ -400,6 +456,7 @@ class S3ObjectStorageDriver:
                 object_key,
                 handle,
                 sha256=sha256,
+                size_bytes=size_bytes,
                 content_type=content_type,
                 if_absent=if_absent,
                 extra_metadata=extra_metadata,
@@ -411,6 +468,7 @@ class S3ObjectStorageDriver:
         body: Any,
         *,
         sha256: str,
+        size_bytes: int,
         content_type: str,
         if_absent: bool,
         extra_metadata: Mapping[str, str],
@@ -430,7 +488,7 @@ class S3ObjectStorageDriver:
             if not if_absent or not _is_precondition_conflict(exc):
                 raise
             existing = self._head_object(object_key, object_key, "")
-            if not existing or existing.sha256 != sha256:
+            if not existing or existing.sha256 != sha256 or existing.size_bytes != size_bytes:
                 raise ObjectStorageError(
                     "object_key_conflict", "Object already exists with different content"
                 ) from exc

@@ -172,6 +172,7 @@ def test_artifact_foundation_migration_declares_required_schema() -> None:
         "20261213_025_plugin_ranking_views",
         "20261213_026_user_profile_bio",
         "20261219_027_external_review_requests",
+        "20261219_028_author_rereview_modes",
     ]
     sql = migrations[0].sql
     for table in (
@@ -343,6 +344,7 @@ async def run_artifact_migrations(database_url: str) -> None:
             "20261213_025_plugin_ranking_views",
             "20261213_026_user_profile_bio",
             "20261219_027_external_review_requests",
+            "20261219_028_author_rereview_modes",
         ]
         assert second == []
         table_names = await connection.fetch(
@@ -428,6 +430,16 @@ async def run_artifact_migrations(database_url: str) -> None:
             "review_coverage",
             "automated_review_completed_at",
         } <= {str(row["column_name"]) for row in artifact_columns}
+
+        rereview_columns = await connection.fetch(
+            """
+            SELECT column_name
+              FROM information_schema.columns
+             WHERE table_schema = current_schema()
+               AND table_name = 'author_rereview_requests'
+            """
+        )
+        assert {"mode", "request_sha256"} <= {str(row["column_name"]) for row in rereview_columns}
 
         run_columns = await connection.fetch(
             """
@@ -603,3 +615,16 @@ def test_external_review_requests_migration_declares_tables_constraints_and_chec
     assert "tool_versions" in migration_sql
     assert "ruleset_updated_at" in migration_sql
     assert "review_findings_source_check" not in migration_sql
+
+
+def test_author_rereview_modes_migration_declares_mode_and_hash_checks() -> None:
+    migrations = discover_schema_migrations()
+    sql = next(
+        item.sql for item in migrations if item.version == "20261219_028_author_rereview_modes"
+    )
+    assert "ADD COLUMN IF NOT EXISTS mode text NOT NULL DEFAULT 'git_refresh'" in sql
+    assert "author_rereview_requests_mode_check" in sql
+    assert "CHECK (mode IN ('git_refresh', 'reuse_existing', 'upload_new'))" in sql
+    assert "ADD COLUMN IF NOT EXISTS request_sha256 text NOT NULL DEFAULT ''" in sql
+    assert "author_rereview_requests_request_sha256_check" in sql
+    assert "CHECK (request_sha256 = '' OR request_sha256 ~ '^[a-f0-9]{64}$')" in sql

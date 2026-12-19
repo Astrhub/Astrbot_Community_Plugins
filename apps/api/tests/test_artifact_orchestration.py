@@ -1,33 +1,44 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable
-from datetime import UTC, datetime
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, cast
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from app.artifacts.archive import ArchivePrechecker
 from app.artifacts.diff import DIFF_TOOL_VERSION
-from app.artifacts.import_graph import IMPORT_GRAPH_TOOL_VERSION
 from app.artifacts.jobs import ArtifactJobRunner
-from app.artifacts.models import JobType
+from app.artifacts.models import JobStatus, JobType
 from app.artifacts.orchestration import (
+    ROUTING_STAGE_NAME,
     ReviewOrchestrator,
     StageState,
-    StageToolSnapshot,
+    review_run_type_for_job,
 )
 from app.artifacts.policy import ReviewPolicyStage, review_policy_sha256
 from app.artifacts.repository import ArtifactRepository, InMemoryArtifactRepository
-from app.artifacts.stages import DiffGraphStage, StageContext, StageOutcome
-from app.artifacts.static_scan import StaticScanner
+from app.artifacts.stages import (
+    DiffGraphStage,
+    PrecheckStage,
+    RoutingStage,
+    StageContext,
+    StageOutcome,
+)
 from app.artifacts.storage import ArtifactStorage
+from app.config import ExternalReviewSettings, load_settings
+from app.store import InMemoryMarketStore
 
 
-def _policy_payload(
-    stages: Iterable[ReviewPolicyStage],
+def _compatible_policy_payload(
     *,
+    stages: list[str] | None = None,
     runtime_targets: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
-    required = [stage.value for stage in stages]
+    required = stages or ["static", "diff", "archive_verify"]
     return {
         "schema_version": "1",
         "required_stages": required,
@@ -40,19 +51,63 @@ def _policy_payload(
         },
         "network_profiles": {"install": "pypi-only-v1", "smoke": "none"},
         "llm": {"enabled": False},
-        "malware": {
-            "clamav": ReviewPolicyStage.CLAMAV.value in required,
-            "yara_ruleset": ("market-v1" if ReviewPolicyStage.YARA.value in required else None),
-        },
-        "dependency": {"enabled": ReviewPolicyStage.DEPENDENCY.value in required},
+        "malware": {"clamav": False},
+        "dependency": {"enabled": False},
         "routing": {"auto_approve": False, "manual_review_at": "low"},
     }
 
 
+def _external_settings() -> ExternalReviewSettings:
+    market_key = Ed25519PrivateKey.generate()
+    peer_key = Ed25519PrivateKey.generate()
+    market_pem = market_key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode("utf-8")
+    peer_pub_pem = (
+        peer_key.public_key()
+        .public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        .decode("utf-8")
+    )
+    return load_settings(
+        {
+            "EXTERNAL_REVIEW_ENDPOINT": "https://reviewer.example.test",
+            "EXTERNAL_REVIEW_CALLBACK_URL": "https://market.example.test/v1/internal/artifacts/review-callback",
+            "EXTERNAL_REVIEW_REVIEWER_ID": "reviewer-lab-1",
+            "EXTERNAL_REVIEW_SIGNING_KEY_ID": "market-k1",
+            "EXTERNAL_REVIEW_SIGNING_PRIVATE_KEY": market_pem,
+            "EXTERNAL_REVIEW_PEER_PUBLIC_KEYS": json.dumps(
+                {"reviewer-lab-1": {"rev-k1": peer_pub_pem}}
+            ),
+        }
+    ).artifacts.external_review
+
+
 async def _review_fixture(
     policy_payload: dict[str, Any],
+    *,
+    with_precheck: bool = True,
+    with_diff: bool = True,
 ) -> tuple[InMemoryArtifactRepository, dict[str, Any], dict[str, Any]]:
-    repository = InMemoryArtifactRepository()
+    store = InMemoryMarketStore()
+    repository = InMemoryArtifactRepository(store=store)
+    owner = store.upsert_github_user({"id": "owner-1", "login": "alice", "name": "Alice"})
+    plugin = store.register_plugin(
+        owner,
+        {
+            "name": "astrbot_plugin_demo",
+            "display_name": "Demo",
+            "desc": "Demo plugin",
+            "author": "Alice",
+            "repo": "https://github.com/alice/astrbot_plugin_demo",
+            "tags": [],
+            "category": "other",
+        },
+    )
     policy = await repository.create_review_policy(
         {
             "version": "orchestration-policy-v1",
@@ -68,437 +123,364 @@ async def _review_fixture(
     )
     artifact = await repository.create_artifact(
         {
-            "plugin_id": "astrbot_plugin_demo",
+            "plugin_id": plugin["id"],
             "source_type": "upload",
-            "source_repo": "https://github.com/alice/astrbot_plugin_demo",
+            "source_repo": plugin["repo"],
             "source_ref": "main",
+            "version": "v1.0.0",
+            "normalized_version": "1.0.0",
             "archive_sha256": "a" * 64,
             "tree_sha256": "b" * 64,
             "size_bytes": 123,
             "quarantine_key": "quarantine/artifact.zip",
-            "submitted_by": "owner-1",
+            "submitted_by": owner["id"],
             "policy_version_id": policy["id"],
         }
     )
     await repository.transition_review_status(artifact["id"], "prechecking")
     artifact = await repository.transition_review_status(artifact["id"], "scanning")
     assert artifact is not None
-    await repository.create_review_run(
-        {
-            "artifact_id": artifact["id"],
-            "type": "static",
-            "status": "succeeded",
-            "attempt": 1,
-            "ruleset_version": "p1.1",
-            "tool_name": "static",
-            "tool_version": "p1.1",
-            "policy_version_id": policy["id"],
-            "coverage": {"outcome": "completed", "stage_name": "static"},
-        }
-    )
+    if with_precheck:
+        await repository.replace_artifact_files(
+            artifact["id"],
+            [{"path": "main.py", "size_bytes": 10, "sha256": "c" * 64, "is_text": True}],
+            "b" * 64,
+        )
+        await repository.create_review_run(
+            {
+                "artifact_id": artifact["id"],
+                "type": "precheck",
+                "status": "succeeded",
+                "attempt": 1,
+                "ruleset_version": "precheck-v2",
+                "tool_name": "precheck",
+                "tool_version": "precheck-v2",
+                "policy_version_id": policy["id"],
+                "coverage": {"outcome": "completed", "stage_name": "precheck"},
+                "raw_result": {"metadata": {"name": plugin["name"], "version": "v1.0.0"}},
+            }
+        )
+    if with_diff:
+        await repository.create_review_run(
+            {
+                "artifact_id": artifact["id"],
+                "type": "diff",
+                "status": "succeeded",
+                "attempt": 1,
+                "tool_name": "artifact-diff",
+                "tool_version": DIFF_TOOL_VERSION,
+                "policy_version_id": policy["id"],
+                "coverage": {"outcome": "completed", "stage_name": "diff"},
+            }
+        )
     return repository, artifact, policy
 
 
-async def _complete_stage_job(
-    repository: InMemoryArtifactRepository,
-    *,
-    stage_name: str,
-    outcome: str = "completed",
-) -> dict[str, Any]:
-    claimed = await repository.claim_jobs(f"worker-{stage_name}", 10, 60)
-    job = next(item for item in claimed if item["stage_name"] == stage_name)
-    payload = job["payload"]
-    target = payload.get("target") or {}
-    run = await repository.create_review_run(
-        {
-            "artifact_id": job["artifact_id"],
-            "type": payload["stage"],
-            "status": "succeeded",
-            "attempt": job["attempts"],
-            "tool_name": payload["stage"],
-            "tool_version": payload["tool_version"],
-            "policy_version_id": job["policy_version_id"],
-            "input_sha256": payload["input_sha256"],
-            "astrbot_version": target.get("astrbot", ""),
-            "python_version": target.get("python", ""),
-            "coverage": {"outcome": outcome, "stage_name": stage_name},
-        }
-    )
-    assert await repository.complete_job(job["id"], f"worker-{stage_name}") is True
-    return run
-
-
-def test_static_only_policy_enqueues_exactly_one_route_job() -> None:
-    async def scenario() -> tuple[Any, Any, list[dict[str, Any]]]:
-        repository, artifact, _ = await _review_fixture(_policy_payload([ReviewPolicyStage.STATIC]))
-        orchestrator = ReviewOrchestrator(repository, tool_snapshots={})
-        first = await orchestrator.reconcile(artifact["id"])
-        second = await orchestrator.reconcile(artifact["id"])
-        return first, second, await repository.list_artifact_jobs(artifact["id"])
-
-    first, second, jobs = asyncio.run(scenario())
-
-    assert first.stage_states == {"static": StageState.COMPLETED}
-    assert first.route_job_id is not None
-    assert len(first.enqueued_job_ids) == 1
-    assert second.route_job_id == first.route_job_id
-    assert second.enqueued_job_ids == ()
-    assert [job["type"] for job in jobs] == [JobType.ROUTE_REVIEW.value]
-
-
-def test_default_runner_configures_diff_and_import_graph_tools() -> None:
+def test_default_runner_configures_single_track_stages_and_diff_tool() -> None:
     repository = InMemoryArtifactRepository()
     runner = ArtifactJobRunner(
         repository=repository,
         storage=cast(ArtifactStorage, object()),
         prechecker=cast(ArchivePrechecker, object()),
-        scanner=cast(StaticScanner, object()),
-        worker_id="diff-tool-worker",
+        worker_id="single-track-worker",
         lease_seconds=60,
         poll_seconds=1,
         advanced_review_enabled=True,
     )
 
+    assert set(runner._review_stages) == {
+        JobType.PRECHECK.value,
+        JobType.DIFF_GRAPH.value,
+        JobType.ROUTE_REVIEW.value,
+    }
+    assert isinstance(runner._review_stages[JobType.PRECHECK.value], PrecheckStage)
+    assert isinstance(runner._review_stages[JobType.DIFF_GRAPH.value], DiffGraphStage)
+    assert isinstance(runner._review_stages[JobType.ROUTE_REVIEW.value], RoutingStage)
     assert runner.review_orchestrator.tool_snapshots[ReviewPolicyStage.DIFF].version == (
         DIFF_TOOL_VERSION
     )
+
+
+def test_review_run_type_mapping_covers_main_site_and_external_jobs() -> None:
+    assert review_run_type_for_job({"type": JobType.PRECHECK.value}) == "precheck"
     assert (
-        runner.review_orchestrator.tool_snapshots[ReviewPolicyStage.IMPORT_GRAPH].version
-        == IMPORT_GRAPH_TOOL_VERSION
+        review_run_type_for_job({"type": JobType.DIFF_GRAPH.value, "payload": {"stage": "diff"}})
+        == "diff"
     )
-    assert isinstance(runner._review_stages[JobType.DIFF_GRAPH.value], DiffGraphStage)
+    assert (
+        review_run_type_for_job({"type": JobType.DIFF_GRAPH.value, "stage_name": "import_graph"})
+        is None
+    )
+    assert review_run_type_for_job({"type": JobType.ROUTE_REVIEW.value}) == ROUTING_STAGE_NAME
+    assert review_run_type_for_job({"type": JobType.EXTERNAL_REVIEW_DISPATCH.value}) is None
+    assert review_run_type_for_job({"type": JobType.EXTERNAL_REVIEW_RECONCILE.value}) is None
 
 
-def test_concurrent_reconcile_still_creates_one_route_job() -> None:
-    async def scenario() -> tuple[list[Any], list[dict[str, Any]]]:
-        repository, artifact, _ = await _review_fixture(_policy_payload([ReviewPolicyStage.STATIC]))
-        orchestrator = ReviewOrchestrator(repository, tool_snapshots={})
+def test_incompatible_policy_with_retired_stages_blocks_dispatch() -> None:
+    async def scenario(retired_policy: dict[str, Any]) -> Any:
+        repository, artifact, _ = await _review_fixture(retired_policy)
+        orchestrator = ReviewOrchestrator(repository, external_review_settings=_external_settings())
+        return await orchestrator.reconcile(artifact["id"])
+
+    with_clamav = _compatible_policy_payload(stages=["static", "clamav"])
+    with_clamav["malware"] = {"clamav": True}
+    with_llm = _compatible_policy_payload(stages=["static", "llm_package"])
+    with_llm["llm"] = {
+        "enabled": True,
+        "model": "legacy-model",
+        "max_tokens": 1000,
+        "max_cost_microusd": 1000,
+        "input_cost_microusd_per_million_tokens": 1000,
+        "output_cost_microusd_per_million_tokens": 1000,
+    }
+
+    res_clamav = asyncio.run(scenario(with_clamav))
+    res_llm = asyncio.run(scenario(with_llm))
+
+    assert res_clamav.stage_states == {"policy": StageState.BLOCKED}
+    assert res_clamav.waiting_on == ("artifact_policy_incompatible",)
+    assert res_clamav.blocked_reason.startswith("artifact_policy_incompatible:")
+    assert "clamav" in res_clamav.blocked_reason
+    assert res_clamav.enqueued_job_ids == ()
+
+    assert res_llm.stage_states == {"policy": StageState.BLOCKED}
+    assert "llm_package" in res_llm.blocked_reason
+    assert res_llm.enqueued_job_ids == ()
+
+
+def test_orchestrator_enqueues_missing_diff_once_and_blocks_without_external_config() -> None:
+    async def scenario() -> tuple[Any, Any, Any, list[dict[str, Any]]]:
+        repository, artifact, policy = await _review_fixture(
+            _compatible_policy_payload(), with_diff=False
+        )
+        orchestrator = ReviewOrchestrator(repository, external_review_settings=None)
+        first = await orchestrator.reconcile(artifact["id"])
+        second = await orchestrator.reconcile(artifact["id"])
+
+        claimed = await repository.claim_jobs("diff-worker", 1, 60)
+        await repository.create_review_run(
+            {
+                "artifact_id": artifact["id"],
+                "type": "diff",
+                "status": "succeeded",
+                "tool_name": "artifact-diff",
+                "tool_version": DIFF_TOOL_VERSION,
+                "policy_version_id": policy["id"],
+                "coverage": {"outcome": "completed", "stage_name": "diff"},
+            }
+        )
+        await repository.complete_job(claimed[0]["id"], "diff-worker")
+        unconfigured = await orchestrator.reconcile(artifact["id"])
+        return first, second, unconfigured, await repository.list_artifact_jobs(artifact["id"])
+
+    first, second, unconfigured, jobs = asyncio.run(scenario())
+
+    assert first.stage_states == {"diff": StageState.RUNNING}
+    assert len(first.enqueued_job_ids) == 1
+    assert second.enqueued_job_ids == ()
+    assert [job["type"] for job in jobs] == [JobType.DIFF_GRAPH.value]
+    assert unconfigured.stage_states == {
+        "diff": StageState.COMPLETED,
+        "external_review": StageState.DEGRADED,
+    }
+    assert unconfigured.blocked_reason == "external_review_not_configured"
+    assert unconfigured.enqueued_job_ids == ()
+
+
+def test_concurrent_reconcile_atomically_registers_single_external_request_and_dispatch() -> None:
+    async def scenario() -> tuple[list[Any], list[dict[str, Any]], list[dict[str, Any]]]:
+        repository, artifact, _ = await _review_fixture(_compatible_policy_payload())
+        orchestrator = ReviewOrchestrator(repository, external_review_settings=_external_settings())
         results = await asyncio.gather(*(orchestrator.reconcile(artifact["id"]) for _ in range(12)))
-        return results, await repository.list_artifact_jobs(artifact["id"])
-
-    results, jobs = asyncio.run(scenario())
-
-    route_ids = {result.route_job_id for result in results}
-    assert len(route_ids) == 1
-    assert None not in route_ids
-    assert sum(job["type"] == JobType.ROUTE_REVIEW.value for job in jobs) == 1
-
-
-def test_dag_advances_one_ready_phase_and_preserves_runtime_target() -> None:
-    async def scenario() -> tuple[list[str], list[dict[str, Any]], Any]:
-        policy = _policy_payload(
-            [
-                ReviewPolicyStage.STATIC,
-                ReviewPolicyStage.DIFF,
-                ReviewPolicyStage.IMPORT_GRAPH,
-                ReviewPolicyStage.RUNTIME,
-                ReviewPolicyStage.DEPENDENCY,
-            ],
-            runtime_targets=[{"astrbot": "4.26.5", "python": "3.11"}],
+        return (
+            results,
+            await repository.list_external_review_requests(artifact["id"]),
+            await repository.list_artifact_jobs(artifact["id"]),
         )
-        repository, artifact, _ = await _review_fixture(policy)
-        snapshots = {
-            ReviewPolicyStage.DIFF: StageToolSnapshot("diff-v1"),
-            ReviewPolicyStage.IMPORT_GRAPH: StageToolSnapshot("import-graph-v1"),
-            ReviewPolicyStage.RUNTIME: StageToolSnapshot("runtime-image-sha256-v1"),
-            ReviewPolicyStage.DEPENDENCY: StageToolSnapshot("dependency-db-v1"),
-        }
-        orchestrator = ReviewOrchestrator(repository, tool_snapshots=snapshots)
-        waves: list[str] = []
-        for stage_name in (
-            "diff",
-            "import_graph",
-            "runtime:4.26.5:python-3.11",
-            "dependency",
-        ):
-            result = await orchestrator.reconcile(artifact["id"])
-            jobs = await repository.list_artifact_jobs(artifact["id"])
-            new_job = next(job for job in jobs if job["id"] in result.enqueued_job_ids)
-            assert new_job["stage_name"] == stage_name
-            waves.append(stage_name)
-            await _complete_stage_job(repository, stage_name=stage_name)
-        routed = await orchestrator.reconcile(artifact["id"])
-        return waves, await repository.list_artifact_jobs(artifact["id"]), routed
 
-    waves, jobs, routed = asyncio.run(scenario())
+    results, requests, jobs = asyncio.run(scenario())
 
-    assert waves == [
-        "diff",
-        "import_graph",
-        "runtime:4.26.5:python-3.11",
-        "dependency",
-    ]
-    runtime_job = next(job for job in jobs if job["stage_name"].startswith("runtime:"))
-    assert runtime_job["payload"]["target"] == {"astrbot": "4.26.5", "python": "3.11"}
-    assert jobs[-1]["type"] == JobType.ROUTE_REVIEW.value
-    assert routed.route_job_id == jobs[-1]["id"]
-    assert set(routed.stage_states.values()) == {StageState.COMPLETED}
+    assert len(requests) == 1
+    assert requests[0]["phase"] == "pending_dispatch"
+    assert requests[0]["request_state"] == "active"
+    dispatch_jobs = [job for job in jobs if job["type"] == JobType.EXTERNAL_REVIEW_DISPATCH.value]
+    assert len(dispatch_jobs) == 1
+    assert sum(len(item.enqueued_job_ids) for item in results) == 1
+    assert all(item.stage_states["external_review"] == StageState.RUNNING for item in results)
 
 
-def test_hard_block_records_skipped_coverage_before_routing() -> None:
-    async def scenario() -> tuple[Any, list[dict[str, Any]], list[dict[str, Any]]]:
-        policy = _policy_payload(
-            [
-                ReviewPolicyStage.STATIC,
-                ReviewPolicyStage.CLAMAV,
-                ReviewPolicyStage.RUNTIME,
-                ReviewPolicyStage.DEPENDENCY,
-            ],
-            runtime_targets=[{"astrbot": "4.26.5", "python": "3.11"}],
-        )
-        repository, artifact, _ = await _review_fixture(policy)
-        orchestrator = ReviewOrchestrator(
-            repository,
-            tool_snapshots={
-                ReviewPolicyStage.CLAMAV: StageToolSnapshot("clamav-db-v1"),
-                ReviewPolicyStage.RUNTIME: StageToolSnapshot("runtime-image-v1"),
-                ReviewPolicyStage.DEPENDENCY: StageToolSnapshot("dependency-db-v1"),
-            },
-        )
+def test_orchestrator_recovers_missing_pending_dispatch_job_and_surfaces_failed_dispatch() -> None:
+    async def scenario() -> tuple[Any, Any, list[dict[str, Any]]]:
+        repository, artifact, _ = await _review_fixture(_compatible_policy_payload())
+        orchestrator = ReviewOrchestrator(repository, external_review_settings=_external_settings())
+        initial = await orchestrator.reconcile(artifact["id"])
+        assert len(initial.enqueued_job_ids) == 1
+        dispatch_job_id = initial.enqueued_job_ids[0]
+        del repository.jobs[dispatch_job_id]
+
+        recovered = await orchestrator.reconcile(artifact["id"])
+        assert len(recovered.enqueued_job_ids) == 1
+        requeued_id = recovered.enqueued_job_ids[0]
+        repository.jobs[requeued_id]["status"] = JobStatus.FAILED.value
+        repository.jobs[requeued_id]["last_error_code"] = "external_review_http_error"
+
+        failed = await orchestrator.reconcile(artifact["id"])
+        return recovered, failed, await repository.list_artifact_jobs(artifact["id"])
+
+    recovered, failed, jobs = asyncio.run(scenario())
+
+    assert recovered.stage_states["external_review"] == StageState.RUNNING
+    assert failed.stage_states["external_review"] == StageState.FAILED
+    assert failed.blocked_reason == "external_review_http_error"
+    assert len(jobs) == 1
+    assert jobs[0]["type"] == JobType.EXTERNAL_REVIEW_DISPATCH.value
+
+
+def test_terminal_request_enqueues_route_review_once_and_resets_after_retry_or_migrate() -> None:
+    async def scenario() -> tuple[list[Any], list[dict[str, Any]], Any, list[dict[str, Any]]]:
+        repository, artifact, policy = await _review_fixture(_compatible_policy_payload())
+        settings = _external_settings()
+        orchestrator = ReviewOrchestrator(repository, external_review_settings=settings)
         await orchestrator.reconcile(artifact["id"])
-        await _complete_stage_job(repository, stage_name="clamav", outcome="blocked")
-        result = await orchestrator.reconcile(artifact["id"])
+        req = (await repository.list_external_review_requests(artifact["id"]))[0]
+        await repository.update_external_review_request(
+            req["request_id"],
+            expected_state="active",
+            fields={
+                "request_state": "terminal",
+                "phase": "completed",
+                "terminal_status": "completed",
+                "terminal_reason": "",
+                "finished_at": datetime.now(UTC),
+            },
+        )
+        # Ensure clock ordering puts retry_review after finished_at
+        old_finished = repository.external_review_requests[req["request_id"]]["finished_at"]
+        repository.external_review_requests[req["request_id"]]["finished_at"] = (
+            old_finished - timedelta(seconds=10)
+        )
+
+        route_results = await asyncio.gather(
+            *(orchestrator.reconcile(artifact["id"]) for _ in range(8))
+        )
+        jobs_before_retry = await repository.list_artifact_jobs(artifact["id"])
+
+        # After retry_review, the prior terminal request is superseded by decision timestamp.
+        await repository.review_action(
+            artifact["id"],
+            action="retry_review",
+            actor={"id": "admin-1", "role": "admin"},
+            reason="重审此插件",
+            archive_sha256=artifact["archive_sha256"],
+            confirmed=True,
+            idempotency_key="retry-after-terminal",
+        )
+        # Complete the newly enqueued diff job, then reconcile should dispatch attempt 2.
+        diff_job = (await repository.claim_jobs("retry-diff-worker", 1, 60))[0]
+        assert diff_job["type"] == JobType.DIFF_GRAPH.value
+        await repository.create_review_run(
+            {
+                "artifact_id": artifact["id"],
+                "type": "diff",
+                "status": "succeeded",
+                "tool_name": "artifact-diff",
+                "tool_version": DIFF_TOOL_VERSION,
+                "policy_version_id": policy["id"],
+                "coverage": {"outcome": "completed", "stage_name": "diff"},
+            }
+        )
+        await repository.complete_job(diff_job["id"], "retry-diff-worker")
+
+        redispatched = await orchestrator.reconcile(artifact["id"])
         return (
-            result,
-            await repository.list_review_runs(artifact["id"]),
-            await repository.list_artifact_jobs(artifact["id"]),
+            route_results,
+            jobs_before_retry,
+            redispatched,
+            await repository.list_external_review_requests(artifact["id"]),
         )
 
-    result, runs, jobs = asyncio.run(scenario())
+    route_results, jobs_before_retry, redispatched, requests = asyncio.run(scenario())
 
-    assert result.stage_states["clamav"] == StageState.BLOCKED
-    assert result.stage_states["runtime"] == StageState.SKIPPED
-    assert result.stage_states["dependency"] == StageState.SKIPPED
-    skipped = [run for run in runs if (run.get("coverage") or {}).get("synthetic")]
-    assert {run["type"] for run in skipped} == {"runtime", "dependency"}
-    assert all(run["status"] == "cancelled" for run in skipped)
-    assert all(run["coverage"]["reason"] == "upstream_blocked" for run in skipped)
-    assert not any(job["type"] in {"runtime_dispatch", "dependency_scan"} for job in jobs)
-    assert sum(job["type"] == "route_review" for job in jobs) == 1
+    assert len({res.route_job_id for res in route_results}) == 1
+    assert route_results[0].route_job_id is not None
+    assert sum(j["type"] == JobType.ROUTE_REVIEW.value for j in jobs_before_retry) == 1
+    assert redispatched.route_job_id is None
+    assert redispatched.stage_states["external_review"] == StageState.RUNNING
+    assert len(redispatched.enqueued_job_ids) == 1
+    assert [req["attempt"] for req in requests] == [2, 1]
+    assert requests[0]["request_state"] == "active"
 
 
-def test_unavailable_tool_is_degraded_without_fake_success() -> None:
-    async def scenario() -> tuple[Any, list[dict[str, Any]]]:
-        policy = _policy_payload(
-            [ReviewPolicyStage.STATIC, ReviewPolicyStage.RUNTIME],
-            runtime_targets=[{"astrbot": "4.26.5", "python": "3.11"}],
+def test_succeeded_diff_job_without_run_is_marked_failed() -> None:
+    async def scenario() -> Any:
+        repository, artifact, _ = await _review_fixture(
+            _compatible_policy_payload(), with_diff=False
         )
-        repository, artifact, _ = await _review_fixture(policy)
-        orchestrator = ReviewOrchestrator(
-            repository,
-            tool_snapshots={
-                ReviewPolicyStage.RUNTIME: StageToolSnapshot(
-                    "runtime-image-v1",
-                    ready=False,
-                    reason="runner health is unknown",
-                )
-            },
-        )
-        result = await orchestrator.reconcile(artifact["id"])
-        return result, await repository.list_review_runs(artifact["id"])
-
-    result, runs = asyncio.run(scenario())
-
-    runtime = next(run for run in runs if run["type"] == "runtime")
-    assert result.stage_states["runtime"] == StageState.DEGRADED
-    assert runtime["status"] == "cancelled"
-    assert runtime["completed_at"] is not None
-    assert runtime["coverage"]["outcome"] == "degraded"
-    assert runtime["coverage"]["tool_reason"] == "runner health is unknown"
-    assert result.route_job_id is not None
-
-
-def test_malware_tools_share_a_wave_and_unavailable_tools_never_enqueue_scans() -> None:
-    async def scenario() -> tuple[Any, list[dict[str, Any]], list[dict[str, Any]]]:
-        policy = _policy_payload(
-            [
-                ReviewPolicyStage.STATIC,
-                ReviewPolicyStage.CLAMAV,
-                ReviewPolicyStage.YARA,
-            ]
-        )
-        repository, artifact, _ = await _review_fixture(policy)
-        orchestrator = ReviewOrchestrator(
-            repository,
-            tool_snapshots={
-                ReviewPolicyStage.CLAMAV: StageToolSnapshot(
-                    "clamd-instream-v1",
-                    ready=False,
-                    reason="clamav_health_unknown",
-                ),
-                ReviewPolicyStage.YARA: StageToolSnapshot(
-                    "yara-subprocess-v1:market-v1:aaaaaaaaaaaa",
-                    ready=False,
-                    reason="yara_ruleset_unavailable",
-                ),
-            },
-        )
-        result = await orchestrator.reconcile(artifact["id"])
-        return (
-            result,
-            await repository.list_review_runs(artifact["id"]),
-            await repository.list_artifact_jobs(artifact["id"]),
-        )
-
-    result, runs, jobs = asyncio.run(scenario())
-
-    assert result.stage_states["clamav"] == StageState.DEGRADED
-    assert result.stage_states["yara"] == StageState.DEGRADED
-    malware_runs = [run for run in runs if run["type"] in {"clamav", "yara"}]
-    assert {run["type"] for run in malware_runs} == {"clamav", "yara"}
-    assert all(run["status"] == "cancelled" for run in malware_runs)
-    assert all(run["coverage"]["outcome"] == "degraded" for run in malware_runs)
-    assert not any(job["type"] in {"clamav_scan", "yara_scan"} for job in jobs)
-    assert result.route_job_id is not None
-
-
-def test_ready_clamav_and_yara_jobs_are_enqueued_in_the_same_wave() -> None:
-    async def scenario() -> tuple[Any, list[dict[str, Any]]]:
-        policy = _policy_payload(
-            [
-                ReviewPolicyStage.STATIC,
-                ReviewPolicyStage.CLAMAV,
-                ReviewPolicyStage.YARA,
-            ]
-        )
-        repository, artifact, _ = await _review_fixture(policy)
-        orchestrator = ReviewOrchestrator(
-            repository,
-            tool_snapshots={
-                ReviewPolicyStage.CLAMAV: StageToolSnapshot("clamd-instream-v1"),
-                ReviewPolicyStage.YARA: StageToolSnapshot(
-                    "yara-subprocess-v1:market-v1:aaaaaaaaaaaa"
-                ),
-            },
-        )
-        result = await orchestrator.reconcile(artifact["id"])
-        return result, await repository.list_artifact_jobs(artifact["id"])
-
-    result, jobs = asyncio.run(scenario())
-
-    malware_jobs = [job for job in jobs if job["type"] in {"clamav_scan", "yara_scan"}]
-    assert {job["type"] for job in malware_jobs} == {"clamav_scan", "yara_scan"}
-    assert {job["id"] for job in malware_jobs} == set(result.enqueued_job_ids)
-    assert result.stage_states["clamav"] == StageState.RUNNING
-    assert result.stage_states["yara"] == StageState.RUNNING
-    assert result.route_job_id is None
-
-
-def test_succeeded_job_without_terminal_run_is_failed_not_completed() -> None:
-    async def scenario() -> tuple[Any, list[dict[str, Any]], list[dict[str, Any]]]:
-        policy = _policy_payload(
-            [ReviewPolicyStage.STATIC, ReviewPolicyStage.DIFF, ReviewPolicyStage.RUNTIME],
-            runtime_targets=[{"astrbot": "4.26.5", "python": "3.11"}],
-        )
-        repository, artifact, _ = await _review_fixture(policy)
-        orchestrator = ReviewOrchestrator(
-            repository,
-            tool_snapshots={
-                ReviewPolicyStage.DIFF: StageToolSnapshot("diff-v1"),
-                ReviewPolicyStage.RUNTIME: StageToolSnapshot("runtime-image-v1"),
-            },
-        )
+        orchestrator = ReviewOrchestrator(repository, external_review_settings=_external_settings())
         await orchestrator.reconcile(artifact["id"])
         claimed = await repository.claim_jobs("lost-result-worker", 1, 60)
         assert claimed[0]["stage_name"] == "diff"
         assert await repository.complete_job(claimed[0]["id"], "lost-result-worker") is True
-        result = await orchestrator.reconcile(artifact["id"])
-        return (
-            result,
-            await repository.list_review_runs(artifact["id"]),
-            await repository.list_artifact_jobs(artifact["id"]),
+        return await orchestrator.reconcile(artifact["id"])
+
+    result = asyncio.run(scenario())
+
+    assert result.stage_states == {"diff": StageState.FAILED}
+    assert result.blocked_reason == "diff_job_failed_without_run"
+
+
+def test_routing_ack_loss_is_idempotently_recovered(tmp_path: Path) -> None:
+    async def scenario() -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+        repository, artifact, policy = await _review_fixture(
+            _compatible_policy_payload(stages=["static", "diff"])
         )
-
-    result, runs, jobs = asyncio.run(scenario())
-
-    assert result.stage_states["diff"] == StageState.FAILED
-    assert result.stage_states["runtime"] == StageState.SKIPPED
-    runtime = next(run for run in runs if run["type"] == "runtime")
-    assert runtime["status"] == "cancelled"
-    assert runtime["coverage"]["reason"] == "upstream_failed"
-    assert sum(job["type"] == JobType.ROUTE_REVIEW.value for job in jobs) == 1
-
-
-def test_runtime_collect_with_wrong_dispatch_id_does_not_keep_unit_running() -> None:
-    async def scenario() -> tuple[Any, list[dict[str, Any]]]:
-        policy = _policy_payload(
-            [ReviewPolicyStage.STATIC, ReviewPolicyStage.RUNTIME, ReviewPolicyStage.DEPENDENCY],
-            runtime_targets=[{"astrbot": "4.26.5", "python": "3.12"}],
+        await repository.create_review_run(
+            {
+                "artifact_id": artifact["id"],
+                "type": "static",
+                "status": "succeeded",
+                "tool_name": "static",
+                "tool_version": "static-v3",
+                "policy_version_id": policy["id"],
+                "coverage": {"outcome": "completed", "stage_name": "static", "complete": True},
+            }
         )
-        repository, artifact, policy_record = await _review_fixture(policy)
-        runtime_tool = StageToolSnapshot("runtime-contract-v1:test")
-        orchestrator = ReviewOrchestrator(
-            repository,
-            tool_snapshots={
-                ReviewPolicyStage.RUNTIME: runtime_tool,
-                ReviewPolicyStage.DEPENDENCY: StageToolSnapshot("dependency-db-v1"),
+        await repository.create_external_review_request(
+            {
+                "request_id": "xrv_route_recover",
+                "artifact_id": artifact["id"],
+                "attempt": 1,
+                "reviewer_id": "reviewer-lab-1",
+                "policy_version_id": policy["id"],
+                "source_snapshot": {"archive_sha256": artifact["archive_sha256"]},
+                "target_snapshot": {},
+                "request_body": b"{}",
+                "request_sha256": "c" * 64,
+                "queue_deadline_at": datetime.now(UTC) + timedelta(minutes=30),
+                "deadline_at": datetime.now(UTC) + timedelta(minutes=35),
+            }
+        )
+        await repository.update_external_review_request(
+            "xrv_route_recover",
+            expected_state="active",
+            fields={
+                "request_state": "terminal",
+                "phase": "completed",
+                "terminal_status": "completed",
+                "terminal_reason": "",
+                "finished_at": datetime.now(UTC),
             },
         )
-        await orchestrator.reconcile(artifact["id"])
-        dispatch_job = next(
-            item
-            for item in await repository.claim_jobs("runtime-worker", 10, 60)
-            if item["type"] == JobType.RUNTIME_DISPATCH.value
-        )
-        run = await repository.create_review_run(
-            {
-                "artifact_id": artifact["id"],
-                "type": "runtime",
-                "status": "running",
-                "attempt": 1,
-                "tool_name": "runtime-runner",
-                "tool_version": runtime_tool.version,
-                "policy_version_id": policy_record["id"],
-                "container_image_digest": f"sha256:{'c' * 64}",
-                "astrbot_version": "4.26.5",
-                "python_version": "3.12",
-                "coverage": {
-                    "outcome": "running",
-                    "stage_name": "runtime:4.26.5:python-3.12",
-                },
-            }
-        )
-        await repository.enqueue_job(
-            {
-                "artifact_id": artifact["id"],
-                "type": JobType.RUNTIME_COLLECT.value,
-                "payload": {
-                    "stage": "runtime",
-                    "stage_name": "runtime:4.26.5:python-3.12",
-                    "dispatch_id": "runtime_wrong_dispatch",
-                    "run_id": run["id"],
-                    "poll": 0,
-                },
-                "max_attempts": 3,
-                "idempotency_key": "runtime-collect-wrong-dispatch",
-                "policy_version_id": policy_record["id"],
-                "run_id": run["id"],
-                "stage_name": "runtime:4.26.5:python-3.12",
-            }
-        )
-        assert await repository.complete_job(dispatch_job["id"], "runtime-worker")
-        result = await orchestrator.reconcile(artifact["id"])
-        return result, await repository.list_review_runs(artifact["id"])
-
-    result, runs = asyncio.run(scenario())
-
-    assert result.stage_states["runtime"] == StageState.FAILED
-    assert result.stage_states["dependency"] == StageState.SKIPPED
-    dependency = next(run for run in runs if run["type"] == "dependency")
-    assert dependency["coverage"]["reason"] == "upstream_failed"
-
-
-def test_routing_ack_loss_is_idempotently_recovered() -> None:
-    async def scenario() -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
-        repository, artifact, _ = await _review_fixture(_policy_payload([ReviewPolicyStage.STATIC]))
-        await ReviewOrchestrator(repository, tool_snapshots={}).reconcile(artifact["id"])
+        result = await ReviewOrchestrator(
+            repository, external_review_settings=_external_settings()
+        ).reconcile(artifact["id"])
+        assert result.route_job_id is not None
         claimed = await repository.claim_jobs("lost-ack-worker", 1, 60)
         assert claimed[0]["type"] == JobType.ROUTE_REVIEW.value
         runner = ArtifactJobRunner(
             repository=repository,
             storage=cast(ArtifactStorage, object()),
             prechecker=cast(ArchivePrechecker, object()),
-            scanner=cast(StaticScanner, object()),
             worker_id="routing-recovery-worker",
             lease_seconds=60,
             poll_seconds=1,
@@ -558,13 +540,13 @@ class _AttemptStage:
 def test_retry_and_expired_lease_create_new_run_attempts() -> None:
     async def run_explicit_retry() -> tuple[list[dict[str, Any]], dict[str, Any]]:
         repository, artifact, policy = await _review_fixture(
-            _policy_payload([ReviewPolicyStage.STATIC, ReviewPolicyStage.DIFF])
+            _compatible_policy_payload(), with_diff=False
         )
         job = await repository.enqueue_job(
             {
                 "artifact_id": artifact["id"],
                 "type": JobType.DIFF_GRAPH.value,
-                "payload": {"stage": "diff", "tool_version": "diff-v1"},
+                "payload": {"stage": "diff", "tool_version": DIFF_TOOL_VERSION},
                 "max_attempts": 3,
                 "idempotency_key": "explicit-retry-stage",
                 "policy_version_id": policy["id"],
@@ -579,13 +561,13 @@ def test_retry_and_expired_lease_create_new_run_attempts() -> None:
 
     async def run_lease_recovery() -> tuple[list[dict[str, Any]], dict[str, Any]]:
         repository, artifact, policy = await _review_fixture(
-            _policy_payload([ReviewPolicyStage.STATIC, ReviewPolicyStage.DIFF])
+            _compatible_policy_payload(), with_diff=False
         )
         job = await repository.enqueue_job(
             {
                 "artifact_id": artifact["id"],
                 "type": JobType.DIFF_GRAPH.value,
-                "payload": {"stage": "diff", "tool_version": "diff-v1"},
+                "payload": {"stage": "diff", "tool_version": DIFF_TOOL_VERSION},
                 "max_attempts": 3,
                 "idempotency_key": "lease-recovery-stage",
                 "policy_version_id": policy["id"],
@@ -601,7 +583,7 @@ def test_retry_and_expired_lease_create_new_run_attempts() -> None:
                 "status": "running",
                 "attempt": 1,
                 "tool_name": "diff",
-                "tool_version": "diff-v1",
+                "tool_version": DIFF_TOOL_VERSION,
                 "policy_version_id": policy["id"],
                 "coverage": {"stage_name": "diff"},
             }
@@ -631,7 +613,6 @@ def _attempt_runner(repository: InMemoryArtifactRepository) -> ArtifactJobRunner
         repository=cast(ArtifactRepository, repository),
         storage=cast(ArtifactStorage, object()),
         prechecker=cast(ArchivePrechecker, object()),
-        scanner=cast(StaticScanner, object()),
         worker_id="recovery-worker",
         lease_seconds=60,
         poll_seconds=1,

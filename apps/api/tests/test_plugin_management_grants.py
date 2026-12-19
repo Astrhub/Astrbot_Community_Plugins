@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -789,6 +790,23 @@ def test_pure_email_collaborator_all_future_submit_and_cdn_sources(tmp_path, pri
 
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr("app.main.fetch_plugin_github_metadata", metadata)
+
+            async def public_request(request: httpx.Request) -> httpx.Response:
+                assert request.method == "GET"
+                assert request.url.host == "api.github.com"
+                assert (
+                    request.url.path == "/repos/my-org/astrbot_plugin_next/contents/metadata.yaml"
+                )
+                content = base64.b64encode(
+                    "name: astrbot_plugin_next\ndesc: 协管预览简介\n".encode()
+                ).decode()
+                return httpx.Response(200, json={"content": content})
+
+            mp.setattr(
+                httpx.AsyncHTTPTransport,
+                "handle_async_request",
+                staticmethod(public_request),
+            )
             preview = client.post(
                 "/v1/plugins/submissions/metadata-preview",
                 json={
@@ -797,6 +815,7 @@ def test_pure_email_collaborator_all_future_submit_and_cdn_sources(tmp_path, pri
                 },
             )
             assert preview.status_code == 200, preview.text
+            assert preview.json()["desc"] == "协管预览简介"
             submitted = client.post(
                 "/v1/plugins/submissions",
                 json={

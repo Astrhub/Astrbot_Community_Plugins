@@ -9,7 +9,7 @@ import os
 import re
 import secrets
 import tempfile
-from collections.abc import AsyncIterable, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -366,9 +366,17 @@ class PostgresObjectStorageDriver:
         source_namespace: str = "",
         target_namespace: str = "",
         expected_sha256: str = "",
+        expected_size_bytes: int | None = None,
         content_type: str = "",
         if_absent: bool = True,
     ) -> StoredObject:
+        if expected_size_bytes is not None:
+            if (
+                not isinstance(expected_size_bytes, int)
+                or isinstance(expected_size_bytes, bool)
+                or expected_size_bytes < 0
+            ):
+                raise ObjectStorageError("object_size_mismatch", "Object size is invalid")
         validate_object_key(source_key)
         validate_object_key(target_key)
         src_ns = validate_namespace(source_namespace)
@@ -388,7 +396,9 @@ class PostgresObjectStorageDriver:
                 )
                 if src is None:
                     raise ObjectStorageError("object_missing", "Source object not found")
+                src_size = int(src["size_bytes"])
                 src_sha = str(src["sha256"])
+                validate_expected_size(expected_size_bytes, src_size)
                 validate_expected_sha256(expected_sha256, src_sha)
                 existing = await conn.fetchrow(
                     f"""
@@ -401,7 +411,10 @@ class PostgresObjectStorageDriver:
                 )
                 if existing is not None:
                     if if_absent:
-                        if str(existing["sha256"]) == src_sha:
+                        if (
+                            str(existing["sha256"]) == src_sha
+                            and int(existing["size_bytes"]) == src_size
+                        ):
                             return self._row_to_stored(existing)
                         raise ObjectStorageError(
                             "object_key_conflict",
@@ -433,7 +446,7 @@ class PostgresObjectStorageDriver:
                     self.profile_id,
                     dst_ns,
                     target_key,
-                    int(src["size_bytes"]),
+                    src_size,
                     src_sha,
                     resolved_type,
                     meta_json,
@@ -450,7 +463,52 @@ class PostgresObjectStorageDriver:
                     new_id,
                     src["id"],
                 )
+        if int(created["size_bytes"]) != src_size or str(created["sha256"]) != src_sha:
+            raise ObjectStorageError(
+                "copy_verification_failed",
+                "Copied object digest or size does not match source",
+            )
         return self._row_to_stored(created)
+
+    async def stream_object(
+        self,
+        key: str,
+        *,
+        namespace: str = "",
+        chunk_size: int = DEFAULT_CHUNK_SIZE,
+    ) -> AsyncIterator[bytes]:
+        validate_object_key(key)
+        normalized_ns = validate_namespace(namespace)
+        pool = await self._ensure_pool()
+        batch_chunks = max(1, (max(1024, int(chunk_size)) + self.chunk_size - 1) // self.chunk_size)
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                f"""
+                SELECT * FROM {self._objects_table}
+                 WHERE profile_id = $1 AND namespace = $2 AND object_key = $3
+                """,
+                self.profile_id,
+                normalized_ns,
+                key,
+            )
+            if row is None:
+                raise ObjectStorageError("object_missing", "Object not found")
+            total_chunks = int(row["chunk_count"])
+            object_id = row["id"]
+            for start_chunk in range(0, total_chunks, batch_chunks):
+                end_chunk = min(total_chunks - 1, start_chunk + batch_chunks - 1)
+                chunk_rows = await conn.fetch(
+                    f"""
+                    SELECT chunk_index, data FROM {self._chunks_table}
+                     WHERE object_id = $1 AND chunk_index BETWEEN $2 AND $3
+                     ORDER BY chunk_index ASC
+                    """,
+                    object_id,
+                    start_chunk,
+                    end_chunk,
+                )
+                for chunk_row in chunk_rows:
+                    yield bytes(chunk_row["data"])
 
     async def delete_object(self, key: str, *, namespace: str = "") -> None:
         validate_object_key(key)
@@ -531,7 +589,10 @@ class PostgresObjectStorageDriver:
                 )
                 if existing is not None:
                     if if_absent:
-                        if str(existing["sha256"]) == sha256:
+                        if (
+                            str(existing["sha256"]) == sha256
+                            and int(existing["size_bytes"]) == size_bytes
+                        ):
                             return self._row_to_stored(existing)
                         raise ObjectStorageError(
                             "object_key_conflict",

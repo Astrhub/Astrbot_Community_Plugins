@@ -1,6 +1,6 @@
 # 系统架构
 
-AstrBot Community Plugins 是一个服务端驱动的插件市场。FastAPI 负责可信控制面（市场 API、前端静态资源托管与 AstrBot 插件源）；在完整社区模式下，独立的 `artifact-worker` 负责插件包预检、静态/恶意软件/依赖/LLM 审查、不可变对象发布和通知 outbox，独立的 `runtime-runner` 负责调度一次性隔离容器。任何插件代码都不会在 API 或 `artifact-worker` 进程中执行。
+AstrBot Community Plugins 是一个服务端驱动的插件市场。FastAPI 负责可信控制面（市场 API、前端静态资源托管、AstrBot 插件源与外部审查内部回调/下载端点）；在完整社区模式下，独立的 `artifact-worker` 负责插件包预检、File Diff 生成、向独立外部审查服务签名派发与定时补查、策略重算路由、不可变对象发布和通知 outbox；实际代码扫描、YARA、OSV 依赖、出站观测、一次性容器运行时探针与模型分析均由独立的外部审查服务（`external_reviewer`）通过 External Review Protocol v1.2 完成。任何插件代码都不会在主站 API 或 `artifact-worker` 进程中执行。
 
 ## 系统全景
 
@@ -19,14 +19,14 @@ flowchart LR
         Email["邮件发送 (SMTP / Cloudflare)"]
     end
 
-    subgraph Artifact["独立审查执行面 (可选)"]
-        Worker["artifact-worker (预检 / 扫描 / 发布 / Outbox)"]
-        Runner["runtime-runner (一次性隔离容器)"]
+    subgraph Artifact["控制面执行与外部审查"]
+        Worker["artifact-worker (预检 / Diff / 派发补查 / 路由发布 / Outbox)"]
+        Reviewer["external_reviewer (独立外部审查服务 · Protocol v1.2)"]
     end
 
     subgraph Infra["基础设施"]
         PG[("PostgreSQL (业务、会话与审查数据)")]
-        Redis[("Redis (限流、验证码与加密短期 OAuth 缓存)")]
+        Redis[("Redis (限流、验证码、Nonce 去重与短期 OAuth 缓存)")]
         LocalFile[("本地 JSON 数据文件 (单进程模式)")]
         GH["GitHub API (OAuth / 元数据 / Release)"]
         Private[("私有隔离存储")]
@@ -47,8 +47,8 @@ flowchart LR
     Worker --> PG
     Worker --> CDN
     Worker --> Email
-    Runner --> PG
-    Runner --> Private
+    Worker <-->|"双向 Ed25519 派发/补查"| Reviewer
+    Reviewer -->|"签名流式下载/回调/心跳"| Router
 ```
 
 仓库包含两个应用目录：
@@ -77,9 +77,8 @@ flowchart LR
 | `openapi_filter.py` / `llms_txt.py` | 按当前登录角色过滤 `/openapi.json`（含 `components` 闭包）与生成 `/llms.txt` |
 | `env_file.py` | `.env` 文件解析与写回工具（供一次性 `/v1/setup` 使用） |
 | `schema_migrations.py` / `migrations/` | 带 SHA-256 checksum 校验与 PostgreSQL advisory lock 的版本化数据库迁移 |
-| `artifacts/` | 不可变插件包状态机、存储抽象、预检、静态/恶意软件/依赖/LLM 审查、人工复核、发布、通知与独立 `artifact-worker` |
+| `artifacts/` | 不可变插件包状态机、存储抽象、预检、Diff、外部审查协议 v1.2 客户端与内部端点、证据物化与策略路由、人工复核、发布、通知与独立 `artifact-worker` |
 | `object_storage/` | 多 Profile 通用对象存储层（本地文件系统 / SQLite / PostgreSQL 分块、S3/R2、WebDAV、CloudFlare ImgBed）、HKDF 凭据加密、用途绑定、后台迁移队列、同源公开读取与 `/packages` 历史别名兼容 |
-| `runtime_runner/` | 独立 `runtime-runner` 服务、Docker 执行器、受限安装网络校验与一次性探针入口 |
 
 ### 启动与生命周期
 
@@ -134,7 +133,7 @@ create_app(settings, store)
 
 版本化迁移另建账号扩展、持久化会话、通用对象存储与插件包审查体系表，包括 `market_oauth_identities`、`market_oauth_credentials`（由 `OAUTH_CREDENTIAL_KEY` 加密保存各平台 OAuth 访问与刷新令牌）、`market_user_sessions`（仅存会话令牌 SHA-256 哈希、信任设备标记、设备标签与固定绝对过期时间）、`market_git_repository_bindings`（记录第三方仓库归属绑定、代次与撤销/转移审计）、`market_storage_secrets`、`market_storage_profiles`、`market_storage_bindings`、`market_storage_objects`、`market_storage_url_aliases`、`market_storage_migrations`、`market_storage_migration_items`、`market_storage_blob_objects` / `market_storage_blob_chunks`（分块对象表）、`plugin_artifacts`（`source_type` 支持 `upload` / `github` / `git`）、`artifact_files`、`review_runs`、`review_findings`、`review_decisions`、`review_comments`、`review_policies`、`plugin_cdn_subscriptions`、`artifact_jobs`、`outbox_events` 与 `market_schema_migrations`。`market_plugins.repo_version` 随仓库元数据更新，`current_artifact_id` 仅由发布或下架事务更新。历史迁移脚本的 checksum 一旦被篡改，服务将拒绝启动。
 
-`plugin_cdn_review_requests` 按插件、CDN 授权代次和版本记录送审目标。`author_rereview_requests` 按账号统计重审次数，同一插件同时只允许一个作者重审请求取包。
+`plugin_cdn_review_requests` 按插件、CDN 授权代次和版本记录送审目标。`author_rereview_requests`（迁移 `020` 与 `028`）记录 Git 刷新（`git_refresh`）与手工 ZIP 重审（`reuse_existing` / `upload_new`）请求及 `request_sha256` 幂等摘要，同一插件同时只允许一个作者重审请求取包。迁移 `027` 新增 `external_review_requests`（同一 artifact 至多一个 `active` 请求）与 `external_review_reports`（按 `(request_id, sequence)` 保存逐轮报告原文与摘要），用于协调外部审查服务的异步派发、进度回调、补查与重试替换。
 
 插件协作管理由迁移 `20261211_024_plugin_management_grants.sql` 建立：`plugin_management_grants` 记录主号（`owner_user_id`）向协作者（`grantee_user_id`）发出的授权，`scope` 为 `selected`（指定插件，关联表 `plugin_management_grant_plugins`）或 `all_future`（含未来新增插件），`status` 在 `pending`、`active`、`declined`、`revoked`、`left`、`expired` 间流转；邀请默认 7 天有效（`expires_at`），读取与变更时会将过期 `pending` 归一化为 `expired`。部分唯一索引 `uq_plugin_management_grants_live (owner_user_id, grantee_user_id) WHERE status IN ('pending', 'active')` 保证同一对主号与协作者最多只有一条有效授权；两张表均对用户与插件外键设置 `ON DELETE CASCADE`。
 
@@ -145,7 +144,7 @@ create_app(settings, store)
 仅在 `PgRedisMarketStore` 中使用，承担短期缓存与限流状态（会话主存储位于 PostgreSQL `market_user_sessions`，Redis 不可用时不影响会话鉴权与登录）：
 
 - **加密短期 GitHub OAuth 授权缓存**：用于加速仓库管理权限校验，使用独立部署环境变量 `OAUTH_CREDENTIAL_KEY` 经 HKDF-SHA256 派生的 Fernet 密钥加密（不再回退 `GITHUB_CLIENT_SECRET`），TTL 不超过 8 小时，注销或会话失效时尽力同步删除；缓存缺失或过期时回退读取 `market_oauth_credentials` 中以同一独立主密钥加密保存的多平台（含 GitHub）持久化 OAuth 凭据，仅在解绑或上游返回 `401` 时撤销。
-- **验证码挑战与限流配额**：保存邮箱验证码挑战、重发冷却、每日邮件配额与接口速率限制窗口。
+- **验证码挑战、限流与外部协议 Nonce 去重**：保存邮箱验证码挑战、重发冷却、每日邮件配额、接口速率限制窗口，以及 External Review Protocol v1.2 验签后的 `(sender, kid, nonce)` 原子去重键（TTL 900 秒；Redis 不可用时外部内部端点直接返回 503，不回退进程内缓存）。
 - **旧版会话一次性迁移**：升级前遗留的明文 Redis 会话键（`astrbot_market:session:{token}`）在首次校验通过时自动迁入 PostgreSQL `market_user_sessions` 并立即删除旧键。
 
 ### 本地单文件与内存存储
@@ -390,7 +389,7 @@ create_app(settings, store)
 
 ### 构建与运行时 SEO 注入
 
-根目录 `package.json` 提供 `dev:web`、`build:web`、`dev:api`、`start:api`、`start:runtime-runner`、`test` 等快捷脚本。执行 `npm run build:web` 仅运行 `vp build` 输出标准前端静态产物，产物 `dist/index.html` 保留 `<!-- SSR_HEAD_START -->`、`<!-- SSR_HEAD_END -->` 与 `<!-- SSR_BODY -->` 占位标记。
+根目录 `package.json` 提供 `dev:web`、`build:web`、`dev:api`、`start:api`、`test` 等快捷脚本。执行 `npm run build:web` 仅运行 `vp build` 输出标准前端静态产物，产物 `dist/index.html` 保留 `<!-- SSR_HEAD_START -->`、`<!-- SSR_HEAD_END -->` 与 `<!-- SSR_BODY -->` 占位标记。
 
 FastAPI 进程（`apps/api/app/seo_render.py`）在请求期实时基于运行期 `WEB_URL` 与站点配置向模板注入页面 `<head>` 元数据、JSON-LD 与轻量语义 `#app` 骨架，并动态生成 `/sitemap.xml`（仅收录静态公开页、已上架插件和拥有已上架插件的作者，带 60 秒短缓存与写路径主动失效）和 `/robots.txt`，支持弱 `ETag`／`304` 协商缓存与 `GET`／`HEAD`。
 
@@ -408,8 +407,8 @@ API 进程默认监听 `:8787`，按路径统一分发：
 支持的部署形态：
 
 - **本地自用单进程版（`docker-compose-local.yml`）**：单容器运行 `app`，挂载单一数据卷持久化 `market-state.json` 与 `.env`，无需 PostgreSQL、Redis 与审核 Worker。
-- **完整社区版（`docker-compose.yml`）**：默认启动 `app`、`postgres` 与 `redis`；按需通过 `--profile artifacts` 启动 `artifact-worker`，通过 `--profile runtime-runner` 启动独立 `runtime-runner` 与受限包代理。API 与 Worker 均不挂载 Docker socket。
-- **裸机 systemd（`deploy/systemd/`）**：API、Worker 与 Runtime Runner 使用三个隔离的系统用户、独立 env 文件与最小文件权限，Runner 不持有 Redis、OAuth、LLM、邮件或对象存储凭据。
+- **完整社区版（`docker-compose.yml`）**：默认启动 `app`、`postgres` 与 `redis`；按需通过 `--profile artifacts` 启动 `artifact-worker`。API 与 Worker 均不挂载 Docker socket，真实代码扫描与运行时容器探针由独立部署的外部审查服务（`external_reviewer`）通过 External Review Protocol v1.2 承接。
+- **裸机 systemd（`deploy/systemd/`）**：API 与 Worker 使用隔离系统用户、独立 env 文件与最小文件权限，派发签名私钥仅配置在 Worker 侧；外部审查服务部署在独立主机或安全域，不访问主站数据库、Redis 或对象存储凭据。
 
 GitHub Actions（`.github/workflows/ci.yml`）仅按变更代码路径运行质量检查，不包含自动部署步骤。
 

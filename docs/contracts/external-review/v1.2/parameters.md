@@ -1,6 +1,6 @@
 # v1.2 运行参数
 
-本页区分两类数值：协议冻结值由契约固定，双方实现必须一致；可配置项由主站部署设置，表中的数值是初始值。初始值来自协议设计推演，不是生产实测值。
+协议冻结值由双方共同遵守。调度参数是联调初值，来自方案推演，生产取值需要依据实际排队时间和审查耗时确定。
 
 ## 协议冻结值
 
@@ -20,7 +20,7 @@
 
 `tests/test_external_review_contract.py::test_protocol_limits_match_the_frozen_values` 固定以上数值，修改任何一项都属于协议变更，需要升版本。
 
-## 可配置项
+## 调度参数建议值
 
 | 环境变量 | 初始值 | 依据 |
 | --- | --- | --- |
@@ -33,12 +33,12 @@
 | `EXTERNAL_REVIEW_RECONCILE_INTERVAL_SECONDS` | 15 | 补查起始间隔，与心跳间隔相同，使一次失联在一个间隔内被发现 |
 | `EXTERNAL_REVIEW_RECONCILE_BACKOFF_MAX_SECONDS` | 120 | 补查退避上限；在 2100 秒总期限内最多产生二十余次补查 |
 | `EXTERNAL_REVIEW_MAX_INFLIGHT` | 8 | 主站同时保持在途的审查请求数。审查端默认单执行槽，超出的请求在审查端排队，该值只限制主站一次压过去的数据量 |
-| `EXTERNAL_REVIEW_HTTP_TIMEOUT_SECONDS` | 10 | 派发、补查和心跳的单次 HTTP 超时；报文上限 1 MiB，内网 10 秒足够 |
+| `EXTERNAL_REVIEW_HTTP_TIMEOUT_SECONDS` | 10 | 单次派发、补查或心跳的 HTTP 超时，独立于任务执行时限 |
 | `EXTERNAL_REVIEW_QUEUE_WAIT_ALERT_SECONDS` | 900 | 排队告警阈值，取排队超时的一半；超过后健康状态显示告警 |
 | `EXTERNAL_REVIEW_PROGRESS_RETENTION_DAYS` | 30 | 非终态报告的保留期，与隔离包默认保留期一致；终态报告随制品长期保留 |
 
 不随配置变化的规则：`deadline_at` 在首次登记时写入派发报文，之后的补查、重复进度、服务重启和自动重派都不会延长它；排队不消耗执行预算；心跳失联先补查再决定是否重派；队列已满时遵守审查端的 `429 Retry-After`。超时分别记录为 `queue_timeout`、`execution_timeout`、`external_review_timeout`，关单后转人工并保留独立阻断。
 
-## 演练范围
+## 联调验收
 
-本次验证在隔离环境里用单个执行槽集中提交 4 个包，验证的是排队与执行分开计时、失联先补查、三类超时和队满退避这些行为，以及可控时钟覆盖的边界。它不构成生产容量或真实审查端性能的结论。
+用单个执行槽同时接收 4 个包，分别验证排队和执行计时、心跳失联后的补查、三类超时和队满退避。用可控时钟验证各截止时间前后及恰好到期时的行为。

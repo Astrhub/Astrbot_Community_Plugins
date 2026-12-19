@@ -19,6 +19,7 @@ from packaging.version import InvalidVersion, Version
 from ..config import ArtifactSettings
 from .policy import resolve_plugin_category
 
+PRECHECK_RULESET_VERSION = "precheck-v2"
 PLUGIN_NAME_PATTERN = re.compile(r"^astrbot_plugin_[a-z0-9_]+$")
 GITHUB_HOSTS = {"github.com", "www.github.com"}
 NATIVE_SUFFIXES = {
@@ -33,6 +34,7 @@ NATIVE_SUFFIXES = {
     ".o",
     ".pyd",
     ".so",
+    ".wasm",
 }
 TEXT_SUFFIXES = {
     ".cfg",
@@ -43,6 +45,7 @@ TEXT_SUFFIXES = {
     ".js",
     ".json",
     ".md",
+    ".pth",
     ".py",
     ".rst",
     ".sh",

@@ -1,54 +1,112 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
-from zoneinfo import ZoneInfo
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
 
-from app.artifacts.malware import _database_is_fresh, _parse_clamav_version
+from app.artifacts.diff import DIFF_TOOL_VERSION
+from app.artifacts.orchestration import ReviewOrchestrator
+from app.artifacts.policy import review_policy_sha256
+from app.artifacts.policy_service import ReviewPolicyService
 from app.artifacts.repository import PgArtifactRepository
 from app.artifacts.schemas import ArtifactDetailResponse
 from app.artifacts.service import public_artifact
 from app.config import load_settings
 from app.main import create_app
 from app.schema_migrations import apply_schema_migrations
+from test_artifact_orchestration import _external_settings
 from test_artifact_repository import artifact_payload, make_repository
 
 
-def test_clamd_daemon_timezone_and_actual_staleness():
-    raw = b"ClamAV 1.5.3/28131/Tue Sep 22 14:27:06 2026"
-    now = datetime(2026, 9, 22, 9, 32, 31, tzinfo=UTC)
-    corrected = _parse_clamav_version(raw, ZoneInfo("Asia/Shanghai"))
-    assert corrected.database_time == datetime(2026, 9, 22, 6, 27, 6, tzinfo=UTC)
-    assert corrected.database_time_assumed_utc is False
-    assert _database_is_fresh(corrected, now, 48)
-    assert not _database_is_fresh(_parse_clamav_version(raw), now, 48)
-    assert not _database_is_fresh(corrected, datetime(2026, 9, 25, tzinfo=UTC), 48)
-    explicit = _parse_clamav_version(raw + b" +0000", ZoneInfo("Asia/Shanghai"))
-    assert explicit.database_time.hour == 14
+def _compatible_policy_doc() -> dict:
+    return {
+        "schema_version": "1",
+        "required_stages": ["static", "diff", "archive_verify"],
+        "runtime_targets": [],
+        "limits": {
+            "cpu": 1,
+            "memory_mb": 768,
+            "pids": 128,
+            "timeout_seconds": 120,
+        },
+        "network_profiles": {"install": "pypi-only-v1", "smoke": "none"},
+        "llm": {"enabled": False},
+        "malware": {"clamav": False},
+        "dependency": {"enabled": False},
+        "routing": {"auto_approve": False, "manual_review_at": "low"},
+    }
+
+
+def _retired_policy_doc() -> dict:
+    return {
+        **_compatible_policy_doc(),
+        "required_stages": ["static", "clamav"],
+        "malware": {"clamav": True},
+    }
+
+
+async def _bind_policy(repo, artifact_id: str, policy_doc: dict | None = None) -> dict:
+    for existing in repo.policies.values():
+        if existing.get("status") == "active" and existing.get("is_default"):
+            existing["status"] = "retired"
+    doc = policy_doc or _compatible_policy_doc()
+    policy = await repo.create_review_policy(
+        {
+            "version": f"manual-policy-{len(repo.policies) + 1}",
+            "schema_version": "1",
+            "status": "active",
+            "is_default": True,
+            "policy": doc,
+            "policy_sha256": review_policy_sha256(doc),
+            "validation_summary": {"valid": True},
+        }
+    )
+    repo.artifacts[artifact_id]["policy_version_id"] = policy["id"]
+    return policy
 
 
 @pytest.mark.parametrize("state", ["scanning", "pending_review", "processing_failed"])
-def test_manual_approve_without_scan_success_is_atomic_and_idempotent(state):
+def test_manual_approve_closes_external_request_and_is_atomic_and_idempotent(state):
     async def scenario():
         repo, owner, plugin = make_repository()
         artifact = await repo.create_artifact(
             {**artifact_payload(plugin, owner), "tree_sha256": "b" * 64}
         )
         aid = artifact["id"]
+        policy = await _bind_policy(repo, aid)
         repo.artifacts[aid]["review_status"] = state
         run = await repo.create_review_run(
             {
                 "artifact_id": aid,
-                "type": "clamav",
+                "type": "archive_verify",
                 "status": "failed",
-                "error_code": "clamav_database_stale",
+                "error_code": "external_review_timeout",
             }
         )
         job = await repo.enqueue_job(
-            {"artifact_id": aid, "type": "static_scan", "idempotency_key": "scan-old"}
+            {
+                "artifact_id": aid,
+                "type": "diff_graph",
+                "stage_name": "diff",
+                "idempotency_key": "scan-old",
+            }
+        )
+        req = await repo.create_external_review_request(
+            {
+                "request_id": f"xrv_manual_{state}",
+                "artifact_id": aid,
+                "attempt": 1,
+                "reviewer_id": "reviewer-lab-1",
+                "policy_version_id": policy["id"],
+                "source_snapshot": {"archive_sha256": artifact["archive_sha256"]},
+                "target_snapshot": {},
+                "request_body": b"{}",
+                "request_sha256": "c" * 64,
+                "queue_deadline_at": datetime.now(UTC) + timedelta(minutes=30),
+                "deadline_at": datetime.now(UTC) + timedelta(minutes=35),
+            }
         )
         args = dict(
             action="manual_approve",
@@ -63,6 +121,12 @@ def test_manual_approve_without_scan_success_is_atomic_and_idempotent(state):
         )
         assert approved["review_status"] == repeated["review_status"] == "approved"
         assert repo.jobs[job["id"]]["status"] == "cancelled"
+        closed_req = await repo.get_external_review_request(req["request_id"])
+        assert closed_req is not None
+        assert closed_req["request_state"] == "terminal"
+        assert closed_req["phase"] == "cancelled"
+        assert closed_req["terminal_status"] == "manual_decided"
+        assert closed_req["terminal_reason"] == "manual_approve"
         assert len([j for j in repo.jobs.values() if j["type"] == "publish"]) == 1
         assert len(repo.decisions) == 1
         assert len(repo.outbox) == 1
@@ -73,12 +137,17 @@ def test_manual_approve_without_scan_success_is_atomic_and_idempotent(state):
         assert event["payload"]["decision_id"] in repo.decisions
         assert repo.runs[run["id"]]["status"] == "failed"
         decision = next(iter(repo.decisions.values()))
-        assert decision["metadata"]["scan_snapshot"][0]["error_code"] == "clamav_database_stale"
+        assert decision["metadata"]["scan_snapshot"][0]["error_code"] == "external_review_timeout"
         await repo.update_artifact_review_coverage(aid, {"incorrect_late_result": True})
         assert "incorrect_late_result" not in repo.artifacts[aid]["review_coverage"]
         with pytest.raises(ValueError, match="review_already_approved"):
             await repo.enqueue_job(
-                {"artifact_id": aid, "type": "clamav_scan", "idempotency_key": "late-scan"}
+                {
+                    "artifact_id": aid,
+                    "type": "diff_graph",
+                    "stage_name": "diff",
+                    "idempotency_key": "late-scan",
+                }
             )
         with pytest.raises(ValueError, match="idempotency_key_conflict"):
             await repo.review_action(aid, **{**args, "reason": "different"})
@@ -93,6 +162,7 @@ def test_core_admin_may_self_approve_but_admin_cannot():
             {**artifact_payload(plugin, owner), "tree_sha256": "b" * 64}
         )
         aid = artifact["id"]
+        await _bind_policy(repo, aid)
         repo.artifacts[aid]["review_status"] = "pending_review"
         base = dict(
             action="manual_approve",
@@ -118,27 +188,97 @@ def test_core_admin_may_self_approve_but_admin_cannot():
     asyncio.run(scenario())
 
 
-def test_retry_preserves_history_and_cannot_race_running_jobs():
+def test_retry_rejects_active_external_request_and_incompatible_policy_and_enqueues_precheck_or_diff():
     async def scenario():
         repo, owner, plugin = make_repository()
         artifact = await repo.create_artifact(
             {**artifact_payload(plugin, owner), "tree_sha256": "b" * 64}
         )
         aid = artifact["id"]
+
+        # 1. Retired policy cannot be retried directly.
+        await _bind_policy(repo, aid, _retired_policy_doc())
         repo.artifacts[aid]["review_status"] = "pending_review"
-        run = await repo.create_review_run(
-            {"artifact_id": aid, "type": "clamav", "status": "failed"}
-        )
-        job = await repo.enqueue_job(
-            {"artifact_id": aid, "type": "clamav_scan", "idempotency_key": "old"}
-        )
         args = dict(
             action="retry_review",
             actor={"id": "admin-1", "role": "admin"},
-            reason="修复时区后重试",
+            reason="重审插件包",
             archive_sha256=artifact["archive_sha256"],
             confirmed=True,
-            idempotency_key="retry-1",
+        )
+        with pytest.raises(ValueError, match="artifact_policy_incompatible"):
+            await repo.review_action(aid, **args, idempotency_key="retry-retired")
+
+        # 2. Active external review blocks retry until terminal.
+        compatible_policy = await _bind_policy(repo, aid, _compatible_policy_doc())
+        req = await repo.create_external_review_request(
+            {
+                "request_id": "xrv_active_retry_block",
+                "artifact_id": aid,
+                "attempt": 1,
+                "reviewer_id": "reviewer-lab-1",
+                "policy_version_id": compatible_policy["id"],
+                "source_snapshot": {"archive_sha256": artifact["archive_sha256"]},
+                "target_snapshot": {},
+                "request_body": b"{}",
+                "request_sha256": "c" * 64,
+                "queue_deadline_at": datetime.now(UTC) + timedelta(minutes=30),
+                "deadline_at": datetime.now(UTC) + timedelta(minutes=35),
+            }
+        )
+        with pytest.raises(ValueError, match="external_review_active"):
+            await repo.review_action(aid, **args, idempotency_key="retry-while-active")
+
+        await repo.update_external_review_request(
+            req["request_id"],
+            expected_state="active",
+            fields={
+                "request_state": "terminal",
+                "phase": "failed",
+                "terminal_status": "failed",
+                "terminal_reason": "reviewer_error",
+                "finished_at": datetime.now(UTC),
+            },
+        )
+
+        # 3. Legacy precheck ruleset (p1.1) triggers precheck re-run and preserves shadow history.
+        legacy_precheck = await repo.create_review_run(
+            {
+                "artifact_id": aid,
+                "type": "precheck",
+                "status": "succeeded",
+                "ruleset_version": "p1.1",
+                "policy_version_id": compatible_policy["id"],
+            }
+        )
+        await repo.review_action(aid, **args, idempotency_key="retry-legacy-precheck")
+        assert repo.artifacts[aid]["review_status"] == "prechecking"
+        assert repo.runs[legacy_precheck["id"]]["superseded_at"]
+        jobs = await repo.list_artifact_jobs(aid)
+        assert len(jobs) == 1 and jobs[0]["type"] == "precheck"
+
+        # 4. Valid precheck-v2 + file manifest skips precheck and enqueues diff_graph(stage="diff").
+        await repo.replace_artifact_files(
+            aid,
+            [{"path": "main.py", "size_bytes": 10, "sha256": "d" * 64, "is_text": True}],
+            "b" * 64,
+        )
+        precheck_v2 = await repo.create_review_run(
+            {
+                "artifact_id": aid,
+                "type": "precheck",
+                "status": "succeeded",
+                "ruleset_version": "precheck-v2",
+                "policy_version_id": compatible_policy["id"],
+            }
+        )
+        diff_old = await repo.create_review_run(
+            {
+                "artifact_id": aid,
+                "type": "diff",
+                "status": "failed",
+                "policy_version_id": compatible_policy["id"],
+            }
         )
         shadow = await repo.create_review_run(
             {
@@ -146,25 +286,39 @@ def test_retry_preserves_history_and_cannot_race_running_jobs():
                 "type": "runtime",
                 "tool_name": "runtime-shadow",
                 "status": "running",
+                "policy_version_id": compatible_policy["id"],
             }
         )
         dispatch = await repo.create_runtime_dispatch(
-            {"artifact_id": aid, "run_id": shadow["id"], "request": {}, "request_sha256": "c" * 64}
+            {"artifact_id": aid, "run_id": shadow["id"], "request": {}, "request_sha256": "e" * 64}
         )
-        repo.jobs[job["id"]]["status"] = "running"
+        running_job = await repo.enqueue_job(
+            {
+                "artifact_id": aid,
+                "type": "diff_graph",
+                "stage_name": "diff",
+                "idempotency_key": "running-diff",
+            }
+        )
+        repo.jobs[running_job["id"]]["status"] = "running"
+        repo.artifacts[aid]["review_status"] = "pending_review"
         with pytest.raises(ValueError, match="review_still_running"):
-            await repo.review_action(aid, **args)
-        assert not repo.decisions
-        repo.jobs[job["id"]]["status"] = "succeeded"
-        await repo.review_action(aid, **args)
-        assert repo.runs[run["id"]]["status"] == "failed"
-        assert repo.runs[run["id"]]["superseded_at"]
-        assert await repo.list_review_runs(aid) == []
+            await repo.review_action(aid, **args, idempotency_key="retry-running")
+
+        repo.jobs[running_job["id"]]["status"] = "succeeded"
+        await repo.review_action(aid, **args, idempotency_key="retry-valid-precheck")
+
+        assert repo.runs[diff_old["id"]]["superseded_at"]
+        assert not repo.runs[precheck_v2["id"]].get("superseded_at")
         assert (await repo.get_runtime_dispatch(dispatch["id"]))["status"] == "queued"
         visible = await repo.list_review_runs(aid, include_shadow=True)
-        assert [r["id"] for r in visible] == [shadow["id"]]
-        jobs = await repo.list_artifact_jobs(aid)
-        assert len(jobs) == 1 and jobs[0]["type"] == "static_scan"
+        assert {r["id"] for r in visible} == {precheck_v2["id"], shadow["id"]}
+        active_jobs = await repo.list_artifact_jobs(aid)
+        assert len(active_jobs) == 1
+        assert active_jobs[0]["type"] == "diff_graph"
+        assert active_jobs[0]["stage_name"] == "diff"
+        assert active_jobs[0]["payload"]["stage"] == "diff"
+        assert active_jobs[0]["payload"]["tool_version"] == DIFF_TOOL_VERSION
         assert repo.artifacts[aid]["review_status"] == "scanning"
 
     asyncio.run(scenario())
@@ -193,6 +347,7 @@ def test_manual_routes_and_context_do_not_require_scan_reports(tmp_path):
             repository.create_artifact({**artifact_payload(plugin, owner), "tree_sha256": "b" * 64})
         )
         aid = artifact["id"]
+        asyncio.run(_bind_policy(repository, aid))
         repository.artifacts[aid]["review_status"] = "processing_failed"
         headers = {"x-dev-github-login": "reviewer"}
         context_url = f"/v1/artifacts/{aid}/review-context"
@@ -233,8 +388,14 @@ def test_manual_routes_and_context_do_not_require_scan_reports(tmp_path):
 
 
 def test_postgres_first_release_null_and_manual_actions():
-    from test_advanced_artifact_postgres import RepositoryStore, artifact_payload as pg_payload
-    from test_advanced_artifact_postgres import begin_isolated_schema, database_url, seed_market
+    from test_advanced_artifact_postgres import (
+        RepositoryStore,
+        artifact_payload as pg_payload,
+        begin_isolated_schema,
+        database_url,
+        review_policy_payload as pg_policy_payload,
+        seed_market,
+    )
 
     async def scenario(url):
         connection, transaction = await begin_isolated_schema(url)
@@ -245,7 +406,36 @@ def test_postgres_first_release_null_and_manual_actions():
                 "UPDATE market_plugins SET repo_version='v1.0.0' WHERE id='plugin-1'"
             )
             repo = PgArtifactRepository(RepositoryStore(connection))
-            artifact = await repo.create_artifact({**pg_payload("a"), "tree_sha256": "b" * 64})
+            compatible = {
+                **pg_policy_payload("4.26.5"),
+                "required_stages": ["static", "diff"],
+                "runtime_targets": [],
+                "malware": {"clamav": False},
+                "dependency": {"enabled": False},
+            }
+            policy_service = ReviewPolicyService(repo)
+            policy_actor = {
+                "id": "reviewer-1",
+                "role": "core_admin",
+                "github_login": "reviewer",
+            }
+            draft = await policy_service.create_draft(
+                version="pg-manual-v1",
+                policy=compatible,
+                actor=policy_actor,
+                request_id="pg-manual-policy-create",
+                idempotency_key="pg-manual-policy-create",
+            )
+            policy = await policy_service.activate(
+                draft["id"],
+                actor=policy_actor,
+                request_id="pg-manual-policy-activate",
+                idempotency_key="pg-manual-policy-activate",
+                reason="Activate manual review test policy",
+            )
+            artifact = await repo.create_artifact(
+                {**pg_payload("a"), "tree_sha256": "b" * 64, "policy_version_id": policy["id"]}
+            )
             aid = artifact["id"]
             await connection.execute(
                 "UPDATE plugin_artifacts SET review_status='processing_failed' WHERE id=$1", aid
@@ -256,7 +446,7 @@ def test_postgres_first_release_null_and_manual_actions():
                 {"artifact": public_artifact(actual), "runs": [], "findings": [], "decisions": []}
             )
             assert detail.artifact.published_version == ""
-            await repo.create_review_run({"artifact_id": aid, "type": "clamav", "status": "failed"})
+            await repo.create_review_run({"artifact_id": aid, "type": "diff", "status": "failed"})
             args = dict(
                 actor={"id": "reviewer-1", "role": "admin"},
                 reason="核对完成",
@@ -288,12 +478,71 @@ def test_postgres_first_release_null_and_manual_actions():
                     "idempotency_key": "collect-shadow",
                 }
             )
-            await repo.review_action(aid, action="retry_review", idempotency_key="retry-pg", **args)
+            req = await repo.create_external_review_request(
+                {
+                    "request_id": "xrv_pg_manual_1",
+                    "artifact_id": aid,
+                    "attempt": 1,
+                    "reviewer_id": "reviewer-lab-1",
+                    "policy_version_id": policy["id"],
+                    "source_snapshot": {"archive_sha256": actual["archive_sha256"]},
+                    "target_snapshot": {},
+                    "request_body": b"{}",
+                    "request_sha256": "d" * 64,
+                    "queue_deadline_at": datetime.now(UTC) + timedelta(minutes=30),
+                    "deadline_at": datetime.now(UTC) + timedelta(minutes=35),
+                }
+            )
+            with pytest.raises(ValueError, match="external_review_active"):
+                await repo.review_action(
+                    aid, action="retry_review", idempotency_key="retry-pg-blocked", **args
+                )
+            await repo.update_external_review_request(
+                req["request_id"],
+                expected_state="active",
+                fields={
+                    "request_state": "terminal",
+                    "phase": "failed",
+                    "terminal_status": "failed",
+                    "terminal_reason": "reviewer_error",
+                    "finished_at": datetime.now(UTC),
+                },
+            )
+            retried = await repo.review_action(
+                aid, action="retry_review", idempotency_key="retry-pg", **args
+            )
+            assert retried is not None
+            assert retried["review_status"] == "prechecking"
             assert await repo.list_review_runs(aid) == []
+
+            # Simulate precheck completing so external review starts in scanning state,
+            # then verify manual_approve closes the active external request atomically.
+            await connection.execute(
+                "UPDATE plugin_artifacts SET review_status='scanning' WHERE id=$1", aid
+            )
+            await repo.create_external_review_request(
+                {
+                    "request_id": "xrv_pg_manual_2",
+                    "artifact_id": aid,
+                    "attempt": 2,
+                    "reviewer_id": "reviewer-lab-1",
+                    "policy_version_id": policy["id"],
+                    "source_snapshot": {"archive_sha256": actual["archive_sha256"]},
+                    "target_snapshot": {},
+                    "request_body": b"{}",
+                    "request_sha256": "e" * 64,
+                    "queue_deadline_at": datetime.now(UTC) + timedelta(minutes=30),
+                    "deadline_at": datetime.now(UTC) + timedelta(minutes=35),
+                }
+            )
             approved = await repo.review_action(
                 aid, action="manual_approve", idempotency_key="approve-pg", **args
             )
             assert approved["review_status"] == "approved"
+            closed_req = await repo.get_external_review_request("xrv_pg_manual_2")
+            assert closed_req is not None
+            assert closed_req["request_state"] == "terminal"
+            assert closed_req["terminal_status"] == "manual_decided"
             assert [r["id"] for r in await repo.list_review_runs(aid, include_shadow=True)] == [
                 shadow["id"]
             ]
@@ -360,33 +609,31 @@ def test_manual_approval_rejects_invalid_commands_without_side_effects(change, c
     asyncio.run(scenario())
 
 
-def test_rerun_releases_synthetic_downstream_and_routing_dedupe_keys():
-    from app.artifacts.orchestration import ReviewOrchestrator, StageToolSnapshot
-    from app.artifacts.policy import ReviewPolicyStage
-    from test_artifact_orchestration import _policy_payload, _review_fixture, _complete_stage_job
+def test_rerun_releases_routing_dedupe_keys_and_dispatches_new_external_attempt():
+    from test_artifact_orchestration import _compatible_policy_payload, _review_fixture
 
     async def scenario():
-        repo, artifact, _ = await _review_fixture(
-            _policy_payload(
-                [ReviewPolicyStage.STATIC, ReviewPolicyStage.CLAMAV, ReviewPolicyStage.RUNTIME],
-                runtime_targets=[{"astrbot": "4.26.6", "python": "3.12"}],
-            )
-        )
+        repo, artifact, policy = await _review_fixture(_compatible_policy_payload())
         aid = artifact["id"]
-        orchestrator = ReviewOrchestrator(
-            repo,
-            tool_snapshots={
-                "clamav": StageToolSnapshot("clamd-v1"),
-                "runtime": StageToolSnapshot("runtime-v1"),
+        orchestrator = ReviewOrchestrator(repo, external_review_settings=_external_settings())
+
+        await orchestrator.reconcile(aid)
+        first_req = (await repo.list_external_review_requests(aid))[0]
+        await repo.update_external_review_request(
+            first_req["request_id"],
+            expected_state="active",
+            fields={
+                "request_state": "terminal",
+                "phase": "completed",
+                "terminal_status": "completed",
+                "terminal_reason": "",
+                "finished_at": datetime.now(UTC) - timedelta(seconds=10),
             },
         )
-        await orchestrator.reconcile(aid)
-        await _complete_stage_job(repo, stage_name="clamav", outcome="degraded")
-        result = await orchestrator.reconcile(aid)
-        old_route = result.route_job_id
-        assert any(
-            run["error_code"] == "upstream_degraded" for run in await repo.list_review_runs(aid)
-        )
+        first_route = await orchestrator.reconcile(aid)
+        old_route = first_route.route_job_id
+        assert old_route is not None
+
         repo.artifacts[aid]["review_status"] = "pending_review"
         await repo.review_action(
             aid,
@@ -395,29 +642,44 @@ def test_rerun_releases_synthetic_downstream_and_routing_dedupe_keys():
             reason="修复后重跑",
             archive_sha256=artifact["archive_sha256"],
             confirmed=True,
-            idempotency_key="retry-synthetic",
+            idempotency_key="retry-external-route",
         )
         jobs = await repo.claim_jobs("rescan", 1, 60)
-        assert jobs[0]["type"] == "static_scan"
+        assert jobs[0]["type"] == "diff_graph"
+        assert jobs[0]["payload"]["stage"] == "diff"
         await repo.create_review_run(
             {
                 "artifact_id": aid,
-                "type": "static",
+                "type": "diff",
                 "status": "succeeded",
-                "coverage": {"outcome": "completed"},
+                "tool_name": "artifact-diff",
+                "tool_version": DIFF_TOOL_VERSION,
+                "policy_version_id": policy["id"],
+                "coverage": {"outcome": "completed", "stage_name": "diff"},
             }
         )
         await repo.complete_job(jobs[0]["id"], "rescan")
-        await orchestrator.reconcile(aid)
-        await _complete_stage_job(repo, stage_name="clamav")
-        result = await orchestrator.reconcile(aid)
-        assert result.waiting_on or any(
-            j["type"] == "runtime_dispatch" and j["status"] == "queued"
-            for j in await repo.list_artifact_jobs(aid)
+
+        second_dispatch = await orchestrator.reconcile(aid)
+        assert second_dispatch.route_job_id is None
+        assert len(second_dispatch.enqueued_job_ids) == 1
+        requests = await repo.list_external_review_requests(aid)
+        assert [item["attempt"] for item in requests] == [2, 1]
+
+        second_req = requests[0]
+        await repo.update_external_review_request(
+            second_req["request_id"],
+            expected_state="active",
+            fields={
+                "request_state": "terminal",
+                "phase": "completed",
+                "terminal_status": "completed",
+                "terminal_reason": "",
+                "finished_at": datetime.now(UTC),
+            },
         )
-        assert result.route_job_id != old_route
-        assert not any(
-            run.get("error_code") == "upstream_degraded" for run in await repo.list_review_runs(aid)
-        )
+        second_route = await orchestrator.reconcile(aid)
+        assert second_route.route_job_id is not None
+        assert second_route.route_job_id != old_route
 
     asyncio.run(scenario())

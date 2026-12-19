@@ -9,7 +9,7 @@
 ## 功能特性
 
 - **浏览、检索与 SEO**：插件卡片网格、关键词与模糊搜索、标签与官方分类筛选、多种排序（更新时间、星标、点赞、评论、随机）与 URL 查询分页；插件详情页（`/plugin/{username}/{name}`）与作者页（`/author/{username}`）支持独立路由、Markdown README 渲染、仓库目录浏览、文本/图片预览以及运行时 SEO 与 Sitemap；海外平台（`GitLab.com` / `Gitea`）的插件 Logo、README 仓库内图片与海外用户头像提供受限服务端代理，国内平台（Gitee / AtomGit）保持直连。
-- **可选社区源 CDN 与插件包审查**：提交插件默认关闭 CDN（通过原仓库直连安装，非 GitHub 仓库直连需 AstrBot `v4.27.0+`）；按插件开启 CDN 后，ZIP、公开 GitHub 仓库（优先采用正式 Release ZIP）或受支持第三方 OAuth 平台仓库（`source_type="git"`，按固定 commit SHA 拉取官方 HTTPS 归档）会固定为不可变 artifact 进入私有隔离区，经预检、静态分析、依赖漏洞/ClamAV/YARA/LLM 辅助审查、一次性容器运行时探针和人工复核后才发布到 CDN；管理员自有 CDN 插件可选白名单直发，在通过压缩包预检并写入审计决策后直接发布。
+- **可选社区源 CDN 与插件包审查**：提交插件默认关闭 CDN（通过原仓库直连安装，非 GitHub 仓库直连需 AstrBot `v4.27.0+`）；按插件开启 CDN 后，ZIP、公开 GitHub 仓库（优先采用正式 Release ZIP）或受支持第三方 OAuth 平台仓库（`source_type="git"`，按固定 commit SHA 拉取官方 HTTPS 归档）会固定为不可变 artifact 进入私有隔离区，经主站预检与 Diff 后签名派发至独立外部审查服务（External Review Protocol v1.2）完成静态分析/导入图、离线 YARA、OSV 依赖、出口网络观测、运行时探针与可选模型辅助审查，再由主站策略路由和人工复核后发布到 CDN；管理员自有 CDN 插件可选白名单直发，在通过压缩包预检并写入审计决策后直接发布。
 - **版本审查工作台**：`/plugin-workbench` 提供作者版本历史、文件 diff 与自动审查发现，以及管理员待审队列、评论、人工批准、重跑审查、重试发布与安全下架。
 - **插件协作管理**：主号可通过 `/v1/me/plugin-grants` 显式邀请协作者按指定插件（`selected`）或全部插件（`all_future`，含未来新增）协助管理，邀请 7 天有效；协作者可编辑展示元数据、刷新仓库、上下架、开关 CDN、上传版本、回复审查评论，`all_future` 协作者还可代主号提交新插件（插件归属主号）。协作者不能修改插件 `repo`、开启 CDN 白名单直发或参与自审批准；主号撤销、协作者退出或缩减范围后立即失效，基于协作者个人 OAuth 的 CDN 订阅会同步阻断并提醒主号重新确认。
 - **站内插件举报**：登录后可在已上架插件的详情页选择“举报插件”。管理员在工作台的“插件举报”中核查并结案，无需插件开启 CDN。
@@ -25,7 +25,7 @@
 | 层 | 技术选型 |
 | --- | --- |
 | 前端 | Vue 3.5 · Vite+（Vite Plus）· TypeScript · Naive UI · Pinia 3 · Vue Router 4 · `@unhead/vue` · `marked` + `marked-alert` + `DOMPurify` + `highlight.js` · `vue-api-playground` |
-| 后端 | Python 3.11+ · FastAPI · uvicorn · Pydantic 2 · asyncpg · redis-py（异步）· httpx · cryptography · boto3 · aiosmtplib · yara-python |
+| 后端 | Python 3.11+ · FastAPI · uvicorn · Pydantic 2 · asyncpg · redis-py（异步）· httpx · cryptography · boto3 · aiosmtplib · pillow |
 | 存储 | 完整模式：PostgreSQL（业务数据、artifact、审查任务与 outbox）+ Redis（会话与加密短期 OAuth 凭据）+ 本地私有目录或 S3/R2；本地自用模式：单文件 JSON 原子持久化 |
 | 部署与构建 | Docker Compose · systemd · uv（Python）· npm / Vite+（前端）· Puppeteer 预渲染 |
 
@@ -40,16 +40,13 @@
 ├── .vite-hooks/                # 前端 pre-commit（vp staged）与后端 pre-push（ruff）钩子
 ├── apps/
 │   ├── market-web/             # Vue 3 + Vite+ + TypeScript 前端应用
-│   └── api/                    # FastAPI 后端、artifact 审查管线、runtime-runner 与 pytest 套件
+│   └── api/                    # FastAPI 后端、artifact 审查控制面、协议客户端与 pytest 套件
 ├── deploy/
 │   ├── compose/                # Docker Compose 角色分离 env 模板（API / artifact-worker）
-│   ├── runtime-runner/         # 运行时探针隔离代理与构建脚本
 │   └── systemd/                # 裸机部署的 systemd unit 与 env 模板
-├── docs/                       # 架构、安全、运维手册与 OpenAPI 契约
-├── Dockerfile                  # 多阶段镜像（按需安装 Chromium 预渲染；api / runtime-runner 目标）
-├── Dockerfile.runtime-probe    # 固定基础镜像 digest 的一次性插件运行时探针镜像
-├── Dockerfile.runtime-proxy    # 探针受限出站包安装代理镜像
-├── docker-compose.yml          # 完整版编排（app + PostgreSQL + Redis + 可选 artifacts/runtime-runner）
+├── docs/                       # 架构、安全、运维手册、外部审查协议 v1.2 契约与 API 文档
+├── Dockerfile                  # 多阶段镜像（按需安装 Chromium 预渲染；api 目标）
+├── docker-compose.yml          # 完整版编排（app + PostgreSQL + Redis + 可选 artifacts）
 ├── docker-compose-local.yml    # 本地自用单进程版编排（仅 app，单文件持久化，无需 PG/Redis）
 ├── .env.example                # 根目录 Docker Compose 环境变量示例
 ├── SECURITY.md                 # 安全漏洞报告策略与受支持版本说明
@@ -103,7 +100,7 @@ npm --prefix apps/market-web test       # 运行前端 Vitest（vp test --run）
 | 部署模式 | 适用场景 | 外部依赖 | 核心特性 |
 | --- | --- | --- | --- |
 | **本地自用单进程版**（`docker-compose-local.yml`） | 个人自建市场与私有 AstrBot 插件源 | 无（单容器单进程） | 单文件 JSON 原子持久化、三步向导、管理员免 OAuth 直填仓库提交、跳过 Chromium 构建 |
-| **完整社区版**（`docker-compose.yml` / `systemd`） | 公开社区市场、多人协作与 CDN 分发 | PostgreSQL 16 + Redis 7 | GitHub OAuth 归属校验、不可变 artifact 审查管线、独立 Worker 与容器沙箱探针、SEO 预渲染 |
+| **完整社区版**（`docker-compose.yml` / `systemd`） | 公开社区市场、多人协作与 CDN 分发 | PostgreSQL 16 + Redis 7 | 多平台 OAuth 归属校验、不可变 artifact 审查控制面与独立 `artifact-worker`、外部审查协议 v1.2 对接、SEO 注入 |
 
 ### 方式一：Docker Compose（本地自用单进程版）
 
@@ -151,7 +148,7 @@ docker compose restart app
 docker compose down
 ```
 
-如需启用不可变插件包审查与 CDN 分发，请为 API 与 Worker 使用分离的环境文件：先从 [deploy/compose/artifact-worker.env.example](deploy/compose/artifact-worker.env.example) 复制一份不入库的私有配置，填好数据库、存储、CDN 和审查工具参数并将 `ARTIFACTS_ENABLED=true`，再启动 `artifacts` profile：
+如需启用不可变插件包审查与 CDN 分发，请为 API 与 Worker 使用分离的环境文件：先从 [deploy/compose/artifact-worker.env.example](deploy/compose/artifact-worker.env.example) 复制一份不入库的私有配置，填好数据库、存储、CDN 和 `EXTERNAL_REVIEW_*` 对端/签名配置并将 `ARTIFACTS_ENABLED=true`，再启动 `artifacts` profile：
 
 ```bash
 ARTIFACT_WORKER_ENV_FILE=/etc/astrbot-community-plugins/artifact-worker.env \
@@ -160,16 +157,16 @@ docker compose logs -f artifact-worker
 ```
 
 > [!CAUTION]
-> API 进程和 `artifact-worker` 严禁挂载 Docker socket 或直接执行插件源码。运行时烟雾测试必须通过独立的 `runtime-runner` profile 和一次性隔离容器运行，隔离边界与事故处置详见 [docs/runtime-runner.md](docs/runtime-runner.md) 与 [docs/plugin-review-operations.md](docs/plugin-review-operations.md)。
+> API 进程和 `artifact-worker` 严禁挂载 Docker socket 或直接执行插件源码。真实代码扫描与运行时烟雾测试由独立部署的外部审查服务（`external_reviewer`）通过 External Review Protocol v1.2 承接，隔离边界、维护开关与事故处置详见 [docs/runtime-runner.md](docs/runtime-runner.md) 与 [docs/plugin-review-operations.md](docs/plugin-review-operations.md)。
 
-运行时审核默认使用策略中的固定目标，也可先影子试跑，再启用按 ZIP 声明选择最低匹配稳定版。探针在同一基础镜像的独立卷中安装精确版本；AstrBot `4.26.6` 的源码对照仍固定为 `5d10e0d428b41308cc63215db00359c61ee17195`。
+运行时审核默认使用策略中的固定目标，也可先影子试跑，再启用按 ZIP 声明选择最低匹配稳定版。外部审查服务在独立卷中安装精确版本；AstrBot `4.26.6` 的源码对照仍固定为 `5d10e0d428b41308cc63215db00359c61ee17195`。
 
 > [!WARNING]
 > 升级 AstrBot 源码前必须先完成插件生命周期与工具注册路径的审计和验证，不要仅修改版本号。
 
 ### 方式三：Systemd（裸机源码部署）
 
-裸机生产部署默认采用三用户隔离模型（`astrbot-market-api`、`astrbot-market-worker`、`astrbot-runtime`）与分离的 `/etc/astrbot-community-plugins/*.env` 配置文件，共享目录通过 `astrbot-market` 组控制读写权限。详细建用户、目录权限和 rootless 容器引擎步骤见 [docs/plugin-review-operations.md](docs/plugin-review-operations.md)。
+裸机生产部署默认采用 API 与 Worker 双用户隔离模型（`astrbot-market-api`、`astrbot-market-worker`）与分离的 `/etc/astrbot-community-plugins/*.env` 配置文件，共享目录通过 `astrbot-market` 组控制读写权限，派发签名私钥仅配置在 Worker 侧。独立外部审查服务部署在隔离主机或安全域，详细部署与隔离要求见 [docs/plugin-review-operations.md](docs/plugin-review-operations.md)。
 
 ```bash
 sudo mkdir -p /opt /etc/astrbot-community-plugins
@@ -178,10 +175,8 @@ cd /opt/astrbot-community-plugins
 
 sudo cp deploy/systemd/astrbot-community-plugins-api.env.example /etc/astrbot-community-plugins/api.env
 sudo cp deploy/systemd/astrbot-artifact-worker.env.example /etc/astrbot-community-plugins/artifact-worker.env
-sudo cp deploy/systemd/astrbot-runtime-runner.env.example /etc/astrbot-community-plugins/runtime-runner.env
 sudo cp deploy/systemd/astrbot-community-plugins.service /etc/systemd/system/
 sudo cp deploy/systemd/astrbot-artifact-worker.service /etc/systemd/system/
-sudo cp deploy/systemd/astrbot-runtime-runner.service /etc/systemd/system/
 
 npm install --prefix apps/market-web
 npm run build:web
@@ -193,10 +188,8 @@ uv sync --project apps/api --no-dev
 ```bash
 sudo systemctl daemon-reload
 sudo systemctl enable --now astrbot-community-plugins
-# 仅在 ARTIFACTS_ENABLED=true 且存储/CDN 配置完整时启用：
+# 仅在 ARTIFACTS_ENABLED=true 且存储/CDN 与外部审查对端配置完整时启用：
 sudo systemctl enable --now astrbot-artifact-worker
-# 仅在 rootless engine、安装代理、最小权限数据库角色与 runner env 验证完成后启用：
-sudo systemctl enable --now astrbot-runtime-runner
 ```
 
 > [!IMPORTANT]
@@ -388,7 +381,7 @@ uv run --project apps/api --directory apps/api pre-commit install --hook-type pr
 - [安全策略与漏洞上报（SECURITY.md）](SECURITY.md)：受支持版本、私有安全公告通道与安全联系邮箱
 - [系统架构（docs/architecture.md）](docs/architecture.md)：模块划分、数据模型与端点清单
 - [安全模型（docs/security.md）](docs/security.md)：认证、会话、权限与存储边界
-- [运行时探针设计（docs/runtime-runner.md）](docs/runtime-runner.md)：容器隔离与受限网络代理
+- [外部运行时探针与选版契约（docs/runtime-runner.md）](docs/runtime-runner.md)：外部审查运行时隔离边界、选版与协议要求
 - [插件审查运维手册（docs/plugin-review-operations.md）](docs/plugin-review-operations.md)：生产部署、健康度门控与事故处置
 
 ## 许可

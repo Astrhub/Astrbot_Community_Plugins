@@ -185,6 +185,8 @@ def filter_openapi_by_role(schema: dict[str, Any], role: str) -> dict[str, Any]:
 
     filtered_paths: dict[str, Any] = {}
     for path, path_item in schema.get("paths", {}).items():
+        if str(path).startswith("/v1/internal/artifacts/"):
+            continue
         if not isinstance(path_item, dict):
             continue
         path_meta: dict[str, Any] = {}
