@@ -110,6 +110,7 @@ ARTIFACT_WORKER_ENV_FILE=/etc/astrbot-community-plugins/artifact-worker.env \
 - **相关接口**：工作台通过 `GET /v1/artifacts/{id}/review-context` 获取基础版本与决定信息，通过 `POST /v1/admin/artifacts/{id}/review-action` 提交 `comment`、`manual_approve` 或 `retry_review` 操作（需携带理由、包 SHA-256 与幂等键，后两者还需 `confirmed=true`）。上述接口均返回 `private, no-store`。
 - **管理员重跑原包**：发起重跑前可调用 `GET /v1/admin/artifacts/{id}/retry-review-preview` 预览影响范围。重跑使用原包和原策略，保留历史报告，将旧任务与报告标记为已被替代；若缺少预检、预检规则版本变化或策略迁移导致证据不再适用则重新预检，否则从 `diff_graph`（`stage=diff`）重新开始。存在在途 `artifact_jobs` 或有效 `external_review_requests` 时拒绝重跑；若版本仍绑定含 ClamAV 或旧本地 LLM 阶段的退役策略，须先由核心管理员显式调用 `migrate-policy` 后再重跑。
 - **作者重审（Git 与 ZIP 模式）**：只有插件所有者或持有该插件有效协管授权的用户才能发起，管理员身份不自动授予此权限。Git 来源版本通过 `POST /v1/artifacts/{id}/author-rereview` 发起（缺省 `mode=git_refresh`），需绑定对应 Git 平台有效账号，从登记仓库默认分支重新取包并更新 Git 观测；手工上传的 ZIP 版本支持两种显式模式——向 `POST /v1/artifacts/{id}/author-rereview` 传 `mode=reuse_existing` 复用现有隔离包（`archive_root_id`）重新校验并创建新批次，或向 `POST /v1/plugins/{plugin_id}/artifacts/upload` 传 `mode=upload_new`、`target_artifact_id`、`idempotency_key` 与新 `.zip` 文件（ZIP 模式不伪造 Git 观测、commit 或仓库授权）。三种模式共用 `author_rereview_requests`、`(actor_id, request_key)` 幂等（同键不同请求摘要返回 `409`）、每插件单个 `fetching` 预留以及跨插件滚动 3600 秒 5 次重审额度（重放不重复扣额，超出返回 `429` 和 `Retry-After`）。新批次成功后才替代旧候选，失败不撤回原记录；已批准、已发布、已撤回或已替代的目标不可覆盖。重审及被替代版本的未过审状态只记站内通知，批准、发布仍按原邮件偏好投递。
+- **上传重试**：在 HTTPS 工作台中，如果上传新 ZIP 时连接中断，重新选择相同内容会复用幂等键。换包后即使文件名和大小不变，也会生成新键。
 - **历史 ClamAV 时区字段说明**：历史记录中的 `clamav` 告警及 `ARTIFACT_CLAMAV_TIMEZONE` 配置语义仅用于理解过往只读数据；主站新版本已移除本地 ClamAV 执行器配置与运行路径。
 
 ## 策略变更与回滚
@@ -117,7 +118,7 @@ ARTIFACT_WORKER_ENV_FILE=/etc/astrbot-community-plugins/artifact-worker.env \
 所有策略写操作均要求新的请求 ID、稳定的幂等键与人工操作原因，推荐按以下流程变更：
 
 1. 基于当前生效策略（active policy）新建草稿版本，不直接修改历史快照。
-2. 执行策略校验，逐项处理 schema、跨字段一致性、工具就绪状态与脱敏 diff 中报告的问题。
+2. 执行策略校验，逐项处理 schema、跨字段一致性、工具就绪状态与脱敏 diff 中报告的问题。运行时目标必须配对检查 OSV，即使旧策略关闭了依赖检查，也需要有效的漏洞库时间戳和一致的 SBOM 摘要。
 3. 激活新策略后，持续观察任务队列堆积、各阶段失败率、转人工比例与路由分布；已提交的既有 artifact 会保持其提交时绑定的策略快照。
 4. 发现回归时，对先前已停用（retired）的策略执行回滚；服务会重新校验目标版本与工具就绪状态，通过后原子替换当前生效策略。
 5. 仅在没有可用替代策略的极端场景下停用当前策略；停用会阻止新 artifact 绑定有效策略，不应作为常规暂停手段。

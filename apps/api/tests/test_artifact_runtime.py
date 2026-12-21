@@ -618,6 +618,12 @@ def test_configured_runtime_stays_degraded_until_real_health_is_reported() -> No
                     "version": "runtime-runner-v1",
                     "data_updated_at": "",
                 },
+                "osv_dependency": {
+                    "ready": True,
+                    "reason": "",
+                    "version": "osv-v1",
+                    "data_updated_at": datetime.now(UTC).isoformat(),
+                },
             },
             ttl_seconds=30,
             capacity=1,

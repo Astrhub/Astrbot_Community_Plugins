@@ -503,7 +503,7 @@ async def check_external_reviewer_readiness(
     freshness_targets: list[tuple[str, int]] = []
     if policy.malware.yara_ruleset or ReviewPolicyStage.YARA in policy.required_stages:
         freshness_targets.append(("yara_offline", policy.malware.max_database_age_hours))
-    if policy.dependency.enabled or ReviewPolicyStage.DEPENDENCY in policy.required_stages:
+    if "osv_dependency" in required_components:
         freshness_targets.append(("osv_dependency", policy.dependency.max_data_age_hours))
 
     for component_name, max_age_hours in freshness_targets:
@@ -530,7 +530,7 @@ async def check_external_reviewer_readiness(
 
 
 def _required_external_components(policy: ReviewPolicyV1) -> tuple[str, ...]:
-    required = set(policy.required_stages)
+    required = set(policy.external_stages)
     components: list[str] = []
     if ReviewPolicyStage.ARCHIVE_VERIFY in required:
         components.append("archive_verify")

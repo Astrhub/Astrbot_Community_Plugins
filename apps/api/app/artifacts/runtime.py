@@ -305,6 +305,11 @@ class ArtifactRuntime:
         except ValidationError:
             reasons.append("active_policy_schema_invalid")
         if policy_model:
+            if (
+                policy_model.metadata_runtime
+                and not self.config.external_review.runtime_image_digest
+            ):
+                reasons.append("runtime_image_digest_missing")
             summary = dict(active.get("validation_summary") or {})
             if summary.get("valid") is not True:
                 reasons.append("active_policy_not_validated")
@@ -497,7 +502,7 @@ def _finalize_review_status(
     components["policy"] = policy
     extra_not_ready = False
     if policy_model:
-        required = set(policy_model.required_stages)
+        required = set(policy_model.external_stages)
         policy_tools = {
             "runtime": (
                 ReviewPolicyStage.RUNTIME in required
@@ -725,7 +730,7 @@ def _resolved_tool_health(
     if policy is None:
         return result
 
-    required = set(policy.required_stages)
+    required = set(policy.external_stages)
     enabled = {
         "runtime": (
             ReviewPolicyStage.RUNTIME in required

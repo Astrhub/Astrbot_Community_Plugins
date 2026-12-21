@@ -340,18 +340,7 @@ def _required_unit_results(
 ) -> tuple[tuple[RoutingUnitResult, ...], tuple[str, ...]]:
     official_targets = runtime_units(policy, selection)
     expected: list[tuple[str, str, str, str, str]] = []
-    stages = list(policy.required_stages)
-    # External runtime probes always include OSV, even for policies predating paired checks.
-    if (
-        ReviewPolicyStage.RUNTIME in stages
-        and ReviewPolicyStage.DEPENDENCY not in stages
-        and any(
-            run.get("type") == "runtime" and (run.get("coverage") or {}).get("target_role")
-            for run in runs
-        )
-    ):
-        stages.append(ReviewPolicyStage.DEPENDENCY)
-    for stage in stages:
+    for stage in policy.external_stages:
         if stage is ReviewPolicyStage.RUNTIME:
             expected.extend(
                 (
@@ -491,8 +480,7 @@ def _verify_paired_dependency_unit(
         )
     dep_sbom = _extract_sbom_sha256(dep_run)
     rt_sbom = _extract_sbom_sha256(runtime_run)
-    # Require matching SBOM digests whenever either run carries an SBOM hash.
-    if (dep_sbom or rt_sbom) and dep_sbom != rt_sbom:
+    if not dep_sbom or dep_sbom != rt_sbom:
         return RoutingUnitResult(
             name=unit.name,
             run_type=unit.run_type,
@@ -502,7 +490,9 @@ def _verify_paired_dependency_unit(
             complete=False,
             tool_name=unit.tool_name,
             tool_version=unit.tool_version,
-            error_code="dependency_sbom_mismatch",
+            error_code=(
+                "dependency_sbom_mismatch" if dep_sbom and rt_sbom else "dependency_sbom_missing"
+            ),
         )
     return unit
 

@@ -1234,7 +1234,7 @@ def _build_required_checks(
     policy: ReviewPolicyV1,
     runtime_targets: tuple[RuntimeTargetRef, ...],
 ) -> tuple[CheckId, ...]:
-    required = set(policy.required_stages)
+    required = set(policy.external_stages)
     checks: list[CheckId] = []
 
     def _add(item: CheckId) -> None:
@@ -1249,9 +1249,7 @@ def _build_required_checks(
         _add(CheckId.YARA_OFFLINE)
 
     has_official_targets = any(target.role != "shadow" for target in runtime_targets)
-    if has_official_targets and (
-        ReviewPolicyStage.RUNTIME in required or ReviewPolicyStage.DEPENDENCY in required
-    ):
+    if has_official_targets and ReviewPolicyStage.RUNTIME in required:
         _add(CheckId.RUNTIME)
         _add(CheckId.OSV_DEPENDENCY)
 
@@ -1341,8 +1339,6 @@ def _utc_dt(value: Any) -> datetime | None:
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=UTC)
     return parsed.astimezone(UTC)
-
-
 
 
 __all__ = [

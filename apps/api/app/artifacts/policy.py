@@ -458,6 +458,18 @@ class ReviewPolicyV1(FrozenPolicyModel):
     )
     routing: RoutingPolicy
 
+    @property
+    def external_stages(self) -> tuple[ReviewPolicyStage, ...]:
+        """Pair runtime and OSV for official targets without changing the saved policy."""
+        stages = self.required_stages
+        runtime = ReviewPolicyStage.RUNTIME
+        dependency = ReviewPolicyStage.DEPENDENCY
+        if runtime in stages and dependency not in stages:
+            return (*stages, dependency)
+        if dependency in stages and self.runtime_targets and runtime not in stages:
+            return (*stages, runtime)
+        return stages
+
     @field_validator("required_stages")
     @classmethod
     def normalize_required_stages(

@@ -63,7 +63,8 @@ class PrecheckStage:
         metadata_policy = parsed_policy.metadata_runtime
         if metadata_policy and not self.image_digest:
             return StageOutcome.terminal_failure(
-                "runtime_image_digest_missing", "Worker requires EXTERNAL_REVIEW_RUNTIME_IMAGE_DIGEST"
+                "runtime_image_digest_missing",
+                "Worker requires EXTERNAL_REVIEW_RUNTIME_IMAGE_DIGEST",
             )
         policy_version_id = str(context.artifact["policy_version_id"])
         run_fields = {

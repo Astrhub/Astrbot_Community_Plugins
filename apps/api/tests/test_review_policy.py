@@ -361,9 +361,11 @@ def test_external_compatibility_distinguishes_historical_and_new_policies() -> N
     historical = ReviewPolicyV1.model_validate(policy_payload())
     compatible, incompatible = policy_is_external_compatible(historical)
     assert compatible is False
-    assert set(incompatible) == {"malware.clamav"}
+    assert set(incompatible) == {"malware.clamav", "llm.enabled", "category.enabled"}
     assert [issue["code"] for issue in retired_policy_issues(historical)] == [
-        "retired_policy_clamav"
+        "retired_policy_clamav",
+        "retired_policy_llm",
+        "retired_policy_category",
     ]
 
     modern_doc = {

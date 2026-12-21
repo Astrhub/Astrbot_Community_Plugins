@@ -116,6 +116,7 @@ def _runs() -> list[dict[str, Any]]:
                 "complete": True,
             },
         },
+        _dependency_run(),
     ]
 
 
@@ -189,13 +190,14 @@ def test_clean_result_still_requires_manual_review_when_auto_approve_is_disabled
     assert result.kind is RouteKind.MANUAL_REVIEW
     assert result.target_status == ReviewStatus.PENDING_REVIEW.value
     assert "auto_approve_disabled" in result.reason_codes
-    assert result.input_run_ids == ("run-runtime", "run-static")
+    assert result.input_run_ids == ("run-dependency", "run-runtime", "run-static")
     assert len(result.coverage_sha256) == 64
 
 
 def test_external_runtime_requires_matching_osv_even_with_dependency_disabled() -> None:
     policy = _policy(auto_approve=True)
-    runs = _runs()
+    runs = _runs()[:2]
+    assert _evaluate(policy=policy, runs=runs).kind is RouteKind.MANUAL_REVIEW
     runs[1]["coverage"]["target_role"] = "fixed"
     assert _evaluate(policy=policy, runs=runs).kind is RouteKind.MANUAL_REVIEW
     runs.append(_dependency_run(sbom_sha256="f" * 64))
@@ -218,7 +220,6 @@ def test_clean_complete_runtime_and_dependency_policy_can_auto_approve() -> None
     )
     runs = [
         *_runs(),
-        _dependency_run(),
         {
             "id": "run-archive",
             "artifact_id": "artifact-routing-v1",
@@ -267,7 +268,7 @@ def test_paired_runtime_and_dependency_rejects_missing_or_mismatched_sbom() -> N
     # Mismatched SBOM digest -> dependency degraded with dependency_sbom_mismatch.
     mismatched = _evaluate(
         policy=policy,
-        runs=[*_runs(), _dependency_run(sbom_sha256="f" * 64)],
+        runs=[*_runs()[:2], _dependency_run(sbom_sha256="f" * 64)],
     )
     assert mismatched.kind is RouteKind.MANUAL_REVIEW
     assert "required_stage_degraded" in mismatched.reason_codes
@@ -275,6 +276,17 @@ def test_paired_runtime_and_dependency_rejects_missing_or_mismatched_sbom() -> N
         unit for unit in mismatched.coverage["required_units"] if unit["run_type"] == "dependency"
     )
     assert dep_mismatch["error_code"] == "dependency_sbom_mismatch"
+
+    runs = _runs()
+    for run in runs[1:]:
+        del run["coverage"]["sbom_sha256"]
+        del run["dependency_snapshot_sha256"]
+    missing = _evaluate(policy=policy, runs=runs)
+    assert missing.kind is RouteKind.MANUAL_REVIEW
+    assert any(
+        unit["error_code"] == "dependency_sbom_missing"
+        for unit in missing.coverage["required_units"]
+    )
 
 
 def test_archive_verify_and_egress_observation_deterministic_gates() -> None:
@@ -482,20 +494,23 @@ def test_runtime_matrix_uses_exact_run_versions_with_production_coverage_shape()
     runs = _runs()
     runs.append(
         {
-            **deepcopy(runs[-1]),
+            **deepcopy(runs[1]),
             "id": "run-runtime-4-27",
             "astrbot_version": "4.27.0",
         }
     )
+    runs.append(_dependency_run(run_id="run-dependency-4-27", astrbot="4.27.0"))
 
-    complete = _evaluate(policy=ReviewPolicyV1.model_validate(policy_data), runs=runs)
-    missing_target = _evaluate(
-        policy=ReviewPolicyV1.model_validate(policy_data),
-        runs=runs[:2],
-    )
+    policy = ReviewPolicyV1.model_validate(policy_data)
+    without_second_pair = _evaluate(policy=policy, runs=runs[:-1])
+    assert without_second_pair.kind is RouteKind.MANUAL_REVIEW
+    complete = _evaluate(policy=policy, runs=runs)
+    missing_target = _evaluate(policy=policy, runs=runs[:3])
 
     assert complete.kind is RouteKind.AUTO_APPROVE
-    assert complete.input_run_ids == ("run-runtime", "run-runtime-4-27", "run-static")
+    assert complete.input_run_ids == (
+        "run-dependency", "run-dependency-4-27", "run-runtime", "run-runtime-4-27", "run-static"
+    )
     assert missing_target.kind is RouteKind.MANUAL_REVIEW
     assert "runtime:4.27.0:python-3.12" in missing_target.coverage["missing_units"]
 
@@ -672,8 +687,9 @@ def test_completed_import_graph_with_incomplete_coverage_does_not_block_without_
     assert without_llm.reason_codes == ("all_auto_approve_gates_passed",)
 
     degraded_runs = deepcopy(runs)
-    degraded_runs[2]["status"] = "failed"
-    degraded_runs[2]["coverage"]["outcome"] = "degraded"
+    diff = next(run for run in degraded_runs if run["type"] == "diff")
+    diff["status"] = "failed"
+    diff["coverage"]["outcome"] = "degraded"
     degraded_without_llm = _evaluate(
         policy=ReviewPolicyV1.model_validate(policy_data),
         runs=degraded_runs,
@@ -987,7 +1003,7 @@ def test_atomic_auto_approve_is_idempotent_and_enqueues_existing_publish_job() -
     assert {item["review_status"] for item in results} == {"approved"}
     assert [item["action"] for item in decisions] == ["auto_approve"]
     assert decisions[0]["source"] == "policy"
-    assert decisions[0]["input_run_ids"] == ["run-runtime", "run-static"]
+    assert decisions[0]["input_run_ids"] == ["run-dependency", "run-runtime", "run-static"]
     assert len(decisions[0]["coverage_sha256"]) == 64
     assert [item["type"] for item in jobs] == ["publish"]
     assert jobs[0]["idempotency_key"].startswith("publish:")
@@ -1151,7 +1167,7 @@ def test_routing_stage_auto_rejects_deterministic_critical_with_audit_inputs(
     assert decision["action"] == "auto_reject"
     assert decision["source"] == "policy"
     assert decision["input_fingerprints"] == ["deterministic-critical-route"]
-    assert decision["input_run_ids"] == ["run-runtime", "run-static"]
+    assert decision["input_run_ids"] == ["run-dependency", "run-runtime", "run-static"]
     assert decision["metadata"]["routing"]["route"] == "auto_reject"
     assert alert["payload"]["critical"] is True
     assert alert["payload"]["risk_level"] == "critical"

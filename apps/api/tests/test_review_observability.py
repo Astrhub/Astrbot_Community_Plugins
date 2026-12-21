@@ -141,6 +141,12 @@ def test_runtime_readiness_uses_shared_live_heartbeat_not_api_process_state() ->
                     "version": "ast-v1",
                     "data_updated_at": "",
                 },
+                "osv_dependency": {
+                    "ready": True,
+                    "reason": "",
+                    "version": "osv-v1",
+                    "data_updated_at": datetime.now(UTC).isoformat(),
+                },
             },
             ttl_seconds=30,
             capacity=2,

@@ -674,11 +674,13 @@ def test_external_report_materialization_verifies_py006_flow_and_redacts_secrets
                 "severity": "high",
                 "category": "download_and_execute",
                 "path": "main.py",
-                "line_start": 4,
+                "line_start": 2,
                 "line_end": 4,
                 "file_sha256": file_sha,
                 "message": "Downloads payload and executes with Bearer sk-secret-token-value1234",
-                "evidence_excerpt": "flow_confirmed=true; 响应来源：line 2；执行入口：line 4",
+                "evidence_excerpt": (
+                    '{"source":"response_body","source_line":2,"sink":"execution","sink_line":4}'
+                ),
                 "deterministic": True,
             },
             {
@@ -691,7 +693,7 @@ def test_external_report_materialization_verifies_py006_flow_and_redacts_secrets
                 "line_end": 7,
                 "file_sha256": file_sha,
                 "message": "Unconfirmed version lookup",
-                "evidence_excerpt": "flow_confirmed=false; unconfirmed lookup",
+                "evidence_excerpt": "flow_confirmed=true; unconfirmed lookup",
                 "deterministic": True,
             },
         ],
@@ -705,7 +707,7 @@ def test_external_report_materialization_verifies_py006_flow_and_redacts_secrets
         artifact_files=files,
         precheck_selection_data={},
     )
-    confirmed = next(item for item in evidence.findings if item["line_start"] == 4)
+    confirmed = next(item for item in evidence.findings if item["line_start"] == 2)
     unconfirmed = next(item for item in evidence.findings if item["line_start"] == 7)
     assert (confirmed["severity"], confirmed["deterministic"]) == ("critical", True)
     assert (unconfirmed["severity"], unconfirmed["deterministic"]) == ("medium", False)
@@ -1034,11 +1036,13 @@ def test_external_deterministic_critical_finding_auto_rejects_in_routing(tmp_pat
                     "severity": "critical",
                     "category": "download_and_execute",
                     "path": "main.py",
-                    "line_start": 3,
+                    "line_start": 2,
                     "line_end": 3,
                     "file_sha256": main_file["sha256"],
                     "message": "Downloads payload and executes it",
-                    "evidence_excerpt": "flow_confirmed=true",
+                    "evidence_excerpt": (
+                        '{"source":"response_body","source_line":2,"sink":"execution","sink_line":3}'
+                    ),
                     "deterministic": True,
                 }
             ]
