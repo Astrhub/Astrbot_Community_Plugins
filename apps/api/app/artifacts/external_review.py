@@ -433,7 +433,9 @@ def build_retry_request(
         for name in ("source", "base_source"):
             source = data.get(name)
             if source:
-                source["download_path"] = archive_download_path(request_id, source["archive_sha256"])
+                source["download_path"] = archive_download_path(
+                    request_id, source["archive_sha256"]
+                )
         request = ReviewRequest.model_validate(data)
     except ValidationError as exc:
         raise ExternalReviewProtocolError(

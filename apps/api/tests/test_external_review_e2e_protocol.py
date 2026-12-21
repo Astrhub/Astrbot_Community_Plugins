@@ -672,7 +672,12 @@ async def open_e2e_harness(
         api_env = {
             key: value for key, value in env_map.items() if not key.startswith("EXTERNAL_REVIEW_")
         }
-        for name in ("REVIEWER_ID", "PEER_PUBLIC_KEYS", "CALLBACK_MAX_BYTES", "HEARTBEAT_MAX_BYTES"):
+        for name in (
+            "REVIEWER_ID",
+            "PEER_PUBLIC_KEYS",
+            "CALLBACK_MAX_BYTES",
+            "HEARTBEAT_MAX_BYTES",
+        ):
             key = f"EXTERNAL_REVIEW_{name}"
             api_env[key] = env_map[key]
         api_env["EXTERNAL_REVIEW_MAX_ATTEMPTS"] = "1"

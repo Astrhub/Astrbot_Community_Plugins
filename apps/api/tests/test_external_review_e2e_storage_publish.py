@@ -705,7 +705,10 @@ def test_e2e_whitelist_fallback_cdn_toggle_and_orphan_quarantine_cleanup(
                        id, actor_id, request_key, plugin_id, target_id, listing_version,
                        listing_version_updated_at, state
                    ) VALUES ('unrelated', $1, $2, $3, $4, 'v2.0.0', now(), 'fetching')""",
-                h.developer_user["id"], uuid.uuid4(), plugin["id"], art_v2["id"],
+                h.developer_user["id"],
+                uuid.uuid4(),
+                plugin["id"],
+                art_v2["id"],
             )
             deleted = await cleanup_failed_quarantine_object(
                 repository=h.worker_repo,

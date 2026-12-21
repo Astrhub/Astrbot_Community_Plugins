@@ -72,6 +72,7 @@ def _parse_ts(value: Any) -> datetime:
 # 验收组 3：排队、补查、超时、429 退避与 8 组审查结果路由
 # ==============================================================================
 
+
 def test_workers_share_dispatch_capacity_and_prune_only_finished_progress(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -605,16 +606,20 @@ def test_e2e_eight_review_outcome_vectors_and_routing(
                 )
                 if scenario_name == "py006_confirmed":
                     original = report.findings[0]
-                    unrelated = original.model_copy(update={
-                        "message": "response_body_to_exec",
-                        "evidence_excerpt": "flow_confirmed=true",
-                    })
-                    model = original.model_copy(update={
-                        "check_id": CheckId.TRIAGE_SMALL_LLM,
-                        "message": "model suggestion",
-                        "deterministic": False,
-                        "confidence": 0.9,
-                    })
+                    unrelated = original.model_copy(
+                        update={
+                            "message": "response_body_to_exec",
+                            "evidence_excerpt": "flow_confirmed=true",
+                        }
+                    )
+                    model = original.model_copy(
+                        update={
+                            "check_id": CheckId.TRIAGE_SMALL_LLM,
+                            "message": "model suggestion",
+                            "deterministic": False,
+                            "confidence": 0.9,
+                        }
+                    )
                     report = report.model_copy(update={"findings": (original, unrelated, model)})
                 cb = await h.peer.send_callback(
                     report,

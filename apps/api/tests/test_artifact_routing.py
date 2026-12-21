@@ -509,7 +509,11 @@ def test_runtime_matrix_uses_exact_run_versions_with_production_coverage_shape()
 
     assert complete.kind is RouteKind.AUTO_APPROVE
     assert complete.input_run_ids == (
-        "run-dependency", "run-dependency-4-27", "run-runtime", "run-runtime-4-27", "run-static"
+        "run-dependency",
+        "run-dependency-4-27",
+        "run-runtime",
+        "run-runtime-4-27",
+        "run-static",
     )
     assert missing_target.kind is RouteKind.MANUAL_REVIEW
     assert "runtime:4.27.0:python-3.12" in missing_target.coverage["missing_units"]

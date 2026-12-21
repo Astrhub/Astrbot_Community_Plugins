@@ -168,7 +168,8 @@ def test_e2e_roles_self_approval_and_core_admin_policy_migration(
                 )
                 assert mig_forbidden.status_code == 403
                 assert set(mig_forbidden.headers.get_list("cache-control", split_commas=True)) == {
-                    "private", "no-store"
+                    "private",
+                    "no-store",
                 }
 
             # 4. Retired ClamAV+LLM policy snapshot incompatibility & core-admin migration.
@@ -281,7 +282,8 @@ def test_e2e_roles_self_approval_and_core_admin_policy_migration(
                 )
                 assert migrated.status_code == 200, migrated.text
                 assert set(migrated.headers.get_list("cache-control", split_commas=True)) == {
-                    "private", "no-store"
+                    "private",
+                    "no-store",
                 }
                 assert migrated.json()["artifact"]["policy_version_id"] == active_policy["id"]
 
