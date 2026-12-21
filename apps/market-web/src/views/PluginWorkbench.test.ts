@@ -879,28 +879,11 @@ describe("plugin report workbench", () => {
 });
 
 describe("collaborator rereview and external review integration", () => {
-  it("passes delegated plugin IDs to AuthorRereviewPanel for ZIP reuse_existing", async () => {
+  it.each(["user", "admin"] as const)("shows delegated ZIP rereview for %s", async (role) => {
     const pinia = createPinia();
     const auth = useAuthStore(pinia);
-    const plugins = usePluginStore(pinia);
-    auth.currentUser = { id: "collab-user", role: "user", is_developer: false };
+    auth.currentUser = { id: "collab-user", role, is_developer: false };
     vi.spyOn(auth, "loadCurrentUser").mockResolvedValue();
-    vi.spyOn(plugins, "loadMyPlugins").mockResolvedValue([]);
-    plugins.myDelegatedPlugins = [
-      {
-        id: "astrbot_plugin_collab",
-        name: "astrbot_plugin_collab",
-        display_name: "协作插件",
-        version: "1.0.0",
-        logo: "",
-        tags: [],
-        category: "utility",
-        stars: 0,
-        likes: 0,
-        comments_count: 0,
-        list_index: 0,
-      },
-    ];
     const zipArtifact = {
       ...artifact("zip-1", "astrbot_plugin_collab"),
       owner_user_id: "owner-user",
@@ -910,6 +893,13 @@ describe("collaborator rereview and external review integration", () => {
       const target =
         typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       const url = new URL(target, "https://market.example");
+      if (url.pathname === groupsPath) return queuePage([]);
+      if (url.pathname === "/v1/me/plugins") {
+        return Response.json({
+          items: [],
+          delegated_items: [{ id: zipArtifact.plugin_id, name: zipArtifact.plugin_id }],
+        });
+      }
       if (url.pathname === "/v1/me/artifacts") {
         return Response.json({ items: [zipArtifact] });
       }

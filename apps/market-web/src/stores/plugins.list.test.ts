@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { createPinia, setActivePinia } from "pinia";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { useAuthStore } from "./auth";
 import { usePluginStore } from "./plugins";
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -14,6 +15,49 @@ describe("plugin list response handling", () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it("shows the maintenance message and retry interval for all CDN intake actions", async () => {
+    setActivePinia(createPinia());
+    const store = usePluginStore();
+    vi.stubGlobal("fetch", async () =>
+      Response.json(
+        { code: "artifact_review_maintenance", message: "审查服务维护中" },
+        { status: 503, headers: { "Retry-After": "300" } },
+      ),
+    );
+    for (const action of [
+      () => store.submitPlugin({ cdn_enabled: true }),
+      () => store.updatePluginCdn("p", true),
+      () => store.refreshPluginGithubMetadata("p"),
+      () => store.refreshAdminPluginGithubMetadata("p"),
+    ]) {
+      await expect(action()).rejects.toThrow("审查服务维护中，请在 300 秒后重试");
+    }
+  });
+
+  it("discards delegated plugins and late portfolio replies after logout", async () => {
+    setActivePinia(createPinia());
+    const auth = useAuthStore();
+    const store = usePluginStore();
+    const late = Promise.withResolvers<Response>();
+    const portfolio = { items: [], delegated_items: [{ id: "p1", name: "astrbot_plugin_one" }] };
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce(jsonResponse(portfolio))
+        .mockReturnValueOnce(late.promise)
+        .mockResolvedValue(jsonResponse({})),
+    );
+    await store.loadMyPlugins();
+    expect(store.myDelegatedPlugins).toHaveLength(1);
+    const pending = store.loadMyPlugins();
+    await auth.logout();
+    expect(store.myDelegatedPlugins).toEqual([]);
+    late.resolve(jsonResponse(portfolio));
+    await expect(pending).rejects.toThrow("登录状态已变化");
+    expect(store.myDelegatedPlugins).toEqual([]);
   });
 
   it("keeps valid plugins when part of the list is damaged", async () => {

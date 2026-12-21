@@ -540,6 +540,7 @@ def create_app(
         allow_origins=list(app.state.settings.cors_origins),
         allow_credentials=True,
         allow_methods=["*"],
+        expose_headers=["Retry-After"],
         allow_headers=[
             "content-type",
             "authorization",

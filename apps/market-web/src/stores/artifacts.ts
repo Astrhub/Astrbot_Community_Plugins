@@ -12,6 +12,7 @@ import type {
   AuthorRereviewResult,
   PluginArtifact,
 } from "@/types/artifacts";
+import { withRetryAfter } from "@/utils/apiConfig";
 import { usePluginStore } from "./plugins";
 import {
   artifactEnvelopeSchema,
@@ -66,6 +67,23 @@ function generateIdempotencyUuid(): string {
   bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
   const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+const uploadIdentities = new WeakMap<File, Promise<string>>();
+
+function uploadIdentity(file: File): Promise<string> {
+  const cached = uploadIdentities.get(file);
+  if (cached) return cached;
+  const identity = globalThis.crypto?.subtle
+    ? file.arrayBuffer().then(async (bytes) => {
+        const digest = await crypto.subtle.digest("SHA-256", bytes);
+        return Array.from(new Uint8Array(digest), (byte) =>
+          byte.toString(16).padStart(2, "0"),
+        ).join("");
+      })
+    : Promise.resolve(generateIdempotencyUuid());
+  uploadIdentities.set(file, identity);
+  return identity;
 }
 
 function parseOrThrow<T>(payload: unknown, parse: (raw: unknown) => T | null): T {
@@ -127,7 +145,7 @@ export const useArtifactStore = defineStore("artifacts", () => {
         errorText(data.error) ||
         errorText(data.message) ||
         errorText(data.detail);
-      throw new Error(message || `请求失败（HTTP ${response.status}）`);
+      throw new Error(withRetryAfter(response, message || `请求失败（HTTP ${response.status}）`));
     }
     return payload;
   }
@@ -324,7 +342,7 @@ export const useArtifactStore = defineStore("artifacts", () => {
     file: File,
     idempotencyKey?: string,
   ): Promise<AuthorRereviewResult> {
-    const key = `author-upload-rereview:${pluginId}:${targetArtifactId}:${file.name}:${file.size}`;
+    const key = `author-upload-rereview:${pluginId}:${targetArtifactId}:${await uploadIdentity(file)}`;
     const resolvedKey = idempotencyKey || actionKeys.get(key) || generateIdempotencyUuid();
     if (!idempotencyKey) actionKeys.set(key, resolvedKey);
     try {

@@ -882,6 +882,47 @@ watch(
   },
 );
 
+let portfolioLoaded = false;
+async function loadManagedPlugins(): Promise<void> {
+  const epoch = authStore.authEpoch;
+  portfolioLoaded = true;
+  try {
+    const owned = await pluginStore.loadMyPlugins();
+    if (disposed || epoch !== authStore.authEpoch) return;
+    const seen = new Set(owned.map((item) => String(item.id)));
+    myPlugins.value = [
+      ...owned,
+      ...pluginStore.myDelegatedPlugins.filter((item) => !seen.has(String(item.id))),
+    ];
+  } catch (error) {
+    if (!disposed && epoch === authStore.authEpoch) {
+      portfolioLoaded = false;
+      message.error(errorMessage(error, "加载协管插件失败"));
+    }
+  }
+}
+
+watch(
+  () => authStore.authEpoch,
+  () => {
+    myPlugins.value = [];
+    portfolioLoaded = false;
+  },
+  { flush: "sync" },
+);
+watch(
+  [selectedArtifact, () => currentUser.value?.id, initialized, isAdmin, () => authStore.authEpoch],
+  ([artifact, userId, ready, admin]) => {
+    if (!ready || !userId || portfolioLoaded) return;
+    if (
+      !admin ||
+      (artifact?.publication_status === "unpublished" && artifact.owner_user_id !== String(userId))
+    ) {
+      void loadManagedPlugins();
+    }
+  },
+);
+
 onMounted(async () => {
   await authStore.loadCurrentUser();
   if (disposed || !currentUser.value) return;
@@ -889,19 +930,8 @@ onMounted(async () => {
     await reviewRoute.setView("summary");
     if (disposed) return;
   }
-  if (!isAdmin.value) {
-    const plugins = await pluginStore.loadMyPlugins().catch(() => []);
-    if (disposed) return;
-    const merged = [...plugins];
-    const seen = new Set(merged.map((item) => String(item.id)));
-    for (const item of pluginStore.myDelegatedPlugins) {
-      if (!seen.has(String(item.id))) {
-        seen.add(String(item.id));
-        merged.push(item);
-      }
-    }
-    myPlugins.value = merged;
-  }
+  if (!isAdmin.value) await loadManagedPlugins();
+  if (disposed || !currentUser.value) return;
   initialized.value = true;
   await refreshAll();
 });

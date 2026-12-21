@@ -465,6 +465,22 @@ describe("useArtifactStore", () => {
     expect(fetchMock).toHaveBeenCalledTimes(8);
   });
 
+  it("retries the same ZIP but never shares a key with changed equal-sized content", async () => {
+    const store = useArtifactStore();
+    const keys: FormDataEntryValue[] = [];
+    vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+      keys.push((init.body as FormData).get("idempotency_key")!);
+      throw new TypeError("offline");
+    });
+    const original = new File(["abc"], "a.zip", { lastModified: 1 });
+    const changed = new File(["def"], "a.zip", { lastModified: 1 });
+    for (const file of [original, original, changed]) {
+      await expect(store.authorUploadRereview("p", "a", file)).rejects.toThrow("offline");
+    }
+    expect(keys[0]).toBe(keys[1]);
+    expect(keys[2]).not.toBe(keys[1]);
+  });
+
   it("supports explicit git_refresh, reuse_existing, upload_new rereview modes, and policy migration", async () => {
     const rereviewResult = (
       mode: "git_refresh" | "reuse_existing" | "upload_new",

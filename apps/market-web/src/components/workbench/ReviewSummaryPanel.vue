@@ -79,9 +79,6 @@ const externalExecutionDuration = computed(() => {
   if (review.started_at && review.finished_at) {
     return formatDurationBetween(review.started_at, review.finished_at);
   }
-  if (review.queued_at && review.finished_at) {
-    return formatDurationBetween(review.queued_at, review.finished_at);
-  }
   return "—";
 });
 
@@ -317,7 +314,11 @@ function isShadowRun(run: ArtifactDetail["runs"][number]): boolean {
         <NAlert
           v-if="externalReview.terminal_reason"
           class="version-warning"
-          :type="externalReview.phase === 'completed' ? 'info' : 'error'"
+          :type="
+            externalReview.phase === 'cancelled' || externalReview.phase === 'completed'
+              ? 'info'
+              : 'error'
+          "
           :bordered="false"
         >
           终结原因：{{ externalReviewReasonLabel(externalReview.terminal_reason) }}（{{

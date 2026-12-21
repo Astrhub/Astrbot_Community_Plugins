@@ -110,6 +110,12 @@ export const REVIEW_HEALTH_REASON_LABELS: Record<string, string> = {
   dependency_data_stale: "漏洞库数据已过期",
   clamav_data_stale: "ClamAV 病毒库已过期",
   review_tool_readiness_unavailable: "无法验证审查工具就绪状态",
+  legacy_llm_retired: "本地 LLM 审查与分类补全已退役",
+  retired_policy_llm: "策略仍在使用已退役的本地 LLM 审查",
+  retired_policy_category: "策略仍在使用已退役的分类补全",
+  retired_policy_clamav: "策略仍在使用已退役的 ClamAV",
+  runtime_image_digest_missing: "请在 API 和 Worker 配置探针镜像摘要",
+  external_review_queue_wait_exceeded: "审查请求排队时间超过告警阈值",
 };
 
 export function isLegacyReviewStage(stage: string): boolean {
@@ -117,12 +123,14 @@ export function isLegacyReviewStage(stage: string): boolean {
 }
 
 export function isLegacyReviewPolicy(policy: ReviewPolicyDocument): boolean {
-  return Boolean(policy.malware?.clamav) || policy.required_stages.some(isLegacyReviewStage);
+  return getLegacyReviewPolicyReasons(policy).length > 0;
 }
 
 export function getLegacyReviewPolicyReasons(policy: ReviewPolicyDocument): string[] {
   const reasons: string[] = [];
   if (policy.malware?.clamav) reasons.push("开启了已退役的 ClamAV 开关");
+  if (policy.llm.enabled) reasons.push("开启了已退役的本地 LLM 审查");
+  if (policy.category.enabled) reasons.push("开启了已退役的分类补全");
   const legacyStages = policy.required_stages.filter(isLegacyReviewStage);
   if (legacyStages.length) {
     reasons.push(
@@ -137,6 +145,9 @@ export function reviewHealthReasonLabel(reason: string): string {
 }
 
 export function reviewPolicyStageLabel(stage: string): string {
+  if (stage === "malware.clamav") return REVIEW_POLICY_STAGE_LABELS.clamav;
+  if (stage === "llm.enabled") return "本地 LLM 审查（已退役）";
+  if (stage === "category.enabled") return REVIEW_POLICY_STAGE_LABELS.category;
   return REVIEW_POLICY_STAGE_LABELS[stage as ReviewPolicyStage] || stage;
 }
 
@@ -260,6 +271,16 @@ export function sanitizeReviewPolicyForDraft(policy: ReviewPolicyDocument): Revi
     ...cloned.malware,
     clamav: false,
   };
+  cloned.llm = {
+    ...cloned.llm,
+    enabled: false,
+    model: "",
+    max_tokens: 0,
+    max_cost_microusd: 0,
+    input_cost_microusd_per_million_tokens: 0,
+    output_cost_microusd_per_million_tokens: 0,
+  };
+  cloned.category = { ...cloned.category, enabled: false, model: "" };
   if (!cloned.ocr) {
     cloned.ocr = { mode: "disabled", min_skip_confidence: 0.95 };
   }

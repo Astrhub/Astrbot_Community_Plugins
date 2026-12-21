@@ -221,6 +221,17 @@ describe("ReviewPolicyPanel", () => {
     const legacy = policy("retired");
     legacy.policy.required_stages = ["static", "clamav", "llm_package"];
     legacy.policy.malware.clamav = true;
+    Object.assign(legacy.policy.llm, {
+      enabled: true,
+      model: "old",
+      max_tokens: 10,
+      required_files: ["main.py"],
+    });
+    Object.assign(legacy.policy.category, {
+      enabled: true,
+      model: "old",
+      default_category: "utility",
+    });
     const wrapper = mountPanel(true, legacy);
     await flushPromises();
 
@@ -245,6 +256,17 @@ describe("ReviewPolicyPanel", () => {
     expect(emitted.version).toBe("policy-clean-v2");
     expect(emitted.policy.malware.clamav).toBe(false);
     expect(emitted.policy.required_stages).toEqual(["static"]);
+    expect(emitted.policy.llm).toMatchObject({
+      enabled: false,
+      model: "",
+      max_tokens: 0,
+      required_files: ["main.py"],
+    });
+    expect(emitted.policy.category).toMatchObject({
+      enabled: false,
+      model: "",
+      default_category: "utility",
+    });
     expect(emitted.policy.ocr).toEqual({ mode: "disabled", min_skip_confidence: 0.95 });
     expect(emitted.policy.egress_observation).toEqual({ enabled: false });
   });

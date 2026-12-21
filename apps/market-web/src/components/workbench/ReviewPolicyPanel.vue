@@ -222,27 +222,6 @@ function removeRuntimeTarget(index: number): void {
   editor.value.runtime_targets.splice(index, 1);
 }
 
-function setLlmEnabled(enabled: boolean): void {
-  editor.value.llm.enabled = enabled;
-  if (enabled) {
-    editor.value.llm.max_tokens ||= 24_000;
-    editor.value.llm.max_cost_microusd ||= 100_000;
-    editor.value.llm.input_cost_microusd_per_million_tokens ||= 1_000_000;
-    editor.value.llm.output_cost_microusd_per_million_tokens ||= 4_000_000;
-  } else {
-    editor.value.llm.model = "";
-    editor.value.llm.max_tokens = 0;
-    editor.value.llm.max_cost_microusd = 0;
-    editor.value.llm.input_cost_microusd_per_million_tokens = 0;
-    editor.value.llm.output_cost_microusd_per_million_tokens = 0;
-  }
-}
-
-function setCategoryEnabled(enabled: boolean): void {
-  editor.value.category.enabled = enabled;
-  if (!enabled) editor.value.category.model = "";
-}
-
 function createDraft(): void {
   const version = draftVersion.value.trim();
   if (!version) return;
@@ -706,79 +685,11 @@ function formatDuration(milliseconds: number): string {
         </div>
 
         <div class="editor-band">
-          <div class="section-heading-row">
-            <h4>LLM 审查</h4>
-            <NSwitch
-              :value="editor.llm.enabled"
-              :disabled="!isCoreAdmin || busy"
-              @update:value="setLlmEnabled"
-            />
-          </div>
-          <div class="form-grid">
-            <NFormItem label="模型"
-              ><NInput
-                v-model:value="editor.llm.model"
-                :disabled="!isCoreAdmin || busy || !editor.llm.enabled"
-            /></NFormItem>
-            <NFormItem label="Prompt 版本"
-              ><NInput
-                v-model:value="editor.llm.prompt_version"
-                :disabled="!isCoreAdmin || busy || !editor.llm.enabled"
-            /></NFormItem>
-            <NFormItem label="Token 预算"
-              ><NInputNumber
-                v-model:value="editor.llm.max_tokens"
-                :disabled="!isCoreAdmin || busy || !editor.llm.enabled"
-                :min="0"
-            /></NFormItem>
-            <NFormItem label="费用预算 µUSD"
-              ><NInputNumber
-                v-model:value="editor.llm.max_cost_microusd"
-                :disabled="!isCoreAdmin || busy || !editor.llm.enabled"
-                :min="0"
-            /></NFormItem>
-            <NFormItem label="输入 µUSD/M token"
-              ><NInputNumber
-                v-model:value="editor.llm.input_cost_microusd_per_million_tokens"
-                :disabled="!isCoreAdmin || busy || !editor.llm.enabled"
-                :min="0"
-            /></NFormItem>
-            <NFormItem label="输出 µUSD/M token"
-              ><NInputNumber
-                v-model:value="editor.llm.output_cost_microusd_per_million_tokens"
-                :disabled="!isCoreAdmin || busy || !editor.llm.enabled"
-                :min="0"
-            /></NFormItem>
-            <NFormItem label="最大文件"
-              ><NInputNumber
-                v-model:value="editor.llm.max_files"
-                :disabled="!isCoreAdmin || busy || !editor.llm.enabled"
-                :min="1"
-            /></NFormItem>
-            <NFormItem label="单文件字节"
-              ><NInputNumber
-                v-model:value="editor.llm.max_file_bytes"
-                :disabled="!isCoreAdmin || busy || !editor.llm.enabled"
-                :min="1024"
-            /></NFormItem>
-            <NFormItem label="超时秒"
-              ><NInputNumber
-                v-model:value="editor.llm.timeout_seconds"
-                :disabled="!isCoreAdmin || busy || !editor.llm.enabled"
-                :min="5"
-            /></NFormItem>
-            <NFormItem label="最大重试"
-              ><NInputNumber
-                v-model:value="editor.llm.max_retries"
-                :disabled="!isCoreAdmin || busy || !editor.llm.enabled"
-                :min="0"
-                :max="5"
-            /></NFormItem>
-          </div>
+          <h4>审查范围</h4>
           <NFormItem label="强制文件"
             ><NDynamicTags
               v-model:value="editor.llm.required_files"
-              :disabled="!isCoreAdmin || busy || !editor.llm.enabled"
+              :disabled="!isCoreAdmin || busy"
           /></NFormItem>
         </div>
 
@@ -908,50 +819,13 @@ function formatDuration(milliseconds: number): string {
         </div>
 
         <div class="editor-band">
-          <div class="section-heading-row">
-            <h4>分类补全</h4>
-            <NSwitch
-              :value="editor.category.enabled"
-              :disabled="!isCoreAdmin || busy"
-              @update:value="setCategoryEnabled"
-            />
-          </div>
+          <h4>插件分类</h4>
           <div class="form-grid">
-            <NFormItem label="模型"
-              ><NInput
-                v-model:value="editor.category.model"
-                :disabled="!isCoreAdmin || busy || !editor.category.enabled"
-            /></NFormItem>
-            <NFormItem label="最低置信度"
-              ><NInputNumber
-                v-model:value="editor.category.minimum_confidence"
-                :disabled="!isCoreAdmin || busy"
-                :min="0"
-                :max="1"
-                :step="0.05"
-            /></NFormItem>
             <NFormItem label="默认分类"
               ><NSelect
                 v-model:value="editor.category.default_category"
                 :disabled="!isCoreAdmin || busy"
                 :options="categoryOptions"
-            /></NFormItem>
-            <NFormItem label="输出 Token"
-              ><NInputNumber
-                v-model:value="editor.category.max_output_tokens"
-                :disabled="!isCoreAdmin || busy"
-                :min="64"
-            /></NFormItem>
-            <NFormItem label="最大输入字符"
-              ><NInputNumber
-                v-model:value="editor.category.max_input_chars"
-                :disabled="!isCoreAdmin || busy"
-                :min="1024"
-            /></NFormItem>
-            <NFormItem label="Prompt 版本"
-              ><NInput
-                v-model:value="editor.category.prompt_version"
-                :disabled="!isCoreAdmin || busy"
             /></NFormItem>
           </div>
           <NFormItem label="允许分类"

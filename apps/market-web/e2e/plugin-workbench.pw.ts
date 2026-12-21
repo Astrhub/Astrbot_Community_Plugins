@@ -267,6 +267,7 @@ async function installApi(
       });
     }
     if (pathname === "/v1/plugins") return json(route, { items: [] });
+    if (pathname === "/v1/me/plugins") return json(route, { items: [], delegated_items: [] });
     if (pathname === "/v1/me/notifications/unread-count") return json(route, { count: 0 });
     if (pathname === "/v1/me") {
       return json(route, {
@@ -727,6 +728,62 @@ test("queue pagination and filters preserve historical evidence links", async ({
   } finally {
     await context.close();
   }
+});
+
+test("admin collaborators retry identical ZIPs and see the maintenance delay", async ({
+  browser,
+}) => {
+  const item = { ...artifact("artifact-alpha"), source_type: "upload", source_commit_sha: "" };
+  const { context, page } = await createPage(
+    browser,
+    { width: 1440, height: 1000 },
+    "loaded",
+    [],
+    [item],
+  );
+  await page.route("**/v1/me", (route) =>
+    json(route, { id: "admin-1", role: "admin", username: "reviewer" }),
+  );
+  await page.route("**/v1/me/plugins", (route) =>
+    json(route, {
+      items: [],
+      delegated_items: [{ id: item.plugin_id, name: item.plugin_id }],
+    }),
+  );
+  const keys: string[] = [];
+  await page.route("**/artifacts/upload", async (route) => {
+    const request = route.request();
+    const body = await new Response(new Uint8Array(request.postDataBuffer()!), {
+      headers: { "content-type": request.headers()["content-type"]! },
+    }).formData();
+    const key = body.get("idempotency_key");
+    if (typeof key !== "string") throw new Error("Missing ZIP idempotency key");
+    keys.push(key);
+    if (keys.length < 3) return route.abort("failed");
+    return route.fulfill({
+      status: 503,
+      headers: { "Retry-After": "300" },
+      json: { message: "审查服务维护中" },
+    });
+  });
+  await page.goto("/plugin-workbench?artifact=artifact-alpha");
+  await expect(page.getByText("协管权限", { exact: true })).toBeVisible();
+  const submit = page.getByRole("button", { name: "上传新 ZIP 重审" });
+  for (const data of ["abc", "abc", "def"]) {
+    await page.getByLabel("选择新 ZIP 重审包").setInputFiles({
+      name: "same.zip",
+      mimeType: "application/zip",
+      buffer: Buffer.from(data),
+    });
+    await submit.click();
+    await expect(submit).toBeEnabled();
+  }
+  await expect(page.getByText("审查服务维护中，请在 300 秒后重试")).toBeVisible();
+  expect(keys).toHaveLength(3);
+  expect(keys[0]).toMatch(/^[a-f0-9-]{36}$/);
+  expect(keys[1]).toBe(keys[0]);
+  expect(keys[2]).not.toBe(keys[0]);
+  await context.close();
 });
 
 test("manual review remains usable when scan details fail", async ({ browser }, testInfo) => {
