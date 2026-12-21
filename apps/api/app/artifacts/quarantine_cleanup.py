@@ -97,7 +97,11 @@ async def cleanup_failed_quarantine_object(
                       FROM author_rereview_requests
                      WHERE ($3 = '' OR id <> $3)
                        AND (
-                           state = 'fetching'
+                           (state = 'fetching' AND EXISTS (
+                               SELECT 1 FROM plugin_artifacts a
+                                WHERE a.id = author_rereview_requests.target_id
+                                  AND a.quarantine_key = $1
+                           ))
                            OR strpos(result::text, $1) > 0
                            OR (
                                state = 'completed'
@@ -198,20 +202,19 @@ async def cleanup_failed_quarantine_object(
                     key,
                 )
                 return False
+            try:
+                await storage.delete_quarantine(key)
+            except Exception as exc:
+                LOGGER.warning(
+                    "quarantine_cleanup_failed reason=storage_delete_failed quarantine_key=%s "
+                    "error_type=%s",
+                    key,
+                    type(exc).__name__,
+                )
+                return False
     except Exception as exc:
         LOGGER.warning(
             "quarantine_cleanup_skipped reason=reference_check_failed quarantine_key=%s "
-            "error_type=%s",
-            key,
-            type(exc).__name__,
-        )
-        return False
-
-    try:
-        await storage.delete_quarantine(key)
-    except Exception as exc:
-        LOGGER.warning(
-            "quarantine_cleanup_failed reason=storage_delete_failed quarantine_key=%s "
             "error_type=%s",
             key,
             type(exc).__name__,

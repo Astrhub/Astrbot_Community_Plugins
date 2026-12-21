@@ -669,6 +669,10 @@ class PgAdvancedReviewRepositoryMixin:
         )
         return {
             "window_started_at": since,
+            "oldest_queued_at": await pool.fetchval(
+                """SELECT min(queued_at) FROM external_review_requests
+                    WHERE request_state='active' AND phase IN ('pending_dispatch', 'queued')"""
+            ),
             "queue": [_record(row) for row in queue_rows],
             "stages": [_record(row) for row in stage_rows],
             "manual_wait": _record(manual_row),
@@ -2878,6 +2882,53 @@ class PgAdvancedReviewRepositoryMixin:
         )
         return [_record(row) for row in rows]
 
+    async def reserve_review_dispatch(
+        self, request_id: str, job_id: str, worker_id: str, max_inflight: int
+    ) -> bool:
+        async with self._advanced_pool().acquire() as db, db.transaction():
+            # Keep the capacity check and reservation atomic across all worker processes.
+            await db.execute("SELECT pg_advisory_xact_lock(hashtextextended('review_dispatch', 0))")
+            reserved = await db.fetchval(
+                """SELECT target_snapshot ? 'dispatch_reserved' FROM external_review_requests
+                    WHERE request_id=$1 AND request_state='active' AND phase='pending_dispatch'
+                    FOR UPDATE""",
+                request_id,
+            )
+            if reserved is None:
+                return False
+            if reserved:
+                return True
+            count = await db.fetchval(
+                """SELECT count(*) FROM external_review_requests
+                    WHERE request_state='active'
+                      AND (phase <> 'pending_dispatch' OR target_snapshot ? 'dispatch_reserved')"""
+            )
+            if count >= max_inflight:
+                await db.execute(
+                    """UPDATE artifact_jobs SET status='queued', attempts=attempts-1,
+                              available_at=now()+interval '2 seconds', updated_at=now(),
+                              lease_owner=NULL, lease_expires_at=NULL
+                        WHERE id=$1 AND status='running' AND lease_owner=$2""",
+                    job_id,
+                    worker_id,
+                )
+                return False
+            await db.execute(
+                """UPDATE external_review_requests
+                      SET target_snapshot=target_snapshot || '{"dispatch_reserved":true}'::jsonb
+                    WHERE request_id=$1""",
+                request_id,
+            )
+            return True
+
+    async def prune_review_progress(self, before: datetime) -> None:
+        await self._advanced_pool().execute(
+            """DELETE FROM external_review_reports p USING external_review_requests r
+                WHERE p.request_id=r.request_id AND r.request_state <> 'active'
+                  AND p.status IN ('queued', 'in_progress') AND p.received_at < $1""",
+            before,
+        )
+
     async def register_external_review_dispatch(
         self,
         *,
@@ -4089,6 +4140,43 @@ class InMemoryAdvancedReviewRepositoryMixin:
         rows.sort(key=lambda item: item["sequence"])
         return rows
 
+    async def reserve_review_dispatch(
+        self, request_id: str, job_id: str, worker_id: str, max_inflight: int
+    ) -> bool:
+        async with self._lock:
+            row = self.external_review_requests.get(request_id)
+            if not row or row["request_state"] != "active" or row["phase"] != "pending_dispatch":
+                return False
+            if row["target_snapshot"].get("dispatch_reserved"):
+                return True
+            count = sum(
+                1 for req in self.external_review_requests.values()
+                if req["request_state"] == "active"
+                and (req["phase"] != "pending_dispatch" or req["target_snapshot"].get("dispatch_reserved"))
+            )
+            if count >= max_inflight:
+                job = self.jobs[job_id]
+                if job["status"] == "running" and job["lease_owner"] == worker_id:
+                    job.update(
+                        status="queued", attempts=job["attempts"] - 1,
+                        available_at=(datetime.now(UTC) + timedelta(seconds=2)).isoformat(),
+                        lease_owner=None, lease_expires_at=None,
+                    )
+                return False
+            row["target_snapshot"]["dispatch_reserved"] = True
+            return True
+
+    async def prune_review_progress(self, before: datetime) -> None:
+        async with self._lock:
+            for key, report in list(self.external_review_reports.items()):
+                row = self.external_review_requests[report["request_id"]]
+                if (
+                    row["request_state"] != "active"
+                    and report["status"] in {"queued", "in_progress"}
+                    and report["received_at"] < before
+                ):
+                    del self.external_review_reports[key]
+
     async def register_external_review_dispatch(
         self,
         *,
@@ -4929,6 +5017,14 @@ class InMemoryAdvancedReviewRepositoryMixin:
             )
         return {
             "window_started_at": normalized_since,
+            "oldest_queued_at": min(
+                (
+                    _as_datetime(req["queued_at"])
+                    for req in self.external_review_requests.values()
+                    if req["request_state"] == "active" and req["phase"] in {"pending_dispatch", "queued"}
+                ),
+                default=None,
+            ),
             "queue": [
                 {"type": key[0], "status": key[1], "count": count}
                 for key, count in sorted(queue_counts.items())

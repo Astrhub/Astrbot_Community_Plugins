@@ -118,6 +118,7 @@ class ArtifactJobRunner:
         self.external_review_settings = external_review_settings
         self.redis_client = redis_client
         self._clock = clock or (lambda: datetime.now(UTC))
+        self._next_prune: datetime | None = None
         if external_review_client is not None:
             self.external_review_client: ExternalReviewClient | None = external_review_client
         elif external_review_settings is not None and external_review_settings.configured:
@@ -199,6 +200,16 @@ class ArtifactJobRunner:
             except Exception as exc:
                 LOGGER.warning("Artifact storage refresh failed; leaving jobs unclaimed: %s", exc)
                 return 0
+        now = self._clock()
+        settings = self.external_review_settings
+        if settings and (self._next_prune is None or now >= self._next_prune):
+            self._next_prune = now + timedelta(hours=1)
+            try:
+                await self.repository.prune_review_progress(
+                    now - timedelta(days=settings.progress_retention_days)
+                )
+            except Exception:
+                LOGGER.exception("Failed to prune expired external review progress")
         await self._enqueue_due_external_review_reconciles()
         jobs = await self.repository.claim_jobs(
             self.worker_id,
@@ -611,6 +622,10 @@ class ArtifactJobRunner:
                 retryable=True,
             )
 
+        if settings and not await self.repository.reserve_review_dispatch(
+            request_id, str(job["id"]), self.worker_id, settings.max_inflight
+        ):
+            return
         outcome = await self.external_review_client.dispatch_review(request_row)
         if outcome.status == "accepted":
             latest = await self.repository.get_external_review_request(request_id)

@@ -413,10 +413,18 @@ class ArtifactRuntime:
                 metrics_available = True
             except Exception as exc:
                 LOGGER.warning("Artifact review metrics unavailable: %s", type(exc).__name__)
+        workers = _worker_health_projection(heartbeats, heartbeat_error=heartbeat_error)
+        oldest = _parse_timestamp(snapshot.get("oldest_queued_at"))
+        alert_after = self.config.external_review.queue_wait_alert_seconds
+        if oldest and (now - oldest).total_seconds() >= alert_after:
+            for worker in workers:
+                if worker["kind"] == "external_reviewer":
+                    worker["reasons"].append("external_review_queue_wait_exceeded")
+                    worker.update(status="degraded", ready=False, degraded=True)
         return {
             "health": {
                 "review": review,
-                "workers": _worker_health_projection(heartbeats, heartbeat_error=heartbeat_error),
+                "workers": workers,
                 "tools": _tool_health_projection(review, tool_health, active),
             },
             "metrics": _metrics_projection(

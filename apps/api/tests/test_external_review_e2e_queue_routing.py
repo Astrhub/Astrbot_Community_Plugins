@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 from app.artifacts.external_review_contract import CheckId
@@ -69,6 +70,74 @@ def _parse_ts(value: Any) -> datetime:
 # ==============================================================================
 # 验收组 3：排队、补查、超时、429 退避与 8 组审查结果路由
 # ==============================================================================
+
+def test_workers_share_dispatch_capacity_and_prune_only_finished_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario() -> None:
+        async with open_e2e_harness(
+            tmp_path, monkeypatch,
+            extra_env={"EXTERNAL_REVIEW_MAX_INFLIGHT": "1", "EXTERNAL_REVIEW_PROGRESS_RETENTION_DAYS": "2"},
+        ) as h:
+            await h.activate_compatible_policy()
+            plugin, first, _ = await h.register_and_upload(version="v1.0.0")
+            _, second, _ = await h.register_and_upload(
+                version="v2.0.0", existing_plugin_id=plugin["id"]
+            )
+            for _ in range(2):
+                await h.worker_runner.run_once(limit=2)
+            other = h.new_runner()
+            try:
+                await asyncio.gather(h.worker_runner.run_once(), other.run_once())
+            finally:
+                await other.close()
+            assert len(h.peer.received_dispatches) == 1
+            requests = [
+                await h.worker_repo.get_active_external_review_request(art["id"])
+                for art in (first, second)
+            ]
+            waiting, sent = sorted(requests, key=lambda row: row["phase"])
+            assert waiting["phase"] == "pending_dispatch" and sent["phase"] == "queued"
+            jobs = await h.worker_repo.list_artifact_jobs(waiting["artifact_id"])
+            dispatch = next(j for j in jobs if j["type"] == "external_review_dispatch")
+            assert dispatch["attempts"] == 0 and dispatch["status"] == "queued"
+            await h.admin_conn.execute(
+                "UPDATE external_review_requests SET queued_at=now()-interval '16 minutes' WHERE request_id=$1",
+                waiting["request_id"],
+            )
+            async with httpx.AsyncClient(
+                base_url=h.market.base_url, cookies=h.cookies["core_admin"], trust_env=False
+            ) as client:
+                response = await client.get("/v1/core-admin/review-tools/health")
+                assert response.status_code == 200, response.text
+                health = response.json()
+            reviewer = next(w for w in health["health"]["workers"] if w["kind"] == "external_reviewer")
+            assert "external_review_queue_wait_exceeded" in reviewer["reasons"]
+
+            rid = sent["request_id"]
+            state = h.peer.get_request_state(rid)
+            for report in (
+                state.latest_report,
+                build_outcome_report("clean_pass", request=state.request, sequence=2, now=h.clock.now()),
+            ):
+                response = await h.peer.send_callback(
+                    report, request_id=rid, attempt=1, sequence=report.sequence, timestamp_override=_wall_ts()
+                )
+                assert response.status_code == 200 and response.json()["applied"]
+            await h.admin_conn.execute(
+                "UPDATE external_review_reports SET received_at=now()-interval '3 days' WHERE request_id=$1", rid
+            )
+            await h.admin_conn.execute("UPDATE artifact_jobs SET available_at=now() WHERE id=$1", dispatch["id"])
+            restarted = h.new_runner()
+            try:
+                await h.run_jobs_until_idle(restarted)
+            finally:
+                await restarted.close()
+            assert len(h.peer.received_dispatches) == 2
+            reports = await h.worker_repo.list_external_review_reports(rid)
+            assert [r["status"] for r in reports] == ["completed"]
+
+    asyncio.run(scenario())
 
 
 def test_e2e_single_slot_queueing_reconcile_timeouts_and_429_backoff(

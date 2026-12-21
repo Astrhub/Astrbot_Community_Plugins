@@ -245,6 +245,14 @@ class ArtifactRepository(Protocol):
     async def list_external_review_reports(self, request_id: str) -> list[dict[str, Any]]:
         """List the stored report rounds for the request in sequence order."""
 
+    async def reserve_review_dispatch(
+        self, request_id: str, job_id: str, worker_id: str, max_inflight: int
+    ) -> bool:
+        """Reserve capacity or defer the leased dispatch without consuming a retry."""
+
+    async def prune_review_progress(self, before: datetime) -> None:
+        """Remove expired progress reports for inactive requests."""
+
     async def register_external_review_dispatch(
         self,
         *,
