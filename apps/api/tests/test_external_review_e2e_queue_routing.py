@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -76,8 +77,12 @@ def test_workers_share_dispatch_capacity_and_prune_only_finished_progress(
 ) -> None:
     async def scenario() -> None:
         async with open_e2e_harness(
-            tmp_path, monkeypatch,
-            extra_env={"EXTERNAL_REVIEW_MAX_INFLIGHT": "1", "EXTERNAL_REVIEW_PROGRESS_RETENTION_DAYS": "2"},
+            tmp_path,
+            monkeypatch,
+            extra_env={
+                "EXTERNAL_REVIEW_MAX_INFLIGHT": "1",
+                "EXTERNAL_REVIEW_PROGRESS_RETENTION_DAYS": "2",
+            },
         ) as h:
             await h.activate_compatible_policy()
             plugin, first, _ = await h.register_and_upload(version="v1.0.0")
@@ -102,7 +107,8 @@ def test_workers_share_dispatch_capacity_and_prune_only_finished_progress(
             dispatch = next(j for j in jobs if j["type"] == "external_review_dispatch")
             assert dispatch["attempts"] == 0 and dispatch["status"] == "queued"
             await h.admin_conn.execute(
-                "UPDATE external_review_requests SET queued_at=now()-interval '16 minutes' WHERE request_id=$1",
+                "UPDATE external_review_requests SET queued_at=now()-interval '16 minutes' "
+                "WHERE request_id=$1",
                 waiting["request_id"],
             )
             async with httpx.AsyncClient(
@@ -111,23 +117,35 @@ def test_workers_share_dispatch_capacity_and_prune_only_finished_progress(
                 response = await client.get("/v1/core-admin/review-tools/health")
                 assert response.status_code == 200, response.text
                 health = response.json()
-            reviewer = next(w for w in health["health"]["workers"] if w["kind"] == "external_reviewer")
+            reviewer = next(
+                w for w in health["health"]["workers"] if w["kind"] == "external_reviewer"
+            )
             assert "external_review_queue_wait_exceeded" in reviewer["reasons"]
 
             rid = sent["request_id"]
             state = h.peer.get_request_state(rid)
             for report in (
                 state.latest_report,
-                build_outcome_report("clean_pass", request=state.request, sequence=2, now=h.clock.now()),
+                build_outcome_report(
+                    "clean_pass", request=state.request, sequence=2, now=h.clock.now()
+                ),
             ):
                 response = await h.peer.send_callback(
-                    report, request_id=rid, attempt=1, sequence=report.sequence, timestamp_override=_wall_ts()
+                    report,
+                    request_id=rid,
+                    attempt=1,
+                    sequence=report.sequence,
+                    timestamp_override=_wall_ts(),
                 )
                 assert response.status_code == 200 and response.json()["applied"]
             await h.admin_conn.execute(
-                "UPDATE external_review_reports SET received_at=now()-interval '3 days' WHERE request_id=$1", rid
+                "UPDATE external_review_reports SET received_at=now()-interval '3 days' "
+                "WHERE request_id=$1",
+                rid,
             )
-            await h.admin_conn.execute("UPDATE artifact_jobs SET available_at=now() WHERE id=$1", dispatch["id"])
+            await h.admin_conn.execute(
+                "UPDATE artifact_jobs SET available_at=now() WHERE id=$1", dispatch["id"]
+            )
             restarted = h.new_runner()
             try:
                 await h.run_jobs_until_idle(restarted)
@@ -136,6 +154,62 @@ def test_workers_share_dispatch_capacity_and_prune_only_finished_progress(
             assert len(h.peer.received_dispatches) == 2
             reports = await h.worker_repo.list_external_review_reports(rid)
             assert [r["status"] for r in reports] == ["completed"]
+
+    asyncio.run(scenario())
+
+
+def test_reconcile_after_restart_uses_original_time_limits_and_retry_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario() -> None:
+        async with open_e2e_harness(tmp_path, monkeypatch) as h:
+            await h.activate_compatible_policy()
+            _, artifact, _ = await h.register_and_upload()
+            initial = await h.drive_to_dispatched(artifact["id"])
+            rid = initial["request_id"]
+            peer = h.peer.get_request_state(rid)
+            first = peer.request
+            response = await h.peer.send_callback(
+                peer.latest_report,
+                request_id=rid,
+                attempt=1,
+                sequence=peer.latest_report.sequence,
+                timestamp_override=_wall_ts(),
+            )
+            assert response.status_code == 200 and response.json()["applied"]
+            await h.worker_repo.update_external_review_request(
+                rid,
+                expected_state="active",
+                fields={"next_reconcile_at": h.clock.now() + timedelta(seconds=180)},
+            )
+            h.clock.advance(first.technical_context.time_limits.heartbeat_stale_seconds)
+            h.peer.set_report(
+                rid,
+                build_outcome_report(
+                    "transient_service_error", request=first, sequence=2, now=h.clock.now()
+                ),
+            )
+            original = h.settings.artifacts.external_review
+            changed = replace(
+                original,
+                max_attempts=1,
+                heartbeat_stale_seconds=120,
+                callback_url=f"http://127.0.0.1:8787{original.callback_path}",
+            )
+            h.settings = h.settings.with_updates(
+                artifacts=replace(h.settings.artifacts, external_review=changed)
+            )
+            restarted = h.new_runner()
+            try:
+                await h.run_jobs_until_idle(restarted)
+            finally:
+                await restarted.close()
+            current = await h.worker_repo.get_active_external_review_request(artifact["id"])
+            assert current and current["attempt"] == 2
+            retry = h.peer.get_request_state(current["request_id"]).request
+            assert retry.technical_context == first.technical_context
+            assert retry.callback_url == first.callback_url != changed.callback_url
+            assert retry.request_id != rid and retry.request_id in retry.source.download_path
 
     asyncio.run(scenario())
 

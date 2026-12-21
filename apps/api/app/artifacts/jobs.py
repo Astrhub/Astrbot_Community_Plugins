@@ -28,6 +28,7 @@ from .external_review import (
     verify_reconcile_report_response,
 )
 from .external_review_contract import (
+    DEFAULT_HEARTBEAT_STALE_SECONDS,
     ReviewReport,
     TERMINAL_REPORT_STATUSES,
     body_sha256,
@@ -763,7 +764,9 @@ class ArtifactJobRunner:
         settings = self.external_review_settings
         interval_seconds = settings.reconcile_interval_seconds if settings else 15
         backoff_max = settings.reconcile_backoff_max_seconds if settings else 120
-        stale_seconds = settings.heartbeat_stale_seconds if settings else 60
+        snapshot = request_row["target_snapshot"]
+        limits = snapshot.get("time_limits", snapshot)
+        stale_seconds = int(limits.get("heartbeat_stale_seconds", DEFAULT_HEARTBEAT_STALE_SECONDS))
 
         phase = str(request_row.get("phase") or "pending_dispatch")
         deadline_at = _utc_dt(request_row.get("deadline_at"))
@@ -779,7 +782,7 @@ class ArtifactJobRunner:
         )
         is_heartbeat_stale = (
             heartbeat_reference is not None
-            and (now - heartbeat_reference).total_seconds() > stale_seconds
+            and (now - heartbeat_reference).total_seconds() >= stale_seconds
         )
         queue_expired = phase in {"pending_dispatch", "queued"} and _deadline_reached(
             now, queue_deadline_at
