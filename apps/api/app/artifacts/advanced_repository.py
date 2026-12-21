@@ -4150,17 +4150,23 @@ class InMemoryAdvancedReviewRepositoryMixin:
             if row["target_snapshot"].get("dispatch_reserved"):
                 return True
             count = sum(
-                1 for req in self.external_review_requests.values()
+                1
+                for req in self.external_review_requests.values()
                 if req["request_state"] == "active"
-                and (req["phase"] != "pending_dispatch" or req["target_snapshot"].get("dispatch_reserved"))
+                and (
+                    req["phase"] != "pending_dispatch"
+                    or req["target_snapshot"].get("dispatch_reserved")
+                )
             )
             if count >= max_inflight:
                 job = self.jobs[job_id]
                 if job["status"] == "running" and job["lease_owner"] == worker_id:
                     job.update(
-                        status="queued", attempts=job["attempts"] - 1,
+                        status="queued",
+                        attempts=job["attempts"] - 1,
                         available_at=(datetime.now(UTC) + timedelta(seconds=2)).isoformat(),
-                        lease_owner=None, lease_expires_at=None,
+                        lease_owner=None,
+                        lease_expires_at=None,
                     )
                 return False
             row["target_snapshot"]["dispatch_reserved"] = True
@@ -5021,7 +5027,8 @@ class InMemoryAdvancedReviewRepositoryMixin:
                 (
                     _as_datetime(req["queued_at"])
                     for req in self.external_review_requests.values()
-                    if req["request_state"] == "active" and req["phase"] in {"pending_dispatch", "queued"}
+                    if req["request_state"] == "active"
+                    and req["phase"] in {"pending_dispatch", "queued"}
                 ),
                 default=None,
             ),

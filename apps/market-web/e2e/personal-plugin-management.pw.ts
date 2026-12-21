@@ -109,6 +109,7 @@ test("authors keep plugin editing while admins have one review entry", async ({ 
       return json(route, {
         username: "reviewer",
         display_name: "reviewer",
+        bio: "",
         avatar_url: "https://raw.githubusercontent.com/demo/profile/main/avatar.png",
         github_url: "https://github.com/reviewer",
         oauth_profiles: [

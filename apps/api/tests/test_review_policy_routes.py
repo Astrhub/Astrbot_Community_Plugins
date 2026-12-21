@@ -253,7 +253,8 @@ def test_policy_activation_fails_visible_without_required_external_reviewer_or_r
         summary = validation.json()["policy"]["validation_summary"]
         assert summary["valid"] is False
         assert {(item["path"], item["code"]) for item in summary["issues"]} == {
-            ("tools.runtime", "runtime_container_missing")
+            ("tools.runtime", "runtime_container_missing"),
+            ("tools.osv_dependency", "osv_dependency_data_unknown"),
         }
 
         rejected = client.post(
@@ -353,6 +354,25 @@ def test_policy_envelope_diff_lookup_is_best_effort_after_mutation() -> None:
     assert result["diff"]["path_count"] > 0
 
 
+def test_internal_protocol_and_migration_errors_are_private() -> None:
+    with _client() as client:
+        prefix = "/v1/internal/artifacts"
+        for response in (
+            client.get(f"{prefix}/review-requests/xrv_test/archives/{'a' * 64}"),
+            client.post(f"{prefix}/review-callback", json={}),
+            client.post(f"{prefix}/reviewer-heartbeat", json={}),
+        ):
+            assert response.status_code == 401
+            assert response.headers["cache-control"] == "private, no-store"
+        _login(client, "reviewer", "admin-pass-123")
+        denied = client.post(
+            "/v1/core-admin/artifacts/example/migrate-policy",
+            json={"target_policy_id": "active", "reason": "migrate", "idempotency_key": "test"},
+        )
+        assert denied.status_code == 403
+        assert denied.headers["cache-control"] == "private, no-store"
+
+
 def test_retired_policies_are_readable_via_get_but_rejected_on_mutations() -> None:
     legacy_payload = {
         **_policy_payload(),
@@ -389,6 +409,21 @@ def test_retired_policies_are_readable_via_get_but_rejected_on_mutations() -> No
         listed = client.get("/v1/core-admin/review-policies?limit=10&offset=0")
         assert listed.status_code == 200
         assert [item["id"] for item in listed.json()["items"]] == [legacy_row["id"]]
+
+        for name, options in (
+            ("llm", legacy_payload["llm"]),
+            ("category", {"enabled": True, "model": "legacy-model"}),
+        ):
+            rejected = client.post(
+                "/v1/core-admin/review-policies",
+                json={
+                    "version": f"legacy-{name}",
+                    "policy": {**_policy_payload(), name: options},
+                    "idempotency_key": f"legacy-{name}",
+                },
+            )
+            assert rejected.status_code == 400
+            assert rejected.json()["code"] == "review_policy_invalid"
 
         created = client.post(
             "/v1/core-admin/review-policies",

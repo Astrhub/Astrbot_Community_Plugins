@@ -140,6 +140,13 @@ def test_maintenance_rejects_manual_github_refresh_without_side_effects(tmp_path
         before_jobs = deepcopy(runtime.repository.jobs)
         _set_maintenance(app, True)
 
+        client.headers["Origin"] = "http://localhost:3000"
+        cross_origin = client.post(
+            f"/v1/plugins/{plugin['id']}/refresh-github",
+            headers={"x-dev-github-login": "alice"},
+        )
+        _assert_maintenance(cross_origin)
+        assert "retry-after" in cross_origin.headers["access-control-expose-headers"].lower()
         _assert_maintenance(
             client.post(
                 f"/v1/plugins/{plugin['id']}/refresh-github",

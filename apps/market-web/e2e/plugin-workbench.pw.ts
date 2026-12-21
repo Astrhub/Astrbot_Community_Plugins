@@ -762,7 +762,7 @@ test("admin collaborators retry identical ZIPs and see the maintenance delay", a
     if (keys.length < 3) return route.abort("failed");
     return route.fulfill({
       status: 503,
-      headers: { "Retry-After": "300" },
+      headers: { "Retry-After": "300", "Access-Control-Expose-Headers": "Retry-After" },
       json: { message: "审查服务维护中" },
     });
   });

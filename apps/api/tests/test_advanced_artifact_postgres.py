@@ -56,6 +56,9 @@ class SingleConnectionPool:
     async def fetchrow(self, query: str, *args: object) -> asyncpg.Record | None:
         return await self.connection.fetchrow(query, *args)
 
+    async def fetchval(self, query: str, *args: object) -> object:
+        return await self.connection.fetchval(query, *args)
+
 
 class RepositoryStore:
     def __init__(self, connection: asyncpg.Connection) -> None:
@@ -318,6 +321,7 @@ async def run_review_observability_scenario(url: str) -> None:
         snapshot = await repository.get_review_observability_snapshot(
             datetime.now(UTC) - timedelta(hours=24)
         )
+        assert snapshot["oldest_queued_at"] is None
         assert snapshot["queue"] == [{"type": "diff_graph", "status": "queued", "count": 1}]
         assert snapshot["stages"][0]["type"] == "diff"
         assert snapshot["stages"][0]["failure_count"] == 1
