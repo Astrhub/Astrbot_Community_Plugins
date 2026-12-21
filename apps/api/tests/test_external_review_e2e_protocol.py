@@ -382,8 +382,6 @@ class E2EHarness:
         self.settings = self.settings.with_updates(
             artifacts=replace(self.settings.artifacts, external_review=ext)
         )
-        self.market.app.state.settings = self.settings
-        self.market.app.state.artifact_runtime.update_settings(self.settings)
         self.worker_app.state.settings = self.settings
         self.worker_app.state.artifact_runtime.update_settings(self.settings)
         new_client = ExternalReviewClient(ext, clock=self.clock)
@@ -393,8 +391,11 @@ class E2EHarness:
         self.settings = self.settings.with_updates(
             artifacts=replace(self.settings.artifacts, review_maintenance=enabled)
         )
-        self.market.app.state.settings = self.settings
-        self.market.app.state.artifact_runtime.update_settings(self.settings)
+        api = self.market.app.state
+        api.settings = api.settings.with_updates(
+            artifacts=replace(api.settings.artifacts, review_maintenance=enabled)
+        )
+        api.artifact_runtime.update_settings(api.settings)
         self.worker_app.state.settings = self.settings
         self.worker_app.state.artifact_runtime.update_settings(self.settings)
 
@@ -668,7 +669,13 @@ async def open_e2e_harness(
             settings.session_max_age_seconds,
             schema_name=schema_name,
         )
-        market_app = create_app(settings, store=market_store)
+        api_env = {key: value for key, value in env_map.items() if not key.startswith("EXTERNAL_REVIEW_")}
+        for name in ("REVIEWER_ID", "PEER_PUBLIC_KEYS", "CALLBACK_MAX_BYTES", "HEARTBEAT_MAX_BYTES"):
+            key = f"EXTERNAL_REVIEW_{name}"
+            api_env[key] = env_map[key]
+        api_env["EXTERNAL_REVIEW_MAX_ATTEMPTS"] = "1"
+        api_settings = load_settings(api_env)
+        market_app = create_app(api_settings, store=market_store)
         market_app.state.github_app_transport = httpx.MockTransport(
             github_upstream.handle_app_request
         )
@@ -685,8 +692,9 @@ async def open_e2e_harness(
             web_url=market_cm.base_url,
             artifacts=replace(settings.artifacts, external_review=ext_settings),
         )
-        market_app.state.settings = settings
-        market_app.state.artifact_runtime.update_settings(settings)
+        api_settings = api_settings.with_updates(web_url=market_cm.base_url)
+        market_app.state.settings = api_settings
+        market_app.state.artifact_runtime.update_settings(api_settings)
 
         worker_store = _IsolatedPgRedisStore(
             db_url,

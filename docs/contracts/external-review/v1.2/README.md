@@ -83,7 +83,7 @@ uv run --project apps/api python scripts/build_external_review_contract.py --che
 | 字段 | 说明 |
 | --- | --- |
 | `schema_version` | 固定 `1.2` |
-| `request_id`、`attempt` | 请求标识与尝试次数；重新派发时生成新的 `request_id` 并递增 `attempt` |
+| `request_id`、`attempt` | 请求标识与尝试次数；重新派发时生成新的 `request_id` 并递增 `attempt`，更新当前包和基准包的下载路径；沿用原审查端、回调地址、元数据、时间限制和首次登记的重试上限 |
 | `artifact_id`、`policy_version_id`、`plugin_id` | 主站的制品、策略快照和插件标识 |
 | `version`、`normalized_version` | 插件包版本及其规范化形式 |
 | `origin_kind` | `git_release`、`git_commit` 或 `upload` |
@@ -127,6 +127,8 @@ uv run --project apps/api python scripts/build_external_review_contract.py --che
 `archive_verify` 独立于预检。`static_ast_graph` 在 `evidence` 内分别提供 `static` 和 `import_graph`。每个运行目标的 `runtime` 与 `osv_dependency` 必须成对出现，目标身份和结果状态须与 `coverage.targets` 逐项一致。
 
 模型类发现（`triage_small_llm`、`ocr_deep_review`）必须标记 `deterministic=false` 并提供置信度，其余检查的发现必须标记 `deterministic=true`。`EGRESS001` 只引用该次观察中实际被拒绝的事件。
+
+PY006 只有在 `static_ast_graph` 的单条发现中才可确认为确定性阻断。`category` 为 `download_and_execute`，路径、文件 SHA-256 和行号须与主站清单一致。`evidence_excerpt` 使用 JSON 字符串，例如 `{"source":"response_body","source_line":12,"sink":"execution","sink_line":14}`，两处行号分别对应 `line_start` 和 `line_end`。缺少逐条证据、仅共现或来自模型的发现按 medium 转人工。
 
 Open Code Review 全量检查用 `scan`，增量检查用 `review`。`evidence` 记录 `command`、模型、输入输出 token 数、应审文件数 `expected_files` 和有完成证据的文件数 `reviewed_files`。`scan` 的 `files_reviewed` 仅表示选入数。应审集为空、无法证明全部完成、`partial=true` 或 `budget_exhausted=true` 时不得报告深审完成，即使命令退出码为 0。
 

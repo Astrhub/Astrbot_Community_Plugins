@@ -23,7 +23,7 @@ from .external_review import (
     ExternalReviewClient,
     ExternalReviewProtocolError,
     ReconcileOutcome,
-    build_external_review_request_record,
+    build_retry_request,
     materialize_review_report,
     verify_reconcile_report_response,
 )
@@ -1068,35 +1068,7 @@ class ArtifactJobRunner:
                     409, "external_review_conflict", str(exc)
                 ) from exc
 
-            deadline_at = _utc_dt(request_row.get("deadline_at"))
-            if (
-                str(request_row.get("request_state") or "") == "active"
-                and evidence.retryable_failure
-                and int(request_row.get("attempt") or 0) < settings.max_attempts
-                and deadline_at is not None
-                and now < deadline_at
-            ):
-                precheck_run = _latest_precheck_run(runs, report.policy_version_id) or {}
-                plugin = await _load_plugin_snapshot(self.repository, artifact)
-                base_artifact = (
-                    await self.repository.get_artifact(str(artifact["base_artifact_id"]))
-                    if artifact.get("base_artifact_id")
-                    else None
-                )
-                next_attempt_payload = build_external_review_request_record(
-                    artifact=artifact,
-                    plugin=plugin,
-                    precheck_run=precheck_run,
-                    policy_row=policy_row,
-                    base_artifact=base_artifact,
-                    settings=settings,
-                    attempt=int(request_row["attempt"]) + 1,
-                    deadline_at=deadline_at,
-                    now=now,
-                )
-                next_attempt_payload["superseded_reason"] = (
-                    evidence.retry_reason or "retryable_failure"
-                )
+            next_attempt_payload = build_retry_request(request_row, evidence, now)
 
         next_reconcile = now + timedelta(seconds=settings.reconcile_interval_seconds)
         return await self.repository.apply_external_review_report(
@@ -1615,50 +1587,3 @@ def _timeout_classification(
     if _deadline_reached(now, deadline_at):
         return "external_review_timeout", "external_review_timeout", "external_review_timeout"
     return "external_review_timeout", "external_review_timeout", "external_review_timeout"
-
-
-def _latest_precheck_run(
-    runs: list[dict[str, Any]],
-    policy_version_id: str,
-) -> Mapping[str, Any] | None:
-    preferred = next(
-        (
-            run
-            for run in reversed(runs)
-            if run.get("type") == "precheck"
-            and run.get("status") == "succeeded"
-            and str(run.get("policy_version_id") or "") == policy_version_id
-        ),
-        None,
-    )
-    if preferred is not None:
-        return preferred
-    return next(
-        (
-            run
-            for run in reversed(runs)
-            if run.get("type") == "precheck" and run.get("status") == "succeeded"
-        ),
-        None,
-    )
-
-
-async def _load_plugin_snapshot(
-    repository: ArtifactRepository,
-    artifact: Mapping[str, Any],
-) -> dict[str, Any]:
-    plugin_id = str(artifact.get("plugin_id") or "")
-    store = getattr(repository, "store", None)
-    if store is not None and hasattr(store, "get_plugin"):
-        from ..github_app_recheck import store_call
-
-        plugin = await store_call(store, "get_plugin", plugin_id)
-        if isinstance(plugin, Mapping):
-            return dict(plugin)
-    listing = await repository.get_registered_plugin_metadata(plugin_id)
-    return {
-        "id": plugin_id,
-        "name": str(artifact.get("plugin_name") or plugin_id),
-        "repo": str(artifact.get("plugin_repo") or artifact.get("source_repo") or ""),
-        **dict(listing or {}),
-    }

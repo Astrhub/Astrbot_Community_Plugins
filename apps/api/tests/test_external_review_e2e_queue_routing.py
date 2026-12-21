@@ -696,6 +696,17 @@ def test_e2e_eight_review_outcome_vectors_and_routing(
             assert req_v80_2["attempt"] == 2
             state_v80_2 = h.peer.get_request_state(req_v80_2["request_id"])
             assert state_v80_2 is not None
+            api_ext = h.market.app.state.settings.artifacts.external_review
+            assert not api_ext.callback_url and not api_ext.signing_private_key
+            assert api_ext.max_attempts == 1
+            first = state_v80_1.request
+            retry = state_v80_2.request
+            assert retry.technical_context == first.technical_context
+            assert retry.callback_url == first.callback_url
+            assert retry.metadata == first.metadata
+            assert retry.request_id in retry.source.download_path
+            if first.base_source:
+                assert retry.request_id in retry.base_source.download_path
 
             cb_v80_2 = await h.peer.send_callback(
                 build_outcome_report(

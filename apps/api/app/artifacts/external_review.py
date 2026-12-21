@@ -15,7 +15,6 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
 
 from ..config import ExternalReviewSettings
-from ..github_app_recheck import store_call
 from .external_review_contract import (
     CheckId,
     DISPATCH_PATH,
@@ -394,6 +393,7 @@ def build_external_review_request_record(
         raise ValueError("external_review_dispatch_too_large")
 
     target_snapshot = technical_context.model_dump(mode="json")
+    target_snapshot["max_attempts"] = settings.max_attempts
     return {
         "request_id": req_id,
         "artifact_id": artifact_id,
@@ -407,6 +407,55 @@ def build_external_review_request_record(
         "phase": "pending_dispatch",
         "queue_deadline_at": queue_deadline_at,
         "deadline_at": effective_deadline,
+    }
+
+
+def build_retry_request(
+    row: Mapping[str, Any], evidence: MaterializedReviewEvidence, now: datetime
+) -> dict[str, Any] | None:
+    """Rebind only request identity and download paths, preserving the original dispatch."""
+    deadline = _utc_dt(row.get("deadline_at"))
+    max_attempts = row["target_snapshot"].get("max_attempts", 2)
+    if (
+        row["request_state"] != "active"
+        or not evidence.retryable_failure
+        or row["attempt"] >= max_attempts
+        or deadline is None
+        or now >= deadline
+    ):
+        return None
+
+    request_id = new_domain_id("xrv")
+    try:
+        previous = ReviewRequest.model_validate_json(bytes(row["request_body"]))
+        data = previous.model_dump(mode="json")
+        data.update(request_id=request_id, attempt=row["attempt"] + 1)
+        for name in ("source", "base_source"):
+            source = data.get(name)
+            if source:
+                source["download_path"] = archive_download_path(request_id, source["archive_sha256"])
+        request = ReviewRequest.model_validate(data)
+    except ValidationError as exc:
+        raise ExternalReviewProtocolError(
+            409, "external_review_conflict", "Invalid persisted dispatch snapshot"
+        ) from exc
+    body = canonical_json_bytes(request)
+    if len(body) > MAX_DISPATCH_BYTES:
+        return None
+    limits = request.technical_context.time_limits
+    return {
+        "request_id": request_id,
+        "attempt": request.attempt,
+        "reviewer_id": row["reviewer_id"],
+        "source_snapshot": row["source_snapshot"],
+        "target_snapshot": {
+            **request.technical_context.model_dump(mode="json"),
+            "max_attempts": max_attempts,
+        },
+        "request_body": body,
+        "request_sha256": body_sha256(body),
+        "queue_deadline_at": min(now + timedelta(seconds=limits.queue_timeout_seconds), deadline),
+        "superseded_reason": evidence.retry_reason,
     }
 
 
@@ -809,34 +858,7 @@ async def handle_review_callback(
                     str(exc),
                 ) from exc
 
-            deadline_at = _utc_dt(request_row.get("deadline_at"))
-            if (
-                evidence.retryable_failure
-                and int(request_row.get("attempt") or 0) < settings.max_attempts
-                and deadline_at is not None
-                and moment < deadline_at
-            ):
-                precheck_run = _latest_precheck_run(runs, report.policy_version_id) or {}
-                plugin = await _load_plugin_snapshot(repository, artifact)
-                base_artifact = (
-                    await repository.get_artifact(str(artifact["base_artifact_id"]))
-                    if artifact.get("base_artifact_id")
-                    else None
-                )
-                next_attempt_payload = build_external_review_request_record(
-                    artifact=artifact,
-                    plugin=plugin,
-                    precheck_run=precheck_run,
-                    policy_row=policy_row,
-                    base_artifact=base_artifact,
-                    settings=settings,
-                    attempt=int(request_row["attempt"]) + 1,
-                    deadline_at=deadline_at,
-                    now=moment,
-                )
-                next_attempt_payload["superseded_reason"] = (
-                    evidence.retry_reason or "retryable_failure"
-                )
+            next_attempt_payload = build_retry_request(request_row, evidence, moment)
 
     try:
         applied = await repository.apply_external_review_report(
@@ -1321,49 +1343,6 @@ def _utc_dt(value: Any) -> datetime | None:
     return parsed.astimezone(UTC)
 
 
-def _latest_precheck_run(
-    runs: list[dict[str, Any]],
-    policy_version_id: str,
-) -> Mapping[str, Any] | None:
-    preferred = next(
-        (
-            run
-            for run in reversed(runs)
-            if run.get("type") == "precheck"
-            and run.get("status") == "succeeded"
-            and str(run.get("policy_version_id") or "") == policy_version_id
-        ),
-        None,
-    )
-    if preferred is not None:
-        return preferred
-    return next(
-        (
-            run
-            for run in reversed(runs)
-            if run.get("type") == "precheck" and run.get("status") == "succeeded"
-        ),
-        None,
-    )
-
-
-async def _load_plugin_snapshot(
-    repository: Any,
-    artifact: Mapping[str, Any],
-) -> dict[str, Any]:
-    plugin_id = str(artifact.get("plugin_id") or "")
-    store = getattr(repository, "store", None)
-    if store is not None and hasattr(store, "get_plugin"):
-        plugin = await store_call(store, "get_plugin", plugin_id)
-        if isinstance(plugin, Mapping):
-            return dict(plugin)
-    listing = await repository.get_registered_plugin_metadata(plugin_id)
-    return {
-        "id": plugin_id,
-        "name": str(artifact.get("plugin_name") or plugin_id),
-        "repo": str(artifact.get("plugin_repo") or artifact.get("source_repo") or ""),
-        **dict(listing or {}),
-    }
 
 
 __all__ = [
@@ -1375,6 +1354,7 @@ __all__ = [
     "PRIVATE_NO_STORE_HEADERS",
     "ReconcileOutcome",
     "build_external_review_request_record",
+    "build_retry_request",
     "build_redis_nonce_store",
     "handle_archive_download",
     "handle_review_callback",
