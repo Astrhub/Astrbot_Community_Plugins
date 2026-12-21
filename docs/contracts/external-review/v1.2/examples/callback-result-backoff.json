@@ -1,0 +1,6 @@
+{
+  "applied": false,
+  "reason": "duplicate_in_progress",
+  "last_applied_sequence": 2,
+  "retry_after_seconds": 15
+}

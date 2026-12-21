@@ -31,6 +31,21 @@ class ReviewPolicyStage(StrEnum):
     LLM_PACKAGE = "llm_package"
     LLM_FILE = "llm_file"
     LLM_SUMMARY = "llm_summary"
+    ARCHIVE_VERIFY = "archive_verify"
+    EGRESS_OBSERVATION = "egress_observation"
+    TRIAGE_SMALL_LLM = "triage_small_llm"
+    OCR_DEEP_REVIEW = "ocr_deep_review"
+
+
+RETIRED_POLICY_STAGES = frozenset(
+    {
+        ReviewPolicyStage.CLAMAV,
+        ReviewPolicyStage.CATEGORY,
+        ReviewPolicyStage.LLM_PACKAGE,
+        ReviewPolicyStage.LLM_FILE,
+        ReviewPolicyStage.LLM_SUMMARY,
+    }
+)
 
 
 class ToolFailureAction(StrEnum):
@@ -397,6 +412,15 @@ class CategoryPolicy(FrozenPolicyModel):
         return self
 
 
+class OcrPolicyConfig(FrozenPolicyModel):
+    mode: Literal["disabled", "optional", "required"] = "disabled"
+    min_skip_confidence: float = Field(default=0.95, ge=0.0, le=1.0, allow_inf_nan=False)
+
+
+class EgressObservationPolicyConfig(FrozenPolicyModel):
+    enabled: bool = False
+
+
 class RoutingPolicy(FrozenPolicyModel):
     auto_approve: bool = False
     manual_review_at: PolicySeverity = PolicySeverity.LOW
@@ -428,7 +452,23 @@ class ReviewPolicyV1(FrozenPolicyModel):
     malware: MalwarePolicy
     dependency: DependencyPolicy
     category: CategoryPolicy = Field(default_factory=CategoryPolicy)
+    ocr: OcrPolicyConfig | None = Field(default=None, exclude_if=lambda value: value is None)
+    egress_observation: EgressObservationPolicyConfig | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     routing: RoutingPolicy
+
+    @property
+    def external_stages(self) -> tuple[ReviewPolicyStage, ...]:
+        """Pair runtime and OSV for official targets without changing the saved policy."""
+        stages = self.required_stages
+        runtime = ReviewPolicyStage.RUNTIME
+        dependency = ReviewPolicyStage.DEPENDENCY
+        if runtime in stages and dependency not in stages:
+            return (*stages, dependency)
+        if dependency in stages and self.runtime_targets and runtime not in stages:
+            return (*stages, runtime)
+        return stages
 
     @field_validator("required_stages")
     @classmethod
@@ -494,6 +534,20 @@ class ReviewPolicyV1(FrozenPolicyModel):
             raise ValueError("required llm_summary stage needs llm_package and llm_file")
         if ReviewPolicyStage.IMPORT_GRAPH in required and ReviewPolicyStage.DIFF not in required:
             raise ValueError("required import_graph stage needs diff")
+        if ReviewPolicyStage.OCR_DEEP_REVIEW in required and (
+            self.ocr is None or self.ocr.mode == "disabled"
+        ):
+            raise ValueError("required ocr_deep_review stage needs ocr mode optional or required")
+        if (
+            self.ocr is not None
+            and self.ocr.mode == "required"
+            and ReviewPolicyStage.OCR_DEEP_REVIEW not in required
+        ):
+            raise ValueError("required ocr mode needs ocr_deep_review as a required stage")
+        if ReviewPolicyStage.EGRESS_OBSERVATION in required and (
+            self.egress_observation is None or not self.egress_observation.enabled
+        ):
+            raise ValueError("required egress_observation stage must be enabled")
 
         if self.routing.auto_approve:
             self._validate_auto_approve(required)
@@ -506,23 +560,66 @@ class ReviewPolicyV1(FrozenPolicyModel):
         enabled_gates: set[ReviewPolicyStage] = set()
         if self.dependency.enabled:
             enabled_gates.add(ReviewPolicyStage.DEPENDENCY)
-        if self.malware.clamav:
-            enabled_gates.add(ReviewPolicyStage.CLAMAV)
         if self.malware.yara_ruleset:
             enabled_gates.add(ReviewPolicyStage.YARA)
-        if self.llm.enabled:
-            enabled_gates.update(
-                {
-                    ReviewPolicyStage.LLM_PACKAGE,
-                    ReviewPolicyStage.LLM_FILE,
-                    ReviewPolicyStage.LLM_SUMMARY,
-                }
-            )
+        if self.egress_observation is not None and self.egress_observation.enabled:
+            enabled_gates.add(ReviewPolicyStage.EGRESS_OBSERVATION)
+        if self.ocr is not None and self.ocr.mode == "required":
+            enabled_gates.add(ReviewPolicyStage.OCR_DEEP_REVIEW)
+        if required & {
+            ReviewPolicyStage.EGRESS_OBSERVATION,
+            ReviewPolicyStage.TRIAGE_SMALL_LLM,
+            ReviewPolicyStage.OCR_DEEP_REVIEW,
+        }:
+            enabled_gates.add(ReviewPolicyStage.ARCHIVE_VERIFY)
         if not enabled_gates <= required:
             missing = sorted((stage.value for stage in enabled_gates - required))
             raise ValueError(f"auto approve requires enabled review gates: {', '.join(missing)}")
         if not self.routing.require_complete_coverage:
             raise ValueError("auto approve requires complete review coverage")
+
+
+def retired_policy_issues(policy: ReviewPolicyV1) -> list[dict[str, str]]:
+    issues: list[dict[str, str]] = []
+    for stage in policy.required_stages:
+        if stage in RETIRED_POLICY_STAGES:
+            issues.append(
+                {
+                    "path": "required_stages",
+                    "code": f"retired_policy_stage_{stage.value}",
+                    "message": f"Policy stage {stage.value} has been retired",
+                }
+            )
+    if policy.malware.clamav:
+        issues.append(
+            {
+                "path": "malware.clamav",
+                "code": "retired_policy_clamav",
+                "message": "ClamAV scanning has been retired and cannot be enabled",
+            }
+        )
+    for name in ("llm", "category"):
+        if getattr(policy, name).enabled:
+            issues.append(
+                {
+                    "path": f"{name}.enabled",
+                    "code": f"retired_policy_{name}",
+                    "message": f"Local {name} execution has been retired and cannot be enabled",
+                }
+            )
+    return issues
+
+
+def policy_is_external_compatible(policy: ReviewPolicyV1) -> tuple[bool, list[str]]:
+    incompatible = [
+        stage.value for stage in policy.required_stages if stage in RETIRED_POLICY_STAGES
+    ]
+    for issue in retired_policy_issues(policy):
+        path = issue["path"]
+        if path == "required_stages" or (path == "malware.clamav" and "clamav" in incompatible):
+            continue
+        incompatible.append(path)
+    return not incompatible, incompatible
 
 
 def parse_review_policy(payload: Mapping[str, Any] | ReviewPolicyV1) -> ReviewPolicyV1:

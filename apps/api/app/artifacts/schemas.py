@@ -44,6 +44,10 @@ ReviewRunType = Literal[
     "llm_file",
     "llm_summary",
     "routing",
+    "archive_verify",
+    "egress_observation",
+    "triage_small_llm",
+    "ocr_deep_review",
 ]
 ReviewRunStatus = Literal[
     "queued",
@@ -234,25 +238,74 @@ class ReviewPluginMetadata(PublicResponseModel):
     repo: str = ""
 
 
+class PublicExternalReviewStatus(PublicResponseModel):
+    request_id: str
+    attempt: int = Field(ge=1)
+    reviewer_id: str
+    policy_version_id: str
+    phase: Literal[
+        "pending_dispatch",
+        "queued",
+        "running",
+        "completed",
+        "degraded",
+        "failed",
+        "queue_timeout",
+        "execution_timeout",
+        "external_review_timeout",
+        "cancelled",
+    ]
+    request_state: Literal["active", "terminal", "superseded", "cancelled"]
+    queue_position: int | None = None
+    queued_at: datetime | None = None
+    started_at: datetime | None = None
+    last_heartbeat_at: datetime | None = None
+    queue_deadline_at: datetime | None = None
+    execution_deadline_at: datetime | None = None
+    deadline_at: datetime | None = None
+    finished_at: datetime | None = None
+    terminal_status: str = ""
+    terminal_reason: str = ""
+    degradation_reasons: list[str] = Field(default_factory=list)
+    policy_compatible: bool = True
+    incompatible_stages: list[str] = Field(default_factory=list)
+
+
 class ArtifactDetailResponse(PublicResponseModel):
     artifact: PublicArtifact
     plugin_metadata: ReviewPluginMetadata | None = None
+    external_review: PublicExternalReviewStatus | None = None
+    policy_compatible: bool = True
+    incompatible_stages: list[str] = Field(default_factory=list)
     runs: list[PublicReviewRun]
     findings: list[PublicReviewFinding]
     decisions: list[PublicReviewDecision]
 
 
-class AuthorRereviewPayload(PublicResponseModel):
+class AuthorRereviewPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     idempotency_key: UUID
+    mode: Literal["git_refresh", "reuse_existing"] | None = None
 
 
 class AuthorRereviewResult(PublicResponseModel):
     outcome: Literal["new_candidate", "rescanned", "merged"]
+    mode: Literal["git_refresh", "reuse_existing", "upload_new"] = "git_refresh"
     artifact_id: str
     previous_artifact_id: str
     previous_normalized_version: str
     normalized_version: str
     source_commit_sha: str
+    artifact: PublicArtifact | None = None
+
+
+class ArtifactPolicyMigratePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    target_policy_id: str
+    reason: str
+    idempotency_key: str
 
 
 class ArtifactEnvelope(PublicResponseModel):
@@ -776,7 +829,7 @@ class ReviewAggregateHealth(PublicResponseModel):
 
 
 class ReviewWorkerHealth(PublicResponseModel):
-    kind: Literal["artifact_worker", "runtime_runner"]
+    kind: Literal["artifact_worker", "external_reviewer", "runtime_runner"]
     status: Literal["ready", "degraded"]
     ready: bool
     degraded: bool
@@ -784,12 +837,27 @@ class ReviewWorkerHealth(PublicResponseModel):
     stale_instances: int = Field(ge=0)
     capacity: int = Field(ge=0)
     active_count: int = Field(ge=0)
+    queue_length: int = Field(default=0, ge=0, le=100_000)
     last_observed_at: datetime | None = None
     reasons: list[str] = Field(default_factory=list, max_length=20)
 
 
 class ReviewToolHealth(PublicResponseModel):
-    name: Literal["policy", "runtime", "llm", "clamav", "yara", "dependency"]
+    name: Literal[
+        "policy",
+        "runtime",
+        "llm",
+        "clamav",
+        "yara",
+        "dependency",
+        "archive_verify",
+        "static_ast_graph",
+        "yara_offline",
+        "osv_dependency",
+        "egress_observation",
+        "triage_small_llm",
+        "ocr_deep_review",
+    ]
     enabled: bool
     configured: bool
     ready: bool
@@ -804,8 +872,8 @@ class ReviewToolHealth(PublicResponseModel):
 
 class ReviewOperationsHealth(PublicResponseModel):
     review: ReviewAggregateHealth
-    workers: list[ReviewWorkerHealth] = Field(max_length=2)
-    tools: list[ReviewToolHealth] = Field(max_length=6)
+    workers: list[ReviewWorkerHealth] = Field(max_length=3)
+    tools: list[ReviewToolHealth] = Field(max_length=13)
 
 
 class ReviewQueueMetric(PublicResponseModel):
@@ -827,6 +895,8 @@ class ReviewQueueMetric(PublicResponseModel):
         "llm_file",
         "llm_summary",
         "route_review",
+        "external_review_dispatch",
+        "external_review_reconcile",
     ]
     status: Literal["queued", "running"]
     count: int = Field(ge=0)

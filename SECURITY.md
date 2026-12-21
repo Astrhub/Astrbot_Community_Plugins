@@ -35,7 +35,7 @@
 
 - 市场后端 API（`apps/api`）的身份认证、会话、权限控制、API Key 与数据隔离；
 - 市场前端（`apps/market-web`）的 XSS、CSRF 与敏感信息保护；
-- 插件包预检、静态扫描、运行时探针隔离（`runtime-runner`）与 CDN 发布门控；
+- 插件包预检、外部审查协议控制面、隔离证明核验与 CDN 发布门控；
 - 仓库内的 Docker Compose 与 systemd 部署模板安全配置。
 
 已上架插件涉嫌恶意行为、隐私泄露或其他违规时，请登录市场，在插件详情页选择“举报插件”，由市场管理员核查。插件自身的常规 Bug 或功能建议请通过详情页的反馈链接或源码仓库联系作者。市场本身的漏洞（包括插件包审查绕过、沙箱逃逸）请通过上面的私有安全公告或安全邮箱报告。
@@ -44,5 +44,5 @@
 
 - [安全模型与部署安全（docs/security.md）](docs/security.md)：身份认证、Cookie 会话、权限矩阵、凭证脱敏、存储边界与部署加固说明；
 - [系统架构与权限矩阵（docs/architecture.md）](docs/architecture.md#认证与权限模型)：前后端架构、数据模型与角色能力矩阵；
-- [运行时探针安全边界（docs/runtime-runner.md）](docs/runtime-runner.md)：独立 rootless 容器引擎、网络安装代理与探针隔离契约；
-- [插件审查运维手册（docs/plugin-review-operations.md）](docs/plugin-review-operations.md)：三用户隔离部署、健康度门控与安全事故处置流程。
+- [外部运行时探针安全边界（docs/runtime-runner.md）](docs/runtime-runner.md)：外部审查服务隔离边界、选版与运行时证明核验契约；
+- [插件审查运维手册（docs/plugin-review-operations.md）](docs/plugin-review-operations.md)：生产部署隔离、维护开关、健康度门控与安全事故处置流程。

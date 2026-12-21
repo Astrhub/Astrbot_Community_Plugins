@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import secrets
 import tempfile
 from collections.abc import AsyncIterable, Mapping
@@ -29,9 +30,11 @@ from .archive import (
 )
 from .comments import ReviewCommentLimits, ReviewCommentService
 from .content import ArtifactContentLimits, ArtifactContentService
+from .external_review import project_external_review_status
 from .findings import StableRiskService
 from .github_source import GithubSourceClient, ResolvedGithubSource
 from .history import ReviewHistoryLimits, ReviewHistoryService
+from .metadata_runtime import SHADOW_STAGE, SHADOW_TOOL
 from .models import (
     ArtifactErrorCode,
     ArtifactStateError,
@@ -39,7 +42,9 @@ from .models import (
     ReviewStatus,
     new_domain_id,
 )
+from .policy import parse_review_policy, policy_is_external_compatible
 from .publication import matches_latest_version
+from .quarantine_cleanup import cleanup_failed_quarantine_object
 from .repository import ArtifactRepository, artifact_status_event
 from .review_source import ReviewSource
 from .storage import ArtifactStorage, build_quarantine_key
@@ -274,9 +279,51 @@ class ArtifactService:
                 str(artifact["plugin_id"])
             )
             plugin_metadata = _review_plugin_metadata(listing, source="market")
+
+        requests = await self.repository.list_external_review_requests(artifact_id)
+        policy = None
+        policy_compatible = True
+        incompatible_stages: list[str] = []
+        policy_version_id = str(artifact.get("policy_version_id") or "")
+        if policy_version_id:
+            policy_row = await self.repository.get_review_policy(policy_version_id)
+            if isinstance(policy_row, Mapping):
+                try:
+                    policy = parse_review_policy(policy_row.get("policy") or {})
+                    policy_compatible, incompatible_stages = policy_is_external_compatible(policy)
+                except Exception:
+                    policy = None
+                    policy_compatible = False
+            else:
+                policy_compatible = False
+        latest_report_payload: Mapping[str, Any] | None = None
+        if requests:
+            reports = await self.repository.list_external_review_reports(
+                str(requests[0]["request_id"])
+            )
+            if reports:
+                raw_body = reports[-1].get("body")
+                if isinstance(raw_body, (bytes, bytearray)):
+                    try:
+                        parsed_body = json.loads(bytes(raw_body).decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        parsed_body = None
+                    if isinstance(parsed_body, Mapping):
+                        latest_report_payload = parsed_body
+                elif isinstance(raw_body, Mapping):
+                    latest_report_payload = raw_body
+        external_review_status = project_external_review_status(
+            requests,
+            policy=policy,
+            latest_report_payload=latest_report_payload,
+        )
+
         return {
             "artifact": public_artifact(artifact),
             "plugin_metadata": plugin_metadata,
+            "external_review": external_review_status,
+            "policy_compatible": policy_compatible,
+            "incompatible_stages": list(incompatible_stages),
             "runs": [public_review_run(run) for run in runs],
             "findings": [
                 public_review_finding(finding)
@@ -686,17 +733,41 @@ class ArtifactService:
                         "重新提交的插件包内容未变化，请修改后创建新版本",
                         status_code=409,
                     )
-                await self.storage.delete_quarantine(quarantine_key)
+                await cleanup_failed_quarantine_object(
+                    repository=self.repository,
+                    storage=self.storage,
+                    quarantine_key=quarantine_key,
+                    expected_sha256=archive_sha256,
+                    exclude_artifact_id=artifact_id,
+                )
                 return public_artifact(artifact)
         except PrecheckError as exc:
-            await self.storage.delete_quarantine(quarantine_key)
+            await cleanup_failed_quarantine_object(
+                repository=self.repository,
+                storage=self.storage,
+                quarantine_key=quarantine_key,
+                expected_sha256=archive_sha256,
+                exclude_artifact_id=artifact_id,
+            )
             status = 409 if exc.code == "review_source_conflict" else 400
             raise ArtifactServiceError(exc.code, str(exc), status_code=status) from exc
         except CdnPublicationError as exc:
-            await self.storage.delete_quarantine(quarantine_key)
+            await cleanup_failed_quarantine_object(
+                repository=self.repository,
+                storage=self.storage,
+                quarantine_key=quarantine_key,
+                expected_sha256=archive_sha256,
+                exclude_artifact_id=artifact_id,
+            )
             raise ArtifactServiceError(exc.code, "CDN 已关闭或授权已变化", status_code=409) from exc
         except Exception:
-            await self.storage.delete_quarantine(quarantine_key)
+            await cleanup_failed_quarantine_object(
+                repository=self.repository,
+                storage=self.storage,
+                quarantine_key=quarantine_key,
+                expected_sha256=archive_sha256,
+                exclude_artifact_id=artifact_id,
+            )
             raise
         return public_artifact(artifact)
 
@@ -947,7 +1018,14 @@ _PRIVATE_REPORT_SUFFIXES = (
     "_token",
     "_url",
 )
-_ADVISORY_RUN_TYPES = {"category", "llm_package", "llm_file", "llm_summary"}
+_ADVISORY_RUN_TYPES = {
+    "category",
+    "llm_package",
+    "llm_file",
+    "llm_summary",
+    "triage_small_llm",
+    "ocr_deep_review",
+}
 
 
 def public_artifact(artifact: Mapping[str, Any]) -> dict[str, Any]:
@@ -988,11 +1066,14 @@ def _review_plugin_metadata(value: object, *, source: str) -> dict[str, str] | N
 
 def public_review_run(run: Mapping[str, Any]) -> dict[str, Any]:
     result = _pick_fields(run, _PUBLIC_RUN_FIELDS)
-    result["coverage"] = _public_report_value(result.get("coverage") or {})
+    coverage = _public_report_value(result.get("coverage") or {})
+    result["coverage"] = coverage
     advisory = str(run.get("type") or "") in _ADVISORY_RUN_TYPES
     result["advisory"] = advisory
     result["label"] = "自动审查建议" if advisory else "确定性检查"
-    if run.get("tool_name") == "runtime-shadow":
+    if run.get("tool_name") == SHADOW_TOOL or (
+        isinstance(coverage, Mapping) and coverage.get("stage_name") == SHADOW_STAGE
+    ):
         result["advisory"] = True
         result["label"] = "影子检查（不参与审核）"
     return result

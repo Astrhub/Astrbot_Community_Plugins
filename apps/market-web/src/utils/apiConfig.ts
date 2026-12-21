@@ -17,3 +17,11 @@ export function apiErrorMessage(data: unknown, fallback: string): string {
   }
   return fallback;
 }
+
+export function withRetryAfter(response: Response, message: string): string {
+  if (response.status !== 503) return message;
+  const seconds = response.headers.get("Retry-After");
+  if (!seconds || !/^[1-9][0-9]*$/.test(seconds) || !Number.isSafeInteger(Number(seconds)))
+    return message;
+  return `${message}，请在 ${seconds} 秒后重试`;
+}

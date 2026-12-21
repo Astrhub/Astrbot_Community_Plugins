@@ -7,7 +7,7 @@ import hashlib
 import os
 import shutil
 import tempfile
-from collections.abc import AsyncIterable, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Mapping
 from pathlib import Path, PurePosixPath
 
 from .models import (
@@ -146,6 +146,7 @@ class LocalFilesystemDriver:
                 _install_file,
                 temporary,
                 target,
+                size_bytes=size,
                 sha256=sha256,
                 file_mode=self.file_mode,
                 if_absent=if_absent,
@@ -276,9 +277,11 @@ class LocalFilesystemDriver:
         source_namespace: str = "",
         target_namespace: str = "",
         expected_sha256: str = "",
+        expected_size_bytes: int | None = None,
         content_type: str = "",
         if_absent: bool = True,
     ) -> StoredObject:
+        _validate_optional_expected_size(expected_size_bytes)
         normalized_src_ns = validate_namespace(source_namespace)
         normalized_dst_ns = validate_namespace(target_namespace)
         source = self.resolve_object_path(source_key, namespace=normalized_src_ns)
@@ -286,17 +289,28 @@ class LocalFilesystemDriver:
         if not source.is_file():
             raise ObjectStorageError("object_missing", "Source object not found")
         source_size, source_sha256 = await asyncio.to_thread(_file_size_and_sha256, source)
+        validate_expected_size(expected_size_bytes, source_size)
         validate_expected_sha256(expected_sha256, source_sha256)
         target.parent.mkdir(parents=True, exist_ok=True)
-        await asyncio.to_thread(
+        created_new = await asyncio.to_thread(
             _copy_file,
             source,
             target,
             expected_sha256=source_sha256,
+            expected_size_bytes=source_size,
             file_mode=self.file_mode,
             if_absent=if_absent,
         )
         size, sha256 = await asyncio.to_thread(_file_size_and_sha256, target)
+        if size != source_size or sha256 != source_sha256:
+            if created_new:
+                target.unlink(missing_ok=True)
+            raise ObjectStorageError(
+                "copy_verification_failed",
+                "Copied object digest or size does not match source",
+            )
+        validate_expected_size(expected_size_bytes, size)
+        validate_expected_sha256(expected_sha256, sha256)
         return StoredObject(
             profile_id=self.profile_id,
             backend=self.backend.value,
@@ -307,6 +321,22 @@ class LocalFilesystemDriver:
             content_type=guess_content_type(target_key, content_type),
             public_url=self._optional_public_url(target_key, normalized_dst_ns),
         )
+
+    async def stream_object(
+        self,
+        key: str,
+        *,
+        namespace: str = "",
+        chunk_size: int = COPY_CHUNK_SIZE,
+    ) -> AsyncIterator[bytes]:
+        normalized_ns = validate_namespace(namespace)
+        source = self.resolve_object_path(key, namespace=normalized_ns)
+        if not source.is_file():
+            raise ObjectStorageError("object_missing", "Object not found")
+        read_size = max(1024, int(chunk_size))
+        with source.open("rb") as handle:
+            while chunk := await asyncio.to_thread(handle.read, read_size):
+                yield chunk
 
     async def delete_object(self, key: str, *, namespace: str = "") -> None:
         target = self.resolve_object_path(key, namespace=namespace)
@@ -354,6 +384,7 @@ def _install_file(
     temporary: Path,
     target: Path,
     *,
+    size_bytes: int,
     sha256: str,
     file_mode: int,
     if_absent: bool,
@@ -366,11 +397,22 @@ def _install_file(
     try:
         os.link(temporary, target)
     except FileExistsError:
-        _, existing_sha = _file_size_and_sha256(target)
-        if existing_sha != sha256:
+        existing_size, existing_sha = _file_size_and_sha256(target)
+        if existing_sha != sha256 or existing_size != size_bytes:
             raise ObjectStorageError(
                 "object_key_conflict", "Object already exists with different content"
             ) from None
+
+
+def _validate_optional_expected_size(expected_size_bytes: int | None) -> None:
+    if expected_size_bytes is None:
+        return
+    if (
+        not isinstance(expected_size_bytes, int)
+        or isinstance(expected_size_bytes, bool)
+        or expected_size_bytes < 0
+    ):
+        raise ObjectStorageError("object_size_mismatch", "Object size is invalid")
 
 
 def _copy_file(
@@ -378,9 +420,10 @@ def _copy_file(
     target: Path,
     *,
     expected_sha256: str,
+    expected_size_bytes: int,
     file_mode: int,
     if_absent: bool,
-) -> None:
+) -> bool:
     if not if_absent:
         temporary = _temporary_path(prefix="copy-", suffix=".tmp", directory=target.parent)
         try:
@@ -389,22 +432,23 @@ def _copy_file(
             os.replace(temporary, target)
         finally:
             temporary.unlink(missing_ok=True)
-        return
+        return True
     try:
         descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, file_mode)
     except FileExistsError:
-        _, existing_sha = _file_size_and_sha256(target)
-        if existing_sha != expected_sha256:
+        existing_size, existing_sha = _file_size_and_sha256(target)
+        if existing_sha != expected_sha256 or existing_size != expected_size_bytes:
             raise ObjectStorageError(
                 "object_key_conflict", "Object already exists with different content"
             ) from None
-        return
+        return False
     try:
         with source.open("rb") as reader, os.fdopen(descriptor, "wb") as writer:
             shutil.copyfileobj(reader, writer, COPY_CHUNK_SIZE)
     except Exception:
         target.unlink(missing_ok=True)
         raise
+    return True
 
 
 def _file_size_and_sha256(path: Path) -> tuple[int, str]:

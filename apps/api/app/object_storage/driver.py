@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterable, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Mapping
 from pathlib import Path
 from typing import Protocol
 
@@ -79,10 +79,20 @@ class ObjectStorageDriver(Protocol):
         source_namespace: str = "",
         target_namespace: str = "",
         expected_sha256: str = "",
+        expected_size_bytes: int | None = None,
         content_type: str = "",
         if_absent: bool = True,
     ) -> StoredObject:
         """Copy the object to the target namespace and key and return the copy's metadata."""
+
+    def stream_object(
+        self,
+        key: str,
+        *,
+        namespace: str = "",
+        chunk_size: int = 1024 * 1024,
+    ) -> AsyncIterator[bytes]:
+        """Yield the object's bytes in bounded chunks."""
 
     async def delete_object(self, key: str, *, namespace: str = "") -> None:
         """Remove the object identified by the key and namespace."""

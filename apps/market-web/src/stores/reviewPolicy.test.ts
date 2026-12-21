@@ -272,4 +272,35 @@ describe("useReviewPolicyStore", () => {
     expect(body).not.toContain("endpoint_url");
     expect(store.lastDiff?.redacted).toBe(true);
   });
+
+  it("creates new drafts with ClamAV disabled, no legacy stages, and external ocr/egress settings", async () => {
+    let body = "";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        body = typeof init?.body === "string" ? init.body : "";
+        return jsonResponse({
+          policy: policy("draft"),
+          diff: diff(),
+        });
+      }),
+    );
+    const store = useReviewPolicyStore();
+    const draft = createDefaultReviewPolicy();
+    draft.ocr = { mode: "optional", min_skip_confidence: 0.92 };
+    draft.egress_observation = { enabled: true };
+
+    await store.createDraft({
+      version: "policy-external-v1",
+      policy: draft,
+      reason: "启用外部审查阶段",
+    });
+
+    const parsedBody = JSON.parse(body);
+    expect(parsedBody.policy.malware.clamav).toBe(false);
+    expect(parsedBody.policy.required_stages).not.toContain("clamav");
+    expect(parsedBody.policy.required_stages).toContain("archive_verify");
+    expect(parsedBody.policy.ocr).toEqual({ mode: "optional", min_skip_confidence: 0.92 });
+    expect(parsedBody.policy.egress_observation).toEqual({ enabled: true });
+  });
 });

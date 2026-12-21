@@ -171,6 +171,8 @@ def test_artifact_foundation_migration_declares_required_schema() -> None:
         "20261211_024_plugin_management_grants",
         "20261213_025_plugin_ranking_views",
         "20261213_026_user_profile_bio",
+        "20261219_027_external_review_requests",
+        "20261219_028_author_rereview_modes",
     ]
     sql = migrations[0].sql
     for table in (
@@ -341,6 +343,8 @@ async def run_artifact_migrations(database_url: str) -> None:
             "20261211_024_plugin_management_grants",
             "20261213_025_plugin_ranking_views",
             "20261213_026_user_profile_bio",
+            "20261219_027_external_review_requests",
+            "20261219_028_author_rereview_modes",
         ]
         assert second == []
         table_names = await connection.fetch(
@@ -379,6 +383,8 @@ async def run_artifact_migrations(database_url: str) -> None:
             "market_plugin_download_windows",
             "market_plugin_daily_views",
             "market_plugin_view_visitors",
+            "external_review_requests",
+            "external_review_reports",
         } <= tables
         plugin_columns = await connection.fetch(
             """
@@ -424,6 +430,16 @@ async def run_artifact_migrations(database_url: str) -> None:
             "review_coverage",
             "automated_review_completed_at",
         } <= {str(row["column_name"]) for row in artifact_columns}
+
+        rereview_columns = await connection.fetch(
+            """
+            SELECT column_name
+              FROM information_schema.columns
+             WHERE table_schema = current_schema()
+               AND table_name = 'author_rereview_requests'
+            """
+        )
+        assert {"mode", "request_sha256"} <= {str(row["column_name"]) for row in rereview_columns}
 
         run_columns = await connection.fetch(
             """
@@ -531,3 +547,84 @@ def test_user_profile_bio_migration_and_inline_schema_declare_bio_column() -> No
     assert "ADD COLUMN IF NOT EXISTS bio text NOT NULL DEFAULT ''" in migration_sql
     assert "CHECK (char_length(bio) <= 500)" in migration_sql
     assert "bio text NOT NULL DEFAULT '' CHECK (char_length(bio) <= 500)" in SCHEMA_SQL
+
+
+def test_external_review_requests_migration_declares_tables_constraints_and_check_lists() -> None:
+    migration_sql = next(
+        item.sql
+        for item in discover_schema_migrations()
+        if item.version == "20261219_027_external_review_requests"
+    )
+
+    for table in ("external_review_requests", "external_review_reports"):
+        assert f"CREATE TABLE IF NOT EXISTS {table}" in migration_sql
+    for index in (
+        "external_review_requests_active_artifact_idx",
+        "external_review_requests_artifact_idx",
+        "external_review_requests_reconcile_idx",
+        "external_review_reports_artifact_idx",
+        "review_worker_heartbeats_external_idx",
+    ):
+        assert index in migration_sql
+    for column in (
+        "request_id",
+        "artifact_id",
+        "attempt",
+        "reviewer_id",
+        "policy_version_id",
+        "source_snapshot",
+        "target_snapshot",
+        "request_body",
+        "request_sha256",
+        "external_job_id",
+        "phase",
+        "request_state",
+        "last_sequence",
+        "queued_at",
+        "started_at",
+        "last_heartbeat_at",
+        "last_reconciled_at",
+        "next_reconcile_at",
+        "queue_deadline_at",
+        "execution_deadline_at",
+        "deadline_at",
+        "finished_at",
+        "terminal_status",
+        "superseded_at",
+        "superseded_by_request_id",
+        "superseded_reason",
+    ):
+        assert column in migration_sql
+    assert "UNIQUE (artifact_id, attempt)" in migration_sql
+    assert "PRIMARY KEY (request_id, sequence)" in migration_sql
+    assert "octet_length(request_body) <= 65536" in migration_sql
+    assert "octet_length(body) <= 1048576" in migration_sql
+    assert "external_review_dispatch" in migration_sql
+    assert "external_review_reconcile" in migration_sql
+    assert "archive_verify" in migration_sql
+    assert "egress_observation" in migration_sql
+    assert "triage_small_llm" in migration_sql
+    assert "ocr_deep_review" in migration_sql
+    assert "worker_kind IN ('artifact_worker', 'external_reviewer', 'runtime_runner')" in (
+        migration_sql
+    )
+    assert "queue_length" in migration_sql
+    assert "sampled_at" in migration_sql
+    assert "heartbeat_id" in migration_sql
+    assert "instance_id" in migration_sql
+    assert "tool_versions" in migration_sql
+    assert "ruleset_updated_at" in migration_sql
+    assert "review_findings_source_check" not in migration_sql
+
+
+def test_author_rereview_modes_migration_declares_mode_and_hash_checks() -> None:
+    migrations = discover_schema_migrations()
+    sql = next(
+        item.sql for item in migrations if item.version == "20261219_028_author_rereview_modes"
+    )
+    assert "ADD COLUMN IF NOT EXISTS mode text NOT NULL DEFAULT 'git_refresh'" in sql
+    assert "author_rereview_requests_mode_check" in sql
+    assert "CHECK (mode IN ('git_refresh', 'reuse_existing', 'upload_new'))" in sql
+    assert "ADD COLUMN IF NOT EXISTS request_sha256 text NOT NULL DEFAULT ''" in sql
+    assert "author_rereview_requests_request_sha256_check" in sql
+    assert "CHECK (request_sha256 = '' OR request_sha256 ~ '^[a-f0-9]{64}$')" in sql

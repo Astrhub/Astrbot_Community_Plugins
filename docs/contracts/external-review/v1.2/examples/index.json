@@ -1,0 +1,142 @@
+{
+  "callback-result-applied-with-reason.json": {
+    "expect": "invalid",
+    "model": "CallbackResult"
+  },
+  "callback-result-applied.json": {
+    "expect": "valid",
+    "model": "CallbackResult"
+  },
+  "callback-result-backoff.json": {
+    "expect": "valid",
+    "model": "CallbackResult"
+  },
+  "callback-result-duplicate.json": {
+    "expect": "valid",
+    "model": "CallbackResult"
+  },
+  "protocol-error.json": {
+    "expect": "valid",
+    "model": "ProtocolError"
+  },
+  "review-headers-short-nonce.json": {
+    "expect": "invalid",
+    "model": "ReviewHeaders"
+  },
+  "review-headers.json": {
+    "expect": "valid",
+    "model": "ReviewHeaders"
+  },
+  "review-report-bucket-mismatch.json": {
+    "expect": "invalid",
+    "model": "ReviewReport"
+  },
+  "review-report-check-extra-field.json": {
+    "expect": "invalid",
+    "model": "ReviewReport"
+  },
+  "review-report-completed-with-failed-check.json": {
+    "expect": "invalid",
+    "model": "ReviewReport"
+  },
+  "review-report-completed.json": {
+    "expect": "valid",
+    "model": "ReviewReport"
+  },
+  "review-report-degraded.json": {
+    "expect": "valid",
+    "model": "ReviewReport"
+  },
+  "review-report-failed-without-error-code.json": {
+    "expect": "invalid",
+    "model": "ReviewReport"
+  },
+  "review-report-failed.json": {
+    "expect": "valid",
+    "model": "ReviewReport"
+  },
+  "review-report-finding-without-runtime-target.json": {
+    "expect": "invalid",
+    "model": "ReviewReport"
+  },
+  "review-report-in-progress.json": {
+    "expect": "valid",
+    "model": "ReviewReport"
+  },
+  "review-report-meta-too-many-entries.json": {
+    "expect": "invalid",
+    "model": "ReviewReport"
+  },
+  "review-report-meta-value-too-long.json": {
+    "expect": "invalid",
+    "model": "ReviewReport"
+  },
+  "review-report-model-finding-deterministic.json": {
+    "expect": "invalid",
+    "model": "ReviewReport"
+  },
+  "review-report-progress-with-terminal-fields.json": {
+    "expect": "invalid",
+    "model": "ReviewReport"
+  },
+  "review-report-queued-with-start-time.json": {
+    "expect": "invalid",
+    "model": "ReviewReport"
+  },
+  "review-report-queued.json": {
+    "expect": "valid",
+    "model": "ReviewReport"
+  },
+  "review-request-accepted.json": {
+    "expect": "valid",
+    "model": "ReviewRequestAccepted"
+  },
+  "review-request-base-equals-current.json": {
+    "expect": "invalid",
+    "model": "ReviewRequest"
+  },
+  "review-request-callback-with-query.json": {
+    "expect": "invalid",
+    "model": "ReviewRequest"
+  },
+  "review-request-metadata-identity-mismatch.json": {
+    "expect": "invalid",
+    "model": "ReviewRequest"
+  },
+  "review-request-runtime-without-osv.json": {
+    "expect": "invalid",
+    "model": "ReviewRequest"
+  },
+  "review-request-unknown-field.json": {
+    "expect": "invalid",
+    "model": "ReviewRequest"
+  },
+  "review-request-upload.json": {
+    "expect": "valid",
+    "model": "ReviewRequest"
+  },
+  "review-request.json": {
+    "expect": "valid",
+    "model": "ReviewRequest"
+  },
+  "reviewer-heartbeat-active-over-capacity.json": {
+    "expect": "invalid",
+    "model": "ReviewerHeartbeat"
+  },
+  "reviewer-heartbeat-not-ready-without-reason.json": {
+    "expect": "invalid",
+    "model": "ReviewerHeartbeat"
+  },
+  "reviewer-heartbeat-result-applied.json": {
+    "expect": "valid",
+    "model": "ReviewerHeartbeatResult"
+  },
+  "reviewer-heartbeat-result-replayed.json": {
+    "expect": "valid",
+    "model": "ReviewerHeartbeatResult"
+  },
+  "reviewer-heartbeat.json": {
+    "expect": "valid",
+    "model": "ReviewerHeartbeat"
+  }
+}

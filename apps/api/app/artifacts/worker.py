@@ -18,6 +18,9 @@ async def run_worker() -> None:
     errors = settings.artifacts.validation_errors(settings.database_url)
     if not settings.artifacts.enabled:
         raise RuntimeError("ARTIFACTS_ENABLED must be true for the artifact worker")
+    if not settings.artifacts.review.enabled:
+        raise RuntimeError("ARTIFACT_ADVANCED_REVIEW_ENABLED must be true for the artifact worker")
+    errors += settings.artifacts.external_review.validation_errors()
     if errors:
         raise RuntimeError("Invalid artifact configuration: " + ", ".join(errors))
     if not settings.redis_url:

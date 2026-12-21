@@ -309,8 +309,8 @@ def test_compose_files_remove_hardcoded_domain_and_provide_local_single_process_
     assert app_service["environment"]["APP_ENV_FILE"] == "/var/lib/astrbot-market/data/.env"
     assert "market-local-data:/var/lib/astrbot-market/data" in app_service["volumes"]
 
-    probe_dockerfile = (ROOT / "Dockerfile.runtime-probe").read_text(encoding="utf-8")
-    assert "FROM python:3.12.10-slim-bookworm@sha256:" in probe_dockerfile
+    root_dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert '"uvicorn", "app.main:app"' in root_dockerfile
 
 
 @pytest.mark.skipif(shutil.which("docker") is None, reason="Docker CLI is unavailable")

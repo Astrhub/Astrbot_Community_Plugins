@@ -132,11 +132,11 @@ GitHub App 的 Client Secret、RSA 私钥和 Webhook Secret 只从部署环境�
 
 - API 进程只做流式接收、鉴权和任务入队，不解压 ZIP、不导入插件模块，也不安装依赖。
 - ZIP 与 GitHub 来源的 artifact 提交按登录用户和直接来源 IP 做每分钟限流；Redis 不可用时退化为单进程内存计数。
-- `artifact-worker` 在独立进程或容器中执行预检、YAML `safe_load`、Python AST 静态规则、依赖漏洞匹配及可选的 ClamAV/YARA/LLM 检查，整个过程不执行插件代码。
+- `artifact-worker` 在独立进程或容器中执行预检（拒绝 `.wasm` 等原生可执行文件，文本识别覆盖 `.pth` 与 `.cfg`）、ZIP 内容提取、File Diff 生成、向外部审查服务签名派发与定时补查、回传证据物化、策略路由、发布以及 outbox 通知投递，整个过程不执行插件代码。
+- 代码静态分析与导入图（`static_ast_graph`）、离线 YARA（`yara_offline`）、依赖漏洞（`osv_dependency`）、运行时容器探针（`runtime`）、出站观测（`egress_observation`）以及可选模型分析（`triage_small_llm`、`ocr_deep_review`）由独立部署的外部审查服务执行。主站与外部服务间通过双向 Ed25519 请求签名（±300 秒时间窗 + Redis 900 秒原子 Nonce 去重，Redis 不可用返回 503 且不回退进程内缓存）鉴权，内部下载、回调与心跳端点不在公开 OpenAPI 中暴露且全部返回 `Cache-Control: private, no-store`；外部服务只能流式拉取当前请求绑定的隔离 ZIP，无法访问主站数据库、Redis、对象存储凭据或发布权限。
 - 预检会拒绝路径穿越、绝对路径、符号链接、加密条目、Zip Bomb、超限文件数或体积、重复路径、缺失或重复 metadata、非法版本或插件名、Git LFS、submodule 以及原生可执行制品。
 - 仓库来源仅允许严格白名单内的公开 HTTPS 地址：`github.com`、`gitlab.com`（支持多层子组，深度上限 20）、`gitee.com`、`atomgit.com`（兼容 `gitcode.com` 并归一化为 `atomgit.com`）与 `gitea.com`，拒绝非 HTTPS、内嵌凭据、自定义端口、查询串、片段、路径穿越及任意未知主机。GitHub 优先抓取正式 Release ZIP 资产，其余分支/标签与第三方平台均先解析固定 40 位 commit SHA 后再通过官方归档 HTTPS 端点流式拉取（记录为 `source_type='git'`），重定向仅允许白名单主机且跨主机自动剥离 `Authorization` 请求头。
-- 作者主动重审时，服务端重新校验仓库权限并获取默认分支的最新 commit。每个作者在滚动一小时内最多发起 5 次，各插件共用额度。新源码校验成功前，原审查继续有效；已批准或已发布的包不能被作者替换。
-- 运行时烟雾测试通过独立 `runtime-runner` 和一次性隔离容器执行，不复用 API 或 `artifact-worker` 进程。
+- 作者主动重审时，Git 来源版本默认使用 `git_refresh` 重新校验仓库权限并拉取默认分支最新 commit；手工上传 ZIP 版本支持显式 `reuse_existing`（复用原隔离包）与 `upload_new`（上传新 `.zip` 到 `/v1/plugins/{plugin_id}/artifacts/upload`），不会伪造 Git 观测或提交记录。三种模式共用滚动一小时内 5 次重审额度。新源码或新包校验成功前，原审查继续有效；已批准、已发布、已撤回或已替代的目标不可覆盖。
 - **管理员 CDN 白名单直发**：仅限管理员本人名下且仓库身份匹配的插件。发布 worker 对同一份隔离文件核对实际 SHA-256 和大小，使用 `ArchivePrechecker.inspect` 执行原有 ZIP 限额、路径、内容、元数据和 Release 标签检查，并比对包内版本与固定的送审版本。只有通过验证的文件才能写入发布存储。
 - 白名单决定与包版本、文件树摘要一起写入事务：`review_decisions.action=auto_approve`、`source=system`、`metadata.cdn_whitelist=true`，不引用预检 run。发布时复核仓库授权，发布事务再次核对仓库 ID、提交者与当前所有者的管理员身份、有效白名单及 CDN 代次。关闭再开启白名单不会恢复旧决定，未发布的包没有 Feed 下载链接。
 - **协作场景下的 CDN 授权快照**：协作者开启 CDN 或代提交时，优先复用主号有效 GitHub App 安装（`user_id` 与 `plugin_owner_user_id` 均为主号，另记 `acting_user_id` 为实际操作者，绑定写在主号名下），协作者退出不影响主号 CDN 订阅。主号无对应安装时回退协作者个人 OAuth，快照记录 `management_grant_id`；`verify_subscription()`、`lock_binding()` / `check_memory_binding()` 与 `verify_publication_access()` 会实时复核该授权仍为 `active` 且覆盖当前插件，一旦撤销、退出或移出范围即返回 403 `plugin_management_grant_revoked`，将自动送审请求标记为 `blocked` 并阻止发布，同时通知主号重新确认 CDN 授权。
@@ -160,11 +160,9 @@ GitHub App 的 Client Secret、RSA 私钥和 Webhook Secret 只从部署环境�
 
 - **CORS**：由 `CORS_ORIGIN` 严格控制允许的前端来源（逗号分隔）；生产同源部署时应限定为站点自身域名。
 - **HTTPS 与 Cookie**：生产环境应在前置 Nginx/Caddy 启用 TLS，并将 `COOKIE_SECURE` 设为 `true`。
-- **systemd 加固**：`deploy/systemd/` 中的服务单元启用了三用户分离、独立 env 文件、`NoNewPrivileges`、`PrivateTmp`、`ProtectSystem=strict` 与受限 `ReadWritePaths`。API 无法访问运行时结果目录；Runner 对 artifact 目录仅只读，并通过 `ProtectHome=read-only` 保持 rootless 容器引擎 socket 可连接。
-- **Worker 分离**：Docker 通过 `artifacts` profile 启动独立 Worker，systemd 使用独立 unit，API 与 Worker 仅通过 PostgreSQL 租约协调，不在 Redis 保存审查状态。
-- **Runtime Runner 分离**：生产 runner 使用独立 rootless engine 和最小权限数据库角色；Compose 默认使用
-  rootless 用户 socket 且 rootful 开关关闭。显式 root socket 只用于本地降级验证，不能报告为生产级隔离。详见 [runtime-runner.md](runtime-runner.md)。
-- **故障显性暴露**：配置存在并不代表工具就绪。一旦 Worker/Runner 心跳缺失或过期、ClamAV/YARA/漏洞库数据过期、LLM 输出格式无效或运行时隔离证明不满足要求，系统必须标记为降级或阻断，不得显示为通过或参与自动审批。
+- **systemd 加固**：`deploy/systemd/` 中的 API 与 `artifact-worker` 服务单元启用了双用户分离（`astrbot-market-api`、`astrbot-market-worker`）、独立 env 文件、`NoNewPrivileges`、`PrivateTmp`、`ProtectSystem=strict` 与受限 `ReadWritePaths`；派发私钥仅部署在 Worker 侧，API 无法读取未授权外部服务密钥。
+- **Worker 与外部审查服务分离**：Docker 通过 `artifacts` profile 启动独立 `artifact-worker`，systemd 使用独立 unit，API 与 Worker 仅通过 PostgreSQL 租约协调，不在 Redis 保存审查状态（Redis 仅存外部协议 Nonce 去重键、短期 OAuth 缓存与限流计数器）。真实扫描器与容器沙盒由独立外部审查服务承接；外部服务仅经双向 Ed25519 签名通道接收派发并下载当前请求绑定的隔离包，不持有主站数据库、Redis、对象存储或发布凭据，详见 [runtime-runner.md](runtime-runner.md)。
+- **故障显性暴露**：配置存在并不代表工具就绪。一旦 `artifact-worker` 或 `external_reviewer` 心跳缺失或过期、YARA/OSV 漏洞库数据过期、签名验证失败、必需检查缺失、模型输出格式无效或运行时隔离证明不满足要求，系统必须标记为降级或阻断，不得显示为通过或参与自动审批。新策略彻底退出 ClamAV 与旧本地 LLM 阶段；历史 `clamav` / `CLAMAV001`、旧 LLM 与 `runtime_runner` 报告保持只读可读。
 - **安全结论边界**：自动扫描、LLM 建议与人工复核都无法保证绝对安全。出现重大风险时，需按 [plugin-review-operations.md](plugin-review-operations.md) 执行稳定版本关联核查、紧急下架、凭据轮换与重新审查。
 - **开发认证与回调校验**：Docker 生产模板默认关闭 `ENABLE_DEV_AUTH`。启用 GitHub 登录时，后端会拒绝本地回环地址作为 `GITHUB_CALLBACK_URL` 或 `WEB_URL`，防止开发配置误用于公网。
 
@@ -194,7 +192,7 @@ GitHub App 的 Client Secret、RSA 私钥和 Webhook Secret 只从部署环境�
 
 ## 安全测试覆盖
 
-`apps/api/tests/` 中的安全测试（涵盖 `test_market.py`、`test_github_authorization.py`、`test_local_market_store.py`、`test_runtime_compose.py`、`test_manual_publication_authorization.py` 等）基于内存或临时本地存储与 `TestClient` 覆盖以下关键边界：
+`apps/api/tests/` 中的安全测试（涵盖 `test_market.py`、`test_github_authorization.py`、`test_local_market_store.py`、`test_external_review_requests.py`、`test_review_maintenance.py`、`test_manual_publication_authorization.py` 等）基于内存或临时本地存储与 `TestClient` 覆盖以下关键边界：
 
 - 角色越权防护（GitHub 用户不自动成为 `core_admin`；普通 `admin` 无法管理管理员队伍或系统设置）。
 - `PUBLIC_LOGIN_ENABLED=false` 时仅核心管理员允许内部登录。
@@ -203,5 +201,5 @@ GitHub App 的 Client Secret、RSA 私钥和 Webhook Secret 只从部署环境�
 - `/v1/setup` 失败不写 `.env`、初始化完成后自动关闭以及进程内存储热切换。
 - GitHub OAuth `state` 校验、本地回环回调拒绝、短期加密授权凭据吊销与发布前仓库身份复核。
 - 插件命名空间冲突、评论软删除、点赞唯一约束、分类白名单与标签数量上限。
-- OpenAPI 分级文档的 `components` 引用闭包裁剪、`/v1/auth/debug-login` 文档隐藏，以及公开插件接口的字段白名单过滤。
-- Docker Compose 与 systemd 部署模板的最小权限边界和 fail-closed 默认值。
+- OpenAPI 分级文档的 `components` 引用闭包裁剪、`/v1/auth/debug-login` 与外部审查内部端点文档隐藏，以及公开插件接口的字段白名单过滤。
+- External Review Protocol v1.2 双向 Ed25519 签名验证、Redis Nonce 防重放、时间偏差拒绝、绑定包流式下载隔离与 `ARTIFACT_REVIEW_MAINTENANCE` 维护开关。

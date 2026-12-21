@@ -120,6 +120,43 @@ def test_runtime_readiness_uses_shared_live_heartbeat_not_api_process_state() ->
         policy = parse_review_policy(runtime_policy())
         missing = await runtime.review_policy_readiness_issues(policy)
         await runtime.repository.upsert_review_worker_heartbeat(
+            worker_kind="external_reviewer",
+            worker_id="reviewer-1",
+            components={
+                "reviewer": {
+                    "ready": True,
+                    "reason": "",
+                    "version": "reviewer-v1",
+                    "data_updated_at": "",
+                },
+                "runtime": {
+                    "ready": True,
+                    "reason": "",
+                    "version": "runtime-v1",
+                    "data_updated_at": "",
+                },
+                "static_ast_graph": {
+                    "ready": True,
+                    "reason": "",
+                    "version": "ast-v1",
+                    "data_updated_at": "",
+                },
+                "osv_dependency": {
+                    "ready": True,
+                    "reason": "",
+                    "version": "osv-v1",
+                    "data_updated_at": datetime.now(UTC).isoformat(),
+                },
+            },
+            ttl_seconds=30,
+            capacity=2,
+            active_count=1,
+            queue_length=4,
+            sampled_at=datetime.now(UTC).isoformat(),
+            heartbeat_id="hb-obs-1",
+        )
+        # runtime_runner remains read-only compatibility telemetry
+        await runtime.repository.upsert_review_worker_heartbeat(
             worker_kind="runtime_runner",
             worker_id="runtime-1",
             components={
@@ -131,11 +168,11 @@ def test_runtime_readiness_uses_shared_live_heartbeat_not_api_process_state() ->
                 }
             },
             ttl_seconds=30,
-            capacity=2,
+            capacity=1,
             active_count=0,
         )
         ready = await runtime.review_policy_readiness_issues(policy)
-        runtime.repository.worker_heartbeats[("runtime_runner", "runtime-1")]["expires_at"] = (
+        runtime.repository.worker_heartbeats[("external_reviewer", "reviewer-1")]["expires_at"] = (
             datetime.now(UTC) - timedelta(seconds=1)
         )
         operations = await runtime.review_operations_status()
@@ -145,13 +182,18 @@ def test_runtime_readiness_uses_shared_live_heartbeat_not_api_process_state() ->
     missing, ready, operations = asyncio.run(scenario())
 
     assert [(item["path"], item["code"]) for item in missing] == [
-        ("tools.runtime", "health_unknown")
+        ("tools.external_reviewer", "external_reviewer_heartbeat_missing")
     ]
     assert ready == []
+    ext_worker = next(
+        item for item in operations["health"]["workers"] if item["kind"] == "external_reviewer"
+    )
+    assert ext_worker["reasons"] == ["external_reviewer_heartbeat_stale"]
     runtime_worker = next(
         item for item in operations["health"]["workers"] if item["kind"] == "runtime_runner"
     )
-    assert runtime_worker["reasons"] == ["runtime_runner_heartbeat_stale"]
+    assert runtime_worker["ready"] is True
+    assert runtime_worker["live_instances"] == 1
 
 
 def test_metrics_projection_has_only_fixed_low_cardinality_dimensions() -> None:
@@ -171,7 +213,7 @@ def test_metrics_projection_has_only_fixed_low_cardinality_dimensions() -> None:
         repository = runtime.repository
         repository.jobs["job-safe"] = {
             "id": "job-safe",
-            "type": "static_scan",
+            "type": "diff_graph",
             "status": "queued",
             "created_at": now,
         }
@@ -183,13 +225,13 @@ def test_metrics_projection_has_only_fixed_low_cardinality_dimensions() -> None:
         }
         repository.jobs["job-terminal"] = {
             "id": "job-terminal",
-            "type": "static_scan",
+            "type": "diff_graph",
             "status": "failed",
             "created_at": now - timedelta(days=30),
         }
         repository.runs["run-safe"] = {
             "id": "run-safe",
-            "type": "static",
+            "type": "diff",
             "status": "failed",
             "queued_at": now - timedelta(seconds=5),
             "started_at": now - timedelta(seconds=4),
@@ -210,8 +252,8 @@ def test_metrics_projection_has_only_fixed_low_cardinality_dimensions() -> None:
     result = asyncio.run(scenario())
     metrics = result["metrics"]
 
-    assert metrics["queue"] == [{"job_type": "static_scan", "status": "queued", "count": 1}]
-    assert [item["run_type"] for item in metrics["stages"]] == ["static"]
+    assert metrics["queue"] == [{"job_type": "diff_graph", "status": "queued", "count": 1}]
+    assert [item["run_type"] for item in metrics["stages"]] == ["diff"]
     rendered = str(metrics)
     assert "alice" not in rendered
     assert "/private/" not in rendered

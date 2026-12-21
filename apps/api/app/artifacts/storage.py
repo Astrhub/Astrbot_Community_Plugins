@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import AsyncIterable
+from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -62,6 +62,16 @@ class ArtifactStorage(Protocol):
     async def download_quarantine(self, key: str, destination: Path) -> StoredObject:
         """Write the quarantine archive to the destination and return its size and SHA-256."""
 
+    async def stream_quarantine(
+        self,
+        key: str,
+        *,
+        expected_size_bytes: int | None = None,
+        expected_sha256: str = "",
+        chunk_size: int = COPY_CHUNK_SIZE,
+    ) -> tuple[StoredObject, AsyncIterator[bytes]]:
+        """Stream the quarantine archive in bounded chunks while checking size and SHA-256."""
+
     async def put_text_content(self, key: str, content: bytes) -> StoredObject:
         """Store text bytes at the content key without overwriting an existing object."""
 
@@ -84,9 +94,13 @@ class ArtifactStorage(Protocol):
         """Read the whole text object within the byte limit, checking its SHA-256 if supplied."""
 
     async def publish_if_absent(
-        self, source_key: str, published_key: str, expected_sha256: str
+        self,
+        source_key: str,
+        published_key: str,
+        expected_sha256: str,
+        expected_size_bytes: int | None = None,
     ) -> StoredObject:
-        """Copy a quarantine archive to its published key if absent, checking its SHA-256."""
+        """Copy a quarantine archive to its published key if absent, checking its SHA-256 and size."""
 
     async def publish_verified_file(
         self, path: Path, published_key: str, expected_sha256: str, size_bytes: int
@@ -233,6 +247,51 @@ class ObjectArtifactStorage:
             raise _map_quarantine_error(exc) from exc
         return StoredObject(key=stored.key, size_bytes=stored.size_bytes, sha256=stored.sha256)
 
+    async def stream_quarantine(
+        self,
+        key: str,
+        *,
+        expected_size_bytes: int | None = None,
+        expected_sha256: str = "",
+        chunk_size: int = COPY_CHUNK_SIZE,
+    ) -> tuple[StoredObject, AsyncIterator[bytes]]:
+        if expected_size_bytes is not None and (
+            not isinstance(expected_size_bytes, int)
+            or isinstance(expected_size_bytes, bool)
+            or expected_size_bytes < 0
+        ):
+            raise ArtifactStorageError(
+                "object_size_mismatch",
+                "Expected quarantine size must be a non-negative integer",
+            )
+        try:
+            stored, raw_stream = await self.object_storage.stream_object(
+                purpose=StoragePurpose.ARTIFACT_QUARANTINE,
+                namespace=self._quarantine_namespace,
+                key=key,
+                expected_size_bytes=expected_size_bytes,
+                expected_sha256=expected_sha256,
+                chunk_size=chunk_size,
+            )
+        except ObjectStorageError as exc:
+            raise _map_quarantine_error(exc) from exc
+
+        async def _mapped_stream() -> AsyncIterator[bytes]:
+            try:
+                async for chunk in raw_stream:
+                    yield chunk
+            except ObjectStorageError as exc:
+                raise _map_quarantine_error(exc) from exc
+
+        return (
+            StoredObject(
+                key=stored.key,
+                size_bytes=stored.size_bytes,
+                sha256=stored.sha256 or expected_sha256,
+            ),
+            _mapped_stream(),
+        )
+
     async def put_text_content(self, key: str, content: bytes) -> StoredObject:
         try:
             stored = await self.object_storage.put_object(
@@ -303,8 +362,21 @@ class ObjectArtifactStorage:
         return result.content
 
     async def publish_if_absent(
-        self, source_key: str, published_key: str, expected_sha256: str
+        self,
+        source_key: str,
+        published_key: str,
+        expected_sha256: str,
+        expected_size_bytes: int | None = None,
     ) -> StoredObject:
+        if expected_size_bytes is not None and (
+            not isinstance(expected_size_bytes, int)
+            or isinstance(expected_size_bytes, bool)
+            or expected_size_bytes < 0
+        ):
+            raise ArtifactStorageError(
+                "published_size_mismatch",
+                "Expected published size must be a non-negative integer",
+            )
         try:
             stored = await self.object_storage.copy_object(
                 source_purpose=StoragePurpose.ARTIFACT_QUARANTINE,
@@ -314,17 +386,37 @@ class ObjectArtifactStorage:
                 target_namespace=self._published_namespace,
                 target_key=published_key,
                 expected_sha256=expected_sha256,
+                expected_size_bytes=expected_size_bytes,
                 content_type="application/zip",
                 if_absent=True,
                 owner_type="artifact_published",
             )
         except ObjectStorageError as exc:
             raise _map_publish_error(exc) from exc
+        if expected_sha256 and stored.sha256 != expected_sha256:
+            raise ArtifactStorageError(
+                "published_sha256_mismatch", "Artifact SHA-256 does not match"
+            )
+        if expected_size_bytes is not None and stored.size_bytes != expected_size_bytes:
+            raise ArtifactStorageError(
+                "published_size_mismatch", "Published object size does not match artifact"
+            )
         return StoredObject(key=stored.key, size_bytes=stored.size_bytes, sha256=stored.sha256)
 
     async def publish_verified_file(
         self, path: Path, published_key: str, expected_sha256: str, size_bytes: int
     ) -> StoredObject:
+        if not isinstance(size_bytes, int) or isinstance(size_bytes, bool) or size_bytes < 0:
+            raise ArtifactStorageError(
+                "published_size_mismatch",
+                "Expected published size must be a non-negative integer",
+            )
+        if path.stat().st_size != size_bytes:
+            raise ArtifactStorageError(
+                "published_size_mismatch",
+                "Verified archive size does not match expected size",
+            )
+
         async def chunks() -> AsyncIterable[bytes]:
             with path.open("rb") as stream:
                 while chunk := await asyncio.to_thread(stream.read, COPY_CHUNK_SIZE):
@@ -516,6 +608,10 @@ def _map_publish_error(exc: ObjectStorageError) -> ArtifactStorageError:
     if exc.code == "object_key_conflict":
         return ArtifactStorageError(
             "published_key_conflict", "Object already exists with different content"
+        )
+    if exc.code == "object_size_mismatch":
+        return ArtifactStorageError(
+            "published_size_mismatch", "Published object size does not match artifact"
         )
     if exc.code == "sha256_mismatch":
         return ArtifactStorageError("sha256_mismatch", "Artifact SHA-256 does not match")

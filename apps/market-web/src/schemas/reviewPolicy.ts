@@ -12,7 +12,13 @@ export const reviewPolicyStageSchema = z.enum([
   "llm_package",
   "llm_file",
   "llm_summary",
+  "archive_verify",
+  "egress_observation",
+  "triage_small_llm",
+  "ocr_deep_review",
 ]);
+
+export const reviewOcrModeSchema = z.enum(["disabled", "optional", "required"]);
 
 export const reviewPolicySeveritySchema = z.enum(["info", "low", "medium", "high", "critical"]);
 
@@ -32,6 +38,7 @@ export const reviewPluginCategorySchema = z.enum([
 ]);
 
 export type ReviewPolicyStage = z.output<typeof reviewPolicyStageSchema>;
+export type ReviewOcrMode = z.output<typeof reviewOcrModeSchema>;
 export type ReviewPolicySeverity = z.output<typeof reviewPolicySeveritySchema>;
 export type ReviewToolFailureAction = z.output<typeof reviewToolFailureActionSchema>;
 export type ReviewPluginCategory = z.output<typeof reviewPluginCategorySchema>;
@@ -47,6 +54,19 @@ export const reviewPolicyDocumentSchema = z
         mode: z.enum(["shadow", "minimum"]),
         astrbot: z.string(),
         python: z.string(),
+      })
+      .loose()
+      .optional(),
+    ocr: z
+      .object({
+        mode: reviewOcrModeSchema,
+        min_skip_confidence: z.number().min(0).max(1),
+      })
+      .loose()
+      .optional(),
+    egress_observation: z
+      .object({
+        enabled: z.boolean(),
       })
       .loose()
       .optional(),
@@ -205,7 +225,7 @@ export type ReviewPolicyDiff = z.output<typeof reviewPolicyDiffSchema>;
 
 export const reviewWorkerHealthSchema = z
   .object({
-    kind: z.enum(["artifact_worker", "runtime_runner"]),
+    kind: z.enum(["artifact_worker", "external_reviewer", "runtime_runner"]),
     status: z.enum(["ready", "degraded"]),
     ready: z.boolean(),
     degraded: z.boolean(),
@@ -213,6 +233,7 @@ export const reviewWorkerHealthSchema = z
     stale_instances: z.number(),
     capacity: z.number(),
     active_count: z.number(),
+    queue_length: z.number(),
     last_observed_at: z.string().nullable(),
     reasons: z.array(z.string()),
   })
@@ -222,7 +243,21 @@ export type ReviewWorkerHealth = z.output<typeof reviewWorkerHealthSchema>;
 
 export const reviewToolHealthSchema = z
   .object({
-    name: z.enum(["policy", "runtime", "llm", "clamav", "yara", "dependency"]),
+    name: z.enum([
+      "policy",
+      "runtime",
+      "llm",
+      "clamav",
+      "yara",
+      "dependency",
+      "archive_verify",
+      "static_ast_graph",
+      "yara_offline",
+      "osv_dependency",
+      "egress_observation",
+      "triage_small_llm",
+      "ocr_deep_review",
+    ]),
     enabled: z.boolean(),
     configured: z.boolean(),
     ready: z.boolean(),

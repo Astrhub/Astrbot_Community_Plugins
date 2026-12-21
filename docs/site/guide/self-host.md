@@ -12,7 +12,7 @@ description: 对比本地单进程版与完整社区版部署方案，通过 Doc
 | 适用需求 | 推荐模式 | 编排文件 | 外部依赖与数据存储 |
 | --- | --- | --- | --- |
 | 个人维护插件列表、私有插件源或本地体验 | 本地单进程版 | `docker-compose-local.yml` | 无需外部数据库；单文件 JSON 原子持久化到 Docker 卷 |
-| 公开社区运营、多平台 OAuth 授权、包审查与 CDN | 完整社区版 | `docker-compose.yml` 或 `systemd` | PostgreSQL 16 + Redis 7；可选独立 Worker 与隔离探针 |
+| 公开社区运营、多平台 OAuth 授权、包审查与 CDN | 完整社区版 | `docker-compose.yml` 或 `systemd` | PostgreSQL 16 + Redis 7；可选独立 Worker 与外部审查服务 |
 
 ## 方式一：启动本地单进程版
 
@@ -79,16 +79,16 @@ docker compose up -d --build
 
 向导验证通过后会自动建表、写入配置并在进程内热切换存储，随后 `/v1/setup` 接口自动关闭。OAuth 平台参数、邮件服务（SMTP / Cloudflare Email）、存储 Profile 与市场策略可随时在 `/admin/settings` 在线修改。
 
-### 4. 按需启用插件包审查与隔离探针
+### 4. 按需启用插件包审查与外部审查对端
 
-如果需要在自建社区开启「社区源 CDN」与逐版本包审查，请先复制并填写隔离的 Worker 环境文件 `deploy/compose/artifact-worker.env.example`（设置 `ARTIFACTS_ENABLED=true` 及存储/扫描参数），再显式启动 `artifacts` 与 `runtime-runner` profile：
+如果需要在自建社区开启「社区源 CDN」与逐版本包审查，请先复制并填写隔离的 Worker 环境文件 `deploy/compose/artifact-worker.env.example`（设置 `ARTIFACTS_ENABLED=true` 及存储、CDN 与 `EXTERNAL_REVIEW_*` 对端签名参数），并在 API 环境中同步配置 `EXTERNAL_REVIEW_PEER_PUBLIC_KEYS` 与 `EXTERNAL_REVIEW_REVIEWER_ID`，再显式启动 `artifacts` profile：
 
 ```sh
 ARTIFACT_WORKER_ENV_FILE=/etc/astrbot-community-plugins/artifact-worker.env \
   docker compose --profile artifacts up -d --build
 ```
 
-API 与 `artifact-worker` 严禁挂载宿主机 Docker Socket。关于裸机 systemd 三用户隔离部署与探针网络代理配置，请查阅仓库文档 `README.md`、`docs/plugin-review-operations.md` 与 `docs/runtime-runner.md`。
+API 与 `artifact-worker` 严禁挂载宿主机 Docker Socket，派发私钥只放在 `artifact-worker` 侧。关于独立外部审查服务的隔离边界、双向签名、维护开关与 systemd 部署规范，请查阅仓库文档 `README.md`、`docs/plugin-review-operations.md`、`docs/runtime-runner.md` 与 `docs/contracts/external-review/v1.2/README.md`。
 
 ## 服务入口速查
 

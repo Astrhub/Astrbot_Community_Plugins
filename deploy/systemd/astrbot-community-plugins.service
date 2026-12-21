@@ -21,7 +21,6 @@ ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
 PrivateDevices=true
-InaccessiblePaths=/var/lib/astrbot-runtime-results
 ReadWritePaths=/var/lib/astrbot-market/artifacts
 UMask=0007
 

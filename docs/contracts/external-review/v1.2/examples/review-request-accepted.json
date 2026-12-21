@@ -1,0 +1,10 @@
+{
+  "schema_version": "1.2",
+  "request_id": "xrv_01JC8Z3K7Q4M2X9B6T5W8R1V7E",
+  "attempt": 1,
+  "external_job_id": "job_01JCA0Q5V3W8R2M7X4B9T6K1D",
+  "status": "queued",
+  "accepted_at": "2026-12-19T03:00:00Z",
+  "deadline_at": "2026-12-19T03:35:00Z",
+  "queue_position": 3
+}

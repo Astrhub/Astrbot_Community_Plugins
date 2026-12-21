@@ -15,13 +15,21 @@ from ..github_authorization import require_plugin_repository_access, require_rep
 from ..github_app_recheck import store_call
 from ..oauth_identities import has_submission_authorization, is_developer_tier, resolve_account_tier
 from .archive import PLUGIN_NAME_PATTERN, PrecheckError, normalize_supported_git_repo
-from .author_rereview import request_author_rereview
+from .author_rereview import request_author_rereview, request_author_upload_rereview
 from .comments import ReviewCommentError
 from .content import ArtifactContentError
+from .external_review import (
+    ExternalReviewProtocolError,
+    handle_archive_download,
+    handle_review_callback,
+    handle_reviewer_heartbeat,
+)
 from .findings import StableRiskError
 from .github_source import GithubSourceError
 from .history import ReviewHistoryError
+from .maintenance import require_review_intake
 from .models import ArtifactStateError
+from .policy import parse_review_policy, policy_is_external_compatible
 from .policy_service import (
     ReviewPolicyPermissionError,
     ReviewPolicyService,
@@ -30,40 +38,41 @@ from .policy_service import (
 )
 from .schemas import (
     ActiveReviewPolicyResponse,
-    AuthorRereviewPayload,
-    AuthorRereviewResult,
     ArtifactDecisionPayload,
-    ArtifactRevokePayload,
+    ArtifactDetailResponse,
     ArtifactDiffContentResponse,
     ArtifactDiffListResponse,
-    ArtifactDetailResponse,
     ArtifactEnvelope,
-    ArtifactGroup,
-    ArtifactGroupQuery,
-    ArtifactQueuePage,
-    ArtifactQueueQuery,
-    PublicArtifact,
-    ReviewContextResponse,
-    ManualReviewPayload,
     ArtifactFileContentResponse,
     ArtifactFileListResponse,
+    ArtifactGroup,
+    ArtifactGroupQuery,
+    ArtifactPolicyMigratePayload,
+    ArtifactQueuePage,
+    ArtifactQueueQuery,
+    ArtifactRevokePayload,
+    AuthorRereviewPayload,
+    AuthorRereviewResult,
     GithubArtifactSubmission,
+    ManualReviewPayload,
     PluginRegistrationPayload,
-    ReviewFindingListResponse,
+    PublicArtifact,
     ReviewCommentAddressedPayload,
     ReviewCommentBodyMutationPayload,
     ReviewCommentCreatePayload,
     ReviewCommentEnvelope,
     ReviewCommentListResponse,
     ReviewCommentStateMutationPayload,
+    ReviewContextResponse,
+    ReviewFindingListResponse,
     ReviewHistoryResponse,
-    ReviewRunListResponse,
     ReviewOperationsResponse,
     ReviewPolicyDraftPayload,
     ReviewPolicyEnvelope,
     ReviewPolicyListResponse,
     ReviewPolicyTransitionPayload,
     ReviewPolicyValidatePayload,
+    ReviewRunListResponse,
     StableRiskPayload,
     StableRiskResponse,
 )
@@ -107,7 +116,7 @@ def build_artifact_router() -> APIRouter:
     @router.post(
         "/v1/artifacts/{artifact_id}/author-rereview",
         tags=["artifacts"],
-        summary="所有者从登记仓库默认分支重新拉取源码审查",
+        summary="所有者从登记仓库默认分支重新拉取源码或复用现有 ZIP 重审",
         response_model=AuthorRereviewResult,
         status_code=202,
         responses={429: {"description": "同一所有者在滚动 3600 秒内已发起 5 次重审"}},
@@ -118,11 +127,17 @@ def build_artifact_router() -> APIRouter:
         service = _require_service(request)
         actor = await _require_user(request)
         _ensure_submission_allowed(actor)
+        require_review_intake(request.app.state.artifact_runtime)
         if request.query_params:
             raise _http_error(422, "unexpected_query", "此端点不接受查询参数")
         try:
             return await request_author_rereview(
-                request, service, actor, artifact_id, payload.idempotency_key
+                request,
+                service,
+                actor,
+                artifact_id,
+                payload.idempotency_key,
+                mode=payload.mode,
             )
         except Exception as exc:
             _raise_artifact_error(exc)
@@ -132,13 +147,30 @@ def build_artifact_router() -> APIRouter:
         service = _require_service(request)
         artifact = await _visible_artifact(service, artifact_id, await _require_admin(request))
         jobs = await service.repository.list_artifact_jobs(artifact_id)
+        active_request = await service.repository.get_active_external_review_request(artifact_id)
+        policy_version_id = artifact.get("policy_version_id")
+        policy_compatible = True
+        if policy_version_id:
+            policy_row = await service.repository.get_review_policy(str(policy_version_id))
+            if policy_row is None:
+                policy_compatible = False
+            else:
+                try:
+                    parsed = parse_review_policy(policy_row.get("policy") or {})
+                    policy_compatible, _ = policy_is_external_compatible(parsed)
+                except Exception:
+                    policy_compatible = False
         return {
             "artifact_id": artifact_id,
             "archive_sha256": artifact["archive_sha256"],
-            "policy_version_id": artifact.get("policy_version_id"),
-            "running": any(
-                job["status"] == "running" and job.get("stage_name") != "runtime:shadow"
-                for job in jobs
+            "policy_version_id": policy_version_id,
+            "policy_compatible": policy_compatible,
+            "running": (
+                any(
+                    job["status"] == "running" and job.get("stage_name") != "runtime:shadow"
+                    for job in jobs
+                )
+                or active_request is not None
             ),
             "runs": [
                 public_review_run(run)
@@ -156,6 +188,8 @@ def build_artifact_router() -> APIRouter:
     ) -> dict[str, Any]:
         service = _require_service(request)
         actor = await _require_admin(request)
+        if payload.action == "retry_review":
+            require_review_intake(request.app.state.artifact_runtime)
         try:
             artifact = await service.repository.review_action(
                 artifact_id,
@@ -168,6 +202,9 @@ def build_artifact_router() -> APIRouter:
         except ValueError as exc:
             messages = {
                 "review_still_running": "仍有扫描任务运行，请等待结束后重跑；人工放行不受此限制",
+                "external_review_active": "仍有在途外部审查请求，请等待结束后再重试审查",
+                "artifact_policy_incompatible": "当前版本绑定的审查策略包含已退役阶段，请先由核心管理员迁移策略",
+                "review_policy_unavailable": "当前版本绑定的审查策略不可用，请先由核心管理员迁移策略",
                 "artifact_not_reviewable": "版本状态已变化，请刷新后重试",
                 "artifact_manifest_missing": "插件包尚未完成结构与完整性校验，暂不能发布",
                 "review_confirmation_required": "请确认人工决定",
@@ -249,26 +286,66 @@ def build_artifact_router() -> APIRouter:
         plugin_id: str,
         file: UploadFile = File(...),
         supersedes_artifact_id: str = Form(default=""),
+        mode: str = Form(default=""),
+        target_artifact_id: str = Form(default=""),
+        idempotency_key: str = Form(default=""),
     ) -> dict[str, Any]:
         service = _require_service(request)
         user = await _require_user(request)
         _ensure_submission_allowed(user)
-        await _enforce_submission_rate_limit(request, user)
-        plugin = await _owned_plugin(request, plugin_id, user)
-        if not file.filename or not ZIP_FILENAME_PATTERN.search(file.filename):
-            raise _http_error(400, "invalid_zip_filename", "仅接受 .zip 插件包")
+        require_review_intake(request.app.state.artifact_runtime)
+        cleaned_mode = mode.strip()
+        cleaned_target = target_artifact_id.strip()
+        cleaned_key = idempotency_key.strip()
+        cleaned_supersedes = supersedes_artifact_id.strip()
+
         try:
+            if cleaned_mode or cleaned_target or cleaned_key:
+                if (
+                    cleaned_mode != "upload_new"
+                    or cleaned_supersedes
+                    or not cleaned_target
+                    or not cleaned_key
+                ):
+                    raise _http_error(
+                        400,
+                        "invalid_rereview_mode",
+                        "上传重审仅支持 mode=upload_new 并提供 target_artifact_id 与 idempotency_key",
+                    )
+                try:
+                    parsed_key = uuid.UUID(cleaned_key)
+                except ValueError as exc:
+                    raise _http_error(
+                        400,
+                        "invalid_rereview_mode",
+                        "上传重审的 idempotency_key 必须为合法 UUID",
+                    ) from exc
+                return await request_author_upload_rereview(
+                    request,
+                    service,
+                    user,
+                    plugin_id,
+                    cleaned_target,
+                    parsed_key,
+                    stream=_upload_stream(file),
+                    filename=file.filename or "",
+                )
+
+            await _enforce_submission_rate_limit(request, user)
+            plugin = await _owned_plugin(request, plugin_id, user)
+            if not file.filename or not ZIP_FILENAME_PATTERN.search(file.filename):
+                raise _http_error(400, "invalid_zip_filename", "仅接受 .zip 插件包")
             artifact = await service.submit_upload(
                 plugin=plugin,
                 user=user,
                 stream=_upload_stream(file),
-                supersedes_artifact_id=supersedes_artifact_id,
+                supersedes_artifact_id=cleaned_supersedes,
             )
+            return {"artifact": artifact}
         except Exception as exc:
             _raise_artifact_error(exc)
         finally:
             await file.close()
-        return {"artifact": artifact}
 
     @router.post(
         "/v1/plugins/{plugin_id}/artifacts/github",
@@ -284,6 +361,7 @@ def build_artifact_router() -> APIRouter:
         service = _require_service(request)
         user = await _require_user(request)
         _ensure_submission_allowed(user)
+        require_review_intake(request.app.state.artifact_runtime)
         await _enforce_submission_rate_limit(request, user)
         plugin = await _owned_plugin(request, plugin_id, user)
         try:
@@ -881,6 +959,34 @@ def build_artifact_router() -> APIRouter:
             action="rollback",
         )
 
+    @router.post(
+        "/v1/core-admin/artifacts/{artifact_id}/migrate-policy",
+        tags=["core-admin"],
+        summary="迁移审查中版本到兼容审查策略",
+        response_model=ArtifactEnvelope,
+    )
+    async def migrate_artifact_policy(
+        request: Request,
+        response: Response,
+        artifact_id: str,
+        payload: ArtifactPolicyMigratePayload,
+    ) -> dict[str, Any]:
+        policy_service = _require_policy_service(request)
+        actor = await _require_core_admin(request)
+        _private_read_headers(response)
+        try:
+            migrated = await policy_service.migrate_artifact_snapshot(
+                artifact_id,
+                payload.target_policy_id,
+                actor=actor,
+                request_id=_policy_request_id(request),
+                idempotency_key=_policy_idempotency_key(request, payload.idempotency_key),
+                reason=payload.reason,
+            )
+            return {"artifact": public_artifact(migrated)}
+        except Exception as exc:
+            _raise_artifact_error(exc)
+
     @router.get(
         "/v1/core-admin/review-tools/health",
         tags=["core-admin"],
@@ -1121,6 +1227,57 @@ def build_artifact_router() -> APIRouter:
             _raise_artifact_error(exc)
         return result
 
+    @router.get(
+        "/v1/internal/artifacts/review-requests/{request_id}/archives/{archive_sha256}",
+        include_in_schema=False,
+    )
+    async def internal_external_review_archive_download(
+        request: Request,
+        request_id: str,
+        archive_sha256: str,
+    ) -> Response:
+        redis_client = getattr(getattr(request.app.state, "store", None), "redis", None)
+        try:
+            return await handle_archive_download(
+                request,
+                request_id=request_id,
+                archive_sha256=archive_sha256,
+                runtime=request.app.state.artifact_runtime,
+                redis_client=redis_client,
+            )
+        except ExternalReviewProtocolError as exc:
+            return exc.to_response()
+
+    @router.post(
+        "/v1/internal/artifacts/review-callback",
+        include_in_schema=False,
+    )
+    async def internal_external_review_callback(request: Request) -> Response:
+        redis_client = getattr(getattr(request.app.state, "store", None), "redis", None)
+        try:
+            return await handle_review_callback(
+                request,
+                runtime=request.app.state.artifact_runtime,
+                redis_client=redis_client,
+            )
+        except ExternalReviewProtocolError as exc:
+            return exc.to_response()
+
+    @router.post(
+        "/v1/internal/artifacts/reviewer-heartbeat",
+        include_in_schema=False,
+    )
+    async def internal_external_reviewer_heartbeat(request: Request) -> Response:
+        redis_client = getattr(getattr(request.app.state, "store", None), "redis", None)
+        try:
+            return await handle_reviewer_heartbeat(
+                request,
+                runtime=request.app.state.artifact_runtime,
+                redis_client=redis_client,
+            )
+        except ExternalReviewProtocolError as exc:
+            return exc.to_response()
+
     return router
 
 
@@ -1156,7 +1313,7 @@ def _require_policy_service(request: Request) -> ReviewPolicyService:
         )
     return ReviewPolicyService(
         runtime.repository,
-        readiness_validator=runtime.review_policy_readiness_issues,
+        readiness_checker=runtime.review_policy_readiness_issues,
     )
 
 
@@ -1238,6 +1395,8 @@ def _raise_artifact_error(exc: Exception) -> NoReturn:
         raise exc
     if isinstance(exc, ArtifactServiceError):
         raise _http_error(exc.status_code, exc.code, str(exc)) from exc
+    if isinstance(exc, ExternalReviewProtocolError):
+        raise _http_error(exc.status_code, exc.error_code, exc.message) from exc
     if isinstance(exc, ReviewPolicyPermissionError):
         raise _http_error(403, exc.code, "Forbidden") from exc
     if isinstance(exc, ReviewPolicyServiceError):
@@ -1246,6 +1405,10 @@ def _raise_artifact_error(exc: Exception) -> NoReturn:
             "idempotency_key_conflict",
             "review_policy_version_conflict",
             "review_policy_activation_conflict",
+            "artifact_policy_incompatible",
+            "artifact_policy_snapshot_conflict",
+            "artifact_policy_migration_forbidden",
+            "external_review_active",
         }:
             status = 409
         elif exc.code == "review_policy_unavailable":
@@ -1287,6 +1450,22 @@ def _raise_artifact_error(exc: Exception) -> NoReturn:
     if isinstance(exc, ArtifactStateError):
         status = 403 if exc.code == "self_approval_forbidden" else 409
         raise _http_error(status, exc.code, str(exc)) from exc
+    if isinstance(exc, ValueError):
+        code = str(exc)
+        if code in {
+            "artifact_policy_incompatible",
+            "artifact_policy_snapshot_conflict",
+            "artifact_policy_migration_forbidden",
+            "external_review_active",
+            "external_review_conflict",
+        }:
+            raise _http_error(409, code, code) from exc
+        if code == "invalid_rereview_mode":
+            raise _http_error(400, code, "无效的重审模式参数") from exc
+        if code == "external_review_not_found":
+            raise _http_error(404, code, "外部审查请求不存在") from exc
+        if code == "external_review_unavailable":
+            raise _http_error(503, code, "外部审查服务暂不可用") from exc
     raise exc
 
 

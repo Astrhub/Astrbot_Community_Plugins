@@ -1,17 +1,33 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import operator
 from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
+import httpx
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from app.artifacts.external_review import ExternalReviewClient
 from app.artifacts.jobs import ArtifactJobRunner, JobExecutionError
-from app.artifacts.repository import ArtifactRepository
-from app.artifacts.stages import ReviewStage, StageContext, StageOutcome, StageOutcomeKind
+from app.artifacts.models import JobType
+from app.artifacts.repository import ArtifactRepository, InMemoryArtifactRepository
+from app.artifacts.stages import (
+    DiffGraphStage,
+    PrecheckStage,
+    ReviewStage,
+    RoutingStage,
+    StageContext,
+    StageOutcome,
+    StageOutcomeKind,
+)
 from app.artifacts.storage import ArtifactStorage
+from app.config import load_settings
 
 
 class _RecordingRepository:
@@ -157,7 +173,6 @@ def test_runner_translates_failed_stage_outcomes(
             repository=cast(ArtifactRepository, repository),
             storage=cast(ArtifactStorage, object()),
             prechecker=cast(Any, object()),
-            scanner=cast(Any, object()),
             worker_id="stage-contract-worker",
             lease_seconds=60,
             poll_seconds=1,
@@ -191,7 +206,6 @@ def test_runner_completes_handled_stage_outcomes(outcome: StageOutcome) -> None:
             repository=cast(ArtifactRepository, repository),
             storage=cast(ArtifactStorage, object()),
             prechecker=cast(Any, object()),
-            scanner=cast(Any, object()),
             worker_id="stage-contract-worker",
             lease_seconds=60,
             poll_seconds=1,
@@ -204,49 +218,14 @@ def test_runner_completes_handled_stage_outcomes(outcome: StageOutcome) -> None:
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize(
-    ("job_type", "outcome", "event_type", "recipient_user_id"),
-    [
-        (
-            "runtime_dispatch",
-            StageOutcome.blocked("runtime_probe_failed", "private runtime failure"),
-            "artifact_runtime_failed",
-            "owner-1",
-        ),
-        (
-            "runtime_collect",
-            StageOutcome.degraded("runtime_result_unavailable", "private runtime detail"),
-            "artifact_runtime_failed",
-            "owner-1",
-        ),
-        (
-            "dependency_scan",
-            StageOutcome.blocked("dependency_vulnerability", "private dependency detail"),
-            "artifact_dependency_failed",
-            "owner-1",
-        ),
-        (
-            "llm_package",
-            StageOutcome.degraded("llm_invalid_response", "private model response"),
-            "artifact_review_tool_degraded",
-            None,
-        ),
-    ],
-)
-def test_runner_emits_bounded_stage_alerts(
-    job_type: str,
-    outcome: StageOutcome,
-    event_type: str,
-    recipient_user_id: str | None,
-) -> None:
-    async def scenario() -> list[dict[str, Any]]:
+def test_runner_emits_bounded_alert_only_for_degraded_diff_graph() -> None:
+    async def scenario(job_type: str, outcome: StageOutcome) -> list[dict[str, Any]]:
         repository = _RecordingRepository()
         stage = _OutcomeStage(outcome, job_type=job_type)
         runner = ArtifactJobRunner(
             repository=cast(ArtifactRepository, repository),
             storage=cast(ArtifactStorage, object()),
             prechecker=cast(Any, object()),
-            scanner=cast(Any, object()),
             worker_id="stage-contract-worker",
             lease_seconds=60,
             poll_seconds=1,
@@ -257,16 +236,279 @@ def test_runner_emits_bounded_stage_alerts(
         )
         return repository.events
 
-    events = asyncio.run(scenario())
-
-    assert len(events) == 1
-    assert events[0]["event_type"] == event_type
-    assert events[0]["recipient_user_id"] == recipient_user_id
-    assert events[0]["payload"] == {
+    degraded_events = asyncio.run(
+        scenario(
+            JobType.DIFF_GRAPH.value,
+            StageOutcome.degraded("diff_base_missing", "private diff detail"),
+        )
+    )
+    assert len(degraded_events) == 1
+    assert degraded_events[0]["event_type"] == "artifact_review_tool_degraded"
+    assert degraded_events[0]["recipient_user_id"] is None
+    assert degraded_events[0]["payload"] == {
         "artifact_id": "artifact-1",
         "plugin_id": "astrbot_plugin_demo",
-        "stage": job_type,
-        "outcome": outcome.kind.value,
-        "code": outcome.error_code,
+        "stage": JobType.DIFF_GRAPH.value,
+        "outcome": "degraded",
+        "code": "diff_base_missing",
     }
-    assert "private" not in str(events[0])
+    assert "private" not in str(degraded_events[0])
+
+    assert asyncio.run(scenario(JobType.DIFF_GRAPH.value, StageOutcome.completed("ok"))) == []
+    assert (
+        asyncio.run(
+            scenario(
+                JobType.ROUTE_REVIEW.value,
+                StageOutcome.degraded("route_note", "degraded"),
+            )
+        )
+        == []
+    )
+
+
+def test_current_main_site_stages_enforce_state_and_policy_boundaries() -> None:
+    async def scenario() -> tuple[StageOutcome, StageOutcome, StageOutcome]:
+        repository = InMemoryArtifactRepository()
+        artifact = await repository.create_artifact(
+            {
+                "plugin_id": "astrbot_plugin_demo",
+                "source_type": "upload",
+                "source_repo": "https://github.com/alice/astrbot_plugin_demo",
+                "archive_sha256": "a" * 64,
+                "size_bytes": 100,
+                "quarantine_key": "q.zip",
+            }
+        )
+        await repository.transition_review_status(artifact["id"], "prechecking")
+
+        precheck_missing_policy = await PrecheckStage().execute(
+            StageContext.create(
+                job={"id": "j-pre", "type": JobType.PRECHECK.value, "artifact_id": artifact["id"]},
+                artifact=artifact,
+                policy=None,
+                repository=repository,
+                storage=cast(ArtifactStorage, object()),
+                tools={},
+                logger=logging.getLogger("test-stage"),
+            )
+        )
+
+        scanning = await repository.transition_review_status(artifact["id"], "scanning")
+        assert scanning is not None
+        scanning["policy_version_id"] = "p1"
+        diff_policy_conflict = await DiffGraphStage().execute(
+            StageContext.create(
+                job={
+                    "id": "j-diff-conflict",
+                    "type": JobType.DIFF_GRAPH.value,
+                    "artifact_id": artifact["id"],
+                    "policy_version_id": "p2",
+                    "payload": {"stage": "diff"},
+                },
+                artifact=scanning,
+                policy={"id": "p2", "policy": {}},
+                repository=repository,
+                storage=cast(ArtifactStorage, object()),
+                tools={},
+                logger=logging.getLogger("test-stage"),
+            )
+        )
+        diff_unsupported = await DiffGraphStage().execute(
+            StageContext.create(
+                job={
+                    "id": "j-diff",
+                    "type": JobType.DIFF_GRAPH.value,
+                    "artifact_id": artifact["id"],
+                    "policy_version_id": "p1",
+                    "payload": {"stage": "import_graph"},
+                },
+                artifact=scanning,
+                policy={"id": "p1", "policy": {}},
+                repository=repository,
+                storage=cast(ArtifactStorage, object()),
+                tools={},
+                logger=logging.getLogger("test-stage"),
+            )
+        )
+
+        routing_missing_policy = await RoutingStage().execute(
+            StageContext.create(
+                job={
+                    "id": "j-route",
+                    "type": JobType.ROUTE_REVIEW.value,
+                    "artifact_id": artifact["id"],
+                },
+                artifact=scanning,
+                policy=None,
+                repository=repository,
+                storage=cast(ArtifactStorage, object()),
+                tools={},
+                logger=logging.getLogger("test-stage"),
+            )
+        )
+        return (
+            precheck_missing_policy,
+            diff_policy_conflict,
+            diff_unsupported,
+            routing_missing_policy,
+        )
+
+    precheck_out, diff_conflict_out, diff_out, routing_out = asyncio.run(scenario())
+
+    assert precheck_out.kind is StageOutcomeKind.TERMINAL_FAILURE
+    assert precheck_out.error_code == "review_policy_unavailable"
+    assert diff_conflict_out.kind is StageOutcomeKind.TERMINAL_FAILURE
+    assert diff_conflict_out.error_code == "artifact_policy_snapshot_conflict"
+    assert diff_out.kind is StageOutcomeKind.TERMINAL_FAILURE
+    assert diff_out.error_code == "diff_graph_stage_unsupported"
+    assert routing_out.kind is StageOutcomeKind.TERMINAL_FAILURE
+    assert routing_out.error_code == "review_policy_unavailable"
+
+
+def test_external_review_dispatch_and_reconcile_boundaries() -> None:
+    market_pem = (
+        Ed25519PrivateKey.generate()
+        .private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+        .decode("utf-8")
+    )
+    peer_pub_pem = (
+        Ed25519PrivateKey.generate()
+        .public_key()
+        .public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        .decode("utf-8")
+    )
+    ext_settings = load_settings(
+        {
+            "EXTERNAL_REVIEW_ENDPOINT": "https://reviewer.example.test",
+            "EXTERNAL_REVIEW_CALLBACK_URL": "https://market.example.test/v1/internal/artifacts/review-callback",
+            "EXTERNAL_REVIEW_REVIEWER_ID": "reviewer-lab-1",
+            "EXTERNAL_REVIEW_SIGNING_KEY_ID": "market-k1",
+            "EXTERNAL_REVIEW_SIGNING_PRIVATE_KEY": market_pem,
+            "EXTERNAL_REVIEW_PEER_PUBLIC_KEYS": json.dumps(
+                {"reviewer-lab-1": {"rev-k1": peer_pub_pem}}
+            ),
+        }
+    ).artifacts.external_review
+
+    async def scenario() -> tuple[JobExecutionError, dict[str, Any], dict[str, Any]]:
+        repository = InMemoryArtifactRepository()
+        artifact = await repository.create_artifact(
+            {
+                "plugin_id": "astrbot_plugin_demo",
+                "source_type": "upload",
+                "source_repo": "https://github.com/alice/astrbot_plugin_demo",
+                "archive_sha256": "a" * 64,
+                "size_bytes": 100,
+                "quarantine_key": "q.zip",
+            }
+        )
+        await repository.transition_review_status(artifact["id"], "prechecking")
+        await repository.transition_review_status(artifact["id"], "scanning")
+        now = datetime.now(UTC)
+
+        # Missing request_id fails dispatch non-retryably.
+        runner = ArtifactJobRunner(
+            repository=repository,
+            storage=cast(ArtifactStorage, object()),
+            prechecker=cast(Any, object()),
+            worker_id="ext-boundary-worker",
+            lease_seconds=60,
+            poll_seconds=1,
+            external_review_settings=ext_settings,
+        )
+        with pytest.raises(JobExecutionError) as missing_err:
+            await runner._run_external_review_dispatch({"id": "j-missing", "payload": {}})
+
+        # 429 rate_limited updates next_reconcile_at and raises retryable JobExecutionError with delay.
+        await repository.create_external_review_request(
+            {
+                "request_id": "xrv_rate",
+                "artifact_id": artifact["id"],
+                "attempt": 1,
+                "reviewer_id": "reviewer-lab-1",
+                "policy_version_id": "policy-1",
+                "source_snapshot": {"archive_sha256": "a" * 64},
+                "target_snapshot": {},
+                "request_body": b"{}",
+                "request_sha256": "b" * 64,
+                "queue_deadline_at": now + timedelta(minutes=30),
+                "deadline_at": now + timedelta(minutes=35),
+            }
+        )
+        rate_client = ExternalReviewClient(
+            ext_settings,
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(
+                    429,
+                    headers={"Retry-After": "42"},
+                    json={"error_code": "rate_limited", "message": "queue busy"},
+                )
+            ),
+        )
+        rate_runner = ArtifactJobRunner(
+            repository=repository,
+            storage=cast(ArtifactStorage, object()),
+            prechecker=cast(Any, object()),
+            worker_id="ext-rate-worker",
+            lease_seconds=60,
+            poll_seconds=1,
+            external_review_settings=ext_settings,
+            external_review_client=rate_client,
+        )
+        with pytest.raises(JobExecutionError) as rate_err:
+            await rate_runner._run_external_review_dispatch(
+                {"id": "j-rate", "payload": {"request_id": "xrv_rate"}, "attempts": 1}
+            )
+        assert rate_err.value.retryable is True
+        assert rate_err.value.retry_delay_seconds == 42
+        rate_row = await repository.get_external_review_request("xrv_rate")
+        assert rate_row is not None and rate_row["next_reconcile_at"] is not None
+
+        # Reconcile 404 after dispatch was queued closes request as external_review_timeout and enqueues routing.
+        await repository.update_external_review_request(
+            "xrv_rate",
+            expected_state="active",
+            fields={"phase": "queued", "next_reconcile_at": now - timedelta(seconds=1)},
+        )
+        reconcile_client = ExternalReviewClient(
+            ext_settings,
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(
+                    404, json={"error_code": "not_found", "message": "gone"}
+                )
+            ),
+        )
+        reconcile_runner = ArtifactJobRunner(
+            repository=repository,
+            storage=cast(ArtifactStorage, object()),
+            prechecker=cast(Any, object()),
+            worker_id="ext-reconcile-worker",
+            lease_seconds=60,
+            poll_seconds=1,
+            external_review_settings=ext_settings,
+            external_review_client=reconcile_client,
+        )
+        await reconcile_runner._run_external_review_reconcile(
+            {"id": "j-reconcile", "payload": {"request_id": "xrv_rate"}}
+        )
+        closed_row = await repository.get_external_review_request("xrv_rate")
+        assert closed_row is not None
+        await rate_client.close()
+        await reconcile_client.close()
+        return missing_err.value, rate_row, closed_row
+
+    missing_err, rate_row, closed_row = asyncio.run(scenario())
+
+    assert missing_err.code == "external_review_request_missing"
+    assert missing_err.retryable is False
+    assert rate_row["request_state"] == "active"
+    assert closed_row["request_state"] == "terminal"
+    assert closed_row["terminal_status"] == "external_review_timeout"
+    assert closed_row["terminal_reason"] == "external_review_timeout"

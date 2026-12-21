@@ -12,7 +12,11 @@ export type {
   ArtifactReviewStatus,
   ArtifactRiskLevel,
   ArtifactSourceType,
+  AuthorRereviewMode,
   AuthorRereviewResult,
+  ExternalReviewPhase,
+  ExternalReviewRequestState,
+  ExternalReviewStatus,
   PluginArtifact,
   RetryReviewPreview,
   ReviewContextResponse,
@@ -50,6 +54,7 @@ export type {
 } from "@/schemas/reviewWorkspace";
 export type {
   ReviewOperationsResponse,
+  ReviewOcrMode,
   ReviewPluginCategory,
   ReviewPolicyDiff,
   ReviewPolicyDocument,

@@ -34,6 +34,7 @@ from app.git_sources.registry import ensure_valid_provider_token, get_provider_o
 from app.git_sources.v5_providers import AtomGitAdapter, GiteeAdapter
 from app.github_authorization import save_authorization
 from app.store import InMemoryMarketStore, LocalFileMarketStore
+from test_artifact_pipeline import _activate_compatible_policy
 
 TEST_MASTER_KEY = "test-independent-oauth-master-key-32bytes"
 
@@ -1253,13 +1254,14 @@ def test_cdn_admin_whitelist_bypass_and_fail_closed_checks(tmp_path: Path, monke
             ("precheck", "queued"),
         }
         assert asyncio.run(repo.list_review_decisions(pending_id)) == []
+        asyncio.run(_activate_compatible_policy(repo))
         assert asyncio.run(runner.run_once()) == 1
         assert asyncio.run(repo.get_artifact(pending_id))["review_status"] == "scanning"
         assert asyncio.run(repo.list_artifact_files(pending_id))
         assert {j["type"] for j in asyncio.run(repo.list_artifact_jobs(pending_id))} == {
             "publish",
             "precheck",
-            "static_scan",
+            "diff_graph",
         }
         assert f"/packages/{plugin['id']}/{pending_id}" not in client.get("/plugins.json").text
 
@@ -1641,14 +1643,14 @@ def test_mixed_case_repo_publication_and_repo_change_clears_stale_id(tmp_path: P
         if runner is None:
             from app.artifacts.archive import ArchivePrechecker
             from app.artifacts.jobs import ArtifactJobRunner
-            from app.artifacts.scanner import StaticScanner
 
             runner = ArtifactJobRunner(
                 repository=app.state.artifact_runtime.repository,
                 storage=app.state.artifact_runtime.storage,
                 prechecker=ArchivePrechecker(app.state.artifact_runtime.service.limits),
-                scanner=StaticScanner(),
-                cdn_base_url=cfg.artifacts.cdn_base_url,
+                worker_id="git-providers-test",
+                lease_seconds=60,
+                poll_seconds=1,
             )
         asyncio.run(runner.run_once(limit=1))
 

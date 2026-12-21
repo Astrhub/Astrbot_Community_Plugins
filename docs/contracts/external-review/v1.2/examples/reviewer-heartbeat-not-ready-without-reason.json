@@ -1,0 +1,17 @@
+{
+  "schema_version": "1.2",
+  "reviewer_id": "reviewer-lab-1",
+  "instance_id": "reviewer-lab-1-a",
+  "heartbeat_id": "hb_01JCA0Q5V3W8R2M7X4B9T6K1D",
+  "sampled_at": "2026-12-19T03:05:40Z",
+  "capacity": 1,
+  "active_count": 1,
+  "queue_length": 3,
+  "tool_versions": {
+    "static": "py-rules-v3",
+    "yara": "astrbot-2026.12"
+  },
+  "ready": false,
+  "reason": "",
+  "ruleset_updated_at": "2026-12-01T00:00:00Z"
+}

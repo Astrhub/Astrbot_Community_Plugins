@@ -102,7 +102,7 @@ description: 在 AstrBot 中添加社区插件源并安装插件，了解多平�
           <a href="./guide/self-host.html">自建插件市场</a>
         </h3>
         <p class="handbook-card-desc">
-          提供本地单进程与完整社区两种 Docker Compose 模式，以及隔离审查沙箱说明。
+          提供本地单进程与完整社区两种 Docker Compose 模式，以及外部审查隔离边界说明。
         </p>
         <div class="handbook-card-links">
           <a href="./guide/self-host.html">

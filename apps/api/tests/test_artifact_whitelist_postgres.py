@@ -14,13 +14,13 @@ import httpx
 from fastapi import HTTPException
 
 from app.artifacts.archive import ArchivePrechecker
+from app.artifacts.external_review import ExternalReviewClient
 from app.artifacts.jobs import ArtifactJobRunner
 from app.artifacts.models import new_domain_id
 from app.artifacts.notifications import ArtifactNotificationDispatcher
 from app.artifacts.publication_authorization import PublicationAuthorizationError
 from app.artifacts.repository import PgArtifactRepository
 from app.artifacts.service import ArtifactService
-from app.artifacts.static_scan import StaticScanner
 from app.artifacts.storage import LocalArtifactStorage, build_quarantine_key
 from app.artifacts.whitelist import inspect_whitelist_archive
 from app.cdn import CdnSubscriptions
@@ -30,7 +30,15 @@ from app.main import create_app
 from app.schema_migrations import apply_schema_migrations
 from app.store import SCHEMA_SQL, PgRedisMarketStore
 from test_advanced_artifact_postgres import _configure_json_codec, database_url, seed_market
-from test_artifact_pipeline import byte_stream, plugin_zip
+from test_artifact_pipeline import (
+    _MemoryRedis,
+    _activate_compatible_policy,
+    _external_settings,
+    _make_external_transport,
+    _pem_pair,
+    byte_stream,
+    plugin_zip,
+)
 from test_git_providers import _make_plugin_zip
 
 
@@ -145,13 +153,15 @@ async def whitelist_market(
             repository=repo,
             storage=storage,
             prechecker=prechecker,
-            scanner=StaticScanner(),
             worker_id="test-whitelist",
             lease_seconds=60,
             poll_seconds=1,
             publication_authorizer=SimpleNamespace(verify=authorize),
         )
-        yield db, repo, storage, worker
+        try:
+            yield db, repo, storage, worker
+        finally:
+            await worker.close()
     finally:
         if pool is not None:
             await pool.close()
@@ -712,9 +722,45 @@ def test_whitelist_patch_and_owner_refresh_against_postgres(tmp_path):
     asyncio.run(run())
 
 
+async def enable_single_track(db, repo, worker, root: Path) -> dict:
+    policy = await _activate_compatible_policy(repo)
+    await db.execute("DELETE FROM outbox_events WHERE aggregate_type = 'review_policy'")
+    market_pem, peer_pub_pem, _, peer_priv = _pem_pair()
+    ext_settings = _external_settings(
+        root / "external",
+        market_pem=market_pem,
+        peer_pub_pem=peer_pub_pem,
+    ).artifacts.external_review
+    ext_client = ExternalReviewClient(
+        ext_settings,
+        transport=_make_external_transport(repository=repo, peer_priv=peer_priv),
+    )
+    worker.redis_client = _MemoryRedis()
+    worker.configure_advanced_review(True)
+    worker.update_external_review_settings(ext_settings, external_review_client=ext_client)
+    return policy
+
+
+async def drive_to_pending_review(db, worker, artifact_id: str, *, initial_limit: int = 1) -> None:
+    assert await worker.run_once(limit=initial_limit) == initial_limit
+    assert await worker.run_once() == 1
+    assert await worker.run_once() == 1
+    await db.execute(
+        """
+        UPDATE external_review_requests
+           SET next_reconcile_at = now() - interval '1 second'
+         WHERE artifact_id = $1 AND request_state = 'active'
+        """,
+        artifact_id,
+    )
+    assert await worker.run_once() == 1
+    assert await worker.run_once() == 1
+
+
 def test_whitelist_revoked_before_approval_returns_to_ordinary_review(tmp_path):
     async def run():
-        async with whitelist_market(tmp_path) as (_, repo, storage, worker):
+        async with whitelist_market(tmp_path) as (db, repo, storage, worker):
+            await enable_single_track(db, repo, worker, tmp_path)
             artifact = await queue_package(repo, storage)
             queued = await repo.get_artifact(artifact["id"])
             path = tmp_path / "inspection.zip"
@@ -729,8 +775,7 @@ def test_whitelist_revoked_before_approval_returns_to_ordinary_review(tmp_path):
                     queued, inspection, expected_repo_version="v1.0.0", expected_cdn_generation=7
                 )
             assert not await repo.list_review_decisions(artifact["id"])
-            assert await worker.run_once(limit=2) == 2
-            assert await worker.run_once() == 1
+            await drive_to_pending_review(db, worker, artifact["id"], initial_limit=2)
             assert (await repo.get_artifact(artifact["id"]))["review_status"] == "pending_review"
             events = await repo.list_pending_outbox(10)
             assert [e["event_type"] for e in events] == [
@@ -747,12 +792,19 @@ def test_whitelist_revoked_before_approval_returns_to_ordinary_review(tmp_path):
             )
             assert await worker.run_once() == 1
             assert (await repo.get_artifact(artifact["id"]))["publication_status"] == "published"
-            assert {
-                j["idempotency_key"] for j in await repo.list_artifact_jobs(artifact["id"])
-            } == {
-                f"{prefix}:{artifact['id']}"
-                for prefix in ("cdn-whitelist-publish", "precheck", "static", "publish")
+            jobs = await repo.list_artifact_jobs(artifact["id"])
+            assert {j["type"] for j in jobs} == {
+                "publish",
+                "precheck",
+                "diff_graph",
+                "external_review_dispatch",
+                "external_review_reconcile",
+                "route_review",
             }
+            assert any(
+                j["idempotency_key"] == f"cdn-whitelist-publish:{artifact['id']}" for j in jobs
+            )
+            assert any(j["idempotency_key"] == f"publish:{artifact['id']}" for j in jobs)
 
     asyncio.run(run())
 
@@ -760,13 +812,13 @@ def test_whitelist_revoked_before_approval_returns_to_ordinary_review(tmp_path):
 def test_ordinary_approval_keeps_real_publish_policy_conflict(tmp_path):
     async def run():
         async with whitelist_market(tmp_path) as (db, repo, storage, worker):
+            policy = await enable_single_track(db, repo, worker, tmp_path)
             owner = await repo.store.get_user_by_id("owner-1")
             await CdnSubscriptions(repo.store).configure(
                 "plugin-1", enabled=True, actor=owner, whitelist=False
             )
             artifact = await queue_package(repo, storage)
-            assert await worker.run_once() == 1
-            assert await worker.run_once() == 1
+            await drive_to_pending_review(db, worker, artifact["id"])
             await db.execute("""INSERT INTO review_policies (id, version, schema_version, policy_sha256)
                                 VALUES ('another-policy', 'p2', '1', repeat('a', 64))""")
             await db.execute(
@@ -787,7 +839,7 @@ def test_ordinary_approval_keeps_real_publish_policy_conflict(tmp_path):
             current = await repo.get_artifact(artifact["id"])
             assert (
                 current["review_status"] == "pending_review"
-                and current["policy_version_id"] is None
+                and current["policy_version_id"] == policy["id"]
             )
             assert not await repo.list_review_decisions(artifact["id"])
             assert (

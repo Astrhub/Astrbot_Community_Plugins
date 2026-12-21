@@ -1,14 +1,15 @@
-"""Fetch the verified default-branch archive and submit it for a fresh owner review."""
+"""Author rereview entrypoints for Git default-branch refresh and ZIP rereview modes."""
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 import tempfile
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterable, AsyncIterator, Mapping
 from contextlib import aclosing
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 import asyncpg
@@ -16,23 +17,31 @@ from fastapi import HTTPException, Request
 
 from ..auth import PluginManagementAccess, resolve_plugin_management_access
 from ..cdn import CdnSubscriptions, _same_cdn_repo, cdn_error, store_call, verify_subscription
-from ..github_authorization import _adapter_for_app, require_repository_access
 from ..github_app_recheck import runtime_github_app_settings, uses_installation
+from ..github_authorization import _adapter_for_app, require_repository_access
 from ..oauth_identities import is_developer_tier, list_active_oauth_identities, resolve_account_tier
 from ..plugin_grant_store import require_active_delegated_grant
 from .archive import ArchivePrechecker, PrecheckError
-from .author_rereview_store import FETCH_SECONDS, AuthorRereviewStore, Consent
+from .author_rereview_store import (
+    FETCH_SECONDS,
+    AuthorRereviewStore,
+    Consent,
+    rereview_request_digest,
+)
 from .models import new_domain_id
+from .quarantine_cleanup import cleanup_failed_quarantine_object
 from .repository import PgArtifactRepository
-from .service import ArtifactService
+from .service import ArtifactService, public_artifact
 from .storage import build_quarantine_key
+
+_ZIP_FILENAME_PATTERN = re.compile(r"\.zip$", re.IGNORECASE)
 
 
 async def _authorize(
     request: Request,
-    user: dict,
-    plugin: dict,
-    subscription: dict,
+    user: Mapping[str, Any],
+    plugin: Mapping[str, Any],
+    subscription: Mapping[str, Any],
     consent: Consent,
     access: PluginManagementAccess,
 ):
@@ -48,6 +57,14 @@ async def _authorize(
             github_app_transport=getattr(request.app.state, "github_app_transport", None),
         )
         return {**consent.authorization, "acting_user_id": str(user["id"])}, None
+    identities = [
+        identity
+        for identity in await list_active_oauth_identities(store, user["id"])
+        if identity["provider"] == consent.ref.provider
+        and identity["instance_url"] == consent.ref.instance_url
+    ]
+    if not identities:
+        raise cdn_error("oauth_binding_required", "请先绑定 CDN 授权对应的平台账号", 403)
     proof = await require_repository_access(
         request,
         user,
@@ -56,13 +73,7 @@ async def _authorize(
         allow_github_app=False,
     )
     provider_user_id = str(proof.get("github_user_id") or proof.get("provider_user_id") or "")
-    identities = await list_active_oauth_identities(store, user["id"])
-    if not any(
-        identity["provider"] == consent.ref.provider
-        and identity["instance_url"] == consent.ref.instance_url
-        and identity["provider_user_id"] == provider_user_id
-        for identity in identities
-    ):
+    if not any(identity["provider_user_id"] == provider_user_id for identity in identities):
         raise cdn_error("oauth_binding_required", "请先绑定 CDN 授权对应的平台账号", 403)
     if (
         str(proof.get("id") or "") != str(consent.authorization["id"])
@@ -93,6 +104,22 @@ async def _authorize(
     return snapshot, adapter
 
 
+def _static_authorization_snapshot(
+    user: Mapping[str, Any],
+    plugin: Mapping[str, Any],
+    consent: Consent,
+    access: PluginManagementAccess,
+) -> dict[str, Any]:
+    snapshot = {
+        **dict(consent.authorization),
+        "plugin_owner_user_id": str(plugin["owner_user_id"]),
+        "acting_user_id": str(user["id"]),
+    }
+    if access.role == "collaborator" and access.grant:
+        snapshot["management_grant_id"] = str(access.grant["id"])
+    return snapshot
+
+
 async def _head_archive(service: ArtifactService, consent: Consent, adapter):
     if consent.ref.provider == "github":
         source = await service.github.resolve(
@@ -114,17 +141,23 @@ async def _head_archive(service: ArtifactService, consent: Consent, adapter):
     return source, adapter.stream_archive(source)
 
 
-async def _download(stream, path: Path, limit: int) -> tuple[str, int]:
+async def _download(stream: AsyncIterable[bytes], path: Path, limit: int) -> tuple[str, int]:
     digest = hashlib.sha256()
     size = 0
-    async with aclosing(stream):
+    try:
         with path.open("xb") as archive:
             async for chunk in stream:
+                if not chunk:
+                    continue
                 size += len(chunk)
                 if size > limit:
                     raise cdn_error("archive_too_large", "源码 ZIP 超过大小限制", 413)
                 digest.update(chunk)
                 archive.write(chunk)
+    finally:
+        aclose = getattr(stream, "aclose", None)
+        if callable(aclose):
+            await aclose()
     return digest.hexdigest(), size
 
 
@@ -142,8 +175,47 @@ def _verify_quarantine(path: Path, expected_sha: str, size: int) -> None:
             raise PrecheckError("sha256_mismatch", "隔离包摘要与本次 ZIP 不符")
 
 
+def _error_code_from_exception(exc: BaseException) -> str:
+    code = getattr(exc, "code", "rereview_failed")
+    if isinstance(exc, HTTPException) and isinstance(exc.detail, dict):
+        code = str(exc.detail.get("code") or code)
+    elif isinstance(exc, TimeoutError):
+        code = "rereview_timeout"
+    elif isinstance(exc, (asyncpg.DeadlockDetectedError, asyncpg.LockNotAvailableError)):
+        code = "rereview_source_changed"
+    return str(code)
+
+
+def _resolve_rereview_mode(
+    target: Mapping[str, Any],
+    mode: Literal["git_refresh", "reuse_existing"] | None,
+) -> Literal["git_refresh", "reuse_existing"]:
+    source_type = str(target.get("source_type") or "")
+    if source_type in {"github", "git"}:
+        if mode is None or mode == "git_refresh":
+            return "git_refresh"
+        raise cdn_error("invalid_rereview_mode", "Git 来源版本仅支持 git_refresh 模式", 400)
+    if source_type == "upload":
+        if mode != "reuse_existing":
+            raise cdn_error(
+                "invalid_rereview_mode",
+                "手工上传 ZIP 版本必须显式传入 mode=reuse_existing",
+                400,
+            )
+        if str(target.get("source_commit_sha") or ""):
+            raise cdn_error("invalid_rereview_mode", "ZIP 重审目标不能包含 Git 提交哈希", 400)
+        return "reuse_existing"
+    raise cdn_error("invalid_rereview_mode", "不支持的目标来源类型", 400)
+
+
 async def request_author_rereview(
-    request: Request, service: ArtifactService, user: dict, target_id: str, key: UUID
+    request: Request,
+    service: ArtifactService,
+    user: Mapping[str, Any],
+    target_id: str,
+    key: UUID,
+    *,
+    mode: Literal["git_refresh", "reuse_existing"] | None = None,
 ) -> dict[str, Any]:
     store = request.app.state.store
     target = await service.repository.get_artifact(target_id)
@@ -152,11 +224,12 @@ async def request_author_rereview(
     plugin = await store_call(store, "get_plugin", target["plugin_id"])
     if not plugin:
         raise cdn_error("plugin_not_found", "插件不存在", 404)
-    access = await resolve_plugin_management_access(store, user, plugin)
+    access = await resolve_plugin_management_access(store, user, plugin, allow_admin=False)
     if access.role == "none":
         raise cdn_error("plugin_owner_required", "只能重新审查自己名下或协管的插件", 403)
     if access.role == "owner" and not is_developer_tier(await resolve_account_tier(store, user)):
         raise cdn_error("developer_required", "仅开发者及以上身份可重新拉取源码", 403)
+    resolved_mode = _resolve_rereview_mode(target, mode)
     subscription = await CdnSubscriptions(store).get(plugin["id"])
     consent = Consent.from_plugin(
         plugin,
@@ -168,13 +241,77 @@ async def request_author_rereview(
     await require_active_delegated_grant(store, plugin, subscription["authorization"])
     if not isinstance(service.repository, PgArtifactRepository):
         raise cdn_error("rereview_store_required", "作者重审需要 PostgreSQL 审查存储", 503)
-    proof, adapter = await _authorize(request, user, plugin, subscription, consent, access)
     ledger = AuthorRereviewStore(service.repository)
-    request_id, replay = await ledger.reserve(consent, target_id, key, actor_proof=proof)
+
+    if resolved_mode == "reuse_existing":
+        result = await _reuse_existing_rereview(
+            request=request,
+            service=service,
+            ledger=ledger,
+            user=user,
+            plugin=plugin,
+            target=target,
+            target_id=target_id,
+            key=key,
+            consent=consent,
+            access=access,
+        )
+    else:
+        result = await _git_refresh_rereview(
+            request=request,
+            service=service,
+            ledger=ledger,
+            user=user,
+            plugin=plugin,
+            subscription=subscription,
+            target_id=target_id,
+            key=key,
+            consent=consent,
+            access=access,
+        )
+
+    from ..main import invalidate_plugin_document_caches
+    from ..seo_render import invalidate_seo_caches
+
+    invalidate_seo_caches(request.app)
+    await invalidate_plugin_document_caches(store, plugin)
+    return result
+
+
+async def _git_refresh_rereview(
+    *,
+    request: Request,
+    service: ArtifactService,
+    ledger: AuthorRereviewStore,
+    user: Mapping[str, Any],
+    plugin: Mapping[str, Any],
+    subscription: Mapping[str, Any],
+    target_id: str,
+    key: UUID,
+    consent: Consent,
+    access: PluginManagementAccess,
+) -> dict[str, Any]:
+    proof, adapter = await _authorize(request, user, plugin, subscription, consent, access)
+    request_sha256 = rereview_request_digest(
+        mode="git_refresh",
+        target_id=target_id,
+        plugin_id=plugin["id"],
+        repo=consent.ref.normalized_repo,
+        generation=consent.generation,
+    )
+    request_id, replay = await ledger.reserve(
+        consent,
+        target_id,
+        key,
+        mode="git_refresh",
+        request_sha256=request_sha256,
+        actor_proof=proof,
+    )
     if replay is not None:
         return replay
 
-    staged_key = None
+    staged_key: str | None = None
+    staged_sha256 = ""
     try:
         async with asyncio.timeout(FETCH_SECONDS):
             checker = ArchivePrechecker(request.app.state.artifact_runtime.config)
@@ -189,12 +326,18 @@ async def request_author_rereview(
                     raise PrecheckError("plugin_name_changed", "源码中的插件名与登记名称不符")
                 artifact_id = new_domain_id("artifact")
                 reuse = await ledger.find_source(
-                    plugin["id"], digest, size, source.commit_sha, source.requested_ref
+                    plugin["id"],
+                    digest,
+                    size,
+                    source.commit_sha,
+                    source.requested_ref,
+                    source_type="github" if consent.ref.provider == "github" else "git",
                 )
                 if reuse:
-                    quarantine_key = reuse["quarantine_key"]
+                    quarantine_key = str(reuse["quarantine_key"])
                 else:
                     staged_key = build_quarantine_key(artifact_id)
+                    staged_sha256 = digest
                     async with aclosing(_chunks(path)) as chunks:
                         stored = await service.storage.put_quarantine(
                             chunks, staged_key, service.max_upload_bytes, expected_sha256=digest
@@ -243,6 +386,281 @@ async def request_author_rereview(
                         },
                         "author_rereview": {
                             "request_id": request_id,
+                            "mode": "git_refresh",
+                            "tree_sha256": checked.tree_sha256,
+                            "observed_archive_sha256": digest,
+                            "plugin_name": plugin["name"],
+                        },
+                    },
+                }
+                return await ledger.finish(
+                    consent,
+                    target_id,
+                    request_id,
+                    candidate,
+                    checked.tree_sha256,
+                    reuse,
+                    mode="git_refresh",
+                    actor_proof=proof,
+                )
+    except (Exception, asyncio.CancelledError) as exc:
+        code = _error_code_from_exception(exc)
+        await ledger.fail(request_id, code)
+        if staged_key:
+            await cleanup_failed_quarantine_object(
+                repository=service.repository,
+                storage=service.storage,
+                quarantine_key=staged_key,
+                expected_sha256=staged_sha256,
+                exclude_rereview_request_id=request_id,
+            )
+        if code == "rereview_timeout":
+            raise cdn_error(code, "拉取源码超时，请稍后重试", 503) from exc
+        if isinstance(exc, (asyncpg.DeadlockDetectedError, asyncpg.LockNotAvailableError)):
+            raise cdn_error(code, "审查记录正在变更，请刷新工作台") from exc
+        raise
+
+
+async def _reuse_existing_rereview(
+    *,
+    request: Request,
+    service: ArtifactService,
+    ledger: AuthorRereviewStore,
+    user: Mapping[str, Any],
+    plugin: Mapping[str, Any],
+    target: Mapping[str, Any],
+    target_id: str,
+    key: UUID,
+    consent: Consent,
+    access: PluginManagementAccess,
+) -> dict[str, Any]:
+    proof = _static_authorization_snapshot(user, plugin, consent, access)
+    target_sha = str(target.get("archive_sha256") or "")
+    target_size = int(target.get("size_bytes") or 0)
+    target_quarantine_key = str(target.get("quarantine_key") or "")
+    request_sha256 = rereview_request_digest(
+        mode="reuse_existing",
+        target_id=target_id,
+        archive_sha256=target_sha,
+        size_bytes=target_size,
+        quarantine_key=target_quarantine_key,
+    )
+    request_id, replay = await ledger.reserve(
+        consent,
+        target_id,
+        key,
+        mode="reuse_existing",
+        request_sha256=request_sha256,
+        actor_proof=proof,
+    )
+    if replay is not None:
+        return replay
+
+    try:
+        async with asyncio.timeout(FETCH_SECONDS):
+            checker = ArchivePrechecker(request.app.state.artifact_runtime.config)
+            with tempfile.TemporaryDirectory(prefix="author-reuse-rereview-") as tmp:
+                stored_path = Path(tmp) / "quarantine.zip"
+                await service.storage.download_quarantine(target_quarantine_key, stored_path)
+                await asyncio.to_thread(_verify_quarantine, stored_path, target_sha, target_size)
+                checked = await asyncio.to_thread(
+                    checker.inspect, stored_path, expected_repo=consent.ref.repo_url
+                )
+                if str(checked.metadata["name"]).strip() != plugin["name"]:
+                    raise PrecheckError("plugin_name_changed", "源码中的插件名与登记名称不符")
+                reuse = await ledger.find_source(
+                    plugin["id"],
+                    target_sha,
+                    target_size,
+                    source_type="upload",
+                )
+                artifact_id = new_domain_id("artifact")
+                candidate = {
+                    "id": artifact_id,
+                    "plugin_id": plugin["id"],
+                    "version": checked.version,
+                    "normalized_version": checked.normalized_version,
+                    "source_type": "upload",
+                    "source_repo": consent.ref.normalized_repo,
+                    "source_ref": "",
+                    "source_commit_sha": "",
+                    "archive_sha256": target_sha,
+                    "size_bytes": target_size,
+                    "quarantine_key": target_quarantine_key,
+                    "archive_root_id": str(target.get("archive_root_id") or target["id"]),
+                    "submitted_by": consent.actor_id,
+                    "supersedes_artifact_id": target_id,
+                    "submitted_by_snapshot": {
+                        "repository_authorization": proof,
+                        "review_snapshot": {
+                            "observed_version": None,
+                            "package_version": checked.version,
+                            "normalized_package_version": checked.normalized_version,
+                            "source_repo": consent.ref.normalized_repo,
+                            "source_ref": "",
+                            "source_commit_sha": "",
+                            "source_target": None,
+                            "archive_sha256": target_sha,
+                            "cdn_generation": consent.generation,
+                        },
+                        "author_rereview": {
+                            "request_id": request_id,
+                            "mode": "reuse_existing",
+                            "tree_sha256": checked.tree_sha256,
+                            "observed_archive_sha256": target_sha,
+                            "plugin_name": plugin["name"],
+                        },
+                    },
+                }
+                return await ledger.finish(
+                    consent,
+                    target_id,
+                    request_id,
+                    candidate,
+                    checked.tree_sha256,
+                    reuse,
+                    mode="reuse_existing",
+                    actor_proof=proof,
+                )
+    except (Exception, asyncio.CancelledError) as exc:
+        code = _error_code_from_exception(exc)
+        await ledger.fail(request_id, code)
+        if code == "rereview_timeout":
+            raise cdn_error(code, "核验现有隔离包超时，请稍后重试", 503) from exc
+        if isinstance(exc, (asyncpg.DeadlockDetectedError, asyncpg.LockNotAvailableError)):
+            raise cdn_error(code, "审查记录正在变更，请刷新工作台") from exc
+        raise
+
+
+async def request_author_upload_rereview(
+    request: Request,
+    service: ArtifactService,
+    user: Mapping[str, Any],
+    plugin_id: str,
+    target_id: str,
+    key: UUID,
+    *,
+    stream: AsyncIterable[bytes],
+    filename: str,
+) -> dict[str, Any]:
+    store = request.app.state.store
+    plugin = await store_call(store, "get_plugin", plugin_id)
+    if not plugin:
+        raise cdn_error("plugin_not_found", "插件不存在", 404)
+    access = await resolve_plugin_management_access(store, user, plugin, allow_admin=False)
+    if access.role == "none":
+        raise cdn_error("plugin_owner_required", "只能重新审查自己名下或协管的插件", 403)
+    if access.role == "owner" and not is_developer_tier(await resolve_account_tier(store, user)):
+        raise cdn_error("developer_required", "仅开发者及以上身份可重新审查插件", 403)
+    if not filename or not _ZIP_FILENAME_PATTERN.search(filename):
+        raise cdn_error("invalid_zip_filename", "仅接受 .zip 插件包", 400)
+    target = await service.repository.get_artifact(target_id)
+    if not target:
+        raise cdn_error("artifact_not_found", "审查记录不存在", 404)
+    if str(target.get("plugin_id") or "") != str(plugin["id"]):
+        raise cdn_error("rereview_target_changed", "目标版本不属于当前插件", 409)
+    if str(target.get("source_type") or "") != "upload" or str(
+        target.get("source_commit_sha") or ""
+    ):
+        raise cdn_error("invalid_rereview_mode", "Git 来源版本不支持上传 ZIP 重审模式", 400)
+
+    subscription = await CdnSubscriptions(store).get(plugin["id"])
+    consent = Consent.from_plugin(
+        plugin,
+        user["id"],
+        subscription,
+        owner_user_id=str(plugin["owner_user_id"]),
+        grant_id=str(access.grant["id"]) if access.role == "collaborator" and access.grant else "",
+    )
+    await require_active_delegated_grant(store, plugin, subscription["authorization"])
+    if not isinstance(service.repository, PgArtifactRepository):
+        raise cdn_error("rereview_store_required", "作者重审需要 PostgreSQL 审查存储", 503)
+    proof = _static_authorization_snapshot(user, plugin, consent, access)
+    ledger = AuthorRereviewStore(service.repository)
+
+    checker = ArchivePrechecker(request.app.state.artifact_runtime.config)
+    with tempfile.TemporaryDirectory(prefix="author-upload-rereview-") as tmp:
+        path = Path(tmp) / "upload.zip"
+        digest, size = await _download(stream, path, service.max_upload_bytes)
+        checked = await asyncio.to_thread(checker.inspect, path, expected_repo=consent.ref.repo_url)
+        if str(checked.metadata["name"]).strip() != plugin["name"]:
+            raise PrecheckError("plugin_name_changed", "源码中的插件名与登记名称不符")
+        request_sha256 = rereview_request_digest(
+            mode="upload_new",
+            target_id=target_id,
+            archive_sha256=digest,
+            size_bytes=size,
+        )
+        request_id, replay = await ledger.reserve(
+            consent,
+            target_id,
+            key,
+            mode="upload_new",
+            request_sha256=request_sha256,
+            actor_proof=proof,
+        )
+        if replay is not None:
+            artifact_row = await service.repository.get_artifact(str(replay["artifact_id"]))
+            return {
+                **replay,
+                "mode": "upload_new",
+                "artifact": public_artifact(artifact_row) if artifact_row else None,
+            }
+
+        staged_key: str | None = None
+        try:
+            async with asyncio.timeout(FETCH_SECONDS):
+                artifact_id = new_domain_id("artifact")
+                reuse = await ledger.find_source(
+                    plugin["id"],
+                    digest,
+                    size,
+                    source_type="upload",
+                )
+                if reuse:
+                    quarantine_key = str(reuse["quarantine_key"])
+                else:
+                    staged_key = build_quarantine_key(artifact_id)
+                    async with aclosing(_chunks(path)) as chunks:
+                        stored = await service.storage.put_quarantine(
+                            chunks, staged_key, service.max_upload_bytes, expected_sha256=digest
+                        )
+                    if stored.sha256 != digest or stored.size_bytes != size:
+                        raise PrecheckError("sha256_mismatch", "隔离包与上传的 ZIP 不一致")
+                    quarantine_key = staged_key
+                stored_path = Path(tmp) / "quarantine.zip"
+                await service.storage.download_quarantine(quarantine_key, stored_path)
+                await asyncio.to_thread(_verify_quarantine, stored_path, digest, size)
+                candidate = {
+                    "id": artifact_id,
+                    "plugin_id": plugin["id"],
+                    "version": checked.version,
+                    "normalized_version": checked.normalized_version,
+                    "source_type": "upload",
+                    "source_repo": consent.ref.normalized_repo,
+                    "source_ref": "",
+                    "source_commit_sha": "",
+                    "archive_sha256": digest,
+                    "size_bytes": size,
+                    "quarantine_key": quarantine_key,
+                    "submitted_by": consent.actor_id,
+                    "supersedes_artifact_id": target_id,
+                    "submitted_by_snapshot": {
+                        "repository_authorization": proof,
+                        "review_snapshot": {
+                            "observed_version": None,
+                            "package_version": checked.version,
+                            "normalized_package_version": checked.normalized_version,
+                            "source_repo": consent.ref.normalized_repo,
+                            "source_ref": "",
+                            "source_commit_sha": "",
+                            "source_target": None,
+                            "archive_sha256": digest,
+                            "cdn_generation": consent.generation,
+                        },
+                        "author_rereview": {
+                            "request_id": request_id,
+                            "mode": "upload_new",
                             "tree_sha256": checked.tree_sha256,
                             "observed_archive_sha256": digest,
                             "plugin_name": plugin["name"],
@@ -256,30 +674,36 @@ async def request_author_rereview(
                     candidate,
                     checked.tree_sha256,
                     reuse,
+                    mode="upload_new",
                     actor_proof=proof,
                 )
-    except (Exception, asyncio.CancelledError) as exc:
-        code = getattr(exc, "code", "rereview_failed")
-        if isinstance(exc, HTTPException) and isinstance(exc.detail, dict):
-            code = exc.detail["code"]
-        elif isinstance(exc, TimeoutError):
-            code = "rereview_timeout"
-        elif isinstance(exc, (asyncpg.DeadlockDetectedError, asyncpg.LockNotAvailableError)):
-            code = "rereview_source_changed"
-        await ledger.fail(request_id, code)
-        if staged_key and not await ledger.pool.fetchval(
-            "SELECT EXISTS(SELECT 1 FROM plugin_artifacts WHERE quarantine_key=$1)", staged_key
-        ):
-            await service.storage.delete_quarantine(staged_key)
-        if code == "rereview_timeout":
-            raise cdn_error(code, "拉取源码超时，请稍后重试", 503) from exc
-        if isinstance(exc, (asyncpg.DeadlockDetectedError, asyncpg.LockNotAvailableError)):
-            raise cdn_error(code, "审查记录正在变更，请刷新工作台") from exc
-        raise
+        except (Exception, asyncio.CancelledError) as exc:
+            code = _error_code_from_exception(exc)
+            await ledger.fail(request_id, code)
+            if staged_key:
+                await cleanup_failed_quarantine_object(
+                    repository=service.repository,
+                    storage=service.storage,
+                    quarantine_key=staged_key,
+                    expected_sha256=digest,
+                    exclude_rereview_request_id=request_id,
+                )
+            if code == "rereview_timeout":
+                raise cdn_error(code, "处理上传 ZIP 超时，请稍后重试", 503) from exc
+            if isinstance(exc, (asyncpg.DeadlockDetectedError, asyncpg.LockNotAvailableError)):
+                raise cdn_error(code, "审查记录正在变更，请刷新工作台") from exc
+            raise
 
     from ..main import invalidate_plugin_document_caches
     from ..seo_render import invalidate_seo_caches
 
     invalidate_seo_caches(request.app)
     await invalidate_plugin_document_caches(store, plugin)
-    return result
+    artifact_row = await service.repository.get_artifact(str(result["artifact_id"]))
+    return {
+        **result,
+        "artifact": public_artifact(artifact_row) if artifact_row else None,
+    }
+
+
+__all__ = ["request_author_rereview", "request_author_upload_rereview"]

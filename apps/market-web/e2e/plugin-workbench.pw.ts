@@ -48,9 +48,45 @@ function artifact(id: "artifact-alpha" | "artifact-beta") {
 }
 
 function detail(id: "artifact-alpha" | "artifact-beta") {
+  const isBeta = id === "artifact-beta";
   return {
     artifact: artifact(id),
+    external_review: {
+      request_id: `${id}-ext-req`,
+      attempt: 1,
+      reviewer_id: "external-reviewer-1",
+      policy_version_id: "policy-2026-07",
+      phase: isBeta ? "completed" : "degraded",
+      request_state: "terminal",
+      queue_position: isBeta ? null : 2,
+      queued_at: "2026-07-17T03:58:00Z",
+      started_at: "2026-07-17T03:58:30Z",
+      last_heartbeat_at: now,
+      deadline_at: "2026-07-17T04:33:00Z",
+      finished_at: now,
+      terminal_status: isBeta ? "completed" : "degraded",
+      terminal_reason: isBeta ? "" : "ocr_partial",
+      degradation_reasons: isBeta ? [] : ["ocr_partial"],
+      policy_compatible: true,
+      incompatible_stages: [],
+    },
     runs: [
+      {
+        id: `${id}-archive-verify`,
+        artifact_id: id,
+        type: "archive_verify",
+        status: "succeeded",
+        attempt: 1,
+        advisory: false,
+        label: "确定性检查",
+        summary: "远端归档完整性与文件树摘要核验通过。",
+        tool_name: "archive-verify",
+        tool_version: "1.2.0",
+        policy_version_id: "policy-2026-07",
+        coverage: { target_status: "completed" },
+        created_at: now,
+        completed_at: now,
+      },
       {
         id: `${id}-runtime`,
         artifact_id: id,
@@ -231,6 +267,7 @@ async function installApi(
       });
     }
     if (pathname === "/v1/plugins") return json(route, { items: [] });
+    if (pathname === "/v1/me/plugins") return json(route, { items: [], delegated_items: [] });
     if (pathname === "/v1/me/notifications/unread-count") return json(route, { count: 0 });
     if (pathname === "/v1/me") {
       return json(route, {
@@ -476,6 +513,9 @@ test("workbench renders loaded, loading, empty, error, and mobile queue states",
     const groups = sidebar.locator(".plugin-group__toggle");
     await expect(groups).toHaveCount(2);
     await expect(sidebar.locator(".artifact-row")).toHaveCount(0);
+    await expect(page.getByText("外部审查状态", { exact: true })).toBeVisible();
+    await expect(page.getByText("归档完整性校验", { exact: true })).toBeVisible();
+    await expect(page.getByText("LLM 汇总审查（历史记录）", { exact: true })).toBeVisible();
     await expect(page.getByText("入口读取动态主机配置", { exact: false })).toBeVisible();
     await expect(page.getByText("<img", { exact: false })).toBeVisible();
     await expect(page.locator('img[src="x"]')).toHaveCount(0);
@@ -688,6 +728,62 @@ test("queue pagination and filters preserve historical evidence links", async ({
   } finally {
     await context.close();
   }
+});
+
+test("admin collaborators retry identical ZIPs and see the maintenance delay", async ({
+  browser,
+}) => {
+  const item = { ...artifact("artifact-alpha"), source_type: "upload", source_commit_sha: "" };
+  const { context, page } = await createPage(
+    browser,
+    { width: 1440, height: 1000 },
+    "loaded",
+    [],
+    [item],
+  );
+  await page.route("**/v1/me", (route) =>
+    json(route, { id: "admin-1", role: "admin", username: "reviewer" }),
+  );
+  await page.route("**/v1/me/plugins", (route) =>
+    json(route, {
+      items: [],
+      delegated_items: [{ id: item.plugin_id, name: item.plugin_id }],
+    }),
+  );
+  const keys: string[] = [];
+  await page.route("**/artifacts/upload", async (route) => {
+    const request = route.request();
+    const body = await new Response(new Uint8Array(request.postDataBuffer()!), {
+      headers: { "content-type": request.headers()["content-type"]! },
+    }).formData();
+    const key = body.get("idempotency_key");
+    if (typeof key !== "string") throw new Error("Missing ZIP idempotency key");
+    keys.push(key);
+    if (keys.length < 3) return route.abort("failed");
+    return route.fulfill({
+      status: 503,
+      headers: { "Retry-After": "300", "Access-Control-Expose-Headers": "Retry-After" },
+      json: { message: "审查服务维护中" },
+    });
+  });
+  await page.goto("/plugin-workbench?artifact=artifact-alpha");
+  await expect(page.getByText("协管权限", { exact: true })).toBeVisible();
+  const submit = page.getByRole("button", { name: "上传新 ZIP 重审" });
+  for (const data of ["abc", "abc", "def"]) {
+    await page.getByLabel("选择新 ZIP 重审包").setInputFiles({
+      name: "same.zip",
+      mimeType: "application/zip",
+      buffer: Buffer.from(data),
+    });
+    await submit.click();
+    await expect(submit).toBeEnabled();
+  }
+  await expect(page.getByText("审查服务维护中，请在 300 秒后重试")).toBeVisible();
+  expect(keys).toHaveLength(3);
+  expect(keys[0]).toMatch(/^[a-f0-9-]{36}$/);
+  expect(keys[1]).toBe(keys[0]);
+  expect(keys[2]).not.toBe(keys[0]);
+  await context.close();
 });
 
 test("manual review remains usable when scan details fail", async ({ browser }, testInfo) => {

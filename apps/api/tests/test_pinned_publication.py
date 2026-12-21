@@ -9,7 +9,13 @@ import pytest
 from app.artifacts.publication import retry_publish_job
 from app.artifacts.service import ArtifactService, ArtifactServiceError
 from app.cdn import CdnPublicationError
-from test_artifact_whitelist_postgres import REPO, queue_package, whitelist_market
+from test_artifact_whitelist_postgres import (
+    REPO,
+    drive_to_pending_review,
+    enable_single_track,
+    queue_package,
+    whitelist_market,
+)
 from test_git_providers import _make_plugin_zip
 
 REVIEWER = {"id": "reviewer-1", "role": "admin"}
@@ -25,8 +31,7 @@ async def register(db, repo, storage, worker, version, route, *, desc="Demo"):
             artifact["id"],
         )
     else:
-        assert await worker.run_once() == 1
-        assert await worker.run_once() == 1
+        await drive_to_pending_review(db, worker, artifact["id"])
         assert (await repo.get_artifact(artifact["id"]))["review_status"] == "pending_review"
     assert artifact["archive_sha256"] == hashlib.sha256(archive).hexdigest()
     return artifact
@@ -54,9 +59,11 @@ async def approve(repo, artifact, route) -> None:
         )
 
 
-async def ordinary_market(db):
+async def ordinary_market(db, repo=None, worker=None, root: Path | None = None):
     await db.execute("""UPDATE market_plugins SET metadata=metadata || '{"cdn_whitelist":false}'::jsonb
                         WHERE id='plugin-1'""")
+    if repo is not None and worker is not None and root is not None:
+        await enable_single_track(db, repo, worker, root)
 
 
 @pytest.mark.parametrize(
@@ -73,7 +80,7 @@ def test_publish_pinned_versions(tmp_path: Path, route: str, order: str):
     async def run():
         async with whitelist_market(tmp_path) as (db, repo, storage, worker):
             if route != "whitelist":
-                await ordinary_market(db)
+                await ordinary_market(db, repo, worker, tmp_path)
             await db.execute("UPDATE market_plugins SET status='unlisted' WHERE id='plugin-1'")
             old = await register(db, repo, storage, worker, "v1.0.0", route)
             if order == "approved_before_update":
@@ -135,7 +142,7 @@ def test_publish_pinned_versions(tmp_path: Path, route: str, order: str):
 def test_publish_retry_cannot_acquire_new_cdn_consent_at_enqueue(tmp_path: Path):
     async def run():
         async with whitelist_market(tmp_path) as (db, repo, storage, worker):
-            await ordinary_market(db)
+            await ordinary_market(db, repo, worker, tmp_path)
             candidate = await register(db, repo, storage, worker, "v1.0.0", "manual")
             artifact_id = candidate["id"]
             await approve(repo, candidate, "manual")
@@ -166,7 +173,7 @@ def test_publish_retry_cannot_acquire_new_cdn_consent_at_enqueue(tmp_path: Path)
 def test_legacy_failed_unpublished_job_retries_once_with_original_consent(tmp_path: Path):
     async def run():
         async with whitelist_market(tmp_path) as (db, repo, storage, worker):
-            await ordinary_market(db)
+            await ordinary_market(db, repo, worker, tmp_path)
             old = await register(db, repo, storage, worker, "v1.0.0", "manual")
             await approve(repo, old, "manual")
             await db.execute(
@@ -218,7 +225,7 @@ def test_legacy_failed_unpublished_job_retries_once_with_original_consent(tmp_pa
 def test_publication_rechecks_target_after_copy(tmp_path: Path, change: str):
     async def run():
         async with whitelist_market(tmp_path) as (db, repo, storage, worker):
-            await ordinary_market(db)
+            await ordinary_market(db, repo, worker, tmp_path)
             old = await register(db, repo, storage, worker, "v1.0.0", "manual")
             other = await register(
                 db, repo, storage, worker, "v1.0.0", "manual", desc="Different bytes"
@@ -226,8 +233,9 @@ def test_publication_rechecks_target_after_copy(tmp_path: Path, change: str):
             await approve(repo, old, "manual")
             copy = storage.publish_if_absent
 
-            async def copy_then_change(*args):
-                stored = await copy(*args)
+            async def copy_then_change(*args, **kwargs):
+                assert kwargs.get("expected_size_bytes") == old["size_bytes"]
+                stored = await copy(*args, **kwargs)
                 if change in {"selected_id", "source_commit"}:
                     await db.execute(
                         """INSERT INTO plugin_cdn_review_requests
@@ -304,7 +312,7 @@ def test_publication_rechecks_target_after_copy(tmp_path: Path, change: str):
 def test_review_snapshot_conflicts_leave_no_approval_or_publish_job(tmp_path: Path):
     async def run():
         async with whitelist_market(tmp_path) as (db, repo, storage, worker):
-            await ordinary_market(db)
+            await ordinary_market(db, repo, worker, tmp_path)
             item = await register(db, repo, storage, worker, "v1.0.0", "manual")
             original = {
                 "observed_version": "v1.0.0",

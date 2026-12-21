@@ -26,6 +26,7 @@ import {
   TrashOutline,
 } from "@vicons/ionicons5";
 import type {
+  ReviewOcrMode,
   ReviewOperationsResponse,
   ReviewPluginCategory,
   ReviewPolicyDiff,
@@ -35,7 +36,23 @@ import type {
   ReviewPolicyStage,
   ReviewToolFailureAction,
 } from "@/types/artifacts";
-import { cloneReviewPolicy, createDefaultReviewPolicy } from "@/utils/reviewPolicy";
+import {
+  ACTIVE_REVIEW_POLICY_STAGES,
+  REVIEW_FRESHNESS_LABELS,
+  REVIEW_HEALTH_STATUS_LABELS,
+  REVIEW_OCR_MODE_LABELS,
+  cloneReviewPolicy,
+  createDefaultReviewPolicy,
+  getLegacyReviewPolicyReasons,
+  isLegacyReviewPolicy,
+  isLegacyReviewStage,
+  reviewHealthReasonLabel,
+  reviewPolicyStageLabel,
+  reviewToolLabel,
+  reviewWorkerLabel,
+  sanitizeReviewPolicyForDraft,
+} from "@/utils/reviewPolicy";
+import { reviewRunTypeLabel } from "@/utils/artifacts";
 
 const props = defineProps<{
   policies: ReviewPolicyRecord[];
@@ -72,27 +89,38 @@ const transitionReason = ref("");
 const selectedPolicy = computed(
   () => props.policies.find((item) => item.id === selectedPolicyId.value) ?? null,
 );
+const selectedPolicyIsLegacy = computed(() =>
+  selectedPolicy.value ? isLegacyReviewPolicy(selectedPolicy.value.policy) : false,
+);
+const selectedPolicyLegacyReasons = computed(() =>
+  selectedPolicy.value ? getLegacyReviewPolicyReasons(selectedPolicy.value.policy) : [],
+);
+const selectedLegacyStages = computed(() =>
+  selectedPolicy.value
+    ? selectedPolicy.value.policy.required_stages.filter(isLegacyReviewStage)
+    : [],
+);
 const policyOptions = computed(() =>
   props.policies.map((item) => ({
-    label: `${item.version} · ${statusLabel(item.status)}`,
+    label: `${item.version} · ${statusLabel(item.status)}${
+      isLegacyReviewPolicy(item.policy) ? "（历史只读）" : ""
+    }`,
     value: item.id,
   })),
 );
 const validationIssues = computed(() => selectedPolicy.value?.validation_summary.issues || []);
 
-const stageOptions: Array<{ value: ReviewPolicyStage; label: string }> = [
-  { value: "static", label: "静态扫描" },
-  { value: "diff", label: "版本 Diff" },
-  { value: "import_graph", label: "依赖图" },
-  { value: "runtime", label: "Runtime" },
-  { value: "category", label: "分类补全" },
-  { value: "clamav", label: "ClamAV" },
-  { value: "yara", label: "YARA" },
-  { value: "dependency", label: "依赖风险" },
-  { value: "llm_package", label: "LLM 包级" },
-  { value: "llm_file", label: "LLM 文件级" },
-  { value: "llm_summary", label: "LLM 汇总" },
-];
+const stageOptions: Array<{ value: ReviewPolicyStage; label: string }> =
+  ACTIVE_REVIEW_POLICY_STAGES.map((value) => ({
+    value,
+    label: reviewPolicyStageLabel(value),
+  }));
+const ocrModeOptions: Array<{ value: ReviewOcrMode; label: string }> = (
+  ["disabled", "optional", "required"] as const
+).map((value) => ({
+  value,
+  label: REVIEW_OCR_MODE_LABELS[value],
+}));
 const severityOptions: Array<{ value: ReviewPolicySeverity; label: string }> = [
   { value: "low", label: "Low" },
   { value: "medium", label: "Medium" },
@@ -138,6 +166,37 @@ function loadEditor(policy: ReviewPolicyRecord | null): void {
   }
 }
 
+function ensureOcrConfig() {
+  if (!editor.value.ocr) {
+    editor.value.ocr = { mode: "disabled", min_skip_confidence: 0.95 };
+  }
+  return editor.value.ocr;
+}
+
+function ensureEgressConfig() {
+  if (!editor.value.egress_observation) {
+    editor.value.egress_observation = { enabled: false };
+  }
+  return editor.value.egress_observation;
+}
+
+function setOcrMode(mode: ReviewOcrMode): void {
+  const ocr = ensureOcrConfig();
+  ocr.mode = mode;
+}
+
+function setOcrConfidence(value: number | null): void {
+  const ocr = ensureOcrConfig();
+  if (typeof value === "number" && Number.isFinite(value)) {
+    ocr.min_skip_confidence = Math.min(1, Math.max(0, value));
+  }
+}
+
+function setEgressEnabled(enabled: boolean): void {
+  const egress = ensureEgressConfig();
+  egress.enabled = enabled;
+}
+
 const isMinimumRuntimeMode = computed(() => editor.value.metadata_runtime?.mode === "minimum");
 
 function setRuntimeMode(mode: "fixed" | "shadow" | "minimum"): void {
@@ -163,33 +222,12 @@ function removeRuntimeTarget(index: number): void {
   editor.value.runtime_targets.splice(index, 1);
 }
 
-function setLlmEnabled(enabled: boolean): void {
-  editor.value.llm.enabled = enabled;
-  if (enabled) {
-    editor.value.llm.max_tokens ||= 24_000;
-    editor.value.llm.max_cost_microusd ||= 100_000;
-    editor.value.llm.input_cost_microusd_per_million_tokens ||= 1_000_000;
-    editor.value.llm.output_cost_microusd_per_million_tokens ||= 4_000_000;
-  } else {
-    editor.value.llm.model = "";
-    editor.value.llm.max_tokens = 0;
-    editor.value.llm.max_cost_microusd = 0;
-    editor.value.llm.input_cost_microusd_per_million_tokens = 0;
-    editor.value.llm.output_cost_microusd_per_million_tokens = 0;
-  }
-}
-
-function setCategoryEnabled(enabled: boolean): void {
-  editor.value.category.enabled = enabled;
-  if (!enabled) editor.value.category.model = "";
-}
-
 function createDraft(): void {
   const version = draftVersion.value.trim();
   if (!version) return;
   emit("create", {
     version,
-    policy: cloneReviewPolicy(editor.value),
+    policy: sanitizeReviewPolicyForDraft(editor.value),
     reason: draftReason.value.trim(),
     ...(selectedPolicy.value ? { basePolicyId: selectedPolicy.value.id } : {}),
   });
@@ -205,6 +243,16 @@ function emitPolicyCommand(action: "validate" | "activate" | "retire" | "rollbac
 
 function statusLabel(status: ReviewPolicyRecord["status"]): string {
   return { draft: "草稿", active: "生效", retired: "已退役" }[status];
+}
+
+function workerLabel(kind: ReviewOperationsResponse["health"]["workers"][number]["kind"]): string {
+  return reviewWorkerLabel(kind);
+}
+
+function isExternalReviewerWorker(
+  kind: ReviewOperationsResponse["health"]["workers"][number]["kind"],
+): boolean {
+  return kind === "external_reviewer";
 }
 
 function statusType(status: ReviewPolicyRecord["status"]): "default" | "success" | "warning" {
@@ -265,20 +313,41 @@ function formatDuration(milliseconds: number): string {
     <NSpin :show="loading">
       <template v-if="operations">
         <section class="policy-section" aria-labelledby="worker-health-title">
-          <h3 id="worker-health-title">Worker</h3>
+          <h3 id="worker-health-title">Worker 与远端审查器状态</h3>
           <div class="worker-grid">
-            <div v-for="worker in operations.health.workers" :key="worker.kind" class="worker-row">
+            <div
+              v-for="worker in operations.health.workers"
+              :key="worker.kind"
+              class="worker-row"
+              :class="{ 'worker-row--highlight': isExternalReviewerWorker(worker.kind) }"
+            >
               <div>
-                <strong>{{
-                  worker.kind === "artifact_worker" ? "Artifact Worker" : "Runtime Runner"
-                }}</strong>
-                <span>{{ worker.active_count }} / {{ worker.capacity }} 活跃</span>
+                <div class="worker-row__title">
+                  <strong>{{ workerLabel(worker.kind) }}</strong>
+                  <NTag
+                    v-if="isExternalReviewerWorker(worker.kind)"
+                    size="tiny"
+                    type="info"
+                    :bordered="false"
+                  >
+                    远端独立执行器
+                  </NTag>
+                </div>
+                <span>活动执行 {{ worker.active_count }} / 容量 {{ worker.capacity }}</span>
+                <span>
+                  {{
+                    worker.queue_length > 0 ? `${worker.queue_length} 排队` : "0 排队"
+                  }}（排队数不计入活动执行数）
+                </span>
+                <span v-if="worker.reasons.length" class="cell-note">
+                  原因：{{ worker.reasons.map(reviewHealthReasonLabel).join("、") }}
+                </span>
               </div>
               <div class="worker-row__state">
                 <NTag size="small" :type="healthType(worker.status)" :bordered="false">
-                  {{ worker.status }}
+                  {{ REVIEW_HEALTH_STATUS_LABELS[worker.status] }}（{{ worker.status }}）
                 </NTag>
-                <span>{{ worker.live_instances }} live · {{ worker.stale_instances }} stale</span>
+                <span>{{ worker.live_instances }} 在线 · {{ worker.stale_instances }} 失联</span>
                 <span>{{ formatTime(worker.last_observed_at) }}</span>
               </div>
             </div>
@@ -286,7 +355,7 @@ function formatDuration(milliseconds: number): string {
         </section>
 
         <section class="policy-section" aria-labelledby="tool-health-title">
-          <h3 id="tool-health-title">工具健康</h3>
+          <h3 id="tool-health-title">工具与规则库健康</h3>
           <div class="table-scroll">
             <NTable size="small" :single-line="false">
               <thead>
@@ -294,23 +363,28 @@ function formatDuration(milliseconds: number): string {
                   <th>组件</th>
                   <th>状态</th>
                   <th>版本</th>
-                  <th>数据新鲜度</th>
+                  <th>规则库新鲜度</th>
                   <th>观测时间</th>
                 </tr>
               </thead>
               <tbody>
                 <tr v-for="tool in operations.health.tools" :key="tool.name">
-                  <td>{{ tool.name }}</td>
+                  <td>
+                    <strong>{{ reviewToolLabel(tool.name) }}</strong>
+                    <span class="cell-note mono-cell">{{ tool.name }}</span>
+                  </td>
                   <td>
                     <NTag size="small" :type="healthType(tool.status)" :bordered="false">
-                      {{ tool.status }}
+                      {{ REVIEW_HEALTH_STATUS_LABELS[tool.status] }}
                     </NTag>
-                    <span v-if="tool.reasons[0]" class="cell-note">{{ tool.reasons[0] }}</span>
+                    <span v-if="tool.reasons.length" class="cell-note">
+                      {{ tool.reasons.map(reviewHealthReasonLabel).join("、") }}
+                    </span>
                   </td>
                   <td class="mono-cell">{{ tool.version || "-" }}</td>
                   <td>
                     <NTag size="small" :type="healthType(tool.freshness)" :bordered="false">
-                      {{ tool.freshness }}
+                      {{ REVIEW_FRESHNESS_LABELS[tool.freshness] }}
                     </NTag>
                     <span class="cell-note">{{ formatTime(tool.data_updated_at) }}</span>
                   </td>
@@ -362,7 +436,10 @@ function formatDuration(milliseconds: number): string {
               </thead>
               <tbody>
                 <tr v-for="stage in operations.metrics.stages" :key="stage.run_type">
-                  <td>{{ stage.run_type }}</td>
+                  <td>
+                    <span>{{ reviewRunTypeLabel(stage.run_type) }}</span>
+                    <span class="cell-note mono-cell">{{ stage.run_type }}</span>
+                  </td>
                   <td>{{ stage.sample_count }}</td>
                   <td>{{ stage.failure_count }}</td>
                   <td>{{ stage.timeout_count }}</td>
@@ -405,8 +482,28 @@ function formatDuration(milliseconds: number): string {
       <section class="policy-section policy-editor" aria-labelledby="policy-editor-title">
         <div class="section-heading-row">
           <h3 id="policy-editor-title">{{ isCoreAdmin ? "新策略草稿" : "生效策略快照" }}</h3>
-          <NTag v-if="!isCoreAdmin" size="small" :bordered="false">只读</NTag>
+          <div class="summary-tags">
+            <NTag v-if="selectedPolicyIsLegacy" size="small" type="warning" :bordered="false">
+              已退役执行器（只读历史策略）
+            </NTag>
+            <NTag v-if="!isCoreAdmin" size="small" :bordered="false">只读</NTag>
+          </div>
         </div>
+
+        <NAlert v-if="selectedPolicyIsLegacy" type="warning" :bordered="false">
+          当前选中的历史策略包含已退役执行器（{{
+            selectedPolicyLegacyReasons.join("；")
+          }}），仅保留只读展示；
+          <template v-if="isCoreAdmin">
+            以此版本派生新草稿时已自动移除 ClamAV 开关和已退役阶段，不能直接再次激活原历史配置。
+          </template>
+          <div v-if="selectedLegacyStages.length" class="legacy-stages-note">
+            历史阶段记录：{{ selectedLegacyStages.map(reviewPolicyStageLabel).join("、") }}
+            <template v-if="selectedPolicy?.policy.malware.clamav"
+              >；历史 ClamAV 开关：开启</template
+            >
+          </div>
+        </NAlert>
 
         <div v-if="isCoreAdmin" class="form-grid form-grid--wide">
           <NFormItem label="版本号">
@@ -418,7 +515,7 @@ function formatDuration(milliseconds: number): string {
         </div>
 
         <div class="editor-band">
-          <h4>强制阶段</h4>
+          <h4>强制阶段（现行外部审查）</h4>
           <NCheckboxGroup v-model:value="editor.required_stages" :disabled="!isCoreAdmin || busy">
             <div class="checkbox-grid">
               <NCheckbox v-for="stage in stageOptions" :key="stage.value" :value="stage.value">
@@ -588,90 +685,16 @@ function formatDuration(milliseconds: number): string {
         </div>
 
         <div class="editor-band">
-          <div class="section-heading-row">
-            <h4>LLM 审查</h4>
-            <NSwitch
-              :value="editor.llm.enabled"
-              :disabled="!isCoreAdmin || busy"
-              @update:value="setLlmEnabled"
-            />
-          </div>
-          <div class="form-grid">
-            <NFormItem label="模型"
-              ><NInput
-                v-model:value="editor.llm.model"
-                :disabled="!isCoreAdmin || busy || !editor.llm.enabled"
-            /></NFormItem>
-            <NFormItem label="Prompt 版本"
-              ><NInput
-                v-model:value="editor.llm.prompt_version"
-                :disabled="!isCoreAdmin || busy || !editor.llm.enabled"
-            /></NFormItem>
-            <NFormItem label="Token 预算"
-              ><NInputNumber
-                v-model:value="editor.llm.max_tokens"
-                :disabled="!isCoreAdmin || busy || !editor.llm.enabled"
-                :min="0"
-            /></NFormItem>
-            <NFormItem label="费用预算 µUSD"
-              ><NInputNumber
-                v-model:value="editor.llm.max_cost_microusd"
-                :disabled="!isCoreAdmin || busy || !editor.llm.enabled"
-                :min="0"
-            /></NFormItem>
-            <NFormItem label="输入 µUSD/M token"
-              ><NInputNumber
-                v-model:value="editor.llm.input_cost_microusd_per_million_tokens"
-                :disabled="!isCoreAdmin || busy || !editor.llm.enabled"
-                :min="0"
-            /></NFormItem>
-            <NFormItem label="输出 µUSD/M token"
-              ><NInputNumber
-                v-model:value="editor.llm.output_cost_microusd_per_million_tokens"
-                :disabled="!isCoreAdmin || busy || !editor.llm.enabled"
-                :min="0"
-            /></NFormItem>
-            <NFormItem label="最大文件"
-              ><NInputNumber
-                v-model:value="editor.llm.max_files"
-                :disabled="!isCoreAdmin || busy || !editor.llm.enabled"
-                :min="1"
-            /></NFormItem>
-            <NFormItem label="单文件字节"
-              ><NInputNumber
-                v-model:value="editor.llm.max_file_bytes"
-                :disabled="!isCoreAdmin || busy || !editor.llm.enabled"
-                :min="1024"
-            /></NFormItem>
-            <NFormItem label="超时秒"
-              ><NInputNumber
-                v-model:value="editor.llm.timeout_seconds"
-                :disabled="!isCoreAdmin || busy || !editor.llm.enabled"
-                :min="5"
-            /></NFormItem>
-            <NFormItem label="最大重试"
-              ><NInputNumber
-                v-model:value="editor.llm.max_retries"
-                :disabled="!isCoreAdmin || busy || !editor.llm.enabled"
-                :min="0"
-                :max="5"
-            /></NFormItem>
-          </div>
+          <h4>审查范围</h4>
           <NFormItem label="强制文件"
             ><NDynamicTags
               v-model:value="editor.llm.required_files"
-              :disabled="!isCoreAdmin || busy || !editor.llm.enabled"
+              :disabled="!isCoreAdmin || busy"
           /></NFormItem>
         </div>
 
         <div class="editor-band">
-          <h4>恶意软件扫描</h4>
-          <div class="toggle-row">
-            <label
-              >ClamAV
-              <NSwitch v-model:value="editor.malware.clamav" :disabled="!isCoreAdmin || busy"
-            /></label>
-          </div>
+          <h4>恶意软件与 YARA 离线扫描</h4>
           <div class="form-grid">
             <NFormItem label="YARA ruleset"
               ><NInput
@@ -796,50 +819,13 @@ function formatDuration(milliseconds: number): string {
         </div>
 
         <div class="editor-band">
-          <div class="section-heading-row">
-            <h4>分类补全</h4>
-            <NSwitch
-              :value="editor.category.enabled"
-              :disabled="!isCoreAdmin || busy"
-              @update:value="setCategoryEnabled"
-            />
-          </div>
+          <h4>插件分类</h4>
           <div class="form-grid">
-            <NFormItem label="模型"
-              ><NInput
-                v-model:value="editor.category.model"
-                :disabled="!isCoreAdmin || busy || !editor.category.enabled"
-            /></NFormItem>
-            <NFormItem label="最低置信度"
-              ><NInputNumber
-                v-model:value="editor.category.minimum_confidence"
-                :disabled="!isCoreAdmin || busy"
-                :min="0"
-                :max="1"
-                :step="0.05"
-            /></NFormItem>
             <NFormItem label="默认分类"
               ><NSelect
                 v-model:value="editor.category.default_category"
                 :disabled="!isCoreAdmin || busy"
                 :options="categoryOptions"
-            /></NFormItem>
-            <NFormItem label="输出 Token"
-              ><NInputNumber
-                v-model:value="editor.category.max_output_tokens"
-                :disabled="!isCoreAdmin || busy"
-                :min="64"
-            /></NFormItem>
-            <NFormItem label="最大输入字符"
-              ><NInputNumber
-                v-model:value="editor.category.max_input_chars"
-                :disabled="!isCoreAdmin || busy"
-                :min="1024"
-            /></NFormItem>
-            <NFormItem label="Prompt 版本"
-              ><NInput
-                v-model:value="editor.category.prompt_version"
-                :disabled="!isCoreAdmin || busy"
             /></NFormItem>
           </div>
           <NFormItem label="允许分类"
@@ -849,6 +835,37 @@ function formatDuration(milliseconds: number): string {
               :disabled="!isCoreAdmin || busy"
               :options="categoryOptions"
           /></NFormItem>
+        </div>
+
+        <div class="editor-band">
+          <h4>远端深审与外连观测</h4>
+          <div class="form-grid">
+            <NFormItem label="深度推理复核 (OCR)">
+              <NSelect
+                :value="editor.ocr?.mode ?? 'disabled'"
+                :disabled="!isCoreAdmin || busy"
+                :options="ocrModeOptions"
+                @update:value="setOcrMode"
+              />
+            </NFormItem>
+            <NFormItem label="跳过深审最小置信度">
+              <NInputNumber
+                :value="editor.ocr?.min_skip_confidence ?? 0.95"
+                :disabled="!isCoreAdmin || busy || (editor.ocr?.mode ?? 'disabled') !== 'optional'"
+                :min="0"
+                :max="1"
+                :step="0.05"
+                @update:value="setOcrConfidence"
+              />
+            </NFormItem>
+            <NFormItem label="外连行为观测">
+              <NSwitch
+                :value="editor.egress_observation?.enabled ?? false"
+                :disabled="!isCoreAdmin || busy"
+                @update:value="setEgressEnabled"
+              />
+            </NFormItem>
+          </div>
         </div>
 
         <div class="editor-band">
@@ -996,18 +1013,31 @@ function formatDuration(milliseconds: number): string {
 }
 .worker-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  border: 1px solid var(--border-base);
-  border-radius: 6px;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 10px;
 }
 .worker-row {
   display: flex;
   justify-content: space-between;
   gap: 12px;
   padding: 14px;
+  border: 1px solid var(--border-base);
+  border-radius: 6px;
 }
-.worker-row + .worker-row {
-  border-left: 1px solid var(--border-base);
+.worker-row--highlight {
+  border-color: color-mix(in srgb, var(--primary-color) 45%, var(--border-base));
+  background: color-mix(in srgb, var(--primary-color) 4%, transparent);
+}
+.worker-row__title,
+.summary-tags {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.legacy-stages-note {
+  margin-top: 6px;
+  font-size: 12px;
 }
 .worker-row > div,
 .worker-row__state {
@@ -1149,10 +1179,6 @@ function formatDuration(milliseconds: number): string {
   .runtime-mode-grid,
   .checkbox-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .worker-row + .worker-row {
-    border-top: 1px solid var(--border-base);
-    border-left: 0;
   }
   .validation-list > div {
     grid-template-columns: 1fr;

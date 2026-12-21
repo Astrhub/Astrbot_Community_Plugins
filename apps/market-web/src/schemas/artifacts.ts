@@ -40,7 +40,33 @@ export const artifactReviewRunTypeSchema = z.enum([
   "llm_file",
   "llm_summary",
   "routing",
+  "archive_verify",
+  "egress_observation",
+  "triage_small_llm",
+  "ocr_deep_review",
 ]);
+
+export const externalReviewPhaseSchema = z.enum([
+  "pending_dispatch",
+  "queued",
+  "running",
+  "completed",
+  "degraded",
+  "failed",
+  "queue_timeout",
+  "execution_timeout",
+  "external_review_timeout",
+  "cancelled",
+]);
+
+export const externalReviewRequestStateSchema = z.enum([
+  "active",
+  "terminal",
+  "superseded",
+  "cancelled",
+]);
+
+export const authorRereviewModeSchema = z.enum(["git_refresh", "reuse_existing", "upload_new"]);
 
 export const artifactReviewRunStatusSchema = z.enum([
   "queued",
@@ -73,6 +99,9 @@ export type ArtifactReviewLabel = z.output<typeof artifactReviewLabelSchema>;
 export type ReviewSeverity = z.output<typeof reviewSeveritySchema>;
 export type ReviewFindingStatus = z.output<typeof reviewFindingStatusSchema>;
 export type ReviewDecisionSource = z.output<typeof reviewDecisionSourceSchema>;
+export type ExternalReviewPhase = z.output<typeof externalReviewPhaseSchema>;
+export type ExternalReviewRequestState = z.output<typeof externalReviewRequestStateSchema>;
+export type AuthorRereviewMode = z.output<typeof authorRereviewModeSchema>;
 
 /** 插件构件；后端带默认值的字段保持可选，时间戳只按字符串校验。 */
 export const pluginArtifactSchema = z
@@ -153,11 +182,13 @@ export type ArtifactQueuePage<T> = z.output<ReturnType<typeof queuePageSchema<z.
 export const authorRereviewResultSchema = z
   .object({
     outcome: z.enum(["new_candidate", "rescanned", "merged"]),
+    mode: authorRereviewModeSchema.optional(),
     artifact_id: z.string().min(1),
     previous_artifact_id: z.string(),
     previous_normalized_version: z.string(),
     normalized_version: z.string(),
     source_commit_sha: z.string(),
+    artifact: pluginArtifactSchema.nullable().optional(),
   })
   .loose();
 
@@ -260,10 +291,39 @@ export const reviewPluginMetadataSchema = z
 
 export type ReviewPluginMetadata = z.output<typeof reviewPluginMetadataSchema>;
 
+export const externalReviewStatusSchema = z
+  .object({
+    request_id: z.string().min(1),
+    attempt: z.int().positive(),
+    reviewer_id: z.string(),
+    policy_version_id: z.string(),
+    phase: externalReviewPhaseSchema,
+    request_state: externalReviewRequestStateSchema,
+    queue_position: z.int().nonnegative().nullable().optional(),
+    queued_at: z.string().nullable().optional(),
+    started_at: z.string().nullable().optional(),
+    last_heartbeat_at: z.string().nullable().optional(),
+    queue_deadline_at: z.string().nullable().optional(),
+    execution_deadline_at: z.string().nullable().optional(),
+    deadline_at: z.string().nullable().optional(),
+    finished_at: z.string().nullable().optional(),
+    terminal_status: z.string().optional(),
+    terminal_reason: z.string().optional(),
+    degradation_reasons: z.array(z.string()).optional(),
+    policy_compatible: z.boolean().optional(),
+    incompatible_stages: z.array(z.string()).optional(),
+  })
+  .loose();
+
+export type ExternalReviewStatus = z.output<typeof externalReviewStatusSchema>;
+
 export const artifactDetailSchema = z
   .object({
     artifact: pluginArtifactSchema,
     plugin_metadata: reviewPluginMetadataSchema.nullable().optional(),
+    external_review: externalReviewStatusSchema.nullable().optional(),
+    policy_compatible: z.boolean().optional(),
+    incompatible_stages: z.array(z.string()).optional(),
     runs: z.array(artifactReviewRunSchema),
     findings: z.array(artifactFindingSchema),
     decisions: z.array(artifactDecisionSchema),

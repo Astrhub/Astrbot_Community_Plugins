@@ -204,11 +204,100 @@ class ArtifactRepository(Protocol):
         ttl_seconds: int,
         capacity: int,
         active_count: int,
+        queue_length: int = 0,
+        sampled_at: Any = None,
+        heartbeat_id: str = "",
+        instance_id: str = "",
+        tool_versions: Mapping[str, Any] | None = None,
+        ruleset_updated_at: Any = None,
     ) -> dict[str, Any]:
-        """Refresh the worker's component status, capacity, active count, and heartbeat expiry."""
+        """Refresh worker health; duplicate or stale reviewer samples return applied=False."""
 
     async def list_review_worker_heartbeats(self, limit: int = 100) -> list[dict[str, Any]]:
         """List worker heartbeats with a flag indicating whether each is still live."""
+
+    async def create_external_review_request(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Register one active request per artifact or return the original on exact replay."""
+
+    async def get_external_review_request(self, request_id: str) -> dict[str, Any] | None:
+        """Return the external review request with the given ID, or None if it is missing."""
+
+    async def get_active_external_review_request(self, artifact_id: str) -> dict[str, Any] | None:
+        """Return the artifact's active external review request, or None."""
+
+    async def list_external_review_requests(self, artifact_id: str) -> list[dict[str, Any]]:
+        """List every external review attempt for the artifact, newest attempt first."""
+
+    async def update_external_review_request(
+        self,
+        request_id: str,
+        *,
+        expected_state: str | None,
+        fields: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        """Update mutable lifecycle fields in the expected state without extending deadlines."""
+
+    async def store_external_review_report(
+        self, payload: Mapping[str, Any]
+    ) -> tuple[dict[str, Any], bool]:
+        """Persist one report round verbatim; return the stored row and whether it was new."""
+
+    async def list_external_review_reports(self, request_id: str) -> list[dict[str, Any]]:
+        """List the stored report rounds for the request in sequence order."""
+
+    async def reserve_review_dispatch(
+        self, request_id: str, job_id: str, worker_id: str, max_inflight: int
+    ) -> bool:
+        """Reserve capacity or defer the leased dispatch without consuming a retry."""
+
+    async def prune_review_progress(self, before: datetime) -> None:
+        """Remove expired progress reports for inactive requests."""
+
+    async def register_external_review_dispatch(
+        self,
+        *,
+        artifact_id: str,
+        request_payload: Mapping[str, Any],
+        job_payload: Mapping[str, Any],
+        idempotency_key: str,
+    ) -> dict[str, Any]:
+        """Atomically register an active external review request and its dispatch job."""
+
+    async def apply_external_review_report(
+        self,
+        *,
+        request_id: str,
+        attempt: int,
+        sequence: int,
+        status: str,
+        raw_body: bytes,
+        body_sha256: str,
+        report: Mapping[str, Any],
+        evidence: Any = None,
+        next_attempt_payload: Mapping[str, Any] | None = None,
+        next_reconcile_at: datetime | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Apply a progress or terminal external review report within one locked transaction."""
+
+    async def close_external_review_timeout(
+        self,
+        *,
+        request_id: str,
+        phase: str,
+        terminal_status: str,
+        terminal_reason: str,
+        now: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        """Close an active timed-out external review request and enqueue routing once."""
+
+    async def list_due_external_review_requests(
+        self,
+        *,
+        now: datetime | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """List active external review requests due for reconciliation or timeout handling."""
 
     async def list_latest_review_tool_runs(self) -> list[dict[str, Any]]:
         """Return the latest run of each monitored review type."""
@@ -2090,6 +2179,20 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                     risk_level,
                     rejection_code,
                 )
+                if ReviewStatus(target_status) in TERMINAL_REVIEW_STATUSES:
+                    is_manual = decision_source == "admin" or action in {
+                        "approve",
+                        "reject",
+                        "request_changes",
+                        "emergency_override",
+                    }
+                    await _pg_close_external_review_for_decision(
+                        connection,
+                        artifact_id=artifact_id,
+                        terminal_status="manual_decided" if is_manual else "cancelled",
+                        terminal_reason=action,
+                        cancel_running_control_jobs=is_manual,
+                    )
                 await connection.execute(
                     """
                     UPDATE review_comments
@@ -2228,6 +2331,13 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                     """,
                     artifact_id,
                 )
+                await _pg_close_external_review_for_decision(
+                    connection,
+                    artifact_id=artifact_id,
+                    terminal_status="manual_decided",
+                    terminal_reason="approve",
+                    cancel_running_control_jobs=True,
+                )
                 await connection.execute(
                     """
                     UPDATE review_comments
@@ -2314,11 +2424,18 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                 if not effective_policy_id:
                     raise ValueError(ArtifactErrorCode.REVIEW_POLICY_INVALID.value)
                 policy_row = await connection.fetchrow(
-                    "SELECT version FROM review_policies WHERE id = $1",
+                    "SELECT version, policy FROM review_policies WHERE id = $1",
                     effective_policy_id,
                 )
                 if not policy_row:
                     raise ValueError(ArtifactErrorCode.REVIEW_POLICY_INVALID.value)
+                policy_doc = (
+                    policy_row["policy"] if isinstance(policy_row["policy"], Mapping) else {}
+                )
+                ocr_cfg = (
+                    policy_doc.get("ocr") if isinstance(policy_doc.get("ocr"), Mapping) else {}
+                )
+                optional_ocr_allowed = str(ocr_cfg.get("mode") or "") == "optional"
                 if (current["version"], current["archive_sha256"]) != (
                     expected_version,
                     expected_archive_sha256,
@@ -2330,7 +2447,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                 unique_run_ids = sorted(set(input_run_ids))
                 run_rows = await connection.fetch(
                     """
-                    SELECT id, status
+                    SELECT id, type, status, coverage
                       FROM review_runs
                      WHERE id = ANY($1::text[])
                        AND artifact_id = $2
@@ -2341,7 +2458,8 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                     effective_policy_id,
                 )
                 if {str(item["id"]) for item in run_rows} != set(unique_run_ids) or any(
-                    str(item["status"]) != "succeeded" for item in run_rows
+                    not _is_valid_auto_approve_run(item, optional_ocr_allowed=optional_ocr_allowed)
+                    for item in run_rows
                 ):
                     raise ValueError("required_review_runs_invalid")
 
@@ -2383,6 +2501,13 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                     """,
                     artifact_id,
                     risk_level,
+                )
+                await _pg_close_external_review_for_decision(
+                    connection,
+                    artifact_id=artifact_id,
+                    terminal_status="cancelled",
+                    terminal_reason="auto_approve",
+                    cancel_running_control_jobs=False,
                 )
                 await connection.execute(
                     """
@@ -3143,6 +3268,8 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
         self.comment_events: dict[str, dict[str, Any]] = {}
         self.finding_events: dict[str, dict[str, Any]] = {}
         self.sboms: dict[str, dict[str, Any]] = {}
+        self.external_review_requests: dict[str, dict[str, Any]] = {}
+        self.external_review_reports: dict[tuple[str, int], dict[str, Any]] = {}
         self._lock = asyncio.Lock()
 
     def rebind_store(self, store: Any) -> None:
@@ -4088,7 +4215,22 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
                 artifact["rejection_code"] = rejection_code
             artifact["reviewed_at"] = _utc_now()
             artifact["updated_at"] = _utc_now()
-            now = _utc_now()
+            now_dt = datetime.now(UTC)
+            now = now_dt.isoformat().replace("+00:00", "Z")
+            if ReviewStatus(target_status) in TERMINAL_REVIEW_STATUSES:
+                is_manual = decision_source == "admin" or action in {
+                    "approve",
+                    "reject",
+                    "request_changes",
+                    "emergency_override",
+                }
+                self._memory_close_external_review_for_decision(
+                    artifact_id=artifact_id,
+                    terminal_status="manual_decided" if is_manual else "cancelled",
+                    terminal_reason=action,
+                    cancel_running_control_jobs=is_manual,
+                    now_dt=now_dt,
+                )
             for thread in self.review_comments.values():
                 if thread["artifact_id"] == artifact_id and not thread.get("locked_at"):
                     thread["locked_at"] = now
@@ -4196,9 +4338,17 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
             }
             self.decisions[decision["id"]] = decision
             artifact["review_status"] = ReviewStatus.APPROVED.value
-            artifact["reviewed_at"] = _utc_now()
-            artifact["updated_at"] = _utc_now()
-            now = _utc_now()
+            now_dt = datetime.now(UTC)
+            now = now_dt.isoformat().replace("+00:00", "Z")
+            artifact["reviewed_at"] = now
+            artifact["updated_at"] = now
+            self._memory_close_external_review_for_decision(
+                artifact_id=artifact_id,
+                terminal_status="manual_decided",
+                terminal_reason="approve",
+                cancel_running_control_jobs=True,
+                now_dt=now_dt,
+            )
             for thread in self.review_comments.values():
                 if thread["artifact_id"] == artifact_id and not thread.get("locked_at"):
                     thread["locked_at"] = now
@@ -4276,13 +4426,16 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
             current = self._with_plugin(artifact)
             payload = approved_publish_payload(current)
             self._check_version_slot(current)
+            policy_doc = policy.get("policy") if isinstance(policy.get("policy"), Mapping) else {}
+            ocr_cfg = policy_doc.get("ocr") if isinstance(policy_doc.get("ocr"), Mapping) else {}
+            optional_ocr_allowed = str(ocr_cfg.get("mode") or "") == "optional"
             unique_run_ids = sorted(set(input_run_ids))
             matching_runs = [self.runs.get(run_id) for run_id in unique_run_ids]
             if any(
                 run is None
                 or run["artifact_id"] != artifact_id
                 or run.get("policy_version_id") != effective_policy_id
-                or run["status"] != "succeeded"
+                or not _is_valid_auto_approve_run(run, optional_ocr_allowed=optional_ocr_allowed)
                 for run in matching_runs
             ):
                 raise ValueError("required_review_runs_invalid")
@@ -4340,6 +4493,13 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
             artifact["risk_level"] = risk_level
             artifact["reviewed_at"] = now
             artifact["updated_at"] = now
+            self._memory_close_external_review_for_decision(
+                artifact_id=artifact_id,
+                terminal_status="cancelled",
+                terminal_reason="auto_approve",
+                cancel_running_control_jobs=False,
+                now_dt=datetime.now(UTC),
+            )
             for thread in self.review_comments.values():
                 if thread["artifact_id"] == artifact_id and not thread.get("locked_at"):
                     thread["locked_at"] = now
@@ -4347,6 +4507,55 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
             if existing_publish is None:
                 self.jobs[publish_job["id"]] = publish_job
             return deepcopy(artifact)
+
+    def _memory_close_external_review_for_decision(
+        self,
+        *,
+        artifact_id: str,
+        terminal_status: str,
+        terminal_reason: str,
+        cancel_running_control_jobs: bool,
+        now_dt: datetime,
+    ) -> None:
+        now_iso = now_dt.isoformat().replace("+00:00", "Z")
+        for req in self.external_review_requests.values():
+            if req["artifact_id"] == artifact_id and req["request_state"] == "active":
+                req.update(
+                    {
+                        "request_state": "terminal",
+                        "phase": "cancelled",
+                        "terminal_status": terminal_status,
+                        "terminal_reason": terminal_reason,
+                        "finished_at": now_dt,
+                        "next_reconcile_at": None,
+                        "updated_at": now_dt,
+                    }
+                )
+        for job in self.jobs.values():
+            if (
+                job.get("artifact_id") != artifact_id
+                or job.get("type") not in REVIEW_JOB_TYPES
+                or job.get("stage_name") == "runtime:shadow"
+            ):
+                continue
+            status = job.get("status")
+            should_cancel = status == JobStatus.QUEUED.value or (
+                status == JobStatus.RUNNING.value
+                and (
+                    cancel_running_control_jobs
+                    or job.get("type") not in {JobType.PRECHECK.value, JobType.ROUTE_REVIEW.value}
+                )
+            )
+            if should_cancel:
+                job.update(
+                    {
+                        "status": JobStatus.CANCELLED.value,
+                        "lease_owner": None,
+                        "lease_expires_at": None,
+                        "completed_at": now_iso,
+                        "updated_at": now_iso,
+                    }
+                )
 
     async def prepare_whitelist_publication(
         self,
@@ -5368,12 +5577,97 @@ def _same_outbox_request(existing: Mapping[str, Any], payload: Mapping[str, Any]
     )
 
 
+async def _pg_close_external_review_for_decision(
+    connection: asyncpg.Connection,
+    *,
+    artifact_id: str,
+    terminal_status: str,
+    terminal_reason: str,
+    cancel_running_control_jobs: bool,
+) -> None:
+    await connection.execute(
+        """
+        UPDATE external_review_requests
+           SET request_state = 'terminal',
+               phase = 'cancelled',
+               terminal_status = $2,
+               terminal_reason = $3,
+               finished_at = now(),
+               next_reconcile_at = NULL,
+               updated_at = now()
+         WHERE artifact_id = $1
+           AND request_state = 'active'
+        """,
+        artifact_id,
+        terminal_status,
+        terminal_reason,
+    )
+    if cancel_running_control_jobs:
+        await connection.execute(
+            """
+            UPDATE artifact_jobs
+               SET status = 'cancelled',
+                   lease_owner = NULL,
+                   lease_expires_at = NULL,
+                   completed_at = now(),
+                   updated_at = now()
+             WHERE artifact_id = $1
+               AND type = ANY($2::text[])
+               AND status IN ('queued', 'running')
+               AND stage_name IS DISTINCT FROM 'runtime:shadow'
+            """,
+            artifact_id,
+            list(REVIEW_JOB_TYPES),
+        )
+    else:
+        await connection.execute(
+            """
+            UPDATE artifact_jobs
+               SET status = 'cancelled',
+                   lease_owner = NULL,
+                   lease_expires_at = NULL,
+                   completed_at = now(),
+                   updated_at = now()
+             WHERE artifact_id = $1
+               AND type = ANY($2::text[])
+               AND stage_name IS DISTINCT FROM 'runtime:shadow'
+               AND (
+                   status = 'queued'
+                   OR (
+                       status = 'running'
+                       AND type NOT IN ('precheck', 'route_review')
+                   )
+               )
+            """,
+            artifact_id,
+            list(REVIEW_JOB_TYPES),
+        )
+
+
+def _is_valid_auto_approve_run(
+    run: Mapping[str, Any],
+    *,
+    optional_ocr_allowed: bool,
+) -> bool:
+    status = str(run.get("status") or "")
+    if status == "succeeded":
+        return True
+    if not optional_ocr_allowed:
+        return False
+    coverage = run.get("coverage") if isinstance(run.get("coverage"), Mapping) else {}
+    return (
+        str(run.get("type") or "") == "ocr_deep_review"
+        and status == "cancelled"
+        and str(coverage.get("outcome") or "") == "skipped"
+    )
+
+
 def _finding_source_for_run(run_type: str) -> str:
-    if run_type == "precheck":
+    if run_type in {"precheck", "archive_verify"}:
         return "precheck"
-    if run_type == "runtime":
+    if run_type in {"runtime", "egress_observation"}:
         return "runtime"
-    if run_type.startswith("llm_"):
+    if run_type in {"triage_small_llm", "ocr_deep_review"} or run_type.startswith("llm_"):
         return "llm"
     if run_type in {"clamav", "yara", "dependency"}:
         return run_type

@@ -7,10 +7,12 @@ import type {
   ArtifactQueuePage,
   ArtifactQueueStatus,
   ArtifactRiskLevel,
+  AuthorRereviewMode,
   ReviewContextResponse,
   AuthorRereviewResult,
   PluginArtifact,
 } from "@/types/artifacts";
+import { withRetryAfter } from "@/utils/apiConfig";
 import { usePluginStore } from "./plugins";
 import {
   artifactEnvelopeSchema,
@@ -50,6 +52,38 @@ export class ArtifactReceiptError extends Error {
     super("构件操作结果待确认，请先核对版本列表和审查记录");
     this.name = "ArtifactReceiptError";
   }
+}
+
+function generateIdempotencyUuid(): string {
+  const nativeUuid = globalThis.crypto?.randomUUID?.();
+  if (nativeUuid) return nativeUuid;
+  const bytes = new Uint8Array(16);
+  if (globalThis.crypto?.getRandomValues) {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 16; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x40;
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+const uploadIdentities = new WeakMap<File, Promise<string>>();
+
+function uploadIdentity(file: File): Promise<string> {
+  const cached = uploadIdentities.get(file);
+  if (cached) return cached;
+  const identity = globalThis.crypto?.subtle
+    ? file.arrayBuffer().then(async (bytes) => {
+        const digest = await crypto.subtle.digest("SHA-256", bytes);
+        return Array.from(new Uint8Array(digest), (byte) =>
+          byte.toString(16).padStart(2, "0"),
+        ).join("");
+      })
+    : Promise.resolve(generateIdempotencyUuid());
+  uploadIdentities.set(file, identity);
+  return identity;
 }
 
 function parseOrThrow<T>(payload: unknown, parse: (raw: unknown) => T | null): T {
@@ -111,7 +145,7 @@ export const useArtifactStore = defineStore("artifacts", () => {
         errorText(data.error) ||
         errorText(data.message) ||
         errorText(data.detail);
-      throw new Error(message || `请求失败（HTTP ${response.status}）`);
+      throw new Error(withRetryAfter(response, message || `请求失败（HTTP ${response.status}）`));
     }
     return payload;
   }
@@ -260,24 +294,39 @@ export const useArtifactStore = defineStore("artifacts", () => {
     }
   }
 
-  async function authorRereview(artifactId: string): Promise<AuthorRereviewResult> {
-    const key = `author-rereview:${artifactId}`;
-    const idempotencyKey = actionKeys.get(key) ?? crypto.randomUUID();
-    actionKeys.set(key, idempotencyKey);
+  async function authorRereview(
+    artifactId: string,
+    options: {
+      mode?: Extract<AuthorRereviewMode, "git_refresh" | "reuse_existing">;
+      idempotencyKey?: string;
+    } = {},
+  ): Promise<AuthorRereviewResult> {
+    const mode = options.mode;
+    const key = `author-rereview:${artifactId}:${mode || "default"}`;
+    const idempotencyKey =
+      options.idempotencyKey || actionKeys.get(key) || generateIdempotencyUuid();
+    if (!options.idempotencyKey) actionKeys.set(key, idempotencyKey);
+    const body: { idempotency_key: string; mode?: "git_refresh" | "reuse_existing" } = {
+      idempotency_key: idempotencyKey,
+    };
+    if (mode) body.mode = mode;
     try {
       const response = await request(
         `/v1/artifacts/${encodeURIComponent(artifactId)}/author-rereview`,
         {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ idempotency_key: idempotencyKey }),
+          body: JSON.stringify(body),
         },
       );
       const result = parseReceipt(response, parseAuthorRereviewResult);
-      if (actionKeys.get(key) === idempotencyKey) actionKeys.delete(key);
+      if (!options.idempotencyKey && actionKeys.get(key) === idempotencyKey) {
+        actionKeys.delete(key);
+      }
       return result;
     } catch (error) {
       if (
+        !options.idempotencyKey &&
         !(error instanceof TypeError || error instanceof ArtifactReceiptError) &&
         actionKeys.get(key) === idempotencyKey
       ) {
@@ -287,13 +336,100 @@ export const useArtifactStore = defineStore("artifacts", () => {
     }
   }
 
+  async function authorUploadRereview(
+    pluginId: string,
+    targetArtifactId: string,
+    file: File,
+    idempotencyKey?: string,
+  ): Promise<AuthorRereviewResult> {
+    const key = `author-upload-rereview:${pluginId}:${targetArtifactId}:${await uploadIdentity(file)}`;
+    const resolvedKey = idempotencyKey || actionKeys.get(key) || generateIdempotencyUuid();
+    if (!idempotencyKey) actionKeys.set(key, resolvedKey);
+    try {
+      const body = new FormData();
+      body.set("file", file);
+      body.set("mode", "upload_new");
+      body.set("target_artifact_id", targetArtifactId);
+      body.set("idempotency_key", resolvedKey);
+      const response = await request(
+        `/v1/plugins/${encodeURIComponent(pluginId)}/artifacts/upload`,
+        { method: "POST", body },
+      );
+      const result = parseReceipt(response, parseAuthorRereviewResult);
+      if (!idempotencyKey && actionKeys.get(key) === resolvedKey) actionKeys.delete(key);
+      return result;
+    } catch (error) {
+      if (
+        !idempotencyKey &&
+        !(error instanceof TypeError || error instanceof ArtifactReceiptError) &&
+        actionKeys.get(key) === resolvedKey
+      ) {
+        actionKeys.delete(key);
+      }
+      throw error;
+    }
+  }
+
+  async function migrateArtifactPolicy(
+    artifactId: string,
+    payload: { targetPolicyId: string; reason: string; idempotencyKey?: string },
+  ): Promise<PluginArtifact> {
+    const key = `migrate-policy:${artifactId}:${payload.targetPolicyId}:${payload.reason}`;
+    const idempotencyKey =
+      payload.idempotencyKey ||
+      actionKeys.get(key) ||
+      `policy-migrate-${generateIdempotencyUuid()}`;
+    if (!payload.idempotencyKey) actionKeys.set(key, idempotencyKey);
+    deciding.value = true;
+    try {
+      const response = await request(
+        `/v1/core-admin/artifacts/${encodeURIComponent(artifactId)}/migrate-policy`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            target_policy_id: payload.targetPolicyId,
+            reason: payload.reason,
+            idempotency_key: idempotencyKey,
+          }),
+        },
+      );
+      const updated = parseReceipt(response, parseArtifactEnvelope);
+      if (!payload.idempotencyKey && actionKeys.get(key) === idempotencyKey) {
+        actionKeys.delete(key);
+      }
+      if (contextTargetId === artifactId) {
+        reviewContext.value = {
+          artifact: { ...(reviewContext.value?.artifact ?? updated), ...updated },
+          decisions: reviewContext.value?.decisions || [],
+        };
+      }
+      const refreshes: Promise<unknown>[] = [];
+      if (contextTargetId === artifactId) refreshes.push(loadContext(artifactId));
+      if (!detailTargetId || detailTargetId === artifactId) refreshes.push(loadDetail(artifactId));
+      if (refreshes.length) await Promise.allSettled(refreshes);
+      return updated;
+    } catch (error) {
+      if (
+        !payload.idempotencyKey &&
+        !(error instanceof TypeError || error instanceof ArtifactReceiptError) &&
+        actionKeys.get(key) === idempotencyKey
+      ) {
+        actionKeys.delete(key);
+      }
+      throw error;
+    } finally {
+      deciding.value = false;
+    }
+  }
+
   async function reviewAction(
     artifact: PluginArtifact,
     action: "comment" | "manual_approve" | "retry_review",
     reason: string,
   ): Promise<void> {
     const key = JSON.stringify([artifact.id, artifact.archive_sha256, action, reason]);
-    if (!actionKeys.has(key)) actionKeys.set(key, crypto.randomUUID());
+    if (!actionKeys.has(key)) actionKeys.set(key, generateIdempotencyUuid());
     deciding.value = true;
     try {
       if (action === "retry_review") {
@@ -475,6 +611,8 @@ export const useArtifactStore = defineStore("artifacts", () => {
     loadContext,
     reviewAction,
     authorRereview,
+    authorUploadRereview,
+    migrateArtifactPolicy,
     loadingList,
     loadingDetail,
     submitting,

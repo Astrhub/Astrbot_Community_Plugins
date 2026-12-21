@@ -22,7 +22,6 @@ ProtectControlGroups=true
 RestrictSUIDSGID=true
 PrivateDevices=true
 ReadWritePaths=/var/lib/astrbot-market/artifacts
-ReadOnlyPaths=/var/lib/astrbot-runtime-results
 UMask=0007
 
 [Install]

@@ -32,7 +32,13 @@ import type {
   ThemeMode,
 } from "@/types";
 import { MAX_SEARCH_QUERY_LENGTH, quickSearchPlugins } from "@/utils/pluginSearch";
-import { API_BASE_URL, BASE_URL, apiErrorMessage, normalizeBaseUrl } from "@/utils/apiConfig";
+import {
+  API_BASE_URL,
+  BASE_URL,
+  apiErrorMessage,
+  normalizeBaseUrl,
+  withRetryAfter,
+} from "@/utils/apiConfig";
 import { useSiteStore } from "./site";
 import { useAuthStore } from "./auth";
 import {
@@ -178,6 +184,13 @@ export const usePluginStore = defineStore("plugins", () => {
   const apiBaseUrl = API_BASE_URL;
   const siteStore = useSiteStore();
   const authStore = useAuthStore();
+  watch(
+    () => authStore.authEpoch,
+    () => {
+      myDelegatedPlugins.value = [];
+    },
+    { flush: "sync" },
+  );
   const pluginSourceUrl = computed(() => {
     const origin = normalizeBaseUrl(siteStore.siteConfig.web_url) || BASE_URL;
     return `${origin}/plugins.json`;
@@ -650,6 +663,7 @@ export const usePluginStore = defineStore("plugins", () => {
     items: Plugin[];
     delegated_items: Plugin[];
   }> {
+    const epoch = authStore.authEpoch;
     const response = await fetch(`${apiBaseUrl}/v1/me/plugins`, {
       credentials: "include",
       cache: "no-store",
@@ -661,6 +675,7 @@ export const usePluginStore = defineStore("plugins", () => {
     const { items, delegated_items } = portfolio;
     const normalizedItems = parsePluginItems(items, "items", context);
     if (items.length > 0 && normalizedItems.length === 0) throw new Error(context);
+    if (epoch !== authStore.authEpoch) throw new Error("登录状态已变化，请重新加载插件列表");
     myDelegatedPlugins.value = parsePluginItems(delegated_items ?? [], "delegated_items", context);
     return { items: normalizedItems, delegated_items: myDelegatedPlugins.value };
   }
@@ -867,7 +882,8 @@ export const usePluginStore = defineStore("plugins", () => {
       },
     );
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || "更新 CDN 设置失败");
+    if (!response.ok)
+      throw new Error(withRetryAfter(response, apiErrorMessage(data, "更新 CDN 设置失败")));
     const plugin = requirePluginReceipt(
       data,
       pluginId,
@@ -1104,7 +1120,8 @@ export const usePluginStore = defineStore("plugins", () => {
     }
     const response = await fetch(`${apiBaseUrl}/v1/plugins/${pluginId}/refresh-github`, options);
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || "刷新 GitHub 数据失败");
+    if (!response.ok)
+      throw new Error(withRetryAfter(response, apiErrorMessage(data, "刷新 GitHub 数据失败")));
     return requirePluginReceipt(data, pluginId, "服务器返回的插件元数据异常，请刷新后核对");
   }
 
@@ -1125,7 +1142,8 @@ export const usePluginStore = defineStore("plugins", () => {
       options,
     );
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || "刷新 GitHub 数据失败");
+    if (!response.ok)
+      throw new Error(withRetryAfter(response, apiErrorMessage(data, "刷新 GitHub 数据失败")));
     return requireAdminRefreshReceipt(data, pluginId);
   }
 
@@ -1383,7 +1401,11 @@ export const usePluginStore = defineStore("plugins", () => {
       body: JSON.stringify(payload),
     });
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw Object.assign(new Error(data.error || "提交失败"), { code: data.code });
+    if (!response.ok) {
+      throw Object.assign(new Error(withRetryAfter(response, apiErrorMessage(data, "提交失败"))), {
+        code: data.code,
+      });
+    }
     const receipt = parsePluginSubmissionReceipt(data);
     if (!receipt) throw new Error("服务器未返回提交结果，请刷新插件列表核对");
     return receipt;

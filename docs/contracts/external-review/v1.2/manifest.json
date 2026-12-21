@@ -1,0 +1,206 @@
+{
+  "files": [
+    {
+      "path": "README.md",
+      "sha256": "5ae7230e8db6c28b809bab526096c34e2f3641a81d3ba08833e6a434dccb5b87"
+    },
+    {
+      "path": "examples/callback-result-applied-with-reason.json",
+      "sha256": "07c2d05978f2abd3ab604cf24e88b509165379bf3ad29b6bc98ca398b0b09d3b"
+    },
+    {
+      "path": "examples/callback-result-applied.json",
+      "sha256": "bfb28811c546f1df81f00c61a1dc36b8eb330beb6dbd66ee7f08f07da40d9274"
+    },
+    {
+      "path": "examples/callback-result-backoff.json",
+      "sha256": "c347f541d870c1271a427a14e9d89fcc1f8dbaba04c04b5372a234e0724c303b"
+    },
+    {
+      "path": "examples/callback-result-duplicate.json",
+      "sha256": "ea1273147ffb7f819a38da6ffb79634e44ed36a1ad6c5d7d3c2d1dc2106f94ea"
+    },
+    {
+      "path": "examples/index.json",
+      "sha256": "f692a8c25487ceaf617d351902bc1eb1a95cc4d5776028609da0c46f4e0aec59"
+    },
+    {
+      "path": "examples/protocol-error.json",
+      "sha256": "56592355321b4fefbff3379b8fa14989f331afcfe17bb27e81fd715a7c37b86b"
+    },
+    {
+      "path": "examples/review-headers-short-nonce.json",
+      "sha256": "da06f05f115f9133b3c43fab4c5c24c6cdfbd525d59f8ddf10b148cc171509ee"
+    },
+    {
+      "path": "examples/review-headers.json",
+      "sha256": "5d27a3e08285aa4086ceaba6d213c7a9fba10bac0dc308cfa4b92d6aeb22da8a"
+    },
+    {
+      "path": "examples/review-report-bucket-mismatch.json",
+      "sha256": "43717b20fc9d2bc31869ad9ac536c290429e02ec232d676219efee660ff6ffd7"
+    },
+    {
+      "path": "examples/review-report-check-extra-field.json",
+      "sha256": "1bedca53e72ba4e4293dbd261ac6a445a9e731fc7ff11caedaa6f4cd71adec18"
+    },
+    {
+      "path": "examples/review-report-completed-with-failed-check.json",
+      "sha256": "6cf9bacfff1773248bda5128350844213477f8e748e8c25ddbe1d609c8127553"
+    },
+    {
+      "path": "examples/review-report-completed.json",
+      "sha256": "3b6447de6122bded0fd0ef41747c22fdc3defc5cb25f79b3749c21a77dcebf19"
+    },
+    {
+      "path": "examples/review-report-degraded.json",
+      "sha256": "65c6733b9430273810503c9f96c4b5c3a61480cdcb11ac1bf9af8f443c1c2267"
+    },
+    {
+      "path": "examples/review-report-failed-without-error-code.json",
+      "sha256": "5d59ab5c4f5cc87349f399e1ec78cde7e04f897db7f0269dbeee7cd00a390e3f"
+    },
+    {
+      "path": "examples/review-report-failed.json",
+      "sha256": "cedf81ab297b504d1c2da4ec963f546bd8286e5dc2f80c8c4071c64a40801814"
+    },
+    {
+      "path": "examples/review-report-finding-without-runtime-target.json",
+      "sha256": "e5d01721d60a07de47473b1d37fe7ece828d4e68e7353148a3fb8e6800ce9f3c"
+    },
+    {
+      "path": "examples/review-report-in-progress.json",
+      "sha256": "afc766b4d19eb6cba7de89e458c0b83ac5238524a92cbf8595994326a0f54454"
+    },
+    {
+      "path": "examples/review-report-meta-too-many-entries.json",
+      "sha256": "4bd7dcbad0fb383dda4a72b1cdd5cb518564bd5ee65f3d4a315cbf7bc1181d81"
+    },
+    {
+      "path": "examples/review-report-meta-value-too-long.json",
+      "sha256": "c6ab271006f38769e3d968fd67beda933d9b0b54b90aebb9cc36b44272d01982"
+    },
+    {
+      "path": "examples/review-report-model-finding-deterministic.json",
+      "sha256": "3a9e03cae87dd9b08512bb0f04a3a7624f407a40a199023b18baa16530d6a5f3"
+    },
+    {
+      "path": "examples/review-report-progress-with-terminal-fields.json",
+      "sha256": "f9f5920751e41690f78ec0c78570fab3afc77d3496d3eff798dace350d8eb4c0"
+    },
+    {
+      "path": "examples/review-report-queued-with-start-time.json",
+      "sha256": "ee2f85681129adc7c42f2a49f62ffc62849ab4b454f9d22624c3b9202797084b"
+    },
+    {
+      "path": "examples/review-report-queued.json",
+      "sha256": "3ba3ba903905cf4c000c5fb48a8d323760f3edcb0dd869b0beb480a89e753f31"
+    },
+    {
+      "path": "examples/review-request-accepted.json",
+      "sha256": "7c71c2cbbd055d8bee2eb0368accc54a0d7288ff051b45d5c83c94699f4ac761"
+    },
+    {
+      "path": "examples/review-request-base-equals-current.json",
+      "sha256": "cc382e40a306fe392b67dcf8e57d87ff6fdb98e7c39a305db866fbcc9a2d4b3e"
+    },
+    {
+      "path": "examples/review-request-callback-with-query.json",
+      "sha256": "11274c6c46d65cc945764a31adad3ee72aeb7d5a8ee879f611cfaa7218685a19"
+    },
+    {
+      "path": "examples/review-request-metadata-identity-mismatch.json",
+      "sha256": "81c0b6918316c9dc216db8ac843e2b7b705664c5e77e46d53e046f1c14eac5cc"
+    },
+    {
+      "path": "examples/review-request-runtime-without-osv.json",
+      "sha256": "42c6382ea5255a6ddb7ff65a3372002ae6a2ed48508696442048dad7eb0e7a2b"
+    },
+    {
+      "path": "examples/review-request-unknown-field.json",
+      "sha256": "a9fe9136c95d1f86bee6a3529553c80da81ab50bab130091802d19f4abdd3b96"
+    },
+    {
+      "path": "examples/review-request-upload.json",
+      "sha256": "09077545da891e806a3b0328a3939d7c3993dce27e4a23d919dce55084ec0e52"
+    },
+    {
+      "path": "examples/review-request.json",
+      "sha256": "1bfc465044db04f11388ef298b68c5b83a0066b5cd65d6e4e8e7268238717a4e"
+    },
+    {
+      "path": "examples/reviewer-heartbeat-active-over-capacity.json",
+      "sha256": "58714ed5b94ddee75776bf999e3bda490bca0b3c40103f19e1446e73ce2935a4"
+    },
+    {
+      "path": "examples/reviewer-heartbeat-not-ready-without-reason.json",
+      "sha256": "bca66b1f60083469eaa330ec94731e9f20f2acdd0adf000faf9492f3163d2d48"
+    },
+    {
+      "path": "examples/reviewer-heartbeat-result-applied.json",
+      "sha256": "bfb28811c546f1df81f00c61a1dc36b8eb330beb6dbd66ee7f08f07da40d9274"
+    },
+    {
+      "path": "examples/reviewer-heartbeat-result-replayed.json",
+      "sha256": "fe29ca69709c2c7b03f9cad9cbc20f3968d6a4836674c4b2ecd5c2c407a3de72"
+    },
+    {
+      "path": "examples/reviewer-heartbeat.json",
+      "sha256": "ba1fdb8b05e96156dcc7d5a2275a99d00d318ae855e78ec783dcc75e4f198f74"
+    },
+    {
+      "path": "parameters.md",
+      "sha256": "bbce107d8157443522e8a09a43b6080b5f79f69aba9ca8be58afd690fee26dbf"
+    },
+    {
+      "path": "samples/base.zip",
+      "sha256": "60fb613d4c547f417c47255174fe49c93cb2a305245f58cd89ff791a8f78cac0"
+    },
+    {
+      "path": "samples/current.zip",
+      "sha256": "aef217199c1b0be784fa72f1a38f87b2d3096d910459855780fe6aa948a018b1"
+    },
+    {
+      "path": "samples/manifest.json",
+      "sha256": "1e98fe5537fab39c4bd038d90d8416a62563699f4f7262d9fbe951eba967272e"
+    },
+    {
+      "path": "schema/callback-result.json",
+      "sha256": "8ed9fd8dd0da0ac6312ac0f4ae8062c924b6ff8777b81544cb303190c514939d"
+    },
+    {
+      "path": "schema/protocol-error.json",
+      "sha256": "98b7fe4675bb0f7c4550b53ad71e565fdfe598cd5ceceaf65e0aeac140d003ab"
+    },
+    {
+      "path": "schema/review-headers.json",
+      "sha256": "e41dde97a7f62bd122a43c3ac509ec041d0b1acf7fa08259364834fd63881d16"
+    },
+    {
+      "path": "schema/review-report.json",
+      "sha256": "1348317ce2833a6e95985434bcafc2de815da68154836c2803f1e49d42ee43a4"
+    },
+    {
+      "path": "schema/review-request-accepted.json",
+      "sha256": "8bd9ee32c206e360ccfe48ebf7a4e31610e79954b3480cd9efc6c98f997a636a"
+    },
+    {
+      "path": "schema/review-request.json",
+      "sha256": "9b7317e6c8f9cde9793fffc427541a24518bb9f06a521e85b6df26cbc933a2bc"
+    },
+    {
+      "path": "schema/reviewer-heartbeat-result.json",
+      "sha256": "71e77b1db8247ac951ffac6ca9b476327e00513e8458dce3c4e1f067d061d8df"
+    },
+    {
+      "path": "schema/reviewer-heartbeat.json",
+      "sha256": "03ac980068ab25feb9bea869c5ac9569c6d4d21fb544ea2e79f67d84871a4426"
+    },
+    {
+      "path": "vectors/signing.json",
+      "sha256": "15a3ce337fe0f69df0ed3bab0e1d98b90e0beb6337ca061f1e6342f71ea820c6"
+    }
+  ],
+  "generated_by": "scripts/build_external_review_contract.py",
+  "schema_version": "1.2"
+}

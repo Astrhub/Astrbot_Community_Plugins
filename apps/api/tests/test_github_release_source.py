@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import io
 import zipfile
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +12,7 @@ import pytest
 
 from app import main
 from app.artifacts.archive import ArchivePrechecker, PrecheckError
+from app.artifacts.external_review import ExternalReviewClient
 from app.artifacts.github_source import (
     GithubSourceClient,
     GithubSourceError,
@@ -20,11 +22,17 @@ from app.artifacts.github_source import (
 from app.artifacts.jobs import ArtifactJobRunner
 from app.artifacts.repository import InMemoryArtifactRepository
 from app.artifacts.service import ArtifactService, ArtifactServiceError
-from app.artifacts.static_scan import StaticScanner
 from app.artifacts.storage import LocalArtifactStorage
 from app.config import load_settings
 from app.store import InMemoryMarketStore
-from test_artifact_pipeline import byte_stream
+from test_artifact_pipeline import (
+    _MemoryRedis,
+    _activate_compatible_policy,
+    _external_settings,
+    _make_external_transport,
+    _pem_pair,
+    byte_stream,
+)
 
 
 COMMIT_SHA = "a" * 40
@@ -301,12 +309,11 @@ def test_github_release_version_mismatch_auto_rejects_in_precheck_and_blocks_ded
     tmp_path: Path,
 ) -> None:
     async def scenario() -> tuple[dict[str, Any], str]:
-        settings = load_settings(
-            {
-                "ARTIFACTS_ENABLED": "true",
-                "ARTIFACT_LOCAL_ROOT": str(tmp_path / "storage"),
-                "ARTIFACT_CDN_BASE_URL": "https://cdn.example.test",
-            }
+        market_pem, peer_pub_pem, _, peer_priv = _pem_pair()
+        settings = _external_settings(
+            tmp_path,
+            market_pem=market_pem,
+            peer_pub_pem=peer_pub_pem,
         )
         store = InMemoryMarketStore()
         owner = store.upsert_github_user({"id": "100", "login": "alice", "name": "Alice"})
@@ -323,6 +330,7 @@ def test_github_release_version_mismatch_auto_rejects_in_precheck_and_blocks_ded
             },
         )
         repository = InMemoryArtifactRepository(store)
+        await _activate_compatible_policy(repository)
         storage = LocalArtifactStorage(
             settings.artifacts.local_root, settings.artifacts.cdn_base_url
         )
@@ -337,14 +345,19 @@ def test_github_release_version_mismatch_auto_rejects_in_precheck_and_blocks_ded
             github=github,
             max_upload_bytes=settings.artifacts.max_upload_bytes,
         )
+        transport = _make_external_transport(repository=repository, peer_priv=peer_priv)
+        client = ExternalReviewClient(settings.artifacts.external_review, transport=transport)
         runner = ArtifactJobRunner(
             repository=repository,
             storage=storage,
             prechecker=ArchivePrechecker(settings.artifacts),
-            scanner=StaticScanner(),
             worker_id="test-worker",
             lease_seconds=60,
             poll_seconds=1,
+            advanced_review_enabled=True,
+            external_review_settings=settings.artifacts.external_review,
+            external_review_client=client,
+            redis_client=_MemoryRedis(),
         )
         try:
             mismatch_source = ResolvedGithubSource(
@@ -386,6 +399,11 @@ def test_github_release_version_mismatch_auto_rejects_in_precheck_and_blocks_ded
             )
             assert await runner.run_once() == 1
             assert await runner.run_once() == 1
+            assert await runner.run_once() == 1
+            req = next(iter(repository.external_review_requests.values()))
+            req["next_reconcile_at"] = datetime.now(UTC) - timedelta(seconds=1)
+            assert await runner.run_once() == 1
+            assert await runner.run_once() == 1
             ok_artifact = await repository.get_artifact(ok["id"])
             assert ok_artifact and ok_artifact["review_status"] == "pending_review"
 
@@ -406,6 +424,7 @@ def test_github_release_version_mismatch_auto_rejects_in_precheck_and_blocks_ded
                 )
             return rejected, reused_error.value.code
         finally:
+            await runner.close()
             await service.close()
 
     rejected, dedupe_error_code = asyncio.run(scenario())

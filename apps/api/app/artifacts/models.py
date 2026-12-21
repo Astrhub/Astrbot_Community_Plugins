@@ -48,6 +48,10 @@ class ReviewRunType(StrEnum):
     LLM_FILE = "llm_file"
     LLM_SUMMARY = "llm_summary"
     ROUTING = "routing"
+    ARCHIVE_VERIFY = "archive_verify"
+    EGRESS_OBSERVATION = "egress_observation"
+    TRIAGE_SMALL_LLM = "triage_small_llm"
+    OCR_DEEP_REVIEW = "ocr_deep_review"
 
 
 class ReviewRunStatus(StrEnum):
@@ -77,6 +81,8 @@ class JobType(StrEnum):
     LLM_FILE = "llm_file"
     LLM_SUMMARY = "llm_summary"
     ROUTE_REVIEW = "route_review"
+    EXTERNAL_REVIEW_DISPATCH = "external_review_dispatch"
+    EXTERNAL_REVIEW_RECONCILE = "external_review_reconcile"
 
 
 class JobStatus(StrEnum):
@@ -152,6 +158,37 @@ class RuntimeDispatchStatus(StrEnum):
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     TIMED_OUT = "timed_out"
+    CANCELLED = "cancelled"
+
+
+class ExternalReviewPhase(StrEnum):
+    PENDING_DISPATCH = "pending_dispatch"
+    QUEUED = "queued"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    DEGRADED = "degraded"
+    FAILED = "failed"
+    QUEUE_TIMEOUT = "queue_timeout"
+    EXECUTION_TIMEOUT = "execution_timeout"
+    EXTERNAL_REVIEW_TIMEOUT = "external_review_timeout"
+    CANCELLED = "cancelled"
+
+
+class ExternalReviewRequestState(StrEnum):
+    ACTIVE = "active"
+    TERMINAL = "terminal"
+    SUPERSEDED = "superseded"
+    CANCELLED = "cancelled"
+
+
+class ExternalReviewTerminalStatus(StrEnum):
+    COMPLETED = "completed"
+    DEGRADED = "degraded"
+    FAILED = "failed"
+    QUEUE_TIMEOUT = "queue_timeout"
+    EXECUTION_TIMEOUT = "execution_timeout"
+    EXTERNAL_REVIEW_TIMEOUT = "external_review_timeout"
+    MANUAL_DECIDED = "manual_decided"
     CANCELLED = "cancelled"
 
 
@@ -260,6 +297,16 @@ class ArtifactErrorCode(StrEnum):
     MALWARE_SCAN_UNKNOWN = "malware_scan_unknown"
     VULNERABILITY_DATA_STALE = "vulnerability_data_stale"
     STABLE_RELEASE_CORRELATION_REQUIRED = "stable_release_correlation_required"
+    ARTIFACT_POLICY_INCOMPATIBLE = "artifact_policy_incompatible"
+    EXTERNAL_REVIEW_ACTIVE = "external_review_active"
+    INVALID_REREVIEW_MODE = "invalid_rereview_mode"
+    EXTERNAL_REVIEW_UNAVAILABLE = "external_review_unavailable"
+    EXTERNAL_REVIEW_CONFLICT = "external_review_conflict"
+    EXTERNAL_REVIEW_NOT_FOUND = "external_review_not_found"
+    EXTERNAL_REVIEW_EXPIRED = "external_review_expired"
+    EXTERNAL_REVIEW_FORBIDDEN = "external_review_forbidden"
+    EXTERNAL_REVIEW_PAYLOAD_TOO_LARGE = "external_review_payload_too_large"
+    EXTERNAL_REVIEW_PAYLOAD_INVALID = "external_review_payload_invalid"
 
 
 REVIEW_TRANSITIONS: dict[ReviewStatus, frozenset[ReviewStatus]] = {

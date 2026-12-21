@@ -1199,7 +1199,9 @@ class InMemoryMarketStore(app_grants.MemoryGithubAppStore, plugin_grants.MemoryP
             deepcopy(plugin) for plugin in self.state["plugins"] if plugin["status"] == "listed"
         ]
 
-    def list_due_github_sync_plugins(self, limit: int) -> list[dict[str, Any]]:
+    def list_due_github_sync_plugins(
+        self, limit: int, *, include_cdn: bool = True
+    ) -> list[dict[str, Any]]:
         now = utc_now()
         due = [
             plugin
@@ -1214,6 +1216,7 @@ class InMemoryMarketStore(app_grants.MemoryGithubAppStore, plugin_grants.MemoryP
                 )
             )
             and str(plugin.get("github_next_sync_at") or "") <= now
+            and (include_cdn or plugin.get("cdn_enabled") is not True)
         ]
         due.sort(key=lambda plugin: str(plugin.get("github_next_sync_at") or ""))
         return deepcopy(due[:limit])
@@ -5264,7 +5267,9 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
         )
         return [self._plugin_from_record(row) for row in rows]
 
-    async def list_due_github_sync_plugins(self, limit: int) -> list[dict[str, Any]]:
+    async def list_due_github_sync_plugins(
+        self, limit: int, *, include_cdn: bool = True
+    ) -> list[dict[str, Any]]:
         rows = await self._pool().fetch(
             """
             SELECT *
@@ -5278,6 +5283,7 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
                        (metadata->>'github_next_sync_at')::timestamptz,
                        'epoch'::timestamptz
                    ) <= now()
+               AND ($2::boolean OR metadata->>'cdn_enabled' IS DISTINCT FROM 'true')
           ORDER BY COALESCE(
                        (metadata->>'github_next_sync_at')::timestamptz,
                        'epoch'::timestamptz
@@ -5286,6 +5292,7 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
              LIMIT $1
             """,
             limit,
+            include_cdn,
         )
         return [self._plugin_from_record(row) for row in rows]
 

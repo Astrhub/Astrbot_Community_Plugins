@@ -1,0 +1,83 @@
+{
+  "description": "Minimal packages without real plugin data. Archives are stored uncompressed with fixed timestamps so their bytes, digests and tree digests are reproducible.",
+  "plugin_name": "astrbot_plugin_contract_sample",
+  "repo": "https://github.com/astrbot-samples/astrbot_plugin_contract_sample",
+  "base": {
+    "file": "samples/base.zip",
+    "version": "v1.0.0",
+    "normalized_version": "1.0.0",
+    "archive_sha256": "60fb613d4c547f417c47255174fe49c93cb2a305245f58cd89ff791a8f78cac0",
+    "archive_size_bytes": 826,
+    "tree_sha256": "ff218cb0a11a1472a2d0b5b493a66d9a016fb9398430b776ee31ba4a59b491dd",
+    "metadata_warnings": [],
+    "files": [
+      {
+        "path": "README.md",
+        "sha256": "da923efdbb6c192d071f4172bb0fb7f928eff199795cefdfa47284a0bea2338f",
+        "size_bytes": 57,
+        "is_text": true,
+        "line_count": 3
+      },
+      {
+        "path": "main.py",
+        "sha256": "afc3b97e412e606600a20db25f10d71442cb96e111dd0b020ae1f1c8d5720fad",
+        "size_bytes": 71,
+        "is_text": true,
+        "line_count": 5
+      },
+      {
+        "path": "metadata.yaml",
+        "sha256": "b58cb7d56937b5bbfd37b9421f1c6e132ec72108bbf3fec7a7208a5f0b8cef77",
+        "size_bytes": 267,
+        "is_text": true,
+        "line_count": 7
+      },
+      {
+        "path": "requirements.txt",
+        "sha256": "209e1da5d2db63b9cfab55375c11fa874941bcf6ab06fb035f9d72d89f14be4f",
+        "size_bytes": 15,
+        "is_text": true,
+        "line_count": 1
+      }
+    ]
+  },
+  "current": {
+    "file": "samples/current.zip",
+    "version": "v1.1.0",
+    "normalized_version": "1.1.0",
+    "archive_sha256": "aef217199c1b0be784fa72f1a38f87b2d3096d910459855780fe6aa948a018b1",
+    "archive_size_bytes": 823,
+    "tree_sha256": "e6fce3888557906819cf2300146a6e9aadbaa27d6b48e9bb26f282d6c3a29262",
+    "metadata_warnings": [],
+    "files": [
+      {
+        "path": "README.md",
+        "sha256": "da923efdbb6c192d071f4172bb0fb7f928eff199795cefdfa47284a0bea2338f",
+        "size_bytes": 57,
+        "is_text": true,
+        "line_count": 3
+      },
+      {
+        "path": "main.py",
+        "sha256": "8a2383078179921f0d75b7f9e76231b07eb18335443f1984a2a495988dd4c542",
+        "size_bytes": 68,
+        "is_text": true,
+        "line_count": 5
+      },
+      {
+        "path": "metadata.yaml",
+        "sha256": "b4c2567c44d496e73ed21e732de8fd36ad1d36bd67a46f85a52bf8ac81783859",
+        "size_bytes": 267,
+        "is_text": true,
+        "line_count": 7
+      },
+      {
+        "path": "requirements.txt",
+        "sha256": "209e1da5d2db63b9cfab55375c11fa874941bcf6ab06fb035f9d72d89f14be4f",
+        "size_bytes": 15,
+        "is_text": true,
+        "line_count": 1
+      }
+    ]
+  }
+}

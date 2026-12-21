@@ -8,7 +8,9 @@ from datetime import UTC, datetime
 from typing import Any
 
 from ..github_app_recheck import store_call
+from .archive import PRECHECK_RULESET_VERSION
 from .models import new_domain_id
+from .policy import parse_review_policy, policy_is_external_compatible
 from .publication import approved_publish_payload
 
 REVIEWABLE = frozenset({"scanning", "pending_review", "processing_failed"})
@@ -27,6 +29,8 @@ REVIEW_JOB_TYPES = frozenset(
         "llm_file",
         "llm_summary",
         "route_review",
+        "external_review_dispatch",
+        "external_review_reconcile",
     }
 )
 
@@ -143,6 +147,52 @@ def approval_notification(
     }
 
 
+def _validate_retry_policy(policy_row: Mapping[str, Any] | None) -> None:
+    if policy_row is None:
+        raise ValueError("review_policy_unavailable")
+    try:
+        parsed = parse_review_policy(policy_row.get("policy") or {})
+    except Exception as exc:
+        raise ValueError("review_policy_invalid") from exc
+    compatible, _ = policy_is_external_compatible(parsed)
+    if not compatible:
+        raise ValueError("artifact_policy_incompatible")
+
+
+def _retry_needs_precheck(
+    artifact: Mapping[str, Any],
+    runs: list[Mapping[str, Any]],
+    *,
+    has_files: bool,
+) -> bool:
+    if not str(artifact.get("tree_sha256") or "") or not has_files:
+        return True
+    succeeded_prechecks = [
+        run for run in runs if run.get("type") == "precheck" and run.get("status") == "succeeded"
+    ]
+    if not succeeded_prechecks:
+        return True
+    latest_precheck = succeeded_prechecks[-1]
+    if str(latest_precheck.get("ruleset_version") or "") != PRECHECK_RULESET_VERSION:
+        return True
+    if str(latest_precheck.get("policy_version_id") or "") != str(
+        artifact.get("policy_version_id") or ""
+    ):
+        return True
+    return False
+
+
+def _retry_diff_job_payload(artifact: Mapping[str, Any], policy_version_id: str) -> dict[str, Any]:
+    from .diff import DIFF_TOOL_VERSION
+    from .stages.diff_graph import diff_job_input_sha256
+
+    return {
+        "stage": "diff",
+        "tool_version": DIFF_TOOL_VERSION,
+        "input_sha256": diff_job_input_sha256(artifact, policy_version_id),
+    }
+
+
 class PgManualReviewMixin:
     async def review_action(
         self,
@@ -196,6 +246,14 @@ class PgManualReviewMixin:
                 payload = approved_publish_payload(row) if action == "manual_approve" else {}
                 if action == "manual_approve":
                     await self._check_version_slot(connection, row)
+                active_external = await connection.fetchrow(
+                    """SELECT request_id FROM external_review_requests
+                        WHERE artifact_id = $1 AND request_state = 'active'
+                        FOR UPDATE""",
+                    artifact_id,
+                )
+                if action == "retry_review" and active_external is not None:
+                    raise ValueError("external_review_active")
                 jobs = await connection.fetch(
                     "SELECT * FROM artifact_jobs WHERE artifact_id = $1 "
                     "AND stage_name IS DISTINCT FROM 'runtime:shadow' FOR UPDATE",
@@ -215,11 +273,29 @@ class PgManualReviewMixin:
                     "SELECT * FROM review_runs WHERE artifact_id = $1 AND superseded_at IS NULL ORDER BY created_at",
                     artifact_id,
                 )
+                needs_precheck = False
+                if action == "retry_review":
+                    policy_row = (
+                        await connection.fetchrow(
+                            "SELECT * FROM review_policies WHERE id = $1",
+                            row["policy_version_id"],
+                        )
+                        if row["policy_version_id"]
+                        else None
+                    )
+                    _validate_retry_policy(policy_row)
+                    has_files = bool(
+                        await connection.fetchval(
+                            "SELECT EXISTS(SELECT 1 FROM artifact_files WHERE artifact_id = $1)",
+                            artifact_id,
+                        )
+                    )
+                    needs_precheck = _retry_needs_precheck(row, list(runs), has_files=has_files)
                 target = row["review_status"]
                 if action == "manual_approve":
                     target = "approved"
                 elif action == "retry_review":
-                    target = "scanning" if row["tree_sha256"] else "processing_failed"
+                    target = "prechecking" if needs_precheck else "scanning"
                 metadata = {**decision_metadata(row, list(runs), digest), **payload}
                 decision_id = new_domain_id("decision")
                 await connection.execute(
@@ -259,6 +335,14 @@ class PgManualReviewMixin:
                 )
                 if action == "manual_approve":
                     await connection.execute(
+                        """UPDATE external_review_requests
+                              SET request_state='terminal', phase='cancelled',
+                                  terminal_status='manual_decided', terminal_reason='manual_approve',
+                                  finished_at=now(), next_reconcile_at=NULL, updated_at=now()
+                            WHERE artifact_id=$1 AND request_state='active'""",
+                        artifact_id,
+                    )
+                    await connection.execute(
                         """UPDATE review_runs SET status='cancelled', error_code='manual_review_completed',
                             summary='管理员已完成人工审查，取消自动检查', completed_at=now()
                             WHERE artifact_id=$1 AND status IN ('queued','running') AND tool_name <> 'runtime-shadow'""",
@@ -281,9 +365,11 @@ class PgManualReviewMixin:
                     await connection.execute(
                         """UPDATE review_runs SET superseded_at=now(),
                             idempotency_key=CASE WHEN idempotency_key IS NULL THEN NULL ELSE idempotency_key || ':superseded:' || id END
-                            WHERE artifact_id=$1 AND superseded_at IS NULL AND type <> 'precheck'
+                            WHERE artifact_id=$1 AND superseded_at IS NULL
+                              AND ($2::boolean OR type <> 'precheck')
                               AND tool_name <> 'runtime-shadow'""",
                         artifact_id,
+                        needs_precheck,
                     )
                     await connection.execute(
                         """UPDATE artifact_jobs SET superseded_at=now(),
@@ -305,20 +391,28 @@ class PgManualReviewMixin:
                     target,
                     decision_id,
                 )
-                job_type = (
-                    "publish"
-                    if action == "manual_approve"
-                    else ("static_scan" if row["tree_sha256"] else "precheck")
-                )
+                if action == "manual_approve":
+                    job_type = "publish"
+                    job_stage_name = "publish"
+                    job_payload = payload
+                elif needs_precheck:
+                    job_type = "precheck"
+                    job_stage_name = "precheck"
+                    job_payload = {}
+                else:
+                    job_type = "diff_graph"
+                    job_stage_name = "diff"
+                    job_payload = _retry_diff_job_payload(row, str(row["policy_version_id"]))
                 await connection.execute(
-                    """INSERT INTO artifact_jobs (id,artifact_id,type,payload,idempotency_key,policy_version_id,max_attempts)
-                        VALUES ($1,$2,$3,$4::jsonb,$5,$6,5)""",
+                    """INSERT INTO artifact_jobs (id,artifact_id,type,payload,idempotency_key,policy_version_id,stage_name,max_attempts)
+                        VALUES ($1,$2,$3,$4::jsonb,$5,$6,$7,5)""",
                     new_domain_id("job"),
                     artifact_id,
                     job_type,
-                    payload,
+                    job_payload,
                     f"{job_type}:{decision_id}",
                     row["policy_version_id"],
+                    job_stage_name,
                 )
                 if action == "manual_approve":
                     event = approval_notification(row, decision_id, reason)
@@ -378,6 +472,16 @@ class InMemoryManualReviewMixin:
             payload = approved_publish_payload(row) if action == "manual_approve" else {}
             if action == "manual_approve":
                 self._check_version_slot(row)
+            active_external = next(
+                (
+                    req
+                    for req in self.external_review_requests.values()
+                    if req["artifact_id"] == artifact_id and req["request_state"] == "active"
+                ),
+                None,
+            )
+            if action == "retry_review" and active_external is not None:
+                raise ValueError("external_review_active")
             jobs = [
                 j
                 for j in self.jobs.values()
@@ -394,19 +498,30 @@ class InMemoryManualReviewMixin:
                 or any(d["status"] in {"queued", "running"} for d in dispatches)
             ):
                 raise ValueError("review_still_running")
-            runs = [
-                r
-                for r in self.runs.values()
-                if r["artifact_id"] == artifact_id
-                and not r.get("superseded_at")
-                and r.get("tool_name") != "runtime-shadow"
-            ]
-            now = datetime.now(UTC).isoformat()
+            runs = sorted(
+                (
+                    r
+                    for r in self.runs.values()
+                    if r["artifact_id"] == artifact_id
+                    and not r.get("superseded_at")
+                    and r.get("tool_name") != "runtime-shadow"
+                ),
+                key=lambda item: str(item.get("created_at") or ""),
+            )
+            needs_precheck = False
+            if action == "retry_review":
+                policy_id = str(artifact.get("policy_version_id") or "")
+                policy_row = self.policies.get(policy_id) if policy_id else None
+                _validate_retry_policy(policy_row)
+                has_files = bool(self.files.get(artifact_id))
+                needs_precheck = _retry_needs_precheck(artifact, runs, has_files=has_files)
+            now_dt = datetime.now(UTC)
+            now = now_dt.isoformat()
             target = artifact["review_status"]
             if action == "manual_approve":
                 target = "approved"
             elif action == "retry_review":
-                target = "scanning" if artifact["tree_sha256"] else "processing_failed"
+                target = "prechecking" if needs_precheck else "scanning"
             decision_id = new_domain_id("decision")
             self.decisions[decision_id] = {
                 "id": decision_id,
@@ -451,6 +566,17 @@ class InMemoryManualReviewMixin:
                     job["superseded_at"] = now
                     job["idempotency_key"] += ":superseded:" + job["id"]
             if action == "manual_approve":
+                for req in self.external_review_requests.values():
+                    if req["artifact_id"] == artifact_id and req["request_state"] == "active":
+                        req.update(
+                            request_state="terminal",
+                            phase="cancelled",
+                            terminal_status="manual_decided",
+                            terminal_reason="manual_approve",
+                            finished_at=now_dt,
+                            next_reconcile_at=None,
+                            updated_at=now_dt,
+                        )
                 for run in runs:
                     if run["status"] in {"queued", "running"}:
                         run.update(
@@ -473,7 +599,7 @@ class InMemoryManualReviewMixin:
                         thread["locked_at"] = thread.get("locked_at") or now
             else:
                 for run in runs:
-                    if run["type"] != "precheck":
+                    if needs_precheck or run["type"] != "precheck":
                         run["superseded_at"] = now
                         if run.get("idempotency_key"):
                             run["idempotency_key"] += ":superseded:" + run["id"]
@@ -489,18 +615,25 @@ class InMemoryManualReviewMixin:
                 updated_at=now,
                 reviewed_at=now if target == "approved" else None,
             )
-            job_type = (
-                "publish"
-                if action == "manual_approve"
-                else ("static_scan" if artifact["tree_sha256"] else "precheck")
-            )
+            if action == "manual_approve":
+                job_type = "publish"
+                job_stage_name = "publish"
+                job_payload = payload
+            elif needs_precheck:
+                job_type = "precheck"
+                job_stage_name = "precheck"
+                job_payload = {}
+            else:
+                job_type = "diff_graph"
+                job_stage_name = "diff"
+                job_payload = _retry_diff_job_payload(artifact, str(artifact["policy_version_id"]))
             job_id = new_domain_id("job")
             self.jobs[job_id] = {
                 "id": job_id,
                 "artifact_id": artifact_id,
                 "type": job_type,
                 "status": "queued",
-                "payload": payload,
+                "payload": job_payload,
                 "attempts": 0,
                 "max_attempts": 5,
                 "available_at": now,
@@ -509,7 +642,7 @@ class InMemoryManualReviewMixin:
                 "idempotency_key": f"{job_type}:{decision_id}",
                 "policy_version_id": artifact.get("policy_version_id"),
                 "run_id": None,
-                "stage_name": "",
+                "stage_name": job_stage_name,
                 "last_error_code": "",
                 "last_error": "",
                 "created_at": now,

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import secrets
 import tempfile
-from collections.abc import AsyncIterable, Iterable, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Iterable, Mapping
+from contextlib import suppress
 from pathlib import Path
 from dataclasses import replace
 from typing import Any
@@ -33,6 +35,7 @@ from .models import (
     guess_content_type,
     utc_now_iso,
     validate_expected_sha256,
+    validate_expected_size,
     validate_namespace,
     validate_object_key,
     validate_profile_id,
@@ -365,12 +368,14 @@ class ObjectStorageService:
         target_profile_id: str = "",
         target_namespace: str = "",
         expected_sha256: str = "",
+        expected_size_bytes: int | None = None,
         content_type: str = "",
         if_absent: bool = True,
         owner_type: str = "",
         owner_id: str = "",
         register: bool = True,
     ) -> StoredObject:
+        _validate_optional_expected_size(expected_size_bytes)
         source_driver, normalized_src_ns, resolved_src_key = await self._resolve_read_target(
             purpose=source_purpose,
             profile_id=source_profile_id,
@@ -404,6 +409,7 @@ class ObjectStorageService:
                     source_namespace=normalized_src_ns,
                     target_namespace=normalized_dst_ns,
                     expected_sha256=expected_sha256,
+                    expected_size_bytes=expected_size_bytes,
                     content_type=resolved_type,
                     if_absent=if_absent,
                 )
@@ -416,6 +422,7 @@ class ObjectStorageService:
                     target_key=target_key,
                     target_namespace=normalized_dst_ns,
                     expected_sha256=expected_sha256,
+                    expected_size_bytes=expected_size_bytes,
                     content_type=resolved_type,
                     if_absent=if_absent,
                 )
@@ -426,6 +433,57 @@ class ObjectStorageService:
         if record_id:
             await self._activate_record_async(record_id, stored)
         return stored
+
+    async def stream_object(
+        self,
+        *,
+        key: str,
+        purpose: StoragePurpose | None = None,
+        profile_id: str = "",
+        namespace: str = "",
+        expected_size_bytes: int | None = None,
+        expected_sha256: str = "",
+        chunk_size: int = STREAM_COPY_CHUNK_SIZE,
+    ) -> tuple[StoredObject, AsyncIterator[bytes]]:
+        _validate_optional_expected_size(expected_size_bytes)
+        driver, resolved_ns, resolved_key = await self._resolve_read_target(
+            purpose=purpose,
+            profile_id=profile_id,
+            namespace=namespace,
+            key=key,
+        )
+        stat = await driver.stat_object(resolved_key, namespace=resolved_ns)
+        if stat is None:
+            raise ObjectStorageError("object_missing", "Object not found")
+        validate_expected_size(expected_size_bytes, stat.size_bytes)
+        if expected_sha256 and stat.sha256:
+            validate_expected_sha256(expected_sha256, stat.sha256)
+
+        async def _verified_stream() -> AsyncIterator[bytes]:
+            digest = hashlib.sha256()
+            actual_size = 0
+            async for chunk in driver.stream_object(
+                resolved_key,
+                namespace=resolved_ns,
+                chunk_size=chunk_size,
+            ):
+                if not chunk:
+                    continue
+                actual_size += len(chunk)
+                if actual_size > stat.size_bytes or (
+                    expected_size_bytes is not None and actual_size > expected_size_bytes
+                ):
+                    raise ObjectStorageError("object_size_mismatch", "Object size does not match")
+                digest.update(chunk)
+                yield chunk
+            validate_expected_size(stat.size_bytes, actual_size)
+            validate_expected_size(expected_size_bytes, actual_size)
+            actual_sha = digest.hexdigest()
+            if stat.sha256:
+                validate_expected_sha256(stat.sha256, actual_sha)
+            validate_expected_sha256(expected_sha256, actual_sha)
+
+        return stat, _verified_stream()
 
     async def delete_object(
         self,
@@ -839,24 +897,35 @@ class ObjectStorageService:
         target_key: str,
         target_namespace: str,
         expected_sha256: str,
+        expected_size_bytes: int | None = None,
         content_type: str,
         if_absent: bool,
     ) -> StoredObject:
+        _validate_optional_expected_size(expected_size_bytes)
         descriptor, temp_name = tempfile.mkstemp(prefix="obj-copy-", suffix=".tmp")
         os.close(descriptor)
         temporary = Path(temp_name)
+        had_target = False
+        attempting_write = False
         try:
             source = await source_driver.download_to_path(
                 source_key,
                 temporary,
                 namespace=source_namespace,
             )
+            validate_expected_size(expected_size_bytes, source.size_bytes)
             validate_expected_sha256(expected_sha256, source.sha256)
+            if if_absent:
+                had_target = (
+                    await target_driver.stat_object(target_key, namespace=target_namespace)
+                ) is not None
+            attempting_write = True
             stored = await target_driver.put_object(
                 target_key,
                 _file_chunk_stream(temporary),
                 namespace=target_namespace,
                 content_type=content_type,
+                max_bytes=source.size_bytes,
                 expected_sha256=source.sha256,
                 if_absent=if_absent,
             )
@@ -865,9 +934,28 @@ class ObjectStorageService:
                     "copy_verification_failed",
                     "Copied object digest or size does not match source",
                 )
+            validate_expected_size(expected_size_bytes, stored.size_bytes)
+            validate_expected_sha256(expected_sha256, stored.sha256)
             return stored
+        except Exception as exc:
+            is_conflict = isinstance(exc, ObjectStorageError) and exc.code == "object_key_conflict"
+            if attempting_write and not is_conflict and (not if_absent or not had_target):
+                with suppress(Exception):
+                    await target_driver.delete_object(target_key, namespace=target_namespace)
+            raise
         finally:
             temporary.unlink(missing_ok=True)
+
+
+def _validate_optional_expected_size(expected_size_bytes: int | None) -> None:
+    if expected_size_bytes is None:
+        return
+    if (
+        not isinstance(expected_size_bytes, int)
+        or isinstance(expected_size_bytes, bool)
+        or expected_size_bytes < 0
+    ):
+        raise ObjectStorageError("object_size_mismatch", "Object size is invalid")
 
 
 async def _file_chunk_stream(path: Path) -> AsyncIterable[bytes]:

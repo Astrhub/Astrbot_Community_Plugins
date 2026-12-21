@@ -407,7 +407,12 @@ def test_openapi_components_are_self_contained_and_reachable_for_every_role():
         if account is not None:
             _login(client, *account)
         doc = client.get("/openapi.json").json()
+        paths = doc["paths"]
+        core_admin = account is not None and account[0] == "coreadmin"
+        assert ("/v1/core-admin/artifacts/{artifact_id}/migrate-policy" in paths) == core_admin
+        assert not any(path.startswith("/v1/internal/artifacts/") for path in paths)
         components = doc.get("components", {})
+        assert ("ArtifactPolicyMigratePayload" in components["schemas"]) == core_admin
         all_refs: set[str] = set()
         _collect_all_component_refs(doc.get("paths", {}), all_refs)
         _collect_all_component_refs(components, all_refs)

@@ -58,6 +58,20 @@ function operations(): ReviewOperationsResponse {
           stale_instances: 0,
           capacity: 4,
           active_count: 1,
+          queue_length: 0,
+          last_observed_at: "2026-07-17T00:00:00Z",
+          reasons: [],
+        },
+        {
+          kind: "external_reviewer",
+          status: "ready",
+          ready: true,
+          degraded: false,
+          live_instances: 1,
+          stale_instances: 0,
+          capacity: 1,
+          active_count: 1,
+          queue_length: 3,
           last_observed_at: "2026-07-17T00:00:00Z",
           reasons: [],
         },
@@ -70,6 +84,7 @@ function operations(): ReviewOperationsResponse {
           stale_instances: 0,
           capacity: 0,
           active_count: 0,
+          queue_length: 0,
           last_observed_at: null,
           reasons: ["runtime_runner_heartbeat_missing"],
         },
@@ -181,8 +196,10 @@ describe("ReviewPolicyPanel", () => {
     const wrapper = mountPanel(true, policy("active"));
     await flushPromises();
 
-    expect(wrapper.text()).toContain("Artifact Worker");
-    expect(wrapper.text()).toContain("Runtime Runner");
+    expect(wrapper.text()).toContain("主站派发进程 (Artifact Worker)");
+    expect(wrapper.text()).toContain("远端审查器 (External Reviewer)");
+    expect(wrapper.text()).toContain("运行时执行器 (Runtime Runner · 历史只读)");
+    expect(wrapper.text()).toContain("3 排队（排队数不计入活动执行数）");
     expect(wrapper.text()).toContain("24 小时指标");
     expect(wrapper.text()).toContain("static");
     expect(wrapper.text()).not.toContain("worker_id");
@@ -198,5 +215,59 @@ describe("ReviewPolicyPanel", () => {
       "runtime-targets-block--inactive",
     );
     expect(wrapper.text()).toContain("最低版模式下不执行");
+  });
+
+  it("displays legacy ClamAV policies as read-only and strips retired stages from new drafts", async () => {
+    const legacy = policy("retired");
+    legacy.policy.required_stages = ["static", "clamav", "llm_package"];
+    legacy.policy.malware.clamav = true;
+    Object.assign(legacy.policy.llm, {
+      enabled: true,
+      model: "old",
+      max_tokens: 10,
+      required_files: ["main.py"],
+    });
+    Object.assign(legacy.policy.category, {
+      enabled: true,
+      model: "old",
+      default_category: "utility",
+    });
+    const wrapper = mountPanel(true, legacy);
+    await flushPromises();
+
+    expect(wrapper.text()).toContain("已退役执行器（只读历史策略）");
+    expect(wrapper.text()).toContain("ClamAV（已退役）");
+    expect(wrapper.text()).not.toContain("强制阶段</h4");
+    expect(wrapper.text()).toContain("强制阶段（现行外部审查）");
+    expect(wrapper.findAll(".n-checkbox").map((node) => node.text())).not.toContain(
+      "ClamAV（已退役）",
+    );
+
+    await wrapper.get('input[placeholder="policy-2026-07-v2"]').setValue("policy-clean-v2");
+    await flushPromises();
+    const create = wrapper.findAll("button").find((item) => item.text().includes("创建草稿"));
+    await create?.trigger("click");
+    await flushPromises();
+
+    const emitted = wrapper.emitted("create")?.[0]?.[0] as {
+      version: string;
+      policy: ReturnType<typeof createDefaultReviewPolicy>;
+    };
+    expect(emitted.version).toBe("policy-clean-v2");
+    expect(emitted.policy.malware.clamav).toBe(false);
+    expect(emitted.policy.required_stages).toEqual(["static"]);
+    expect(emitted.policy.llm).toMatchObject({
+      enabled: false,
+      model: "",
+      max_tokens: 0,
+      required_files: ["main.py"],
+    });
+    expect(emitted.policy.category).toMatchObject({
+      enabled: false,
+      model: "",
+      default_category: "utility",
+    });
+    expect(emitted.policy.ocr).toEqual({ mode: "disabled", min_skip_confidence: 0.95 });
+    expect(emitted.policy.egress_observation).toEqual({ enabled: false });
   });
 });

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 import re
 from dataclasses import dataclass, field
@@ -36,6 +37,15 @@ DEFAULT_ARTIFACT_MAX_FILE_BYTES = 8 * 1024 * 1024
 DEFAULT_SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 7
 DEFAULT_TRUSTED_SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 365
 MAX_COOKIE_MAX_AGE_SECONDS = 60 * 60 * 24 * 400
+EXTERNAL_REVIEW_CALLBACK_PATH = "/v1/internal/artifacts/review-callback"
+_EXTERNAL_REVIEW_IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_EXTERNAL_REVIEW_HTTP_NETWORKS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("fc00::/7"),
+)
 
 
 @dataclass(frozen=True)
@@ -194,6 +204,135 @@ class ArtifactReviewSettings:
 
 
 @dataclass(frozen=True)
+class ExternalReviewSettings:
+    endpoint: str = ""
+    callback_url: str = ""
+    reviewer_id: str = ""
+    signing_key_id: str = ""
+    signing_private_key: str = field(default="", repr=False)
+    signing_private_key_path: str = field(default="", repr=False)
+    peer_public_keys: dict[str, dict[str, str]] = field(default_factory=dict, repr=False)
+    queue_timeout_seconds: int = 1800
+    execution_timeout_seconds: int = 300
+    heartbeat_interval_seconds: int = 15
+    heartbeat_stale_seconds: int = 60
+    total_deadline_seconds: int = 2100
+    max_attempts: int = 2
+    reconcile_interval_seconds: int = 15
+    reconcile_backoff_max_seconds: int = 120
+    max_inflight: int = 8
+    http_timeout_seconds: int = 10
+    queue_wait_alert_seconds: int = 900
+    progress_retention_days: int = 30
+    callback_max_bytes: int = 1_048_576
+    heartbeat_max_bytes: int = 16_384
+    runtime_image_digest: str = ""
+
+    def __post_init__(self) -> None:
+        normalized_endpoint = _validate_external_review_endpoint(self.endpoint)
+        normalized_callback = _validate_external_review_callback_url(self.callback_url)
+        object.__setattr__(self, "endpoint", normalized_endpoint)
+        object.__setattr__(self, "callback_url", normalized_callback)
+
+        reviewer_id = self.reviewer_id.strip()
+        if reviewer_id and not _EXTERNAL_REVIEW_IDENTIFIER.fullmatch(reviewer_id):
+            raise ValueError("EXTERNAL_REVIEW_REVIEWER_ID must be a valid identifier")
+        object.__setattr__(self, "reviewer_id", reviewer_id)
+
+        signing_key_id = self.signing_key_id.strip()
+        if signing_key_id and not _EXTERNAL_REVIEW_IDENTIFIER.fullmatch(signing_key_id):
+            raise ValueError("EXTERNAL_REVIEW_SIGNING_KEY_ID must be a valid identifier")
+        object.__setattr__(self, "signing_key_id", signing_key_id)
+
+        normalized_peers = _normalize_peer_public_keys(
+            self.peer_public_keys,
+            default_reviewer_id=reviewer_id,
+        )
+        object.__setattr__(self, "peer_public_keys", normalized_peers)
+
+        if not 30 <= self.queue_timeout_seconds <= 7200:
+            raise ValueError("EXTERNAL_REVIEW_QUEUE_TIMEOUT_SECONDS must be between 30 and 7200")
+        if not 30 <= self.execution_timeout_seconds <= 3600:
+            raise ValueError(
+                "EXTERNAL_REVIEW_EXECUTION_TIMEOUT_SECONDS must be between 30 and 3600"
+            )
+        if self.execution_timeout_seconds >= self.queue_timeout_seconds:
+            raise ValueError(
+                "EXTERNAL_REVIEW_EXECUTION_TIMEOUT_SECONDS must be shorter than queue timeout"
+            )
+        if not 5 <= self.heartbeat_interval_seconds <= 120:
+            raise ValueError("EXTERNAL_REVIEW_HEARTBEAT_INTERVAL_SECONDS must be between 5 and 120")
+        if not 15 <= self.heartbeat_stale_seconds <= 600:
+            raise ValueError("EXTERNAL_REVIEW_HEARTBEAT_STALE_SECONDS must be between 15 and 600")
+        if self.heartbeat_stale_seconds <= self.heartbeat_interval_seconds:
+            raise ValueError(
+                "EXTERNAL_REVIEW_HEARTBEAT_STALE_SECONDS must exceed heartbeat interval"
+            )
+        if self.total_deadline_seconds < self.queue_timeout_seconds:
+            raise ValueError(
+                "EXTERNAL_REVIEW_TOTAL_DEADLINE_SECONDS cannot be shorter than queue timeout"
+            )
+        if not 1 <= self.max_attempts <= 100:
+            raise ValueError("EXTERNAL_REVIEW_MAX_ATTEMPTS must be between 1 and 100")
+        if self.reconcile_interval_seconds < 1:
+            raise ValueError("EXTERNAL_REVIEW_RECONCILE_INTERVAL_SECONDS must be positive")
+        if self.reconcile_backoff_max_seconds < self.reconcile_interval_seconds:
+            raise ValueError(
+                "EXTERNAL_REVIEW_RECONCILE_BACKOFF_MAX_SECONDS must be at least reconcile interval"
+            )
+        if self.max_inflight < 1:
+            raise ValueError("EXTERNAL_REVIEW_MAX_INFLIGHT must be positive")
+        if self.http_timeout_seconds < 1:
+            raise ValueError("EXTERNAL_REVIEW_HTTP_TIMEOUT_SECONDS must be positive")
+        if self.queue_wait_alert_seconds < 1:
+            raise ValueError("EXTERNAL_REVIEW_QUEUE_WAIT_ALERT_SECONDS must be positive")
+        if self.progress_retention_days < 1:
+            raise ValueError("EXTERNAL_REVIEW_PROGRESS_RETENTION_DAYS must be positive")
+        if self.callback_max_bytes < 1024:
+            raise ValueError("EXTERNAL_REVIEW_CALLBACK_MAX_BYTES must be at least 1024")
+        if not 1024 <= self.heartbeat_max_bytes <= 16_384:
+            raise ValueError("EXTERNAL_REVIEW_HEARTBEAT_MAX_BYTES must be between 1024 and 16384")
+        if self.runtime_image_digest and not re.fullmatch(
+            r"sha256:[a-f0-9]{64}", self.runtime_image_digest
+        ):
+            raise ValueError("EXTERNAL_REVIEW_RUNTIME_IMAGE_DIGEST must be a sha256 digest")
+
+    @property
+    def configured(self) -> bool:
+        return not self.validation_errors()
+
+    @property
+    def callback_path(self) -> str:
+        if not self.callback_url:
+            return EXTERNAL_REVIEW_CALLBACK_PATH
+        return urlsplit(self.callback_url).path
+
+    def registered_reviewer_ids(self) -> tuple[str, ...]:
+        ids = set(self.peer_public_keys.keys())
+        if self.reviewer_id:
+            ids.add(self.reviewer_id)
+        return tuple(sorted(ids))
+
+    def validation_errors(self) -> tuple[str, ...]:
+        errors: list[str] = []
+        if not self.endpoint:
+            errors.append("external_review_endpoint_missing")
+        if not self.callback_url:
+            errors.append("external_review_callback_url_missing")
+        if not self.reviewer_id:
+            errors.append("external_review_reviewer_id_missing")
+        if not self.signing_key_id:
+            errors.append("external_review_signing_key_id_missing")
+        if not (self.signing_private_key or self.signing_private_key_path):
+            errors.append("external_review_signing_private_key_missing")
+        if not self.peer_public_keys:
+            errors.append("external_review_peer_public_keys_missing")
+        elif self.reviewer_id and self.reviewer_id not in self.peer_public_keys:
+            errors.append("external_review_peer_public_key_missing_for_reviewer")
+        return tuple(errors)
+
+
+@dataclass(frozen=True)
 class ArtifactSettings:
     enabled: bool
     storage_backend: str
@@ -216,6 +355,8 @@ class ArtifactSettings:
     worker_poll_seconds: int
     quarantine_retention_days: int
     review: ArtifactReviewSettings
+    review_maintenance: bool = False
+    external_review: ExternalReviewSettings = field(default_factory=ExternalReviewSettings)
 
     def validation_errors(self, database_url: str) -> tuple[str, ...]:
         if not self.enabled:
@@ -591,7 +732,10 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
                 1, _int(merged.get("ARTIFACT_QUARANTINE_RETENTION_DAYS"), 30)
             ),
             review=ArtifactReviewSettings(
-                enabled=_bool(merged.get("ARTIFACT_ADVANCED_REVIEW_ENABLED")),
+                enabled=_bool(
+                    merged.get("ARTIFACT_ADVANCED_REVIEW_ENABLED"),
+                    default=_bool(merged.get("ARTIFACTS_ENABLED")),
+                ),
                 auto_approve_enabled=_bool(
                     merged.get("ARTIFACT_AUTO_APPROVE_ENABLED"),
                     default=False,
@@ -636,6 +780,8 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
                 ),
                 dependency_api_token=merged.get("ARTIFACT_DEPENDENCY_API_TOKEN", ""),
             ),
+            review_maintenance=_bool(merged.get("ARTIFACT_REVIEW_MAINTENANCE")),
+            external_review=_load_external_review_settings(merged),
         ),
     )
 
@@ -781,6 +927,252 @@ def _github_app_private_key(env: Mapping[str, str]) -> str:
         except (OSError, ValueError):
             raise ValueError("Cannot read GITHUB_APP_PRIVATE_KEY_PATH as UTF-8") from None
     return inline.replace("\\n", "\n")
+
+
+def _load_external_review_settings(env: Mapping[str, str]) -> ExternalReviewSettings:
+    reviewer_id = env.get("EXTERNAL_REVIEW_REVIEWER_ID", "").strip()
+    signing_key_inline = env.get("EXTERNAL_REVIEW_SIGNING_PRIVATE_KEY", "")
+    signing_key_path = env.get("EXTERNAL_REVIEW_SIGNING_PRIVATE_KEY_PATH", "").strip()
+    if signing_key_inline and signing_key_path:
+        raise ValueError(
+            "Set only one of EXTERNAL_REVIEW_SIGNING_PRIVATE_KEY and "
+            "EXTERNAL_REVIEW_SIGNING_PRIVATE_KEY_PATH"
+        )
+    resolved_private_key = ""
+    if signing_key_path:
+        path = Path(signing_key_path)
+        if not path.is_absolute():
+            raise ValueError("EXTERNAL_REVIEW_SIGNING_PRIVATE_KEY_PATH must be an absolute path")
+        try:
+            resolved_private_key = path.read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            raise ValueError(
+                "Cannot read EXTERNAL_REVIEW_SIGNING_PRIVATE_KEY_PATH as UTF-8"
+            ) from None
+    elif signing_key_inline:
+        resolved_private_key = signing_key_inline.replace("\\n", "\n")
+
+    raw_peers = env.get("EXTERNAL_REVIEW_PEER_PUBLIC_KEYS", "").strip()
+    parsed_peers: dict[str, dict[str, str]] = {}
+    if raw_peers:
+        try:
+            decoded = json.loads(raw_peers)
+        except json.JSONDecodeError as exc:
+            raise ValueError("EXTERNAL_REVIEW_PEER_PUBLIC_KEYS must be valid JSON") from exc
+        if not isinstance(decoded, Mapping):
+            raise ValueError("EXTERNAL_REVIEW_PEER_PUBLIC_KEYS must be a JSON object")
+        parsed_peers = _normalize_peer_public_keys(decoded, default_reviewer_id=reviewer_id)
+
+    if resolved_private_key:
+        from .artifacts.external_review_signing import load_private_key
+
+        try:
+            load_private_key(resolved_private_key)
+        except (OSError, ValueError, TypeError) as exc:
+            raise ValueError("Invalid EXTERNAL_REVIEW_SIGNING_PRIVATE_KEY") from exc
+    if parsed_peers:
+        from .artifacts.external_review_signing import load_public_key
+
+        for peer_keys in parsed_peers.values():
+            for material in peer_keys.values():
+                try:
+                    load_public_key(material)
+                except (OSError, ValueError, TypeError) as exc:
+                    raise ValueError("Invalid EXTERNAL_REVIEW_PEER_PUBLIC_KEYS entry") from exc
+
+    return ExternalReviewSettings(
+        endpoint=env.get("EXTERNAL_REVIEW_ENDPOINT", ""),
+        runtime_image_digest=env.get("EXTERNAL_REVIEW_RUNTIME_IMAGE_DIGEST", "").strip()
+        or runtime_image_digest(env.get("ARTIFACT_RUNTIME_CONTAINER_IMAGE", "")),
+        callback_url=env.get("EXTERNAL_REVIEW_CALLBACK_URL", ""),
+        reviewer_id=reviewer_id,
+        signing_key_id=env.get("EXTERNAL_REVIEW_SIGNING_KEY_ID", ""),
+        signing_private_key=resolved_private_key,
+        signing_private_key_path=signing_key_path,
+        peer_public_keys=parsed_peers,
+        queue_timeout_seconds=_strict_int(
+            env.get("EXTERNAL_REVIEW_QUEUE_TIMEOUT_SECONDS"),
+            1800,
+            "EXTERNAL_REVIEW_QUEUE_TIMEOUT_SECONDS",
+        ),
+        execution_timeout_seconds=_strict_int(
+            env.get("EXTERNAL_REVIEW_EXECUTION_TIMEOUT_SECONDS"),
+            300,
+            "EXTERNAL_REVIEW_EXECUTION_TIMEOUT_SECONDS",
+        ),
+        heartbeat_interval_seconds=_strict_int(
+            env.get("EXTERNAL_REVIEW_HEARTBEAT_INTERVAL_SECONDS"),
+            15,
+            "EXTERNAL_REVIEW_HEARTBEAT_INTERVAL_SECONDS",
+        ),
+        heartbeat_stale_seconds=_strict_int(
+            env.get("EXTERNAL_REVIEW_HEARTBEAT_STALE_SECONDS"),
+            60,
+            "EXTERNAL_REVIEW_HEARTBEAT_STALE_SECONDS",
+        ),
+        total_deadline_seconds=_strict_int(
+            env.get("EXTERNAL_REVIEW_TOTAL_DEADLINE_SECONDS"),
+            2100,
+            "EXTERNAL_REVIEW_TOTAL_DEADLINE_SECONDS",
+        ),
+        max_attempts=_strict_int(
+            env.get("EXTERNAL_REVIEW_MAX_ATTEMPTS"),
+            2,
+            "EXTERNAL_REVIEW_MAX_ATTEMPTS",
+        ),
+        reconcile_interval_seconds=_strict_int(
+            env.get("EXTERNAL_REVIEW_RECONCILE_INTERVAL_SECONDS"),
+            15,
+            "EXTERNAL_REVIEW_RECONCILE_INTERVAL_SECONDS",
+        ),
+        reconcile_backoff_max_seconds=_strict_int(
+            env.get("EXTERNAL_REVIEW_RECONCILE_BACKOFF_MAX_SECONDS"),
+            120,
+            "EXTERNAL_REVIEW_RECONCILE_BACKOFF_MAX_SECONDS",
+        ),
+        max_inflight=_strict_int(
+            env.get("EXTERNAL_REVIEW_MAX_INFLIGHT"),
+            8,
+            "EXTERNAL_REVIEW_MAX_INFLIGHT",
+        ),
+        http_timeout_seconds=_strict_int(
+            env.get("EXTERNAL_REVIEW_HTTP_TIMEOUT_SECONDS"),
+            10,
+            "EXTERNAL_REVIEW_HTTP_TIMEOUT_SECONDS",
+        ),
+        queue_wait_alert_seconds=_strict_int(
+            env.get("EXTERNAL_REVIEW_QUEUE_WAIT_ALERT_SECONDS"),
+            900,
+            "EXTERNAL_REVIEW_QUEUE_WAIT_ALERT_SECONDS",
+        ),
+        progress_retention_days=_strict_int(
+            env.get("EXTERNAL_REVIEW_PROGRESS_RETENTION_DAYS"),
+            30,
+            "EXTERNAL_REVIEW_PROGRESS_RETENTION_DAYS",
+        ),
+        callback_max_bytes=_strict_int(
+            env.get("EXTERNAL_REVIEW_CALLBACK_MAX_BYTES"),
+            1_048_576,
+            "EXTERNAL_REVIEW_CALLBACK_MAX_BYTES",
+        ),
+        heartbeat_max_bytes=_strict_int(
+            env.get("EXTERNAL_REVIEW_HEARTBEAT_MAX_BYTES"),
+            16_384,
+            "EXTERNAL_REVIEW_HEARTBEAT_MAX_BYTES",
+        ),
+    )
+
+
+def _is_private_or_loopback_host(hostname: str) -> bool:
+    normalized = hostname.strip().lower()
+    if normalized == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(normalized)
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    if address.is_loopback:
+        return True
+    return any(address in network for network in _EXTERNAL_REVIEW_HTTP_NETWORKS)
+
+
+def _validate_external_review_url(value: str, *, label: str) -> tuple[str, str]:
+    normalized = value.strip()
+    if not normalized:
+        return "", ""
+    if any(ch.isspace() for ch in normalized) or len(normalized) > 2048:
+        raise ValueError(f"{label} is malformed or too long")
+    try:
+        parsed = urlsplit(normalized)
+        parsed.port
+    except ValueError as exc:
+        raise ValueError(f"{label} is not a valid URL") from exc
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError(f"{label} must use http or https with a valid hostname")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError(f"{label} cannot include userinfo, query string, or fragment")
+    if parsed.scheme == "http" and not _is_private_or_loopback_host(parsed.hostname):
+        raise ValueError(f"{label} must use https for non-private destinations")
+    return normalized, parsed.path
+
+
+def _validate_external_review_endpoint(value: str) -> str:
+    normalized, path = _validate_external_review_url(value, label="EXTERNAL_REVIEW_ENDPOINT")
+    if not normalized:
+        return ""
+    if path not in {"", "/"}:
+        raise ValueError("EXTERNAL_REVIEW_ENDPOINT must not carry a path prefix")
+    return normalized.rstrip("/")
+
+
+def _validate_external_review_callback_url(value: str) -> str:
+    normalized, path = _validate_external_review_url(value, label="EXTERNAL_REVIEW_CALLBACK_URL")
+    if not normalized:
+        return ""
+    if not path.endswith(EXTERNAL_REVIEW_CALLBACK_PATH):
+        raise ValueError(
+            f"EXTERNAL_REVIEW_CALLBACK_URL must end with {EXTERNAL_REVIEW_CALLBACK_PATH}"
+        )
+    return normalized
+
+
+def _normalize_peer_public_keys(
+    raw: Mapping[str, object],
+    *,
+    default_reviewer_id: str,
+) -> dict[str, dict[str, str]]:
+    if not raw:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise ValueError("EXTERNAL_REVIEW_PEER_PUBLIC_KEYS must be a mapping")
+    values = list(raw.values())
+    all_strings = all(isinstance(item, str) for item in values)
+    all_mappings = all(isinstance(item, Mapping) for item in values)
+    if not (all_strings or all_mappings):
+        raise ValueError(
+            "EXTERNAL_REVIEW_PEER_PUBLIC_KEYS must map reviewer_id->{kid: key} or {kid: key}"
+        )
+    if all_strings:
+        if not default_reviewer_id:
+            raise ValueError(
+                "EXTERNAL_REVIEW_REVIEWER_ID is required when using flat peer public key mapping"
+            )
+        grouped: Mapping[str, Mapping[str, object]] = {default_reviewer_id: raw}
+    else:
+        grouped = raw  # type: ignore[assignment]
+
+    normalized: dict[str, dict[str, str]] = {}
+    for raw_reviewer_id, raw_keys in grouped.items():
+        peer_id = str(raw_reviewer_id or "").strip()
+        if not _EXTERNAL_REVIEW_IDENTIFIER.fullmatch(peer_id):
+            raise ValueError("EXTERNAL_REVIEW_PEER_PUBLIC_KEYS contains an invalid reviewer_id")
+        if not isinstance(raw_keys, Mapping) or not raw_keys:
+            raise ValueError(
+                f"EXTERNAL_REVIEW_PEER_PUBLIC_KEYS[{peer_id}] must be a non-empty kid mapping"
+            )
+        kid_map: dict[str, str] = {}
+        for raw_kid, raw_material in raw_keys.items():
+            kid = str(raw_kid or "").strip()
+            if not _EXTERNAL_REVIEW_IDENTIFIER.fullmatch(kid):
+                raise ValueError("EXTERNAL_REVIEW_PEER_PUBLIC_KEYS contains an invalid kid")
+            if not isinstance(raw_material, str) or not raw_material.strip():
+                raise ValueError(
+                    f"EXTERNAL_REVIEW_PEER_PUBLIC_KEYS[{peer_id}][{kid}] must be a PEM string or path"
+                )
+            kid_map[kid] = raw_material.strip()
+        normalized[peer_id] = kid_map
+    return normalized
+
+
+def _strict_int(value: str | None, default: int, label: str) -> int:
+    if value is None or str(value).strip() == "":
+        return default
+    try:
+        return int(str(value).strip())
+    except ValueError as exc:
+        raise ValueError(f"{label} must be an integer") from exc
 
 
 def _normalize_env(env: Mapping[str, str]) -> dict[str, str]:

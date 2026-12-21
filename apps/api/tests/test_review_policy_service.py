@@ -501,7 +501,7 @@ def test_artifact_snapshot_is_fixed_and_inherited_by_jobs_runs_and_decisions() -
         job = await repository.enqueue_job(
             {
                 "artifact_id": first_artifact["id"],
-                "type": "static_scan",
+                "type": "diff_graph",
                 "idempotency_key": "snapshot-job-1",
             }
         )
@@ -632,3 +632,109 @@ def test_core_admin_policy_migration_invalidates_coverage_and_preserves_old_runs
     assert migrated["automated_review_completed_at"] is None
     assert migrated["review_coverage"]["policy_migration"]["invalidates_automated_review"] is True
     assert decision["policy_version_id"] == migrated["policy_version_id"]
+
+
+def test_retired_stages_are_rejected_on_create_validate_activate_rollback_and_migrate() -> None:
+    repository = InMemoryArtifactRepository()
+    service = ReviewPolicyService(repository)
+    retired_payload = {
+        **policy_payload(),
+        "required_stages": ["static", "clamav", "category", "llm_package"],
+        "malware": {"clamav": True},
+        "category": {"enabled": True, "model": "legacy-category-model"},
+        "llm": {
+            "enabled": True,
+            "model": "legacy-llm",
+            "max_tokens": 1000,
+            "max_cost_microusd": 1000,
+            "input_cost_microusd_per_million_tokens": 1000,
+            "output_cost_microusd_per_million_tokens": 1000,
+        },
+        "dependency": {"enabled": False},
+    }
+
+    async def scenario() -> None:
+        with pytest.raises(ReviewPolicyServiceError) as exc_create:
+            await service.create_draft(
+                version="retired-create",
+                policy=retired_payload,
+                actor=CORE_ADMIN,
+                request_id="req-retired-create",
+                idempotency_key="key-retired-create",
+            )
+        assert exc_create.value.code == ArtifactErrorCode.REVIEW_POLICY_INVALID.value
+
+        stored_sha = hashlib.sha256(
+            json.dumps(retired_payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        from app.artifacts.policy import review_policy_sha256
+
+        stored = await repository.create_review_policy(
+            {
+                "version": "historical-retired-v1",
+                "schema_version": "1",
+                "status": ReviewPolicyStatus.RETIRED.value,
+                "is_default": True,
+                "policy": retired_payload,
+                "policy_sha256": review_policy_sha256(retired_payload),
+                "validation_summary": {"valid": True},
+            }
+        )
+        assert (await repository.get_review_policy(stored["id"]))[
+            "version"
+        ] == "historical-retired-v1"
+
+        validated = await service.validate_draft(
+            stored["id"],
+            actor=CORE_ADMIN,
+            request_id="req-retired-validate",
+            idempotency_key="key-retired-validate",
+        )
+        assert validated["validation_summary"]["valid"] is False
+        codes = {item["code"] for item in validated["validation_summary"]["issues"]}
+        assert {
+            "retired_policy_stage_clamav",
+            "retired_policy_stage_category",
+            "retired_policy_stage_llm_package",
+            "retired_policy_clamav",
+        } <= codes
+
+        for action_fn, key in (
+            (service.activate, "act-retired"),
+            (service.rollback, "rb-retired"),
+        ):
+            with pytest.raises(ReviewPolicyServiceError) as exc_act:
+                await action_fn(
+                    stored["id"],
+                    actor=CORE_ADMIN,
+                    request_id=f"req-{key}",
+                    idempotency_key=key,
+                    reason="Cannot activate retired policy",
+                )
+            assert exc_act.value.code == ArtifactErrorCode.REVIEW_POLICY_INVALID.value
+
+        active_retired = await repository.create_review_policy(
+            {
+                "version": "historical-active-retired-v1",
+                "schema_version": "1",
+                "status": ReviewPolicyStatus.ACTIVE.value,
+                "is_default": True,
+                "policy": retired_payload,
+                "policy_sha256": review_policy_sha256(retired_payload),
+                "validation_summary": {"valid": True},
+            }
+        )
+        artifact = await repository.create_artifact(artifact_payload("d"))
+        with pytest.raises(ReviewPolicyServiceError) as exc_migrate:
+            await service.migrate_artifact_snapshot(
+                artifact["id"],
+                active_retired["id"],
+                actor=CORE_ADMIN,
+                request_id="req-retired-migrate",
+                idempotency_key="key-retired-migrate",
+                reason="Cannot migrate onto retired policy",
+            )
+        assert exc_migrate.value.code == ArtifactErrorCode.ARTIFACT_POLICY_INCOMPATIBLE.value
+        assert stored_sha
+
+    asyncio.run(scenario())

@@ -21,6 +21,7 @@ from app.auth import hash_password
 from app.cdn import CdnSubscriptions, process_cdn_reviews, verify_subscription
 from app.config import load_settings
 from app.main import create_app, fetch_publication_repository
+from test_artifact_pipeline import _activate_compatible_policy
 from test_git_oauth_postgres import oauth_schema
 from test_git_providers import _make_plugin_zip
 
@@ -421,6 +422,7 @@ def test_approved_package_requires_live_installation_until_publication(tmp_path,
             sub = await CdnSubscriptions(store).get(plugin_id)
             assert sub["state"] == "submitted", sub["last_error_code"]
             aid = sub["artifact_id"]
+            await _activate_compatible_policy(runtime.repository)
             assert await runtime.job_runner.run_once() == 1
             artifact = await runtime.repository.get_artifact(aid)
             digest = hashlib.sha256(github.archive).hexdigest()

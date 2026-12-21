@@ -877,3 +877,76 @@ describe("plugin report workbench", () => {
     }
   });
 });
+
+describe("collaborator rereview and external review integration", () => {
+  it.each(["user", "admin"] as const)("shows delegated ZIP rereview for %s", async (role) => {
+    const pinia = createPinia();
+    const auth = useAuthStore(pinia);
+    auth.currentUser = { id: "collab-user", role, is_developer: false };
+    vi.spyOn(auth, "loadCurrentUser").mockResolvedValue();
+    const zipArtifact = {
+      ...artifact("zip-1", "astrbot_plugin_collab"),
+      owner_user_id: "owner-user",
+      source_type: "upload",
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const target =
+        typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const url = new URL(target, "https://market.example");
+      if (url.pathname === groupsPath) return queuePage([]);
+      if (url.pathname === "/v1/me/plugins") {
+        return Response.json({
+          items: [],
+          delegated_items: [{ id: zipArtifact.plugin_id, name: zipArtifact.plugin_id }],
+        });
+      }
+      if (url.pathname === "/v1/me/artifacts") {
+        return Response.json({ items: [zipArtifact] });
+      }
+      if (url.pathname === "/v1/artifacts/zip-1/review-context") {
+        return Response.json({ artifact: zipArtifact, decisions: [] });
+      }
+      if (url.pathname === "/v1/artifacts/zip-1/author-rereview" && init?.method === "POST") {
+        return Response.json(
+          {
+            outcome: "rescanned",
+            mode: "reuse_existing",
+            artifact_id: "zip-2",
+            previous_artifact_id: "zip-1",
+            previous_normalized_version: "1.0.0",
+            normalized_version: "1.0.0",
+            source_commit_sha: "",
+            artifact: { ...zipArtifact, id: "zip-2" },
+          },
+          { status: 202 },
+        );
+      }
+      return artifactResponse(url.pathname);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { router, wrapper } = await openWorkbench(pinia, "/plugin-workbench?artifact=zip-1", {
+      renderEvidence: true,
+    });
+    try {
+      expect(wrapper.text()).toContain("协管权限");
+      const reuseBtn = wrapper
+        .findAll("button")
+        .find((button) => button.text().includes("复用当前原包重审"));
+      expect(reuseBtn).toBeDefined();
+      await reuseBtn?.trigger("click");
+      await flushPromises();
+      const postCall = fetchMock.mock.calls.find(([input]) => {
+        const target =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        return target.includes("/v1/artifacts/zip-1/author-rereview");
+      });
+      expect(postCall).toBeDefined();
+      const bodyText = typeof postCall?.[1]?.body === "string" ? postCall[1].body : "";
+      expect(JSON.parse(bodyText).mode).toBe("reuse_existing");
+    } finally {
+      wrapper.unmount();
+      router.options.history.destroy();
+    }
+  });
+});

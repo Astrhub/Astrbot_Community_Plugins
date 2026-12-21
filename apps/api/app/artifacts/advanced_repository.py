@@ -7,10 +7,13 @@ from typing import Any
 
 import asyncpg
 
+from .manual_review import REVIEW_JOB_TYPES
 from .models import (
     ArtifactErrorCode,
     DecisionAction,
     FindingStatus,
+    JobStatus,
+    JobType,
     ReviewCommentEventType,
     ReviewPolicyEventAction,
     ReviewPolicyStatus,
@@ -26,6 +29,336 @@ from .observability import (
     percentile_cont,
     timestamp,
 )
+
+
+_EXTERNAL_REVIEW_UPDATE_FIELDS = frozenset(
+    {
+        "external_job_id",
+        "phase",
+        "request_state",
+        "last_sequence",
+        "queued_at",
+        "started_at",
+        "last_heartbeat_at",
+        "last_reconciled_at",
+        "next_reconcile_at",
+        "reconcile_backoff_seconds",
+        "execution_deadline_at",
+        "finished_at",
+        "terminal_status",
+        "terminal_reason",
+        "superseded_at",
+        "superseded_by_request_id",
+        "superseded_reason",
+        "target_snapshot",
+    }
+)
+_EXTERNAL_REVIEW_JOB_TYPES = (
+    JobType.EXTERNAL_REVIEW_DISPATCH.value,
+    JobType.EXTERNAL_REVIEW_RECONCILE.value,
+)
+_DEFAULT_EXECUTION_TIMEOUT_SECONDS = 300
+_DEFAULT_HEARTBEAT_STALE_SECONDS = 60
+_VALID_FINDING_SOURCES = frozenset(
+    {
+        "precheck",
+        "static",
+        "runtime",
+        "llm",
+        "clamav",
+        "yara",
+        "dependency",
+        "reviewer",
+        "system",
+    }
+)
+
+
+def _external_finding_source_for_run(run_type: str) -> str:
+    if run_type in {"precheck", "archive_verify"}:
+        return "precheck"
+    if run_type in {"runtime", "egress_observation"}:
+        return "runtime"
+    if run_type in {"triage_small_llm", "ocr_deep_review"} or run_type.startswith("llm_"):
+        return "llm"
+    if run_type in {"clamav", "yara", "dependency"}:
+        return run_type
+    return "static"
+
+
+def _effective_now(now: datetime | None) -> datetime:
+    if now is None:
+        return datetime.now(UTC)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=UTC)
+    return now.astimezone(UTC)
+
+
+def _extract_target_int(target_snapshot: Mapping[str, Any], key: str, default: int) -> int:
+    raw = target_snapshot.get(key)
+    if raw is None and isinstance(target_snapshot.get("time_limits"), Mapping):
+        raw = target_snapshot["time_limits"].get(key)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+def _evidence_attr(evidence: Any, name: str, default: Any = None) -> Any:
+    if evidence is None:
+        return default
+    if isinstance(evidence, Mapping):
+        return evidence.get(name, default)
+    return getattr(evidence, name, default)
+
+
+def _extract_external_job_id(report: Mapping[str, Any]) -> str:
+    direct = str(report.get("external_job_id") or "").strip()
+    if direct:
+        return direct
+    progress = report.get("progress")
+    if isinstance(progress, Mapping):
+        nested = str(progress.get("external_job_id") or "").strip()
+        if nested:
+            return nested
+    return ""
+
+
+def _duplicate_report_reason(request_row: Mapping[str, Any], status: str) -> str:
+    if str(request_row.get("request_state") or "") == "terminal":
+        return "already_terminal"
+    if status in {"queued", "in_progress"}:
+        return "duplicate_in_progress"
+    return "duplicate"
+
+
+def _validate_report_identity(
+    request_row: Mapping[str, Any],
+    *,
+    attempt: int,
+    report: Mapping[str, Any],
+) -> None:
+    if int(request_row["attempt"]) != int(attempt):
+        raise ValueError(ArtifactErrorCode.EXTERNAL_REVIEW_CONFLICT.value)
+    report_artifact_id = str(report.get("artifact_id") or "")
+    if report_artifact_id and report_artifact_id != str(request_row["artifact_id"]):
+        raise ValueError(ArtifactErrorCode.EXTERNAL_REVIEW_CONFLICT.value)
+    report_policy_id = str(report.get("policy_version_id") or "")
+    if report_policy_id and report_policy_id != str(request_row["policy_version_id"]):
+        raise ValueError(ArtifactErrorCode.EXTERNAL_REVIEW_CONFLICT.value)
+
+
+def _resolve_progress_updates(
+    request_row: Mapping[str, Any],
+    *,
+    status: str,
+    report: Mapping[str, Any],
+    now_dt: datetime,
+) -> dict[str, Any]:
+    progress = report.get("progress") if isinstance(report.get("progress"), Mapping) else {}
+    raw_phase = str(progress.get("phase") or "").strip()
+    if raw_phase not in {"queued", "running"}:
+        raw_phase = "queued" if status == "queued" else "running"
+
+    target_snapshot = deepcopy(dict(request_row.get("target_snapshot") or {}))
+    existing_started = _as_datetime(request_row.get("started_at"))
+    existing_execution_deadline = _as_datetime(request_row.get("execution_deadline_at"))
+    existing_queued = _as_datetime(request_row.get("queued_at")) or now_dt
+    deadline_at = _as_datetime(request_row.get("deadline_at")) or now_dt
+
+    started_at = existing_started
+    execution_deadline_at = existing_execution_deadline
+    if raw_phase == "queued":
+        # Queueing never sets started_at or consumes execution budget; if already running, keep existing.
+        if existing_started is not None:
+            raw_phase = "running"
+            target_snapshot["queue_position"] = None
+        else:
+            queue_position = progress.get("queue_position")
+            target_snapshot["queue_position"] = (
+                int(queue_position) if queue_position is not None else None
+            )
+    else:
+        target_snapshot["queue_position"] = None
+        if started_at is None:
+            reported_started = _as_datetime(progress.get("started_at")) or now_dt
+            started_at = max(existing_queued, reported_started)
+            execution_timeout = _extract_target_int(
+                target_snapshot,
+                "execution_timeout_seconds",
+                _DEFAULT_EXECUTION_TIMEOUT_SECONDS,
+            )
+            computed_deadline = started_at + timedelta(seconds=execution_timeout)
+            execution_deadline_at = min(computed_deadline, deadline_at)
+
+    reported_heartbeat = _as_datetime(progress.get("last_heartbeat_at")) or now_dt
+    existing_heartbeat = _as_datetime(request_row.get("last_heartbeat_at"))
+    last_heartbeat_at = (
+        max(existing_heartbeat, reported_heartbeat)
+        if existing_heartbeat is not None
+        else reported_heartbeat
+    )
+    external_job_id = _extract_external_job_id(report) or str(
+        request_row.get("external_job_id") or ""
+    )
+    return {
+        "phase": raw_phase,
+        "started_at": started_at,
+        "execution_deadline_at": execution_deadline_at,
+        "last_heartbeat_at": last_heartbeat_at,
+        "external_job_id": external_job_id,
+        "target_snapshot": target_snapshot,
+    }
+
+
+def _next_attempt_fields(
+    current_request: Mapping[str, Any],
+    next_attempt_payload: Mapping[str, Any],
+    *,
+    now_dt: datetime,
+) -> tuple[dict[str, Any], dict[str, Any], str]:
+    request_data = (
+        next_attempt_payload["request"]
+        if isinstance(next_attempt_payload.get("request"), Mapping)
+        else next_attempt_payload
+    )
+    new_request_id = str(request_data["request_id"])
+    new_attempt = int(request_data.get("attempt") or (int(current_request["attempt"]) + 1))
+    # Preserve the original deadline_at; automatic retries must never extend the total deadline.
+    deadline_at = _as_datetime(current_request["deadline_at"]) or now_dt
+    raw_queue_deadline = _as_datetime(request_data.get("queue_deadline_at")) or deadline_at
+    queued_at = _as_datetime(request_data.get("queued_at")) or now_dt
+    if queued_at > deadline_at:
+        queued_at = deadline_at
+    queue_deadline_at = min(max(raw_queue_deadline, queued_at), deadline_at)
+    new_request = {
+        "request_id": new_request_id,
+        "artifact_id": str(request_data.get("artifact_id") or current_request["artifact_id"]),
+        "attempt": new_attempt,
+        "reviewer_id": str(request_data.get("reviewer_id") or current_request["reviewer_id"]),
+        "policy_version_id": str(
+            request_data.get("policy_version_id") or current_request["policy_version_id"]
+        ),
+        "source_snapshot": deepcopy(
+            dict(
+                request_data.get("source_snapshot") or current_request.get("source_snapshot") or {}
+            )
+        ),
+        "target_snapshot": deepcopy(
+            dict(
+                request_data.get("target_snapshot") or current_request.get("target_snapshot") or {}
+            )
+        ),
+        "request_body": bytes(request_data["request_body"]),
+        "request_sha256": str(request_data["request_sha256"]),
+        "phase": str(request_data.get("phase") or "pending_dispatch"),
+        "queued_at": queued_at,
+        "queue_deadline_at": queue_deadline_at,
+        "deadline_at": deadline_at,
+    }
+    job_payload_raw = next_attempt_payload.get("job_payload")
+    if isinstance(job_payload_raw, Mapping):
+        job_payload = dict(job_payload_raw)
+    else:
+        job_payload = {
+            "request_id": new_request_id,
+            "attempt": new_attempt,
+            "reviewer_id": new_request["reviewer_id"],
+            "policy_version_id": new_request["policy_version_id"],
+        }
+    job_key = str(
+        next_attempt_payload.get("idempotency_key") or f"external-dispatch:{new_request_id}"
+    )
+    return new_request, job_payload, job_key
+
+
+def _route_job_spec(
+    *,
+    artifact_id: str,
+    policy_version_id: str,
+    request_id: str,
+    terminal_status: str,
+) -> tuple[str, dict[str, Any]]:
+    route_key = f"route:{artifact_id}:{policy_version_id}:{request_id}"
+    payload = {
+        "stage": "routing",
+        "tool_version": "routing-v1",
+        "request_id": request_id,
+        "terminal_status": terminal_status,
+    }
+    return route_key, payload
+
+
+def _is_external_request_due(row: Mapping[str, Any], now_dt: datetime) -> bool:
+    if str(row.get("request_state") or "") != "active":
+        return False
+    phase = str(row.get("phase") or "")
+    deadline_at = _as_datetime(row.get("deadline_at"))
+    if deadline_at is not None and deadline_at <= now_dt:
+        return True
+    queue_deadline_at = _as_datetime(row.get("queue_deadline_at"))
+    if phase in {"pending_dispatch", "queued"} and (
+        queue_deadline_at is not None and queue_deadline_at <= now_dt
+    ):
+        return True
+    execution_deadline_at = _as_datetime(row.get("execution_deadline_at"))
+    if phase == "running" and (
+        execution_deadline_at is not None and execution_deadline_at <= now_dt
+    ):
+        return True
+    if phase in {"queued", "running"}:
+        next_reconcile_at = _as_datetime(row.get("next_reconcile_at"))
+        if next_reconcile_at is None or next_reconcile_at <= now_dt:
+            return True
+        last_heartbeat_at = _as_datetime(row.get("last_heartbeat_at"))
+        if last_heartbeat_at is not None:
+            target_snapshot = (
+                row.get("target_snapshot")
+                if isinstance(row.get("target_snapshot"), Mapping)
+                else {}
+            )
+            stale_seconds = _extract_target_int(
+                target_snapshot,
+                "heartbeat_stale_seconds",
+                _DEFAULT_HEARTBEAT_STALE_SECONDS,
+            )
+            if last_heartbeat_at + timedelta(seconds=stale_seconds) <= now_dt:
+                return True
+    return False
+
+
+def _validate_external_review_update_fields(fields: Mapping[str, Any]) -> dict[str, Any]:
+    if not fields or any(key not in _EXTERNAL_REVIEW_UPDATE_FIELDS for key in fields):
+        raise ValueError("external_review_update_invalid")
+    return dict(fields)
+
+
+def _validate_external_review_request_replay(
+    existing: Mapping[str, Any], payload: Mapping[str, Any]
+) -> None:
+    if (
+        str(existing["request_id"]) != str(payload["request_id"])
+        or str(existing["artifact_id"]) != str(payload["artifact_id"])
+        or int(existing["attempt"]) != int(payload["attempt"])
+        or str(existing["reviewer_id"]) != str(payload["reviewer_id"])
+        or str(existing["policy_version_id"]) != str(payload["policy_version_id"])
+        or bytes(existing["request_body"]) != bytes(payload["request_body"])
+        or str(existing["request_sha256"]) != str(payload["request_sha256"])
+    ):
+        raise ValueError(ArtifactErrorCode.IDEMPOTENCY_KEY_CONFLICT.value)
+
+
+def _validate_external_review_report_replay(
+    existing: Mapping[str, Any], payload: Mapping[str, Any]
+) -> None:
+    if (
+        bytes(existing["body"]) != bytes(payload["body"])
+        or str(existing["body_sha256"]) != str(payload["body_sha256"])
+        or str(existing["artifact_id"]) != str(payload["artifact_id"])
+        or str(existing["status"]) != str(payload["status"])
+    ):
+        raise ValueError(ArtifactErrorCode.IDEMPOTENCY_KEY_CONFLICT.value)
 
 
 class PgAdvancedReviewRepositoryMixin:
@@ -126,6 +459,12 @@ class PgAdvancedReviewRepositoryMixin:
         ttl_seconds: int,
         capacity: int,
         active_count: int,
+        queue_length: int = 0,
+        sampled_at: Any = None,
+        heartbeat_id: str = "",
+        instance_id: str = "",
+        tool_versions: Mapping[str, Any] | None = None,
+        ruleset_updated_at: Any = None,
     ) -> dict[str, Any]:
         heartbeat = normalize_worker_heartbeat(
             worker_kind=worker_kind,
@@ -134,35 +473,89 @@ class PgAdvancedReviewRepositoryMixin:
             ttl_seconds=ttl_seconds,
             capacity=capacity,
             active_count=active_count,
+            queue_length=queue_length,
+            sampled_at=sampled_at,
+            heartbeat_id=heartbeat_id,
+            instance_id=instance_id,
+            tool_versions=tool_versions,
+            ruleset_updated_at=ruleset_updated_at,
         )
-        row = await self._advanced_pool().fetchrow(
-            """
-            WITH expired AS (
-                DELETE FROM review_worker_heartbeats
-                 WHERE expires_at < now() - interval '7 days'
-            )
-            INSERT INTO review_worker_heartbeats (
-                worker_kind, worker_id, components, capacity, active_count,
-                observed_at, expires_at, updated_at
-            )
-            VALUES ($1, $2, $3::jsonb, $4, $5, now(), now() + ($6 * interval '1 second'), now())
-            ON CONFLICT (worker_kind, worker_id) DO UPDATE
-               SET components = EXCLUDED.components,
-                   capacity = EXCLUDED.capacity,
-                   active_count = EXCLUDED.active_count,
-                   observed_at = now(),
-                   expires_at = now() + ($6 * interval '1 second'),
-                   updated_at = now()
-            RETURNING *
-            """,
-            heartbeat["worker_kind"],
-            heartbeat["worker_id"],
-            heartbeat["components"],
-            heartbeat["capacity"],
-            heartbeat["active_count"],
-            heartbeat["ttl_seconds"],
-        )
-        return _record(row)
+        pool = self._advanced_pool()
+        async with pool.acquire() as connection:
+            async with connection.transaction():
+                row = await connection.fetchrow(
+                    """
+                    WITH expired AS (
+                        DELETE FROM review_worker_heartbeats
+                         WHERE expires_at < now() - interval '7 days'
+                    )
+                    INSERT INTO review_worker_heartbeats (
+                        worker_kind, worker_id, components, capacity, active_count,
+                        queue_length, sampled_at, heartbeat_id, instance_id, tool_versions,
+                        ruleset_updated_at, observed_at, expires_at, updated_at
+                    )
+                    VALUES (
+                        $1, $2, $3::jsonb, $4, $5, $6, $7::timestamptz, $8, $9, $10::jsonb,
+                        $11::timestamptz, now(), now() + ($12 * interval '1 second'), now()
+                    )
+                    ON CONFLICT (worker_kind, worker_id) DO UPDATE
+                       SET components = EXCLUDED.components,
+                           capacity = EXCLUDED.capacity,
+                           active_count = EXCLUDED.active_count,
+                           queue_length = EXCLUDED.queue_length,
+                           sampled_at = EXCLUDED.sampled_at,
+                           heartbeat_id = EXCLUDED.heartbeat_id,
+                           instance_id = EXCLUDED.instance_id,
+                           tool_versions = EXCLUDED.tool_versions,
+                           ruleset_updated_at = EXCLUDED.ruleset_updated_at,
+                           observed_at = now(),
+                           expires_at = now() + ($12 * interval '1 second'),
+                           updated_at = now()
+                       WHERE (
+                           EXCLUDED.worker_kind <> 'external_reviewer'
+                           OR (
+                               review_worker_heartbeats.heartbeat_id IS DISTINCT FROM EXCLUDED.heartbeat_id
+                               AND (
+                                   review_worker_heartbeats.sampled_at IS NULL
+                                   OR EXCLUDED.sampled_at > review_worker_heartbeats.sampled_at
+                               )
+                           )
+                       )
+                    RETURNING *
+                    """,
+                    heartbeat["worker_kind"],
+                    heartbeat["worker_id"],
+                    heartbeat["components"],
+                    heartbeat["capacity"],
+                    heartbeat["active_count"],
+                    heartbeat["queue_length"],
+                    timestamp(heartbeat["sampled_at"]),
+                    heartbeat["heartbeat_id"],
+                    heartbeat["instance_id"],
+                    heartbeat["tool_versions"],
+                    timestamp(heartbeat["ruleset_updated_at"]),
+                    heartbeat["ttl_seconds"],
+                )
+                if heartbeat["worker_kind"] == "external_reviewer":
+                    if row is None:
+                        existing = await connection.fetchrow(
+                            """
+                            SELECT heartbeat_id, sampled_at
+                              FROM review_worker_heartbeats
+                             WHERE worker_kind = $1 AND worker_id = $2
+                            """,
+                            heartbeat["worker_kind"],
+                            heartbeat["worker_id"],
+                        )
+                        reason = (
+                            "replayed"
+                            if existing
+                            and str(existing["heartbeat_id"]) == heartbeat["heartbeat_id"]
+                            else "stale_sample"
+                        )
+                        return {"applied": False, "reason": reason}
+                    return {**_record(row), "applied": True, "reason": ""}
+                return _record(row)
 
     async def list_review_worker_heartbeats(self, limit: int = 100) -> list[dict[str, Any]]:
         rows = await self._advanced_pool().fetch(
@@ -184,7 +577,9 @@ class PgAdvancedReviewRepositoryMixin:
                    coverage, error_code, completed_at, created_at
               FROM review_runs
              WHERE type IN ('runtime', 'llm_package', 'llm_file', 'llm_summary',
-                            'clamav', 'yara', 'dependency')
+                            'clamav', 'yara', 'dependency',
+                            'archive_verify', 'egress_observation',
+                            'triage_small_llm', 'ocr_deep_review')
           ORDER BY type, COALESCE(completed_at, created_at) DESC, id DESC
             """
         )
@@ -266,12 +661,18 @@ class PgAdvancedReviewRepositoryMixin:
                    coverage, error_code, completed_at, created_at
               FROM review_runs
              WHERE type IN ('runtime', 'llm_package', 'llm_file', 'llm_summary',
-                            'clamav', 'yara', 'dependency')
+                            'clamav', 'yara', 'dependency',
+                            'archive_verify', 'egress_observation',
+                            'triage_small_llm', 'ocr_deep_review')
           ORDER BY type, COALESCE(completed_at, created_at) DESC, id DESC
             """
         )
         return {
             "window_started_at": since,
+            "oldest_queued_at": await pool.fetchval(
+                """SELECT min(queued_at) FROM external_review_requests
+                    WHERE request_state='active' AND phase IN ('pending_dispatch', 'queued')"""
+            ),
             "queue": [_record(row) for row in queue_rows],
             "stages": [_record(row) for row in stage_rows],
             "manual_wait": _record(manual_row),
@@ -757,8 +1158,7 @@ class PgAdvancedReviewRepositoryMixin:
                 )
                 if (
                     not target
-                    or str(target["status"])
-                    not in {ReviewPolicyStatus.ACTIVE.value, ReviewPolicyStatus.RETIRED.value}
+                    or str(target["status"]) != ReviewPolicyStatus.ACTIVE.value
                     or not _policy_validation_is_current(target)
                 ):
                     raise ValueError(ArtifactErrorCode.REVIEW_POLICY_INVALID.value)
@@ -782,6 +1182,37 @@ class PgAdvancedReviewRepositoryMixin:
                     "invalidates_automated_review": True,
                     "request_id": request_id,
                 }
+                await connection.execute(
+                    """
+                    UPDATE external_review_requests
+                       SET request_state = 'cancelled',
+                           phase = 'cancelled',
+                           terminal_status = 'cancelled',
+                           terminal_reason = 'policy_migrated',
+                           finished_at = now(),
+                           next_reconcile_at = NULL,
+                           updated_at = now()
+                     WHERE artifact_id = $1
+                       AND request_state = 'active'
+                    """,
+                    artifact_id,
+                )
+                await connection.execute(
+                    """
+                    UPDATE artifact_jobs
+                       SET status = 'cancelled',
+                           lease_owner = NULL,
+                           lease_expires_at = NULL,
+                           completed_at = now(),
+                           updated_at = now()
+                     WHERE artifact_id = $1
+                       AND type = ANY($2::text[])
+                       AND status IN ('queued', 'running')
+                       AND stage_name IS DISTINCT FROM 'runtime:shadow'
+                    """,
+                    artifact_id,
+                    list(REVIEW_JOB_TYPES),
+                )
                 await connection.execute(
                     """
                     INSERT INTO review_decisions (
@@ -2288,6 +2719,1056 @@ class PgAdvancedReviewRepositoryMixin:
         ):
             raise ValueError(ArtifactErrorCode.DIFF_BASE_INVALID.value)
 
+    async def create_external_review_request(
+        self,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        pool = self._advanced_pool()
+        async with pool.acquire() as connection:
+            async with connection.transaction():
+                row = await connection.fetchrow(
+                    """
+                    INSERT INTO external_review_requests (
+                        request_id, artifact_id, attempt, reviewer_id, policy_version_id,
+                        source_snapshot, target_snapshot, request_body, request_sha256,
+                        phase, request_state, queue_deadline_at, deadline_at
+                    )
+                    SELECT $1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9,
+                        $10, 'active', $11::timestamptz, $12::timestamptz
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM external_review_requests WHERE request_id = $1
+                    )
+                    ON CONFLICT DO NOTHING
+                    RETURNING *
+                    """,
+                    payload["request_id"],
+                    payload["artifact_id"],
+                    int(payload["attempt"]),
+                    payload["reviewer_id"],
+                    payload["policy_version_id"],
+                    dict(payload.get("source_snapshot") or {}),
+                    dict(payload.get("target_snapshot") or {}),
+                    bytes(payload["request_body"]),
+                    payload["request_sha256"],
+                    str(payload.get("phase") or "pending_dispatch"),
+                    payload["queue_deadline_at"],
+                    payload["deadline_at"],
+                )
+                if row is not None:
+                    return _record(row)
+                existing = await connection.fetchrow(
+                    "SELECT * FROM external_review_requests WHERE request_id = $1",
+                    payload["request_id"],
+                )
+                if existing is not None:
+                    _validate_external_review_request_replay(existing, payload)
+                    return _record(existing)
+                raise ValueError(ArtifactErrorCode.RUNTIME_DISPATCH_CONFLICT.value)
+
+    async def get_external_review_request(self, request_id: str) -> dict[str, Any] | None:
+        row = await self._advanced_pool().fetchrow(
+            "SELECT * FROM external_review_requests WHERE request_id = $1",
+            request_id,
+        )
+        return _record(row) if row else None
+
+    async def get_active_external_review_request(self, artifact_id: str) -> dict[str, Any] | None:
+        row = await self._advanced_pool().fetchrow(
+            """
+            SELECT * FROM external_review_requests
+             WHERE artifact_id = $1 AND request_state = 'active'
+            """,
+            artifact_id,
+        )
+        return _record(row) if row else None
+
+    async def list_external_review_requests(self, artifact_id: str) -> list[dict[str, Any]]:
+        rows = await self._advanced_pool().fetch(
+            """
+            SELECT request_id, artifact_id, attempt, reviewer_id, policy_version_id,
+                   source_snapshot, target_snapshot, external_job_id, phase, request_state,
+                   last_sequence, queued_at, started_at, last_heartbeat_at,
+                   last_reconciled_at, next_reconcile_at, queue_deadline_at,
+                   execution_deadline_at, deadline_at, finished_at, terminal_status,
+                   terminal_reason, superseded_at, superseded_by_request_id,
+                   superseded_reason, created_at, updated_at
+              FROM external_review_requests
+             WHERE artifact_id = $1
+          ORDER BY attempt DESC, created_at DESC
+            """,
+            artifact_id,
+        )
+        return [_record(row) for row in rows]
+
+    async def update_external_review_request(
+        self,
+        request_id: str,
+        *,
+        expected_state: str | None,
+        fields: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        updates = _validate_external_review_update_fields(fields)
+        assignments = ", ".join(f"{key} = ${index + 2}" for index, key in enumerate(updates))
+        params = [request_id, *updates.values()]
+        condition = "request_id = $1"
+        if expected_state is not None:
+            params.append(expected_state)
+            condition += f" AND request_state = ${len(params)}"
+        row = await self._advanced_pool().fetchrow(
+            f"""
+            UPDATE external_review_requests
+               SET {assignments}, updated_at = now()
+             WHERE {condition}
+            RETURNING *
+            """,
+            *params,
+        )
+        return _record(row) if row else None
+
+    async def store_external_review_report(
+        self,
+        payload: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], bool]:
+        pool = self._advanced_pool()
+        async with pool.acquire() as connection:
+            async with connection.transaction():
+                request = await connection.fetchrow(
+                    """
+                    SELECT artifact_id FROM external_review_requests
+                     WHERE request_id = $1
+                     FOR UPDATE
+                    """,
+                    payload["request_id"],
+                )
+                if request is None or str(request["artifact_id"]) != str(payload["artifact_id"]):
+                    raise ValueError(ArtifactErrorCode.IDEMPOTENCY_KEY_CONFLICT.value)
+                existing = await connection.fetchrow(
+                    """
+                    SELECT * FROM external_review_reports
+                     WHERE request_id = $1 AND sequence = $2
+                    """,
+                    payload["request_id"],
+                    int(payload["sequence"]),
+                )
+                if existing is not None:
+                    _validate_external_review_report_replay(existing, payload)
+                    return _record(existing), False
+                row = await connection.fetchrow(
+                    """
+                    INSERT INTO external_review_reports (
+                        request_id, sequence, artifact_id, status, body, body_sha256
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6)
+                    RETURNING *
+                    """,
+                    payload["request_id"],
+                    int(payload["sequence"]),
+                    payload["artifact_id"],
+                    payload["status"],
+                    bytes(payload["body"]),
+                    payload["body_sha256"],
+                )
+        return _record(row), True
+
+    async def list_external_review_reports(self, request_id: str) -> list[dict[str, Any]]:
+        rows = await self._advanced_pool().fetch(
+            """
+            SELECT request_id, sequence, artifact_id, status, body, body_sha256, received_at
+              FROM external_review_reports
+             WHERE request_id = $1
+          ORDER BY sequence ASC
+            """,
+            request_id,
+        )
+        return [_record(row) for row in rows]
+
+    async def reserve_review_dispatch(
+        self, request_id: str, job_id: str, worker_id: str, max_inflight: int
+    ) -> bool:
+        async with self._advanced_pool().acquire() as db, db.transaction():
+            # Keep the capacity check and reservation atomic across all worker processes.
+            await db.execute("SELECT pg_advisory_xact_lock(hashtextextended('review_dispatch', 0))")
+            reserved = await db.fetchval(
+                """SELECT target_snapshot ? 'dispatch_reserved' FROM external_review_requests
+                    WHERE request_id=$1 AND request_state='active' AND phase='pending_dispatch'
+                    FOR UPDATE""",
+                request_id,
+            )
+            if reserved is None:
+                return False
+            if reserved:
+                return True
+            count = await db.fetchval(
+                """SELECT count(*) FROM external_review_requests
+                    WHERE request_state='active'
+                      AND (phase <> 'pending_dispatch' OR target_snapshot ? 'dispatch_reserved')"""
+            )
+            if count >= max_inflight:
+                await db.execute(
+                    """UPDATE artifact_jobs SET status='queued', attempts=attempts-1,
+                              available_at=now()+interval '2 seconds', updated_at=now(),
+                              lease_owner=NULL, lease_expires_at=NULL
+                        WHERE id=$1 AND status='running' AND lease_owner=$2""",
+                    job_id,
+                    worker_id,
+                )
+                return False
+            await db.execute(
+                """UPDATE external_review_requests
+                      SET target_snapshot=target_snapshot || '{"dispatch_reserved":true}'::jsonb
+                    WHERE request_id=$1""",
+                request_id,
+            )
+            return True
+
+    async def prune_review_progress(self, before: datetime) -> None:
+        await self._advanced_pool().execute(
+            """DELETE FROM external_review_reports p USING external_review_requests r
+                WHERE p.request_id=r.request_id AND r.request_state <> 'active'
+                  AND p.status IN ('queued', 'in_progress') AND p.received_at < $1""",
+            before,
+        )
+
+    async def register_external_review_dispatch(
+        self,
+        *,
+        artifact_id: str,
+        request_payload: Mapping[str, Any],
+        job_payload: Mapping[str, Any],
+        idempotency_key: str,
+    ) -> dict[str, Any]:
+        pool = self._advanced_pool()
+        request_id = str(request_payload["request_id"])
+        request_body = bytes(request_payload["request_body"])
+        request_sha256 = str(request_payload["request_sha256"])
+        async with pool.acquire() as connection:
+            async with connection.transaction():
+                artifact = await connection.fetchrow(
+                    "SELECT * FROM plugin_artifacts WHERE id = $1 FOR UPDATE",
+                    artifact_id,
+                )
+                if (
+                    artifact is None
+                    or str(artifact["review_status"]) != ReviewStatus.SCANNING.value
+                ):
+                    raise ValueError("artifact_not_scanning")
+
+                active = await connection.fetchrow(
+                    """
+                    SELECT * FROM external_review_requests
+                     WHERE artifact_id = $1 AND request_state = 'active'
+                     FOR UPDATE
+                    """,
+                    artifact_id,
+                )
+                if active is not None:
+                    if (
+                        str(active["request_id"]) == request_id
+                        and str(active["request_sha256"]) == request_sha256
+                        and bytes(active["request_body"]) == request_body
+                    ):
+                        policy_id = (
+                            str(active["policy_version_id"] or artifact["policy_version_id"] or "")
+                            or None
+                        )
+                        job_row = await self._pg_upsert_external_dispatch_job(
+                            connection,
+                            artifact_id=artifact_id,
+                            policy_version_id=policy_id,
+                            job_payload=job_payload,
+                            idempotency_key=idempotency_key,
+                        )
+                        return {"request": _record(active), "job": _record(job_row)}
+                    raise ValueError(ArtifactErrorCode.EXTERNAL_REVIEW_ACTIVE.value)
+
+                existing = await connection.fetchrow(
+                    "SELECT * FROM external_review_requests WHERE request_id = $1 FOR UPDATE",
+                    request_id,
+                )
+                if existing is not None:
+                    _validate_external_review_request_replay(existing, request_payload)
+                    existing_job = await connection.fetchrow(
+                        "SELECT * FROM artifact_jobs WHERE idempotency_key = $1",
+                        idempotency_key,
+                    )
+                    if existing_job is None:
+                        raise ValueError(ArtifactErrorCode.EXTERNAL_REVIEW_CONFLICT.value)
+                    return {"request": _record(existing), "job": _record(existing_job)}
+
+                policy_id = str(
+                    request_payload.get("policy_version_id") or artifact["policy_version_id"] or ""
+                )
+                queued_at = _as_datetime(request_payload.get("queued_at")) or datetime.now(UTC)
+                queue_deadline_at = _as_datetime(request_payload["queue_deadline_at"])
+                deadline_at = _as_datetime(request_payload["deadline_at"])
+                request_row = await connection.fetchrow(
+                    """
+                    INSERT INTO external_review_requests (
+                        request_id, artifact_id, attempt, reviewer_id, policy_version_id,
+                        source_snapshot, target_snapshot, request_body, request_sha256,
+                        phase, request_state, queued_at, queue_deadline_at, deadline_at
+                    )
+                    VALUES (
+                        $1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9,
+                        $10, 'active', $11::timestamptz, $12::timestamptz, $13::timestamptz
+                    )
+                    RETURNING *
+                    """,
+                    request_id,
+                    artifact_id,
+                    int(request_payload["attempt"]),
+                    str(request_payload["reviewer_id"]),
+                    policy_id,
+                    dict(request_payload.get("source_snapshot") or {}),
+                    dict(request_payload.get("target_snapshot") or {}),
+                    request_body,
+                    request_sha256,
+                    str(request_payload.get("phase") or "pending_dispatch"),
+                    queued_at,
+                    queue_deadline_at,
+                    deadline_at,
+                )
+                job_row = await self._pg_upsert_external_dispatch_job(
+                    connection,
+                    artifact_id=artifact_id,
+                    policy_version_id=policy_id or None,
+                    job_payload=job_payload,
+                    idempotency_key=idempotency_key,
+                )
+        return {"request": _record(request_row), "job": _record(job_row)}
+
+    async def apply_external_review_report(
+        self,
+        *,
+        request_id: str,
+        attempt: int,
+        sequence: int,
+        status: str,
+        raw_body: bytes,
+        body_sha256: str,
+        report: Mapping[str, Any],
+        evidence: Any = None,
+        next_attempt_payload: Mapping[str, Any] | None = None,
+        next_reconcile_at: datetime | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        if status not in {"queued", "in_progress", "completed", "degraded", "failed"}:
+            raise ValueError(ArtifactErrorCode.EXTERNAL_REVIEW_PAYLOAD_INVALID.value)
+        now_dt = _effective_now(now)
+        pool = self._advanced_pool()
+        async with pool.acquire() as connection:
+            async with connection.transaction():
+                owner = await connection.fetchrow(
+                    "SELECT artifact_id FROM external_review_requests WHERE request_id = $1",
+                    request_id,
+                )
+                if owner is None:
+                    raise ValueError(ArtifactErrorCode.EXTERNAL_REVIEW_NOT_FOUND.value)
+                artifact_id = str(owner["artifact_id"])
+                artifact = await connection.fetchrow(
+                    "SELECT * FROM plugin_artifacts WHERE id = $1 FOR UPDATE",
+                    artifact_id,
+                )
+                if artifact is None:
+                    raise ValueError(ArtifactErrorCode.EXTERNAL_REVIEW_NOT_FOUND.value)
+                request_row = await connection.fetchrow(
+                    "SELECT * FROM external_review_requests WHERE request_id = $1 FOR UPDATE",
+                    request_id,
+                )
+                if request_row is None:
+                    raise ValueError(ArtifactErrorCode.EXTERNAL_REVIEW_NOT_FOUND.value)
+
+                _validate_report_identity(request_row, attempt=attempt, report=report)
+                last_seq = int(request_row["last_sequence"]) or None
+
+                existing_report = await connection.fetchrow(
+                    """
+                    SELECT body, body_sha256
+                      FROM external_review_reports
+                     WHERE request_id = $1 AND sequence = $2
+                    """,
+                    request_id,
+                    int(sequence),
+                )
+                if existing_report is not None:
+                    if str(existing_report["body_sha256"]) != str(body_sha256) or bytes(
+                        existing_report["body"]
+                    ) != bytes(raw_body):
+                        raise ValueError(ArtifactErrorCode.EXTERNAL_REVIEW_CONFLICT.value)
+                    return {
+                        "applied": False,
+                        "reason": _duplicate_report_reason(request_row, status),
+                        "last_applied_sequence": last_seq,
+                    }
+
+                if ReviewStatus(str(artifact["review_status"])) in TERMINAL_REVIEW_STATUSES:
+                    if str(request_row["request_state"]) == "active":
+                        await connection.execute(
+                            """
+                            UPDATE external_review_requests
+                               SET request_state = 'terminal',
+                                   phase = 'cancelled',
+                                   terminal_status = 'manual_decided',
+                                   terminal_reason = 'manual_decided',
+                                   finished_at = $2::timestamptz,
+                                   next_reconcile_at = NULL,
+                                   updated_at = $2::timestamptz
+                             WHERE request_id = $1 AND request_state = 'active'
+                            """,
+                            request_id,
+                            now_dt,
+                        )
+                        await self._pg_cancel_external_review_jobs(
+                            connection, artifact_id=artifact_id, now_dt=now_dt
+                        )
+                    return {
+                        "applied": False,
+                        "reason": "manual_decided",
+                        "last_applied_sequence": last_seq,
+                    }
+
+                request_state = str(request_row["request_state"])
+                if request_state == "superseded":
+                    return {
+                        "applied": False,
+                        "reason": "superseded",
+                        "last_applied_sequence": last_seq,
+                    }
+                if request_state == "cancelled":
+                    return {
+                        "applied": False,
+                        "reason": "stale_request",
+                        "last_applied_sequence": last_seq,
+                    }
+                if request_state == "terminal":
+                    return {
+                        "applied": False,
+                        "reason": "already_terminal",
+                        "last_applied_sequence": last_seq,
+                    }
+
+                if int(sequence) <= int(request_row["last_sequence"]):
+                    return {
+                        "applied": False,
+                        "reason": "out_of_order",
+                        "last_applied_sequence": last_seq,
+                    }
+
+                await connection.execute(
+                    """
+                    INSERT INTO external_review_reports (
+                        request_id, sequence, artifact_id, status, body, body_sha256, received_at
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz)
+                    """,
+                    request_id,
+                    int(sequence),
+                    artifact_id,
+                    status,
+                    bytes(raw_body),
+                    str(body_sha256),
+                    now_dt,
+                )
+
+                if status in {"queued", "in_progress"}:
+                    updates = _resolve_progress_updates(
+                        request_row, status=status, report=report, now_dt=now_dt
+                    )
+                    effective_reconcile = (
+                        _effective_now(next_reconcile_at)
+                        if next_reconcile_at is not None
+                        else request_row["next_reconcile_at"]
+                    )
+                    await connection.execute(
+                        """
+                        UPDATE external_review_requests
+                           SET phase = $2,
+                               last_sequence = $3,
+                               started_at = $4::timestamptz,
+                               execution_deadline_at = $5::timestamptz,
+                               last_heartbeat_at = $6::timestamptz,
+                               external_job_id = $7,
+                               next_reconcile_at = $8::timestamptz,
+                               target_snapshot = $9::jsonb,
+                               updated_at = $10::timestamptz
+                         WHERE request_id = $1
+                        """,
+                        request_id,
+                        updates["phase"],
+                        int(sequence),
+                        updates["started_at"],
+                        updates["execution_deadline_at"],
+                        updates["last_heartbeat_at"],
+                        updates["external_job_id"],
+                        effective_reconcile,
+                        updates["target_snapshot"],
+                        now_dt,
+                    )
+                    return {
+                        "applied": True,
+                        "reason": "",
+                        "last_applied_sequence": int(sequence),
+                    }
+
+                external_job_id = _extract_external_job_id(report) or str(
+                    request_row["external_job_id"] or ""
+                )
+                terminal_reason = str(
+                    report.get("error_code") or _evidence_attr(evidence, "retry_reason", "") or ""
+                )
+                if next_attempt_payload is not None:
+                    new_req, new_job_payload, new_job_key = _next_attempt_fields(
+                        request_row, next_attempt_payload, now_dt=now_dt
+                    )
+                    retry_reason = str(
+                        next_attempt_payload.get("superseded_reason")
+                        or _evidence_attr(evidence, "retry_reason", "")
+                        or terminal_reason
+                        or "retryable_failure"
+                    )
+                    await self._pg_cancel_external_review_jobs(
+                        connection, artifact_id=artifact_id, now_dt=now_dt
+                    )
+                    await connection.execute(
+                        """
+                        UPDATE external_review_requests
+                           SET request_state = 'superseded',
+                               phase = $2,
+                               terminal_status = $2,
+                               terminal_reason = $3,
+                               external_job_id = $4,
+                               last_sequence = $5,
+                               finished_at = $6::timestamptz,
+                               superseded_at = $6::timestamptz,
+                               superseded_by_request_id = NULL,
+                               superseded_reason = $7,
+                               next_reconcile_at = NULL,
+                               updated_at = $6::timestamptz
+                         WHERE request_id = $1
+                        """,
+                        request_id,
+                        status,
+                        terminal_reason,
+                        external_job_id,
+                        int(sequence),
+                        now_dt,
+                        retry_reason,
+                    )
+                    await connection.execute(
+                        """
+                        INSERT INTO external_review_requests (
+                            request_id, artifact_id, attempt, reviewer_id, policy_version_id,
+                            source_snapshot, target_snapshot, request_body, request_sha256,
+                            phase, request_state, queued_at, queue_deadline_at, deadline_at
+                        )
+                        VALUES (
+                            $1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9,
+                            $10, 'active', $11::timestamptz, $12::timestamptz, $13::timestamptz
+                        )
+                        """,
+                        new_req["request_id"],
+                        new_req["artifact_id"],
+                        new_req["attempt"],
+                        new_req["reviewer_id"],
+                        new_req["policy_version_id"],
+                        new_req["source_snapshot"],
+                        new_req["target_snapshot"],
+                        new_req["request_body"],
+                        new_req["request_sha256"],
+                        new_req["phase"],
+                        new_req["queued_at"],
+                        new_req["queue_deadline_at"],
+                        new_req["deadline_at"],
+                    )
+                    await connection.execute(
+                        """
+                        UPDATE external_review_requests
+                           SET superseded_by_request_id = $2,
+                               updated_at = $3::timestamptz
+                         WHERE request_id = $1
+                        """,
+                        request_id,
+                        new_req["request_id"],
+                        now_dt,
+                    )
+                    dispatch_job = await self._pg_upsert_external_dispatch_job(
+                        connection,
+                        artifact_id=artifact_id,
+                        policy_version_id=new_req["policy_version_id"] or None,
+                        job_payload=new_job_payload,
+                        idempotency_key=new_job_key,
+                    )
+                    return {
+                        "applied": True,
+                        "reason": "",
+                        "last_applied_sequence": int(sequence),
+                        "superseded_by_request_id": new_req["request_id"],
+                        "dispatch_job_id": str(dispatch_job["id"]),
+                    }
+
+                if evidence is not None:
+                    await self._pg_persist_external_evidence(
+                        connection,
+                        artifact_id=artifact_id,
+                        policy_version_id=str(request_row["policy_version_id"]),
+                        evidence=evidence,
+                        now_dt=now_dt,
+                    )
+
+                await connection.execute(
+                    """
+                    UPDATE external_review_requests
+                       SET request_state = 'terminal',
+                           phase = $2,
+                           terminal_status = $2,
+                           terminal_reason = $3,
+                           external_job_id = $4,
+                           last_sequence = $5,
+                           finished_at = $6::timestamptz,
+                           next_reconcile_at = NULL,
+                           updated_at = $6::timestamptz
+                     WHERE request_id = $1
+                    """,
+                    request_id,
+                    status,
+                    terminal_reason,
+                    external_job_id,
+                    int(sequence),
+                    now_dt,
+                )
+                await self._pg_cancel_external_review_jobs(
+                    connection, artifact_id=artifact_id, now_dt=now_dt
+                )
+                route_job_id = await self._pg_enqueue_route_review_once(
+                    connection,
+                    artifact_id=artifact_id,
+                    policy_version_id=str(request_row["policy_version_id"]),
+                    request_id=request_id,
+                    terminal_status=status,
+                )
+                return {
+                    "applied": True,
+                    "reason": "",
+                    "last_applied_sequence": int(sequence),
+                    "route_job_id": route_job_id,
+                }
+
+    async def close_external_review_timeout(
+        self,
+        *,
+        request_id: str,
+        phase: str,
+        terminal_status: str,
+        terminal_reason: str,
+        now: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        now_dt = _effective_now(now)
+        pool = self._advanced_pool()
+        async with pool.acquire() as connection:
+            async with connection.transaction():
+                owner = await connection.fetchrow(
+                    "SELECT artifact_id FROM external_review_requests WHERE request_id = $1",
+                    request_id,
+                )
+                if owner is None:
+                    return None
+                artifact_id = str(owner["artifact_id"])
+                artifact = await connection.fetchrow(
+                    "SELECT * FROM plugin_artifacts WHERE id = $1 FOR UPDATE",
+                    artifact_id,
+                )
+                if (
+                    artifact is None
+                    or str(artifact["review_status"]) != ReviewStatus.SCANNING.value
+                ):
+                    return None
+                request_row = await connection.fetchrow(
+                    "SELECT * FROM external_review_requests WHERE request_id = $1 FOR UPDATE",
+                    request_id,
+                )
+                if request_row is None or str(request_row["request_state"]) != "active":
+                    return None
+
+                updated = await connection.fetchrow(
+                    """
+                    UPDATE external_review_requests
+                       SET request_state = 'terminal',
+                           phase = $2,
+                           terminal_status = $3,
+                           terminal_reason = $4,
+                           finished_at = $5::timestamptz,
+                           next_reconcile_at = NULL,
+                           updated_at = $5::timestamptz
+                     WHERE request_id = $1
+                       AND request_state = 'active'
+                 RETURNING *
+                    """,
+                    request_id,
+                    phase,
+                    terminal_status,
+                    terminal_reason,
+                    now_dt,
+                )
+                if updated is None:
+                    return None
+                await self._pg_cancel_external_review_jobs(
+                    connection, artifact_id=artifact_id, now_dt=now_dt
+                )
+                timeout_summary = {
+                    "request_id": request_id,
+                    "phase": phase,
+                    "terminal_status": terminal_status,
+                    "terminal_reason": terminal_reason,
+                    "finished_at": now_dt.isoformat().replace("+00:00", "Z"),
+                }
+                await connection.execute(
+                    """
+                    UPDATE plugin_artifacts
+                       SET review_coverage = review_coverage
+                           || jsonb_build_object('external_review_timeout', $2::jsonb),
+                           updated_at = $3::timestamptz
+                     WHERE id = $1
+                       AND NOT (review_coverage ? 'manual_approval')
+                    """,
+                    artifact_id,
+                    timeout_summary,
+                    now_dt,
+                )
+                route_job_id = await self._pg_enqueue_route_review_once(
+                    connection,
+                    artifact_id=artifact_id,
+                    policy_version_id=str(request_row["policy_version_id"]),
+                    request_id=request_id,
+                    terminal_status=terminal_status,
+                )
+                return {"request": _record(updated), "route_job_id": route_job_id}
+
+    async def list_due_external_review_requests(
+        self,
+        *,
+        now: datetime | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        now_dt = _effective_now(now)
+        bounded_limit = max(1, min(int(limit), 200))
+        rows = await self._advanced_pool().fetch(
+            """
+            SELECT *
+              FROM external_review_requests
+             WHERE request_state = 'active'
+               AND (
+                   deadline_at <= $1::timestamptz
+                   OR (
+                       phase IN ('pending_dispatch', 'queued')
+                       AND queue_deadline_at <= $1::timestamptz
+                   )
+                   OR (
+                       phase = 'running'
+                       AND execution_deadline_at IS NOT NULL
+                       AND execution_deadline_at <= $1::timestamptz
+                   )
+                   OR (
+                       phase IN ('queued', 'running')
+                       AND (
+                           next_reconcile_at IS NULL
+                           OR next_reconcile_at <= $1::timestamptz
+                           OR (
+                               last_heartbeat_at IS NOT NULL
+                               AND last_heartbeat_at + (
+                                   (
+                                       CASE
+                                           WHEN (target_snapshot->>'heartbeat_stale_seconds') ~ '^[0-9]+$'
+                                               THEN (target_snapshot->>'heartbeat_stale_seconds')::integer
+                                           WHEN (target_snapshot->'time_limits'->>'heartbeat_stale_seconds') ~ '^[0-9]+$'
+                                               THEN (target_snapshot->'time_limits'->>'heartbeat_stale_seconds')::integer
+                                           ELSE 60
+                                       END
+                                   ) * interval '1 second'
+                               ) <= $1::timestamptz
+                           )
+                       )
+                   )
+               )
+          ORDER BY LEAST(
+                       deadline_at,
+                       COALESCE(execution_deadline_at, deadline_at),
+                       queue_deadline_at,
+                       COALESCE(next_reconcile_at, deadline_at)
+                   ) ASC,
+                   created_at ASC
+             LIMIT $2
+            """,
+            now_dt,
+            bounded_limit,
+        )
+        return [_record(row) for row in rows]
+
+    @staticmethod
+    async def _pg_upsert_external_dispatch_job(
+        connection: asyncpg.Connection,
+        *,
+        artifact_id: str,
+        policy_version_id: str | None,
+        job_payload: Mapping[str, Any],
+        idempotency_key: str,
+    ) -> asyncpg.Record:
+        row = await connection.fetchrow(
+            """
+            INSERT INTO artifact_jobs (
+                id, artifact_id, type, payload, max_attempts,
+                idempotency_key, policy_version_id, stage_name
+            )
+            VALUES (
+                $1, $2, 'external_review_dispatch', $3::jsonb, 5,
+                $4, $5, 'external_review_dispatch'
+            )
+            ON CONFLICT (idempotency_key) DO UPDATE
+               SET idempotency_key = EXCLUDED.idempotency_key
+            RETURNING *
+            """,
+            new_domain_id("job"),
+            artifact_id,
+            dict(job_payload or {}),
+            idempotency_key,
+            policy_version_id,
+        )
+        if (
+            str(row["artifact_id"] or "") != artifact_id
+            or str(row["type"]) != JobType.EXTERNAL_REVIEW_DISPATCH.value
+            or (row["policy_version_id"] or None) != (policy_version_id or None)
+        ):
+            raise ValueError(ArtifactErrorCode.IDEMPOTENCY_KEY_CONFLICT.value)
+        return row
+
+    @staticmethod
+    async def _pg_cancel_external_review_jobs(
+        connection: asyncpg.Connection,
+        *,
+        artifact_id: str,
+        now_dt: datetime,
+    ) -> None:
+        await connection.execute(
+            """
+            UPDATE artifact_jobs
+               SET status = 'cancelled',
+                   lease_owner = NULL,
+                   lease_expires_at = NULL,
+                   completed_at = $3::timestamptz,
+                   updated_at = $3::timestamptz
+             WHERE artifact_id = $1
+               AND type = ANY($2::text[])
+               AND status IN ('queued', 'running')
+            """,
+            artifact_id,
+            list(_EXTERNAL_REVIEW_JOB_TYPES),
+            now_dt,
+        )
+
+    @staticmethod
+    async def _pg_enqueue_route_review_once(
+        connection: asyncpg.Connection,
+        *,
+        artifact_id: str,
+        policy_version_id: str,
+        request_id: str,
+        terminal_status: str,
+    ) -> str:
+        route_key, route_payload = _route_job_spec(
+            artifact_id=artifact_id,
+            policy_version_id=policy_version_id,
+            request_id=request_id,
+            terminal_status=terminal_status,
+        )
+        inserted = await connection.fetchrow(
+            """
+            INSERT INTO artifact_jobs (
+                id, artifact_id, type, payload, max_attempts,
+                idempotency_key, policy_version_id, stage_name
+            )
+            VALUES ($1, $2, 'route_review', $3::jsonb, 3, $4, $5, 'routing')
+            ON CONFLICT (idempotency_key) DO NOTHING
+            RETURNING id
+            """,
+            new_domain_id("job"),
+            artifact_id,
+            route_payload,
+            route_key,
+            policy_version_id or None,
+        )
+        if inserted is not None:
+            return str(inserted["id"])
+        existing = await connection.fetchrow(
+            "SELECT id FROM artifact_jobs WHERE idempotency_key = $1",
+            route_key,
+        )
+        return str(existing["id"]) if existing else ""
+
+    @staticmethod
+    async def _pg_persist_external_evidence(
+        connection: asyncpg.Connection,
+        *,
+        artifact_id: str,
+        policy_version_id: str,
+        evidence: Any,
+        now_dt: datetime,
+    ) -> None:
+        runs = list(_evidence_attr(evidence, "runs", ()) or ())
+        findings = list(_evidence_attr(evidence, "findings", ()) or ())
+        run_id_map: dict[str, str] = {}
+        run_type_by_id: dict[str, str] = {}
+        first_run_id = ""
+        for run in runs:
+            original_id = str(run.get("id") or new_domain_id("run"))
+            run_type = str(run["type"])
+            run_status = str(run.get("status") or "succeeded")
+            queued_at = _as_datetime(run.get("queued_at")) or now_dt
+            started_at = _as_datetime(run.get("started_at"))
+            completed_at = _as_datetime(run.get("completed_at")) or (
+                now_dt if run_status in {"succeeded", "failed", "timed_out", "cancelled"} else None
+            )
+            saved_run = await connection.fetchrow(
+                """
+                INSERT INTO review_runs (
+                    id, artifact_id, type, status, attempt, ruleset_version,
+                    model, summary, raw_result, raw_result_key, error_code,
+                    queued_at, started_at, completed_at, tool_name, tool_version,
+                    policy_version_id, input_sha256, output_sha256, coverage,
+                    prompt_version, result_schema_version, container_image_digest,
+                    astrbot_version, python_version, platform,
+                    dependency_snapshot_sha256, worker_id, idempotency_key
+                )
+                VALUES (
+                    $1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11,
+                    $12::timestamptz, $13::timestamptz, $14::timestamptz, $15, $16,
+                    $17, $18, $19, $20::jsonb, $21, $22, $23, $24, $25, $26,
+                    $27, $28, $29
+                )
+                ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL
+                DO UPDATE SET idempotency_key = EXCLUDED.idempotency_key
+                RETURNING id, type
+                """,
+                original_id,
+                artifact_id,
+                run_type,
+                run_status,
+                int(run.get("attempt") or 1),
+                str(run.get("ruleset_version") or ""),
+                str(run.get("model") or ""),
+                str(run.get("summary") or ""),
+                dict(run.get("raw_result") or {}),
+                run.get("raw_result_key"),
+                str(run.get("error_code") or ""),
+                queued_at,
+                started_at,
+                completed_at,
+                str(run.get("tool_name") or ""),
+                str(run.get("tool_version") or ""),
+                str(run.get("policy_version_id") or policy_version_id) or None,
+                str(run.get("input_sha256") or ""),
+                str(run.get("output_sha256") or ""),
+                dict(run.get("coverage") or {}),
+                str(run.get("prompt_version") or ""),
+                str(run.get("result_schema_version") or ""),
+                str(run.get("container_image_digest") or ""),
+                str(run.get("astrbot_version") or ""),
+                str(run.get("python_version") or ""),
+                str(run.get("platform") or ""),
+                str(run.get("dependency_snapshot_sha256") or ""),
+                str(run.get("worker_id") or ""),
+                run.get("idempotency_key"),
+            )
+            persisted_id = str(saved_run["id"])
+            run_id_map[original_id] = persisted_id
+            run_type_by_id[persisted_id] = str(saved_run["type"])
+            if not first_run_id:
+                first_run_id = persisted_id
+
+        for finding in findings:
+            raw_run_id = str(finding.get("run_id") or "")
+            resolved_run_id = run_id_map.get(raw_run_id) or (
+                raw_run_id if raw_run_id in run_type_by_id else first_run_id
+            )
+            if not resolved_run_id:
+                continue
+            default_source = _external_finding_source_for_run(
+                run_type_by_id.get(resolved_run_id, "static")
+            )
+            raw_source = str(finding.get("source") or default_source)
+            source = raw_source if raw_source in _VALID_FINDING_SOURCES else default_source
+            await connection.execute(
+                """
+                INSERT INTO review_findings (
+                    id, artifact_id, run_id, fingerprint, rule_id, file_path,
+                    line_start, line_end, severity, category, message, suggestion,
+                    evidence_excerpt, confidence, status, metadata, source,
+                    deterministic, file_id, file_sha256,
+                    affects_current_release, correlation
+                )
+                VALUES (
+                    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
+                    $13, $14, $15, $16::jsonb, $17, $18, $19, $20,
+                    $21, $22::jsonb
+                )
+                ON CONFLICT (artifact_id, fingerprint) DO UPDATE
+                   SET run_id = EXCLUDED.run_id,
+                       rule_id = EXCLUDED.rule_id,
+                       file_path = EXCLUDED.file_path,
+                       line_start = EXCLUDED.line_start,
+                       line_end = EXCLUDED.line_end,
+                       severity = EXCLUDED.severity,
+                       category = EXCLUDED.category,
+                       message = EXCLUDED.message,
+                       suggestion = EXCLUDED.suggestion,
+                       evidence_excerpt = EXCLUDED.evidence_excerpt,
+                       confidence = EXCLUDED.confidence,
+                       metadata = EXCLUDED.metadata,
+                       source = EXCLUDED.source,
+                       deterministic = EXCLUDED.deterministic,
+                       file_id = EXCLUDED.file_id,
+                       file_sha256 = EXCLUDED.file_sha256
+                """,
+                finding.get("id") or new_domain_id("finding"),
+                artifact_id,
+                resolved_run_id,
+                str(finding["fingerprint"]),
+                str(finding.get("rule_id") or ""),
+                str(finding.get("file_path") or ""),
+                finding.get("line_start"),
+                finding.get("line_end"),
+                str(finding["severity"]),
+                str(finding.get("category") or ""),
+                str(finding["message"]),
+                str(finding.get("suggestion") or ""),
+                str(finding.get("evidence_excerpt") or ""),
+                finding.get("confidence"),
+                str(finding.get("status") or "open"),
+                dict(finding.get("metadata") or {}),
+                source,
+                bool(finding.get("deterministic", source != "llm")),
+                finding.get("file_id"),
+                finding.get("file_sha256"),
+                bool(finding.get("affects_current_release")),
+                dict(finding.get("correlation") or {}),
+            )
+
+        suggested_category = str(_evidence_attr(evidence, "suggested_category", "") or "").strip()
+        if suggested_category:
+            await connection.execute(
+                """
+                UPDATE plugin_artifacts
+                   SET suggested_category = $2,
+                       category_confidence = $3,
+                       category_reason = $4,
+                       updated_at = $5::timestamptz
+                 WHERE id = $1
+                """,
+                artifact_id,
+                suggested_category,
+                _evidence_attr(evidence, "category_confidence", None),
+                str(_evidence_attr(evidence, "category_reason", "") or ""),
+                now_dt,
+            )
+
     def _advanced_pool(self) -> asyncpg.Pool:
         return self.store._pool()
 
@@ -2459,6 +3940,12 @@ class InMemoryAdvancedReviewRepositoryMixin:
         ttl_seconds: int,
         capacity: int,
         active_count: int,
+        queue_length: int = 0,
+        sampled_at: Any = None,
+        heartbeat_id: str = "",
+        instance_id: str = "",
+        tool_versions: Mapping[str, Any] | None = None,
+        ruleset_updated_at: Any = None,
     ) -> dict[str, Any]:
         heartbeat = normalize_worker_heartbeat(
             worker_kind=worker_kind,
@@ -2467,6 +3954,12 @@ class InMemoryAdvancedReviewRepositoryMixin:
             ttl_seconds=ttl_seconds,
             capacity=capacity,
             active_count=active_count,
+            queue_length=queue_length,
+            sampled_at=sampled_at,
+            heartbeat_id=heartbeat_id,
+            instance_id=instance_id,
+            tool_versions=tool_versions,
+            ruleset_updated_at=ruleset_updated_at,
         )
         async with self._lock:
             now = datetime.now(UTC)
@@ -2476,18 +3969,33 @@ class InMemoryAdvancedReviewRepositoryMixin:
                     self.worker_heartbeats.pop(stale_key, None)
             key = (heartbeat["worker_kind"], heartbeat["worker_id"])
             previous = self.worker_heartbeats.get(key)
+            if heartbeat["worker_kind"] == "external_reviewer" and previous:
+                if previous.get("heartbeat_id") == heartbeat["heartbeat_id"]:
+                    return {"applied": False, "reason": "replayed"}
+                if previous.get("sampled_at") and timestamp(heartbeat["sampled_at"]) <= timestamp(
+                    previous["sampled_at"]
+                ):
+                    return {"applied": False, "reason": "stale_sample"}
             row = {
                 "worker_kind": heartbeat["worker_kind"],
                 "worker_id": heartbeat["worker_id"],
                 "components": deepcopy(heartbeat["components"]),
                 "capacity": heartbeat["capacity"],
                 "active_count": heartbeat["active_count"],
+                "queue_length": heartbeat["queue_length"],
+                "sampled_at": heartbeat["sampled_at"] or None,
+                "heartbeat_id": heartbeat["heartbeat_id"],
+                "instance_id": heartbeat["instance_id"],
+                "tool_versions": deepcopy(heartbeat["tool_versions"]),
+                "ruleset_updated_at": heartbeat["ruleset_updated_at"] or None,
                 "observed_at": now,
                 "expires_at": now + timedelta(seconds=heartbeat["ttl_seconds"]),
                 "created_at": previous["created_at"] if previous else now,
                 "updated_at": now,
             }
             self.worker_heartbeats[key] = row
+            if heartbeat["worker_kind"] == "external_reviewer":
+                return {**_record(row), "applied": True, "reason": ""}
             return _record(row)
 
     async def list_review_worker_heartbeats(self, limit: int = 100) -> list[dict[str, Any]]:
@@ -2506,6 +4014,894 @@ class InMemoryAdvancedReviewRepositoryMixin:
         )
         return [_record(item) for item in items[: max(1, min(int(limit), 100))]]
 
+    async def create_external_review_request(
+        self,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        async with self._lock:
+            request_id = str(payload["request_id"])
+            existing = self.external_review_requests.get(request_id)
+            if existing is not None:
+                _validate_external_review_request_replay(existing, payload)
+                return deepcopy(existing)
+            artifact_id = str(payload["artifact_id"])
+            attempt = int(payload["attempt"])
+            if any(
+                item["artifact_id"] == artifact_id
+                and (item["request_state"] == "active" or int(item["attempt"]) == attempt)
+                for item in self.external_review_requests.values()
+            ):
+                raise ValueError(ArtifactErrorCode.RUNTIME_DISPATCH_CONFLICT.value)
+            now = datetime.now(UTC)
+            row = {
+                "request_id": request_id,
+                "artifact_id": artifact_id,
+                "attempt": attempt,
+                "reviewer_id": str(payload["reviewer_id"]),
+                "policy_version_id": str(payload["policy_version_id"]),
+                "source_snapshot": deepcopy(dict(payload.get("source_snapshot") or {})),
+                "target_snapshot": deepcopy(dict(payload.get("target_snapshot") or {})),
+                "request_body": bytes(payload["request_body"]),
+                "request_sha256": str(payload["request_sha256"]),
+                "external_job_id": "",
+                "phase": str(payload.get("phase") or "pending_dispatch"),
+                "request_state": "active",
+                "last_sequence": 0,
+                "queued_at": payload.get("queued_at") or now,
+                "started_at": payload.get("started_at"),
+                "last_heartbeat_at": None,
+                "last_reconciled_at": None,
+                "next_reconcile_at": None,
+                "reconcile_backoff_seconds": 0,
+                "queue_deadline_at": payload["queue_deadline_at"],
+                "execution_deadline_at": payload.get("execution_deadline_at"),
+                "deadline_at": payload["deadline_at"],
+                "finished_at": None,
+                "terminal_status": "",
+                "terminal_reason": "",
+                "superseded_at": None,
+                "superseded_by_request_id": None,
+                "superseded_reason": "",
+                "created_at": now,
+                "updated_at": now,
+            }
+            self.external_review_requests[request_id] = row
+            return deepcopy(row)
+
+    async def get_external_review_request(self, request_id: str) -> dict[str, Any] | None:
+        row = self.external_review_requests.get(request_id)
+        return deepcopy(row) if row else None
+
+    async def get_active_external_review_request(self, artifact_id: str) -> dict[str, Any] | None:
+        for item in self.external_review_requests.values():
+            if item["artifact_id"] == artifact_id and item["request_state"] == "active":
+                return deepcopy(item)
+        return None
+
+    async def list_external_review_requests(self, artifact_id: str) -> list[dict[str, Any]]:
+        rows = [
+            deepcopy(item)
+            for item in self.external_review_requests.values()
+            if item["artifact_id"] == artifact_id
+        ]
+        rows.sort(key=lambda item: (item["attempt"], item["created_at"]), reverse=True)
+        return rows
+
+    async def update_external_review_request(
+        self,
+        request_id: str,
+        *,
+        expected_state: str | None,
+        fields: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        updates = _validate_external_review_update_fields(fields)
+        async with self._lock:
+            row = self.external_review_requests.get(request_id)
+            if not row:
+                return None
+            if expected_state is not None and row["request_state"] != expected_state:
+                return None
+            for key, value in updates.items():
+                row[key] = deepcopy(value)
+            row["updated_at"] = datetime.now(UTC)
+            return deepcopy(row)
+
+    async def store_external_review_report(
+        self,
+        payload: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], bool]:
+        async with self._lock:
+            key = (str(payload["request_id"]), int(payload["sequence"]))
+            request = self.external_review_requests.get(key[0])
+            if request is None or str(request["artifact_id"]) != str(payload["artifact_id"]):
+                raise ValueError(ArtifactErrorCode.IDEMPOTENCY_KEY_CONFLICT.value)
+            existing = self.external_review_reports.get(key)
+            if existing is not None:
+                _validate_external_review_report_replay(existing, payload)
+                return deepcopy(existing), False
+            row = {
+                "request_id": key[0],
+                "sequence": key[1],
+                "artifact_id": str(payload["artifact_id"]),
+                "status": str(payload["status"]),
+                "body": bytes(payload["body"]),
+                "body_sha256": str(payload["body_sha256"]),
+                "received_at": datetime.now(UTC),
+            }
+            self.external_review_reports[key] = row
+            return deepcopy(row), True
+
+    async def list_external_review_reports(self, request_id: str) -> list[dict[str, Any]]:
+        rows = [
+            deepcopy(item)
+            for item in self.external_review_reports.values()
+            if item["request_id"] == request_id
+        ]
+        rows.sort(key=lambda item: item["sequence"])
+        return rows
+
+    async def reserve_review_dispatch(
+        self, request_id: str, job_id: str, worker_id: str, max_inflight: int
+    ) -> bool:
+        async with self._lock:
+            row = self.external_review_requests.get(request_id)
+            if not row or row["request_state"] != "active" or row["phase"] != "pending_dispatch":
+                return False
+            if row["target_snapshot"].get("dispatch_reserved"):
+                return True
+            count = sum(
+                1
+                for req in self.external_review_requests.values()
+                if req["request_state"] == "active"
+                and (
+                    req["phase"] != "pending_dispatch"
+                    or req["target_snapshot"].get("dispatch_reserved")
+                )
+            )
+            if count >= max_inflight:
+                job = self.jobs[job_id]
+                if job["status"] == "running" and job["lease_owner"] == worker_id:
+                    job.update(
+                        status="queued",
+                        attempts=job["attempts"] - 1,
+                        available_at=(datetime.now(UTC) + timedelta(seconds=2)).isoformat(),
+                        lease_owner=None,
+                        lease_expires_at=None,
+                    )
+                return False
+            row["target_snapshot"]["dispatch_reserved"] = True
+            return True
+
+    async def prune_review_progress(self, before: datetime) -> None:
+        async with self._lock:
+            for key, report in list(self.external_review_reports.items()):
+                row = self.external_review_requests[report["request_id"]]
+                if (
+                    row["request_state"] != "active"
+                    and report["status"] in {"queued", "in_progress"}
+                    and report["received_at"] < before
+                ):
+                    del self.external_review_reports[key]
+
+    async def register_external_review_dispatch(
+        self,
+        *,
+        artifact_id: str,
+        request_payload: Mapping[str, Any],
+        job_payload: Mapping[str, Any],
+        idempotency_key: str,
+    ) -> dict[str, Any]:
+        request_id = str(request_payload["request_id"])
+        request_body = bytes(request_payload["request_body"])
+        request_sha256 = str(request_payload["request_sha256"])
+        async with self._lock:
+            artifact = self.artifacts.get(artifact_id)
+            if (
+                artifact is None
+                or str(artifact.get("review_status") or "") != ReviewStatus.SCANNING.value
+            ):
+                raise ValueError("artifact_not_scanning")
+
+            active = next(
+                (
+                    item
+                    for item in self.external_review_requests.values()
+                    if item["artifact_id"] == artifact_id and item["request_state"] == "active"
+                ),
+                None,
+            )
+            if active is not None:
+                if (
+                    str(active["request_id"]) == request_id
+                    and str(active["request_sha256"]) == request_sha256
+                    and bytes(active["request_body"]) == request_body
+                ):
+                    policy_id = (
+                        str(
+                            active.get("policy_version_id")
+                            or artifact.get("policy_version_id")
+                            or ""
+                        )
+                        or None
+                    )
+                    job_row = self._memory_upsert_external_dispatch_job(
+                        artifact_id=artifact_id,
+                        policy_version_id=policy_id,
+                        job_payload=job_payload,
+                        idempotency_key=idempotency_key,
+                    )
+                    return {"request": _record(active), "job": deepcopy(job_row)}
+                raise ValueError(ArtifactErrorCode.EXTERNAL_REVIEW_ACTIVE.value)
+
+            existing = self.external_review_requests.get(request_id)
+            if existing is not None:
+                _validate_external_review_request_replay(existing, request_payload)
+                existing_job = next(
+                    (
+                        item
+                        for item in self.jobs.values()
+                        if item["idempotency_key"] == idempotency_key
+                    ),
+                    None,
+                )
+                if existing_job is None:
+                    raise ValueError(ArtifactErrorCode.EXTERNAL_REVIEW_CONFLICT.value)
+                return {"request": _record(existing), "job": deepcopy(existing_job)}
+
+            attempt = int(request_payload["attempt"])
+            if any(
+                item["artifact_id"] == artifact_id and int(item["attempt"]) == attempt
+                for item in self.external_review_requests.values()
+            ):
+                raise ValueError(ArtifactErrorCode.EXTERNAL_REVIEW_CONFLICT.value)
+
+            now_dt = datetime.now(UTC)
+            policy_id = str(
+                request_payload.get("policy_version_id") or artifact.get("policy_version_id") or ""
+            )
+            queued_at = _as_datetime(request_payload.get("queued_at")) or now_dt
+            request_row = {
+                "request_id": request_id,
+                "artifact_id": artifact_id,
+                "attempt": attempt,
+                "reviewer_id": str(request_payload["reviewer_id"]),
+                "policy_version_id": policy_id,
+                "source_snapshot": deepcopy(dict(request_payload.get("source_snapshot") or {})),
+                "target_snapshot": deepcopy(dict(request_payload.get("target_snapshot") or {})),
+                "request_body": request_body,
+                "request_sha256": request_sha256,
+                "external_job_id": "",
+                "phase": str(request_payload.get("phase") or "pending_dispatch"),
+                "request_state": "active",
+                "last_sequence": 0,
+                "queued_at": queued_at,
+                "started_at": _as_datetime(request_payload.get("started_at")),
+                "last_heartbeat_at": None,
+                "last_reconciled_at": None,
+                "next_reconcile_at": None,
+                "reconcile_backoff_seconds": 0,
+                "queue_deadline_at": _as_datetime(request_payload["queue_deadline_at"]) or now_dt,
+                "execution_deadline_at": _as_datetime(request_payload.get("execution_deadline_at")),
+                "deadline_at": _as_datetime(request_payload["deadline_at"]) or now_dt,
+                "finished_at": None,
+                "terminal_status": "",
+                "terminal_reason": "",
+                "superseded_at": None,
+                "superseded_by_request_id": None,
+                "superseded_reason": "",
+                "created_at": now_dt,
+                "updated_at": now_dt,
+            }
+            self.external_review_requests[request_id] = request_row
+            job_row = self._memory_upsert_external_dispatch_job(
+                artifact_id=artifact_id,
+                policy_version_id=policy_id or None,
+                job_payload=job_payload,
+                idempotency_key=idempotency_key,
+            )
+            return {"request": _record(request_row), "job": deepcopy(job_row)}
+
+    async def apply_external_review_report(
+        self,
+        *,
+        request_id: str,
+        attempt: int,
+        sequence: int,
+        status: str,
+        raw_body: bytes,
+        body_sha256: str,
+        report: Mapping[str, Any],
+        evidence: Any = None,
+        next_attempt_payload: Mapping[str, Any] | None = None,
+        next_reconcile_at: datetime | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        if status not in {"queued", "in_progress", "completed", "degraded", "failed"}:
+            raise ValueError(ArtifactErrorCode.EXTERNAL_REVIEW_PAYLOAD_INVALID.value)
+        now_dt = _effective_now(now)
+        async with self._lock:
+            request_row = self.external_review_requests.get(request_id)
+            if request_row is None:
+                raise ValueError(ArtifactErrorCode.EXTERNAL_REVIEW_NOT_FOUND.value)
+            artifact_id = str(request_row["artifact_id"])
+            artifact = self.artifacts.get(artifact_id)
+            if artifact is None:
+                raise ValueError(ArtifactErrorCode.EXTERNAL_REVIEW_NOT_FOUND.value)
+
+            _validate_report_identity(request_row, attempt=attempt, report=report)
+            last_seq = int(request_row.get("last_sequence") or 0) or None
+
+            report_key = (request_id, int(sequence))
+            existing_report = self.external_review_reports.get(report_key)
+            if existing_report is not None:
+                if str(existing_report["body_sha256"]) != str(body_sha256) or bytes(
+                    existing_report["body"]
+                ) != bytes(raw_body):
+                    raise ValueError(ArtifactErrorCode.EXTERNAL_REVIEW_CONFLICT.value)
+                return {
+                    "applied": False,
+                    "reason": _duplicate_report_reason(request_row, status),
+                    "last_applied_sequence": last_seq,
+                }
+
+            if ReviewStatus(str(artifact["review_status"])) in TERMINAL_REVIEW_STATUSES:
+                if str(request_row["request_state"]) == "active":
+                    request_row.update(
+                        {
+                            "request_state": "terminal",
+                            "phase": "cancelled",
+                            "terminal_status": "manual_decided",
+                            "terminal_reason": "manual_decided",
+                            "finished_at": now_dt,
+                            "next_reconcile_at": None,
+                            "updated_at": now_dt,
+                        }
+                    )
+                    self._memory_cancel_external_review_jobs(artifact_id=artifact_id, now_dt=now_dt)
+                return {
+                    "applied": False,
+                    "reason": "manual_decided",
+                    "last_applied_sequence": last_seq,
+                }
+
+            request_state = str(request_row["request_state"])
+            if request_state == "superseded":
+                return {
+                    "applied": False,
+                    "reason": "superseded",
+                    "last_applied_sequence": last_seq,
+                }
+            if request_state == "cancelled":
+                return {
+                    "applied": False,
+                    "reason": "stale_request",
+                    "last_applied_sequence": last_seq,
+                }
+            if request_state == "terminal":
+                return {
+                    "applied": False,
+                    "reason": "already_terminal",
+                    "last_applied_sequence": last_seq,
+                }
+
+            if int(sequence) <= int(request_row.get("last_sequence") or 0):
+                return {
+                    "applied": False,
+                    "reason": "out_of_order",
+                    "last_applied_sequence": last_seq,
+                }
+
+            self.external_review_reports[report_key] = {
+                "request_id": request_id,
+                "sequence": int(sequence),
+                "artifact_id": artifact_id,
+                "status": status,
+                "body": bytes(raw_body),
+                "body_sha256": str(body_sha256),
+                "received_at": now_dt,
+            }
+
+            if status in {"queued", "in_progress"}:
+                updates = _resolve_progress_updates(
+                    request_row, status=status, report=report, now_dt=now_dt
+                )
+                effective_reconcile = (
+                    _effective_now(next_reconcile_at)
+                    if next_reconcile_at is not None
+                    else request_row.get("next_reconcile_at")
+                )
+                request_row.update(
+                    {
+                        "phase": updates["phase"],
+                        "last_sequence": int(sequence),
+                        "started_at": updates["started_at"],
+                        "execution_deadline_at": updates["execution_deadline_at"],
+                        "last_heartbeat_at": updates["last_heartbeat_at"],
+                        "external_job_id": updates["external_job_id"],
+                        "next_reconcile_at": effective_reconcile,
+                        "target_snapshot": updates["target_snapshot"],
+                        "updated_at": now_dt,
+                    }
+                )
+                return {
+                    "applied": True,
+                    "reason": "",
+                    "last_applied_sequence": int(sequence),
+                }
+
+            external_job_id = _extract_external_job_id(report) or str(
+                request_row.get("external_job_id") or ""
+            )
+            terminal_reason = str(
+                report.get("error_code") or _evidence_attr(evidence, "retry_reason", "") or ""
+            )
+            if next_attempt_payload is not None:
+                new_req, new_job_payload, new_job_key = _next_attempt_fields(
+                    request_row, next_attempt_payload, now_dt=now_dt
+                )
+                retry_reason = str(
+                    next_attempt_payload.get("superseded_reason")
+                    or _evidence_attr(evidence, "retry_reason", "")
+                    or terminal_reason
+                    or "retryable_failure"
+                )
+                self._memory_cancel_external_review_jobs(artifact_id=artifact_id, now_dt=now_dt)
+                request_row.update(
+                    {
+                        "request_state": "superseded",
+                        "phase": status,
+                        "terminal_status": status,
+                        "terminal_reason": terminal_reason,
+                        "external_job_id": external_job_id,
+                        "last_sequence": int(sequence),
+                        "finished_at": now_dt,
+                        "superseded_at": now_dt,
+                        "superseded_by_request_id": None,
+                        "superseded_reason": retry_reason,
+                        "next_reconcile_at": None,
+                        "updated_at": now_dt,
+                    }
+                )
+                new_request_row = {
+                    "request_id": new_req["request_id"],
+                    "artifact_id": new_req["artifact_id"],
+                    "attempt": new_req["attempt"],
+                    "reviewer_id": new_req["reviewer_id"],
+                    "policy_version_id": new_req["policy_version_id"],
+                    "source_snapshot": new_req["source_snapshot"],
+                    "target_snapshot": new_req["target_snapshot"],
+                    "request_body": new_req["request_body"],
+                    "request_sha256": new_req["request_sha256"],
+                    "external_job_id": "",
+                    "phase": new_req["phase"],
+                    "request_state": "active",
+                    "last_sequence": 0,
+                    "queued_at": new_req["queued_at"],
+                    "started_at": None,
+                    "last_heartbeat_at": None,
+                    "last_reconciled_at": None,
+                    "next_reconcile_at": None,
+                    "reconcile_backoff_seconds": 0,
+                    "queue_deadline_at": new_req["queue_deadline_at"],
+                    "execution_deadline_at": None,
+                    "deadline_at": new_req["deadline_at"],
+                    "finished_at": None,
+                    "terminal_status": "",
+                    "terminal_reason": "",
+                    "superseded_at": None,
+                    "superseded_by_request_id": None,
+                    "superseded_reason": "",
+                    "created_at": now_dt,
+                    "updated_at": now_dt,
+                }
+                self.external_review_requests[new_req["request_id"]] = new_request_row
+                request_row["superseded_by_request_id"] = new_req["request_id"]
+                dispatch_job = self._memory_upsert_external_dispatch_job(
+                    artifact_id=artifact_id,
+                    policy_version_id=new_req["policy_version_id"] or None,
+                    job_payload=new_job_payload,
+                    idempotency_key=new_job_key,
+                )
+                return {
+                    "applied": True,
+                    "reason": "",
+                    "last_applied_sequence": int(sequence),
+                    "superseded_by_request_id": new_req["request_id"],
+                    "dispatch_job_id": str(dispatch_job["id"]),
+                }
+
+            if evidence is not None:
+                self._memory_persist_external_evidence(
+                    artifact=artifact,
+                    policy_version_id=str(request_row["policy_version_id"]),
+                    evidence=evidence,
+                    now_dt=now_dt,
+                )
+
+            request_row.update(
+                {
+                    "request_state": "terminal",
+                    "phase": status,
+                    "terminal_status": status,
+                    "terminal_reason": terminal_reason,
+                    "external_job_id": external_job_id,
+                    "last_sequence": int(sequence),
+                    "finished_at": now_dt,
+                    "next_reconcile_at": None,
+                    "updated_at": now_dt,
+                }
+            )
+            self._memory_cancel_external_review_jobs(artifact_id=artifact_id, now_dt=now_dt)
+            route_job_id = self._memory_enqueue_route_review_once(
+                artifact_id=artifact_id,
+                policy_version_id=str(request_row["policy_version_id"]),
+                request_id=request_id,
+                terminal_status=status,
+                now_dt=now_dt,
+            )
+            return {
+                "applied": True,
+                "reason": "",
+                "last_applied_sequence": int(sequence),
+                "route_job_id": route_job_id,
+            }
+
+    async def close_external_review_timeout(
+        self,
+        *,
+        request_id: str,
+        phase: str,
+        terminal_status: str,
+        terminal_reason: str,
+        now: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        now_dt = _effective_now(now)
+        async with self._lock:
+            request_row = self.external_review_requests.get(request_id)
+            if request_row is None or str(request_row["request_state"]) != "active":
+                return None
+            artifact_id = str(request_row["artifact_id"])
+            artifact = self.artifacts.get(artifact_id)
+            if (
+                artifact is None
+                or str(artifact.get("review_status") or "") != ReviewStatus.SCANNING.value
+            ):
+                return None
+
+            request_row.update(
+                {
+                    "request_state": "terminal",
+                    "phase": phase,
+                    "terminal_status": terminal_status,
+                    "terminal_reason": terminal_reason,
+                    "finished_at": now_dt,
+                    "next_reconcile_at": None,
+                    "updated_at": now_dt,
+                }
+            )
+            self._memory_cancel_external_review_jobs(artifact_id=artifact_id, now_dt=now_dt)
+            now_iso = now_dt.isoformat().replace("+00:00", "Z")
+            coverage = dict(artifact.get("review_coverage") or {})
+            if "manual_approval" not in coverage:
+                coverage["external_review_timeout"] = {
+                    "request_id": request_id,
+                    "phase": phase,
+                    "terminal_status": terminal_status,
+                    "terminal_reason": terminal_reason,
+                    "finished_at": now_iso,
+                }
+                artifact["review_coverage"] = coverage
+                artifact["updated_at"] = now_iso
+            route_job_id = self._memory_enqueue_route_review_once(
+                artifact_id=artifact_id,
+                policy_version_id=str(request_row["policy_version_id"]),
+                request_id=request_id,
+                terminal_status=terminal_status,
+                now_dt=now_dt,
+            )
+            return {"request": _record(request_row), "route_job_id": route_job_id}
+
+    async def list_due_external_review_requests(
+        self,
+        *,
+        now: datetime | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        now_dt = _effective_now(now)
+        bounded_limit = max(1, min(int(limit), 200))
+        async with self._lock:
+            due = [
+                item
+                for item in self.external_review_requests.values()
+                if _is_external_request_due(item, now_dt)
+            ]
+
+            def _sort_key(item: Mapping[str, Any]) -> tuple[datetime, datetime]:
+                deadline = _as_datetime(item.get("deadline_at")) or now_dt
+                candidates = [deadline]
+                for field in ("execution_deadline_at", "queue_deadline_at", "next_reconcile_at"):
+                    parsed = _as_datetime(item.get(field))
+                    if parsed is not None:
+                        candidates.append(parsed)
+                created = _as_datetime(item.get("created_at")) or now_dt
+                return min(candidates), created
+
+            due.sort(key=_sort_key)
+            return [_record(item) for item in due[:bounded_limit]]
+
+    def _memory_upsert_external_dispatch_job(
+        self,
+        *,
+        artifact_id: str,
+        policy_version_id: str | None,
+        job_payload: Mapping[str, Any],
+        idempotency_key: str,
+    ) -> dict[str, Any]:
+        for job in self.jobs.values():
+            if job["idempotency_key"] == idempotency_key:
+                if (
+                    str(job.get("artifact_id") or "") != artifact_id
+                    or str(job.get("type") or "") != JobType.EXTERNAL_REVIEW_DISPATCH.value
+                    or (job.get("policy_version_id") or None) != (policy_version_id or None)
+                ):
+                    raise ValueError(ArtifactErrorCode.IDEMPOTENCY_KEY_CONFLICT.value)
+                return job
+        now = _utc_now()
+        job = {
+            "id": new_domain_id("job"),
+            "artifact_id": artifact_id,
+            "type": JobType.EXTERNAL_REVIEW_DISPATCH.value,
+            "status": JobStatus.QUEUED.value,
+            "payload": dict(job_payload or {}),
+            "attempts": 0,
+            "max_attempts": 5,
+            "available_at": now,
+            "lease_owner": None,
+            "lease_expires_at": None,
+            "idempotency_key": idempotency_key,
+            "policy_version_id": policy_version_id,
+            "run_id": None,
+            "stage_name": "external_review_dispatch",
+            "last_error_code": "",
+            "last_error": "",
+            "created_at": now,
+            "updated_at": now,
+            "completed_at": None,
+        }
+        self.jobs[job["id"]] = job
+        return job
+
+    def _memory_cancel_external_review_jobs(
+        self,
+        *,
+        artifact_id: str,
+        now_dt: datetime,
+    ) -> None:
+        now_iso = now_dt.isoformat().replace("+00:00", "Z")
+        for job in self.jobs.values():
+            if (
+                job.get("artifact_id") == artifact_id
+                and job.get("type") in _EXTERNAL_REVIEW_JOB_TYPES
+                and job.get("status") in {JobStatus.QUEUED.value, JobStatus.RUNNING.value}
+            ):
+                job.update(
+                    {
+                        "status": JobStatus.CANCELLED.value,
+                        "lease_owner": None,
+                        "lease_expires_at": None,
+                        "completed_at": now_iso,
+                        "updated_at": now_iso,
+                    }
+                )
+
+    def _memory_enqueue_route_review_once(
+        self,
+        *,
+        artifact_id: str,
+        policy_version_id: str,
+        request_id: str,
+        terminal_status: str,
+        now_dt: datetime,
+    ) -> str:
+        route_key, route_payload = _route_job_spec(
+            artifact_id=artifact_id,
+            policy_version_id=policy_version_id,
+            request_id=request_id,
+            terminal_status=terminal_status,
+        )
+        for existing in self.jobs.values():
+            if existing["idempotency_key"] == route_key:
+                return str(existing["id"])
+        now_iso = now_dt.isoformat().replace("+00:00", "Z")
+        job_id = new_domain_id("job")
+        self.jobs[job_id] = {
+            "id": job_id,
+            "artifact_id": artifact_id,
+            "type": JobType.ROUTE_REVIEW.value,
+            "status": JobStatus.QUEUED.value,
+            "payload": route_payload,
+            "attempts": 0,
+            "max_attempts": 3,
+            "available_at": now_iso,
+            "lease_owner": None,
+            "lease_expires_at": None,
+            "idempotency_key": route_key,
+            "policy_version_id": policy_version_id or None,
+            "run_id": None,
+            "stage_name": "routing",
+            "last_error_code": "",
+            "last_error": "",
+            "created_at": now_iso,
+            "updated_at": now_iso,
+            "completed_at": None,
+        }
+        return job_id
+
+    def _memory_persist_external_evidence(
+        self,
+        *,
+        artifact: dict[str, Any],
+        policy_version_id: str,
+        evidence: Any,
+        now_dt: datetime,
+    ) -> None:
+        artifact_id = str(artifact["id"])
+        now_iso = now_dt.isoformat().replace("+00:00", "Z")
+        runs = list(_evidence_attr(evidence, "runs", ()) or ())
+        findings = list(_evidence_attr(evidence, "findings", ()) or ())
+        run_id_map: dict[str, str] = {}
+        run_type_by_id: dict[str, str] = {}
+        first_run_id = ""
+        for run in runs:
+            original_id = str(run.get("id") or new_domain_id("run"))
+            idem_key = run.get("idempotency_key")
+            existing = (
+                next(
+                    (
+                        item
+                        for item in self.runs.values()
+                        if item.get("idempotency_key") == idem_key
+                    ),
+                    None,
+                )
+                if idem_key
+                else None
+            )
+            if existing is not None:
+                persisted_id = str(existing["id"])
+                run_id_map[original_id] = persisted_id
+                run_type_by_id[persisted_id] = str(existing["type"])
+                if not first_run_id:
+                    first_run_id = persisted_id
+                continue
+            run_type = str(run["type"])
+            run_status = str(run.get("status") or "succeeded")
+            queued_at = _serialize(_as_datetime(run.get("queued_at")) or now_dt)
+            started_at = _serialize(_as_datetime(run.get("started_at")))
+            completed_at = _serialize(
+                _as_datetime(run.get("completed_at"))
+                or (
+                    now_dt
+                    if run_status in {"succeeded", "failed", "timed_out", "cancelled"}
+                    else None
+                )
+            )
+            saved_run = {
+                "id": original_id,
+                "artifact_id": artifact_id,
+                "type": run_type,
+                "status": run_status,
+                "attempt": int(run.get("attempt") or 1),
+                "ruleset_version": str(run.get("ruleset_version") or ""),
+                "model": str(run.get("model") or ""),
+                "summary": str(run.get("summary") or ""),
+                "raw_result": deepcopy(dict(run.get("raw_result") or {})),
+                "raw_result_key": run.get("raw_result_key"),
+                "error_code": str(run.get("error_code") or ""),
+                "tool_name": str(run.get("tool_name") or ""),
+                "tool_version": str(run.get("tool_version") or ""),
+                "policy_version_id": str(run.get("policy_version_id") or policy_version_id) or None,
+                "input_sha256": str(run.get("input_sha256") or ""),
+                "output_sha256": str(run.get("output_sha256") or ""),
+                "coverage": deepcopy(dict(run.get("coverage") or {})),
+                "prompt_version": str(run.get("prompt_version") or ""),
+                "result_schema_version": str(run.get("result_schema_version") or ""),
+                "container_image_digest": str(run.get("container_image_digest") or ""),
+                "astrbot_version": str(run.get("astrbot_version") or ""),
+                "python_version": str(run.get("python_version") or ""),
+                "platform": str(run.get("platform") or ""),
+                "dependency_snapshot_sha256": str(run.get("dependency_snapshot_sha256") or ""),
+                "worker_id": str(run.get("worker_id") or ""),
+                "idempotency_key": idem_key,
+                "queued_at": queued_at,
+                "started_at": started_at,
+                "completed_at": completed_at,
+                "created_at": now_iso,
+            }
+            self.runs[original_id] = saved_run
+            run_id_map[original_id] = original_id
+            run_type_by_id[original_id] = run_type
+            if not first_run_id:
+                first_run_id = original_id
+
+        existing_by_fp: dict[str, dict[str, Any]] = {
+            str(item["fingerprint"]): item
+            for values in self.findings.values()
+            for item in values
+            if item["artifact_id"] == artifact_id
+        }
+        for finding in findings:
+            raw_run_id = str(finding.get("run_id") or "")
+            resolved_run_id = run_id_map.get(raw_run_id) or (
+                raw_run_id if raw_run_id in run_type_by_id else first_run_id
+            )
+            if not resolved_run_id:
+                continue
+            fingerprint = str(finding["fingerprint"])
+            previous = existing_by_fp.get(fingerprint)
+            for list_run_id, values in list(self.findings.items()):
+                self.findings[list_run_id] = [
+                    item
+                    for item in values
+                    if not (
+                        item["artifact_id"] == artifact_id
+                        and str(item["fingerprint"]) == fingerprint
+                    )
+                ]
+            default_source = _external_finding_source_for_run(
+                run_type_by_id.get(resolved_run_id, "static")
+            )
+            raw_source = str(finding.get("source") or default_source)
+            source = raw_source if raw_source in _VALID_FINDING_SOURCES else default_source
+            saved_finding = {
+                **(deepcopy(previous) if previous else {}),
+                "id": str(
+                    (previous or {}).get("id") or finding.get("id") or new_domain_id("finding")
+                ),
+                "artifact_id": artifact_id,
+                "run_id": resolved_run_id,
+                "fingerprint": fingerprint,
+                "rule_id": str(finding.get("rule_id") or ""),
+                "file_path": str(finding.get("file_path") or ""),
+                "line_start": finding.get("line_start"),
+                "line_end": finding.get("line_end"),
+                "severity": str(finding["severity"]),
+                "category": str(finding.get("category") or ""),
+                "message": str(finding["message"]),
+                "suggestion": str(finding.get("suggestion") or ""),
+                "evidence_excerpt": str(finding.get("evidence_excerpt") or ""),
+                "confidence": finding.get("confidence"),
+                "metadata": deepcopy(dict(finding.get("metadata") or {})),
+                "source": source,
+                "deterministic": bool(finding.get("deterministic", source != "llm")),
+                "file_id": finding.get("file_id"),
+                "file_sha256": finding.get("file_sha256"),
+                "status": str((previous or {}).get("status") or finding.get("status") or "open"),
+                "affects_current_release": bool(
+                    (previous or {}).get(
+                        "affects_current_release",
+                        finding.get("affects_current_release", False),
+                    )
+                ),
+                "correlation": deepcopy(
+                    dict((previous or {}).get("correlation") or finding.get("correlation") or {})
+                ),
+                "status_actor_user_id": (previous or {}).get("status_actor_user_id"),
+                "status_actor_nickname": str((previous or {}).get("status_actor_nickname") or ""),
+                "status_updated_at": (previous or {}).get("status_updated_at"),
+                "version": int((previous or {}).get("version") or 1),
+                "created_at": (previous or {}).get("created_at") or now_iso,
+            }
+            self.findings.setdefault(resolved_run_id, []).append(saved_finding)
+            existing_by_fp[fingerprint] = saved_finding
+
+        suggested_category = str(_evidence_attr(evidence, "suggested_category", "") or "").strip()
+        if suggested_category:
+            artifact["suggested_category"] = suggested_category
+            artifact["category_confidence"] = _evidence_attr(evidence, "category_confidence", None)
+            artifact["category_reason"] = str(_evidence_attr(evidence, "category_reason", "") or "")
+            artifact["updated_at"] = now_iso
+
     async def list_latest_review_tool_runs(self) -> list[dict[str, Any]]:
         latest_runs: dict[str, dict[str, Any]] = {}
         observed_types = {
@@ -2516,6 +4912,10 @@ class InMemoryAdvancedReviewRepositoryMixin:
             "clamav",
             "yara",
             "dependency",
+            "archive_verify",
+            "egress_observation",
+            "triage_small_llm",
+            "ocr_deep_review",
         }
         for run in self.runs.values():
             run_type = str(run.get("type") or "")
@@ -2550,6 +4950,10 @@ class InMemoryAdvancedReviewRepositoryMixin:
             "clamav",
             "yara",
             "dependency",
+            "archive_verify",
+            "egress_observation",
+            "triage_small_llm",
+            "ocr_deep_review",
         }
         for run in self.runs.values():
             created = timestamp(run.get("queued_at") or run.get("created_at"))
@@ -2619,6 +5023,15 @@ class InMemoryAdvancedReviewRepositoryMixin:
             )
         return {
             "window_started_at": normalized_since,
+            "oldest_queued_at": min(
+                (
+                    _as_datetime(req["queued_at"])
+                    for req in self.external_review_requests.values()
+                    if req["request_state"] == "active"
+                    and req["phase"] in {"pending_dispatch", "queued"}
+                ),
+                default=None,
+            ),
             "queue": [
                 {"type": key[0], "status": key[1], "count": count}
                 for key, count in sorted(queue_counts.items())
@@ -2996,8 +5409,7 @@ class InMemoryAdvancedReviewRepositoryMixin:
             target = self.policies.get(target_policy_id)
             if (
                 not target
-                or target["status"]
-                not in {ReviewPolicyStatus.ACTIVE.value, ReviewPolicyStatus.RETIRED.value}
+                or target["status"] != ReviewPolicyStatus.ACTIVE.value
                 or not _policy_validation_is_current(target)
             ):
                 raise ValueError(ArtifactErrorCode.REVIEW_POLICY_INVALID.value)
@@ -3005,6 +5417,37 @@ class InMemoryAdvancedReviewRepositoryMixin:
             if previous_policy_id == target_policy_id:
                 raise ValueError(ArtifactErrorCode.ARTIFACT_POLICY_SNAPSHOT_CONFLICT.value)
             previous = self.policies.get(previous_policy_id)
+            now_dt = datetime.now(UTC)
+            now = now_dt.isoformat().replace("+00:00", "Z")
+            for req in self.external_review_requests.values():
+                if req["artifact_id"] == artifact_id and req["request_state"] == "active":
+                    req.update(
+                        {
+                            "request_state": "cancelled",
+                            "phase": "cancelled",
+                            "terminal_status": "cancelled",
+                            "terminal_reason": "policy_migrated",
+                            "finished_at": now_dt,
+                            "next_reconcile_at": None,
+                            "updated_at": now_dt,
+                        }
+                    )
+            for job in self.jobs.values():
+                if (
+                    job.get("artifact_id") == artifact_id
+                    and job.get("type") in REVIEW_JOB_TYPES
+                    and job.get("status") in {JobStatus.QUEUED.value, JobStatus.RUNNING.value}
+                    and job.get("stage_name") != "runtime:shadow"
+                ):
+                    job.update(
+                        {
+                            "status": JobStatus.CANCELLED.value,
+                            "lease_owner": None,
+                            "lease_expires_at": None,
+                            "completed_at": now,
+                            "updated_at": now,
+                        }
+                    )
             migration = {
                 "from_policy_version_id": previous_policy_id or None,
                 "from_policy_sha256": str(previous["policy_sha256"]) if previous else "",
@@ -3030,7 +5473,7 @@ class InMemoryAdvancedReviewRepositoryMixin:
                 "coverage_sha256": "",
                 "metadata": {"policy_migration": deepcopy(migration)},
                 "idempotency_key": idempotency_key,
-                "created_at": _utc_now(),
+                "created_at": now,
             }
             self.decisions[decision["id"]] = decision
             artifact["policy_version_id"] = target_policy_id
@@ -3039,7 +5482,7 @@ class InMemoryAdvancedReviewRepositoryMixin:
                 "policy_migration": migration,
             }
             artifact["automated_review_completed_at"] = None
-            artifact["updated_at"] = _utc_now()
+            artifact["updated_at"] = now
             return deepcopy(artifact)
 
     async def update_artifact_review_coverage(
