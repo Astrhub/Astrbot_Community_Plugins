@@ -561,7 +561,30 @@ def test_e2e_single_slot_queueing_reconcile_timeouts_and_429_backoff(
     asyncio.run(scenario())
 
 
-def test_e2e_eight_review_outcome_vectors_and_routing(
+def test_e2e_queue_timeout_after_reviewer_loses_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario() -> None:
+        async with open_e2e_harness(tmp_path, monkeypatch) as h:
+            await h.activate_compatible_policy(policy_payload=_auto_approve_policy_payload())
+            _, artifact, _ = await h.register_and_upload(version="v7.0.0")
+            request = await h.drive_to_dispatched(artifact["id"])
+            request_id = request["request_id"]
+            h.peer.reconcile_overrides[request_id] = 404
+            deadline = _parse_ts(request["queue_deadline_at"])
+            h.clock.advance((deadline - h.clock.now()).total_seconds() + 1)
+            await h.run_jobs_until_idle()
+
+            updated = await h.worker_repo.get_artifact(artifact["id"])
+            assert updated is not None and updated["review_status"] == "pending_review"
+            closed = await h.worker_repo.get_external_review_request(request_id)
+            assert closed is not None and closed["request_state"] == "terminal"
+            assert closed["terminal_status"] == "queue_timeout"
+
+    asyncio.run(scenario())
+
+
+def test_e2e_review_outcome_vectors_and_routing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -779,25 +802,7 @@ def test_e2e_eight_review_outcome_vectors_and_routing(
             )
             assert art_v61["review_status"] == "rejected"
 
-            # 7. 超时关单：推进时钟超 queue_deadline_at -> queue_timeout -> pending_review。
-            _, art_v70_init, _ = await h.register_and_upload(
-                plugin_name=PLUGIN_NAME,
-                version="v7.0.0",
-                main_source=_MULTILINE_SAFE_SOURCE,
-                existing_plugin_id=plugin["id"],
-            )
-            req_v70 = await h.drive_to_dispatched(art_v70_init["id"])
-            h.peer.reconcile_overrides[req_v70["request_id"]] = 404
-            h.clock.advance(130)
-            await h.run_jobs_until_idle()
-            art_v70 = await h.worker_repo.get_artifact(art_v70_init["id"])
-            assert art_v70 is not None and art_v70["review_status"] == "pending_review"
-            req_v70_after = await h.worker_repo.get_external_review_request(req_v70["request_id"])
-            assert req_v70_after is not None
-            assert req_v70_after["request_state"] == "terminal"
-            assert req_v70_after["terminal_status"] == "queue_timeout"
-
-            # 8. 暂时性服务故障与限次重试：transient_service_error (reviewer_internal_error)。
+            # 暂时性服务故障只在原始期限和重试预算内重新派发。
             _, art_v80_init, _ = await h.register_and_upload(
                 plugin_name=PLUGIN_NAME,
                 version="v8.0.0",
@@ -837,6 +842,7 @@ def test_e2e_eight_review_outcome_vectors_and_routing(
             assert reqs_after_1[0]["superseded_by_request_id"] == reqs_after_1[1]["request_id"]
             # 严格核对 attempt=2 继承 attempt=1 的原 deadline_at。
             assert _parse_ts(reqs_after_1[1]["deadline_at"]) == orig_deadline_at
+            assert h.clock.now() < _parse_ts(reqs_after_1[1]["queue_deadline_at"])
 
             # 派发 attempt=2 并再次返回 transient_service_error（达 max_attempts=2）。
             req_v80_2 = await h.drive_to_dispatched(art_v80_init["id"])

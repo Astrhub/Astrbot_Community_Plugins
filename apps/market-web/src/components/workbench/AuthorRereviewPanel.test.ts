@@ -143,7 +143,7 @@ describe("owner source review", () => {
     expect(uploadBtn.attributes("disabled")).toBeUndefined();
 
     await uploadBtn.trigger("click");
-    await flushPromises();
+    await vi.waitFor(() => expect(wrapper.emitted("completed")).toHaveLength(2));
     expect(fetchMock).toHaveBeenNthCalledWith(
       2,
       expect.stringMatching(/\/plugins\/plugin-1\/artifacts\/upload$/),
@@ -153,7 +153,6 @@ describe("owner source review", () => {
     expect(form.get("mode")).toBe("upload_new");
     expect(form.get("target_artifact_id")).toBe("zip-old");
     expect(form.get("file")).toBe(nextFile);
-    expect(wrapper.emitted("completed")).toHaveLength(2);
     wrapper.unmount();
   });
 
