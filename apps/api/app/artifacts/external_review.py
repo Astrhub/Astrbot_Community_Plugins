@@ -1315,17 +1315,12 @@ def _parse_protocol_error(response: httpx.Response) -> ProtocolError | None:
 
 
 def _parse_retry_after(response: httpx.Response, proto: ProtocolError | None) -> int | None:
-    header_val = response.headers.get("retry-after", "").strip()
-    if header_val:
-        try:
-            seconds = int(header_val)
-            if 1 <= seconds <= 3600:
-                return seconds
-        except ValueError:
-            pass
-    if proto is not None and proto.retry_after_seconds is not None:
-        return proto.retry_after_seconds
-    return None
+    fallback = proto.retry_after_seconds if proto is not None else None
+    try:
+        seconds = int(response.headers.get("retry-after", "0"))
+    except ValueError:
+        return fallback
+    return seconds if 1 <= seconds <= 3600 else fallback
 
 
 def _utc_dt(value: Any) -> datetime | None:

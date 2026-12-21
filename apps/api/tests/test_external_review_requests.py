@@ -6,8 +6,11 @@ import os
 from datetime import UTC, datetime, timedelta
 
 import asyncpg
+import httpx
 import pytest
 
+from app.artifacts.external_review import _parse_retry_after
+from app.artifacts.external_review_contract import ProtocolError
 from app.artifacts.models import (
     ExternalReviewPhase,
     ExternalReviewRequestState,
@@ -53,6 +56,19 @@ def _report_payload(request_id: str, artifact_id: str, *, sequence: int, body: b
         "body": body,
         "body_sha256": hashlib.sha256(body).hexdigest(),
     }
+
+
+@pytest.mark.parametrize(
+    ("header", "expected"), [("1", 1), ("3600", 3600), ("0", 17), ("3601", 17), ("busy", 17)]
+)
+def test_retry_after_prefers_valid_header_over_protocol_delay(header: str, expected: int) -> None:
+    response = httpx.Response(429, headers={"Retry-After": header})
+    error = ProtocolError(error_code="rate_limited", retry_after_seconds=17)
+    assert _parse_retry_after(response, error) == expected
+
+
+def test_retry_after_without_usable_delay_leaves_backoff_to_worker() -> None:
+    assert _parse_retry_after(httpx.Response(429), None) is None
 
 
 def test_external_review_enum_values_are_exposed() -> None:

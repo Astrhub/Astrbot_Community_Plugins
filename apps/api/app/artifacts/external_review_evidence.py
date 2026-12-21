@@ -1451,8 +1451,6 @@ def _deterministic_run_id(request_id: str, attempt: int, stage_key: str) -> str:
 
 
 def _canonical_sha256(value: Any) -> str:
-    import json
-
     encoded = json.dumps(
         value,
         ensure_ascii=True,
