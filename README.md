@@ -148,9 +148,10 @@ docker compose restart app
 docker compose down
 ```
 
-如需启用不可变插件包审查与 CDN 分发，请为 API 与 Worker 使用分离的环境文件：先从 [deploy/compose/artifact-worker.env.example](deploy/compose/artifact-worker.env.example) 复制一份不入库的私有配置，填好数据库、存储、CDN 和 `EXTERNAL_REVIEW_*` 对端/签名配置并将 `ARTIFACTS_ENABLED=true`，再启动 `artifacts` profile：
+启用不可变插件包审查与 CDN 时，分别复制 [API](deploy/compose/api.env.example) 和 [Worker](deploy/compose/artifact-worker.env.example) 模板到不入库的配置文件。两端都设置 `ARTIFACTS_ENABLED=true` 和 `ARTIFACT_ADVANCED_REVIEW_ENABLED=true`，填写数据库、存储、CDN 与对端公钥配置。仅在 Worker 配置派发地址、回调地址和签名私钥，再启动 `artifacts` profile：
 
 ```bash
+API_ENV_FILE=/etc/astrbot-community-plugins/api.env \
 ARTIFACT_WORKER_ENV_FILE=/etc/astrbot-community-plugins/artifact-worker.env \
   docker compose --profile artifacts up -d --build
 docker compose logs -f artifact-worker

@@ -8,11 +8,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from ..config import (
-    ArtifactSettings,
-    Settings,
-    runtime_image_digest,
-)
+from ..config import ArtifactSettings, Settings
 from ..object_storage.models import StoragePurpose
 from .archive import ArchivePrechecker
 from .github_source import GithubSourceClient, RepositoryTokenLoader
@@ -124,11 +120,6 @@ class ArtifactRuntime:
                     worker_id=identity,
                     lease_seconds=self.config.job_lease_seconds,
                 )
-                runtime_digest = ""
-                if self.config.review.runtime_container_image:
-                    runtime_digest = runtime_image_digest(
-                        self.config.review.runtime_container_image
-                    )
                 job_runner = ArtifactJobRunner(
                     repository=repository,
                     storage=storage,
@@ -139,7 +130,7 @@ class ArtifactRuntime:
                     notification_dispatcher=notifications,
                     advanced_review_enabled=self.config.review.enabled,
                     auto_approve_enabled=self.config.review.auto_approve_enabled,
-                    runtime_image_digest=runtime_digest,
+                    runtime_image_digest=self.config.external_review.runtime_image_digest,
                     publication_authorizer=PublicationAuthorizationClient(
                         self.settings.artifact_authorization_url,
                         self.settings.artifact_authorization_token,
@@ -366,6 +357,14 @@ class ArtifactRuntime:
             policy,
             now=now,
         )
+        if policy.metadata_runtime and not self.config.external_review.runtime_image_digest:
+            issues.append(
+                {
+                    "path": "metadata_runtime",
+                    "code": "runtime_image_digest_missing",
+                    "message": "Configure EXTERNAL_REVIEW_RUNTIME_IMAGE_DIGEST on API and worker",
+                }
+            )
         if not self.config.review.enabled:
             issues.append(
                 {

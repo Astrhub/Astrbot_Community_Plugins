@@ -2,7 +2,7 @@
   "files": [
     {
       "path": "README.md",
-      "sha256": "1e9e20dbe0b6484a5bb154fa8d90a77b496f688f07aad9fe2011cd674b250f66"
+      "sha256": "5ae7230e8db6c28b809bab526096c34e2f3641a81d3ba08833e6a434dccb5b87"
     },
     {
       "path": "examples/callback-result-applied-with-reason.json",
@@ -150,7 +150,7 @@
     },
     {
       "path": "parameters.md",
-      "sha256": "9404d88a37e255d2342a05c463c447e1003e5c6d5949c605a6ffc7a4ac3fa041"
+      "sha256": "bbce107d8157443522e8a09a43b6080b5f79f69aba9ca8be58afd690fee26dbf"
     },
     {
       "path": "samples/base.zip",

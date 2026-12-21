@@ -31,7 +31,7 @@ from app.artifacts.policy import parse_review_policy, review_policy_sha256
 from app.artifacts.repository import InMemoryArtifactRepository
 from app.artifacts.routing_evaluator import RouteKind, RoutingEvaluator
 from app.artifacts.stages import DiffGraphStage, StageContext
-from app.artifacts.stages.precheck import PrecheckStage
+from app.artifacts.runtime import build_artifact_runtime
 from app.artifacts.storage import LocalArtifactStorage
 from app.config import load_settings
 from app.store import InMemoryMarketStore
@@ -221,7 +221,16 @@ def test_zip_snapshot_drives_external_dispatch_materialization_and_route(
                 logger=logging.getLogger(__name__),
             )
 
-        precheck = PrecheckStage(advanced_review_enabled=True, image_digest=DIGEST)
+        settings = load_settings({
+            "ARTIFACTS_ENABLED": "true",
+            "DATABASE_URL": "postgresql://example.invalid/market",
+            "ARTIFACT_CDN_BASE_URL": "https://cdn.example.test",
+            "ARTIFACT_LOCAL_ROOT": str(tmp_path),
+            "EXTERNAL_REVIEW_RUNTIME_IMAGE_DIGEST": DIGEST,
+        })
+        runtime = build_artifact_runtime(settings, store)
+        await runtime.start(store)
+        precheck = runtime.job_runner._review_stages["precheck"]
         precheck.directory.get = AsyncMock(return_value=INDEX)
         pre = await precheck.execute(ctx({"id": "pre", "type": "precheck", "attempts": 1}))
         assert pre.kind.value == "completed"

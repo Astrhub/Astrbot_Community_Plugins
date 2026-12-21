@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.artifacts.models import JobType
@@ -12,6 +13,18 @@ from app.artifacts.runtime import build_artifact_runtime
 from app.config import load_settings
 from app.main import create_app
 from app.store import InMemoryMarketStore
+
+
+def test_external_review_deployment_validation(tmp_path) -> None:
+    assert load_settings({}).artifacts.external_review.heartbeat_max_bytes == 16384
+    for name, value in (
+        ("EXTERNAL_REVIEW_HEARTBEAT_MAX_BYTES", "16385"),
+        ("EXTERNAL_REVIEW_RUNTIME_IMAGE_DIGEST", "latest"),
+        ("EXTERNAL_REVIEW_SIGNING_PRIVATE_KEY_PATH", str(tmp_path / "missing.pem")),
+        ("EXTERNAL_REVIEW_PEER_PUBLIC_KEYS", '{"reviewer":{"key":"/missing.pub"}}'),
+    ):
+        with pytest.raises(ValueError, match=name):
+            load_settings({name: value})
 
 
 def test_artifact_settings_are_disabled_and_redacted_by_default() -> None:

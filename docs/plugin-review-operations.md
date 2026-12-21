@@ -14,6 +14,8 @@
 
 API 与 `artifact-worker` 必须使用各自独立的环境文件（模板见 `deploy/compose/` 与 `deploy/systemd/`），`EXTERNAL_REVIEW_SIGNING_PRIVATE_KEY*` 仅配置在 `artifact-worker` 侧用于签发派发与补查请求，真实密钥由部署平台的密钥管理机制注入，切勿提交到代码仓库。
 
+启用审查时两端都设置 `ARTIFACTS_ENABLED=true` 和 `ARTIFACT_ADVANCED_REVIEW_ENABLED=true`。Worker 在领取任务前检查开关和派发配置。两端的 `ARTIFACT_AUTO_APPROVE_ENABLED` 应保持一致，默认关闭；Worker 仅在该开关和绑定策略均允许、正式运行目标与 OSV 依赖检查成对通过且其他门槛满足时自动批准。旧本地 LLM、分类和 ClamAV 开关不能用于新策略。
+
 ### systemd 隔离基线
 
 裸机部署应为 API 与 `artifact-worker` 分别创建无登录权限的系统用户（`astrbot-market-api`、`astrbot-market-worker`），并通过共享组 `astrbot-market` 控制隔离存储目录权限：

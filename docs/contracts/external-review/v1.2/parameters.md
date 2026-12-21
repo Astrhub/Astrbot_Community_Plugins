@@ -24,6 +24,7 @@
 
 | 环境变量 | 初始值 | 依据 |
 | --- | --- | --- |
+| `EXTERNAL_REVIEW_RUNTIME_IMAGE_DIGEST` | 空 | 动态选版时 API 与 Worker 必填，与外部运行镜像的 sha256 摘要一致 |
 | `EXTERNAL_REVIEW_QUEUE_TIMEOUT_SECONDS` | 1800 | 协议给定的排队超时初始值 |
 | `EXTERNAL_REVIEW_EXECUTION_TIMEOUT_SECONDS` | 300 | 协议给定的执行超时初始值；必须小于排队超时 |
 | `EXTERNAL_REVIEW_HEARTBEAT_INTERVAL_SECONDS` | 15 | 协议给定的心跳间隔初始值 |
@@ -32,10 +33,10 @@
 | `EXTERNAL_REVIEW_MAX_ATTEMPTS` | 2 | 单个制品的审查请求尝试次数上限。暂时性故障只允许一次重试，避免审查端持续故障时无限重派 |
 | `EXTERNAL_REVIEW_RECONCILE_INTERVAL_SECONDS` | 15 | 补查起始间隔，与心跳间隔相同，使一次失联在一个间隔内被发现 |
 | `EXTERNAL_REVIEW_RECONCILE_BACKOFF_MAX_SECONDS` | 120 | 补查退避上限；在 2100 秒总期限内最多产生二十余次补查 |
-| `EXTERNAL_REVIEW_MAX_INFLIGHT` | 8 | 主站同时保持在途的审查请求数。审查端默认单执行槽，超出的请求在审查端排队，该值只限制主站一次压过去的数据量 |
+| `EXTERNAL_REVIEW_MAX_INFLIGHT` | 8 | Worker 共享的外部派发上限，包含发送中、远端排队和运行中的请求，超出时在本地等待 |
 | `EXTERNAL_REVIEW_HTTP_TIMEOUT_SECONDS` | 10 | 单次派发、补查或心跳的 HTTP 超时，独立于任务执行时限 |
-| `EXTERNAL_REVIEW_QUEUE_WAIT_ALERT_SECONDS` | 900 | 排队告警阈值，取排队超时的一半；超过后健康状态显示告警 |
-| `EXTERNAL_REVIEW_PROGRESS_RETENTION_DAYS` | 30 | 非终态报告的保留期，与隔离包默认保留期一致；终态报告随制品长期保留 |
+| `EXTERNAL_REVIEW_QUEUE_WAIT_ALERT_SECONDS` | 900 | API 在工作台显示本地待派发和远端排队超时告警 |
+| `EXTERNAL_REVIEW_PROGRESS_RETENTION_DAYS` | 30 | Worker 按接收时间清理已结束请求的非终态报告；活动请求和终态报告保留 |
 
 不随配置变化的规则：`deadline_at` 在首次登记时写入派发报文，之后的补查、重复进度、服务重启和自动重派都不会延长它；排队不消耗执行预算；心跳失联先补查再决定是否重派；队列已满时遵守审查端的 `429 Retry-After`。超时分别记录为 `queue_timeout`、`execution_timeout`、`external_review_timeout`，关单后转人工并保留独立阻断。
 

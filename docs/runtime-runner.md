@@ -20,6 +20,8 @@
 
 ## 按 ZIP 声明选择运行版本
 
+启用 `shadow` 或 `minimum` 前，在 API 与 Worker 设置相同的 `EXTERNAL_REVIEW_RUNTIME_IMAGE_DIGEST=sha256:<64 位小写十六进制>`，使用外部审查端实际运行的探针镜像摘要。未设置时沿用旧 `ARTIFACT_RUNTIME_CONTAINER_IMAGE` 中固定的摘要。缺少摘要时不能激活动态策略，固定目标不受影响。
+
 在审查策略中启用 `runtime` 阶段。默认仍使用策略中的固定 `runtime_targets`；要试跑，在新策略中配置 `metadata_runtime: {mode: shadow, astrbot: 4.30.3, python: '3.12'}`。影子结果（`runtime:shadow`）可在版本详情和运行列表查看，不参与正式路由与审批；`minimum` 目标保留 `coverage.stage_name`、`container_image_digest` 与主站验证产生的 `raw_result.result_valid`。
 
 主站控制面从[官方 PyPI 目录](https://docs.pypi.org/api/index-api/)读取未撤回的稳定版，每个进程缓存 15 分钟。例如 `>=4.16,!=4.16.0,<5` 选择首个满足条件的正式发布；缺省、非字符串和只有上限或排除的声明仅检查满足约束的站点基线。裸版本不是合法范围。预检记录保存原值、选择依据、当时未撤回的稳定版本清单、目录序列号与摘要、版本、Python 和镜像摘要，同包同策略重试不重新选版。

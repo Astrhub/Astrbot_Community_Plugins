@@ -225,7 +225,8 @@ class ExternalReviewSettings:
     queue_wait_alert_seconds: int = 900
     progress_retention_days: int = 30
     callback_max_bytes: int = 1_048_576
-    heartbeat_max_bytes: int = 65_536
+    heartbeat_max_bytes: int = 16_384
+    runtime_image_digest: str = ""
 
     def __post_init__(self) -> None:
         normalized_endpoint = _validate_external_review_endpoint(self.endpoint)
@@ -289,8 +290,12 @@ class ExternalReviewSettings:
             raise ValueError("EXTERNAL_REVIEW_PROGRESS_RETENTION_DAYS must be positive")
         if self.callback_max_bytes < 1024:
             raise ValueError("EXTERNAL_REVIEW_CALLBACK_MAX_BYTES must be at least 1024")
-        if self.heartbeat_max_bytes < 1024:
-            raise ValueError("EXTERNAL_REVIEW_HEARTBEAT_MAX_BYTES must be at least 1024")
+        if not 1024 <= self.heartbeat_max_bytes <= 16_384:
+            raise ValueError("EXTERNAL_REVIEW_HEARTBEAT_MAX_BYTES must be between 1024 and 16384")
+        if self.runtime_image_digest and not re.fullmatch(
+            r"sha256:[a-f0-9]{64}", self.runtime_image_digest
+        ):
+            raise ValueError("EXTERNAL_REVIEW_RUNTIME_IMAGE_DIGEST must be a sha256 digest")
 
     @property
     def configured(self) -> bool:
@@ -727,7 +732,10 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
                 1, _int(merged.get("ARTIFACT_QUARANTINE_RETENTION_DAYS"), 30)
             ),
             review=ArtifactReviewSettings(
-                enabled=_bool(merged.get("ARTIFACT_ADVANCED_REVIEW_ENABLED")),
+                enabled=_bool(
+                    merged.get("ARTIFACT_ADVANCED_REVIEW_ENABLED"),
+                    default=_bool(merged.get("ARTIFACTS_ENABLED")),
+                ),
                 auto_approve_enabled=_bool(
                     merged.get("ARTIFACT_AUTO_APPROVE_ENABLED"),
                     default=False,
@@ -958,16 +966,24 @@ def _load_external_review_settings(env: Mapping[str, str]) -> ExternalReviewSett
     if resolved_private_key:
         from .artifacts.external_review_signing import load_private_key
 
-        load_private_key(resolved_private_key)
+        try:
+            load_private_key(resolved_private_key)
+        except (OSError, ValueError, TypeError) as exc:
+            raise ValueError("Invalid EXTERNAL_REVIEW_SIGNING_PRIVATE_KEY") from exc
     if parsed_peers:
         from .artifacts.external_review_signing import load_public_key
 
         for peer_keys in parsed_peers.values():
             for material in peer_keys.values():
-                load_public_key(material)
+                try:
+                    load_public_key(material)
+                except (OSError, ValueError, TypeError) as exc:
+                    raise ValueError("Invalid EXTERNAL_REVIEW_PEER_PUBLIC_KEYS entry") from exc
 
     return ExternalReviewSettings(
         endpoint=env.get("EXTERNAL_REVIEW_ENDPOINT", ""),
+        runtime_image_digest=env.get("EXTERNAL_REVIEW_RUNTIME_IMAGE_DIGEST", "").strip()
+        or runtime_image_digest(env.get("ARTIFACT_RUNTIME_CONTAINER_IMAGE", "")),
         callback_url=env.get("EXTERNAL_REVIEW_CALLBACK_URL", ""),
         reviewer_id=reviewer_id,
         signing_key_id=env.get("EXTERNAL_REVIEW_SIGNING_KEY_ID", ""),
@@ -1041,7 +1057,7 @@ def _load_external_review_settings(env: Mapping[str, str]) -> ExternalReviewSett
         ),
         heartbeat_max_bytes=_strict_int(
             env.get("EXTERNAL_REVIEW_HEARTBEAT_MAX_BYTES"),
-            65_536,
+            16_384,
             "EXTERNAL_REVIEW_HEARTBEAT_MAX_BYTES",
         ),
     )
