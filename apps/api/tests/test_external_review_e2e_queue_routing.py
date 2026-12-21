@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from app.artifacts.external_review_contract import CheckId
 from app.artifacts.models import JobType
 from external_review_peer import build_outcome_report, build_progress_report
 from test_external_review_e2e_protocol import (
@@ -455,8 +457,22 @@ def test_e2e_eight_review_outcome_vectors_and_routing(
                     request=peer_state.request,
                     sequence=2,
                     error_code=error_code,
+                    finding_file_sha256=hashlib.sha256(_MULTILINE_SAFE_SOURCE.encode()).hexdigest(),
                     now=h.clock.now(),
                 )
+                if scenario_name == "py006_confirmed":
+                    original = report.findings[0]
+                    unrelated = original.model_copy(update={
+                        "message": "response_body_to_exec",
+                        "evidence_excerpt": "flow_confirmed=true",
+                    })
+                    model = original.model_copy(update={
+                        "check_id": CheckId.TRIAGE_SMALL_LLM,
+                        "message": "model suggestion",
+                        "deterministic": False,
+                        "confidence": 0.9,
+                    })
+                    report = report.model_copy(update={"findings": (original, unrelated, model)})
                 cb = await h.peer.send_callback(
                     report,
                     request_id=req_id,
@@ -538,11 +554,15 @@ def test_e2e_eight_review_outcome_vectors_and_routing(
             )
             assert art_v21["review_status"] == "rejected"
             findings_v21 = await h.worker_repo.list_findings(art_v21["id"])
-            py006_v21 = [f for f in findings_v21 if f["rule_id"] == "PY006"]
+            py006_v21 = [f for f in findings_v21 if f["rule_id"] == "PY006" and f["deterministic"]]
             assert len(py006_v21) == 1
             assert py006_v21[0]["severity"] == "critical"
             assert py006_v21[0]["deterministic"] is True
 
+            # 同一报告的其他静态发现和模型发现不能借用已确认的数据流。
+            others = [f for f in findings_v21 if f["rule_id"] == "PY006" and not f["deterministic"]]
+            assert {f["source"] for f in others} == {"static", "llm"}
+            assert all(f["severity"] == "medium" for f in others)
             # 2c. PY006 未确认共现：py006_cooccurrence (v2.2.0) -> medium, deterministic=False -> pending_review。
             _, art_v22, _ = await submit_and_callback(
                 version="v2.2.0",

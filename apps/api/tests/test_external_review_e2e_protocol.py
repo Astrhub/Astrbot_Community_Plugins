@@ -361,6 +361,7 @@ class E2EHarness:
             poll_seconds=self.settings.artifacts.worker_poll_seconds,
             notification_dispatcher=dispatcher,
             advanced_review_enabled=True,
+            auto_approve_enabled=self.settings.artifacts.review.auto_approve_enabled,
             publication_authorizer=PublicationAuthorizationClient(
                 self.market.base_url,
                 self.settings.artifact_authorization_token,
@@ -645,6 +646,7 @@ async def open_e2e_harness(
             "ARTIFACT_CDN_BASE_URL": "https://cdn.example.test",
             "ARTIFACT_SUBMISSION_RPM": "0",
             "ARTIFACT_ADVANCED_REVIEW_ENABLED": "true",
+            "ARTIFACT_AUTO_APPROVE_ENABLED": "true",
             "ARTIFACT_AUTHORIZATION_TOKEN": secrets.token_hex(32),
             "ARTIFACT_REVIEW_MAINTENANCE": "true" if maintenance else "false",
             "EXTERNAL_REVIEW_ENDPOINT": peer_cm.base_url,
@@ -722,6 +724,7 @@ async def open_e2e_harness(
             poll_seconds=settings.artifacts.worker_poll_seconds,
             notification_dispatcher=dispatcher,
             advanced_review_enabled=True,
+            auto_approve_enabled=settings.artifacts.review.auto_approve_enabled,
             publication_authorizer=PublicationAuthorizationClient(
                 market_cm.base_url,
                 settings.artifact_authorization_token,

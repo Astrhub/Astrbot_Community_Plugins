@@ -1404,7 +1404,9 @@ def build_outcome_report(
                 line_start=12,
                 line_end=14,
                 file_sha256=finding_file_sha256,
-                evidence_excerpt="flow_confirmed=true; 响应来源：resp.text -> 执行入口：exec(code)",
+                evidence_excerpt=(
+                    '{"source":"response_body","source_line":12,"sink":"execution","sink_line":14}'
+                ),
                 deterministic=True,
             )
         )

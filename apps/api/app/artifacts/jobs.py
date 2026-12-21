@@ -33,7 +33,7 @@ from .external_review_contract import (
     body_sha256,
 )
 from .metadata_runtime import INDEX_FAILURE_TTL, SHADOW_STAGE, precheck_selection
-from .models import JobType, PublicationStatus, ReviewStatus, TERMINAL_REVIEW_STATUSES
+from .models import JobType, PublicationStatus, ReviewStatus
 from .notifications import ArtifactNotificationDispatcher
 from .orchestration import ReviewOrchestrator, StageToolSnapshot, review_run_type_for_job
 from .policy import ReviewPolicyStage, parse_review_policy
@@ -63,7 +63,6 @@ from .whitelist import (
 
 LOGGER = logging.getLogger(__name__)
 ARTIFACT_WORKER_VERSION = "artifact-worker-v1"
-_TERMINAL_REVIEW_STATUS_VALUES = frozenset(status.value for status in TERMINAL_REVIEW_STATUSES)
 
 
 class JobExecutionError(RuntimeError):
@@ -94,6 +93,7 @@ class ArtifactJobRunner:
         poll_seconds: int,
         notification_dispatcher: ArtifactNotificationDispatcher | None = None,
         advanced_review_enabled: bool = False,
+        auto_approve_enabled: bool = False,
         review_stages: Mapping[str, ReviewStage] | None = None,
         review_orchestrator: ReviewOrchestrator | None = None,
         runtime_image_digest: str = "",
@@ -151,7 +151,7 @@ class ArtifactJobRunner:
                 image_digest=runtime_image_digest,
             ),
             DiffGraphStage(ArtifactDiffService()),
-            RoutingStage(),
+            RoutingStage(auto_approve_enabled=auto_approve_enabled),
         ]
         self._review_stages = (
             dict(review_stages)
@@ -222,9 +222,13 @@ class ArtifactJobRunner:
         if self.notification_dispatcher is not None:
             self.notification_dispatcher.rebind_store(store)
 
-    def configure_advanced_review(self, enabled: bool) -> None:
+    def configure_advanced_review(
+        self, enabled: bool, *, auto_approve_enabled: bool = False
+    ) -> None:
         self.advanced_review_enabled = bool(enabled)
         for stage in self._review_stages.values():
+            if isinstance(stage, RoutingStage):
+                stage.auto_approve_enabled = auto_approve_enabled
             if hasattr(stage, "advanced_review_enabled"):
                 stage.advanced_review_enabled = bool(enabled)
 

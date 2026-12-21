@@ -138,6 +138,7 @@ class ArtifactRuntime:
                     poll_seconds=self.config.worker_poll_seconds,
                     notification_dispatcher=notifications,
                     advanced_review_enabled=self.config.review.enabled,
+                    auto_approve_enabled=self.config.review.auto_approve_enabled,
                     runtime_image_digest=runtime_digest,
                     publication_authorizer=PublicationAuthorizationClient(
                         self.settings.artifact_authorization_url,
@@ -187,7 +188,10 @@ class ArtifactRuntime:
         if dispatcher is not None:
             dispatcher.settings = settings
         if self.job_runner is not None:
-            self.job_runner.configure_advanced_review(self.config.review.enabled)
+            self.job_runner.configure_advanced_review(
+                self.config.review.enabled,
+                auto_approve_enabled=self.config.review.auto_approve_enabled,
+            )
             update_ext = getattr(self.job_runner, "update_external_review_settings", None)
             if update_ext is not None:
                 update_ext(self.config.external_review)

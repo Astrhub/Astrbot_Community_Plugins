@@ -193,6 +193,22 @@ def test_clean_result_still_requires_manual_review_when_auto_approve_is_disabled
     assert len(result.coverage_sha256) == 64
 
 
+def test_external_runtime_requires_matching_osv_even_with_dependency_disabled() -> None:
+    policy = _policy(auto_approve=True)
+    runs = _runs()
+    runs[1]["coverage"]["target_role"] = "fixed"
+    assert _evaluate(policy=policy, runs=runs).kind is RouteKind.MANUAL_REVIEW
+    runs.append(_dependency_run(sbom_sha256="f" * 64))
+    assert _evaluate(policy=policy, runs=runs).kind is RouteKind.MANUAL_REVIEW
+    runs[-1] = _dependency_run()
+    assert _evaluate(policy=policy, runs=runs).kind is RouteKind.AUTO_APPROVE
+    disabled = RoutingEvaluator().evaluate(
+        artifact=_artifact(), policy=policy, runs=runs, findings=[], auto_approve_enabled=False
+    )
+    assert disabled.kind is RouteKind.MANUAL_REVIEW
+    assert disabled.reason_codes == ("auto_approve_disabled",)
+
+
 def test_clean_complete_runtime_and_dependency_policy_can_auto_approve() -> None:
     policy = _policy(
         auto_approve=True,
@@ -916,7 +932,7 @@ def test_routing_stage_blocks_auto_approve_for_retired_policy_snapshot(tmp_path:
         repository, artifact, policy, _ = await _repository_fixture(
             auto_approve=True, retired_stage=True
         )
-        outcome = await RoutingStage().execute(
+        outcome = await RoutingStage(auto_approve_enabled=True).execute(
             _stage_context(
                 repository,
                 LocalArtifactStorage(tmp_path, "https://cdn.example.test"),
@@ -1145,7 +1161,9 @@ def test_routing_stage_auto_approve_is_recoverable_after_job_ack_loss(tmp_path: 
     async def scenario() -> tuple[Any, Any, dict[str, Any], list[Any], list[Any], list[Any]]:
         repository, artifact, policy, _ = await _repository_fixture(auto_approve=True)
         storage = LocalArtifactStorage(tmp_path, "https://cdn.example.test")
-        first = await RoutingStage().execute(_stage_context(repository, storage, artifact, policy))
+        first = await RoutingStage(auto_approve_enabled=True).execute(
+            _stage_context(repository, storage, artifact, policy)
+        )
         current = await repository.get_artifact(artifact["id"])
         assert current is not None
         recovered = await RoutingStage().execute(

@@ -17,8 +17,11 @@ _TERMINAL_STATUS_VALUES = frozenset(status.value for status in TERMINAL_REVIEW_S
 class RoutingStage:
     job_type = JobType.ROUTE_REVIEW.value
 
-    def __init__(self, evaluator: RoutingEvaluator | None = None) -> None:
+    def __init__(
+        self, evaluator: RoutingEvaluator | None = None, *, auto_approve_enabled: bool = False
+    ) -> None:
         self.evaluator = evaluator or RoutingEvaluator()
+        self.auto_approve_enabled = auto_approve_enabled
 
     async def execute(self, context: StageContext) -> StageOutcome:
         artifact_id = str(context.artifact["id"])
@@ -33,7 +36,7 @@ class RoutingStage:
         invalid = _validate_snapshot(context)
         if invalid is not None:
             return invalid
-        recovered = await _recovered_outcome(context, self.evaluator)
+        recovered = await _recovered_outcome(context, self.evaluator, self.auto_approve_enabled)
         if recovered is not None:
             return recovered
 
@@ -74,6 +77,7 @@ class RoutingStage:
             policy=policy,
             runs=runs,
             findings=findings,
+            auto_approve_enabled=self.auto_approve_enabled,
         )
         evaluation = _enforce_policy_compatibility(evaluation, policy)
 
@@ -90,7 +94,10 @@ class RoutingStage:
                 "policy_version_id": context.artifact.get("policy_version_id"),
                 "input_sha256": evaluation.coverage_sha256,
                 "idempotency_key": f"routing-run:{context.job['id']}:attempt-{context.attempt}",
-                "coverage": {"stage_name": ROUTING_STAGE_NAME},
+                "coverage": {
+                    "stage_name": ROUTING_STAGE_NAME,
+                    "auto_approve_enabled": self.auto_approve_enabled,
+                },
             }
         )
         existing = _terminal_run_outcome(run)
@@ -294,6 +301,7 @@ def _validate_snapshot(context: StageContext) -> StageOutcome | None:
 async def _recovered_outcome(
     context: StageContext,
     evaluator: RoutingEvaluator,
+    auto_approve_enabled: bool,
 ) -> StageOutcome | None:
     status = str(context.artifact.get("review_status") or "")
     if status == ReviewStatus.SCANNING.value:
@@ -321,16 +329,26 @@ async def _recovered_outcome(
     assert context.policy is not None
     policy = parse_review_policy(context.policy.get("policy") or {})
     findings = await context.repository.list_findings(str(context.artifact["id"]))
+    job_run_prefix = f"routing-run:{context.job['id']}:"
+    original_gate = next(
+        (
+            (run.get("coverage") or {}).get("auto_approve_enabled", True)
+            for run in reversed(runs)
+            if run.get("status") == "running"
+            and str(run.get("idempotency_key") or "").startswith(job_run_prefix)
+        ),
+        auto_approve_enabled,
+    )
     evaluation = _enforce_policy_compatibility(
         evaluator.evaluate(
             artifact=context.artifact,
             policy=policy,
             runs=runs,
             findings=findings,
+            auto_approve_enabled=original_gate,
         ),
         policy,
     )
-    job_run_prefix = f"routing-run:{context.job['id']}:"
     interrupted_run = next(
         (
             run

@@ -586,6 +586,15 @@ def retired_policy_issues(policy: ReviewPolicyV1) -> list[dict[str, str]]:
                 "message": "ClamAV scanning has been retired and cannot be enabled",
             }
         )
+    for name in ("llm", "category"):
+        if getattr(policy, name).enabled:
+            issues.append(
+                {
+                    "path": f"{name}.enabled",
+                    "code": f"retired_policy_{name}",
+                    "message": f"Local {name} execution has been retired and cannot be enabled",
+                }
+            )
     return issues
 
 
@@ -593,8 +602,11 @@ def policy_is_external_compatible(policy: ReviewPolicyV1) -> tuple[bool, list[st
     incompatible = [
         stage.value for stage in policy.required_stages if stage in RETIRED_POLICY_STAGES
     ]
-    if policy.malware.clamav and "clamav" not in incompatible:
-        incompatible.append("malware.clamav")
+    for issue in retired_policy_issues(policy):
+        path = issue["path"]
+        if path == "required_stages" or (path == "malware.clamav" and "clamav" in incompatible):
+            continue
+        incompatible.append(path)
     return not incompatible, incompatible
 
 

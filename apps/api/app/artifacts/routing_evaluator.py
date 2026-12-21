@@ -30,16 +30,6 @@ _DETERMINISTIC_GATE_TYPES = {
     ReviewPolicyStage.ARCHIVE_VERIFY.value,
     ReviewPolicyStage.EGRESS_OBSERVATION.value,
 }
-_ADVISORY_RUN_TYPES = frozenset(
-    {
-        ReviewPolicyStage.CATEGORY.value,
-        ReviewPolicyStage.LLM_PACKAGE.value,
-        ReviewPolicyStage.LLM_FILE.value,
-        ReviewPolicyStage.LLM_SUMMARY.value,
-        ReviewPolicyStage.TRIAGE_SMALL_LLM.value,
-        ReviewPolicyStage.OCR_DEEP_REVIEW.value,
-    }
-)
 _INCREMENTAL_SCOPE_STAGES = {
     ReviewPolicyStage.DIFF.value,
     ReviewPolicyStage.IMPORT_GRAPH.value,
@@ -108,6 +98,7 @@ class RoutingEvaluator:
         policy: ReviewPolicyV1,
         runs: Sequence[Mapping[str, Any]],
         findings: Sequence[Mapping[str, Any]],
+        auto_approve_enabled: bool = True,
     ) -> RoutingEvaluation:
         policy_id = str(artifact.get("policy_version_id") or "")
         if not policy_id:
@@ -269,7 +260,7 @@ class RoutingEvaluator:
                 "artifact_review_version_mismatch" if not version_match else "",
                 "finding_requires_manual_review" if manual_findings else "",
             )
-        elif not policy.routing.auto_approve:
+        elif not auto_approve_enabled or not policy.routing.auto_approve:
             kind = RouteKind.MANUAL_REVIEW
             reasons = ("auto_approve_disabled",)
         else:
@@ -349,7 +340,18 @@ def _required_unit_results(
 ) -> tuple[tuple[RoutingUnitResult, ...], tuple[str, ...]]:
     official_targets = runtime_units(policy, selection)
     expected: list[tuple[str, str, str, str, str]] = []
-    for stage in policy.required_stages:
+    stages = list(policy.required_stages)
+    # External runtime probes always include OSV, even for policies predating paired checks.
+    if (
+        ReviewPolicyStage.RUNTIME in stages
+        and ReviewPolicyStage.DEPENDENCY not in stages
+        and any(
+            run.get("type") == "runtime" and (run.get("coverage") or {}).get("target_role")
+            for run in runs
+        )
+    ):
+        stages.append(ReviewPolicyStage.DEPENDENCY)
+    for stage in stages:
         if stage is ReviewPolicyStage.RUNTIME:
             expected.extend(
                 (

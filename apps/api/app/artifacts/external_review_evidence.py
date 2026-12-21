@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import re
 from collections.abc import Mapping, Sequence
@@ -38,14 +39,6 @@ _SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
 _IMAGE_DIGEST_RE = re.compile(r"^sha256:[a-f0-9]{64}$")
 _REASON_RE = re.compile(r"^[a-z0-9][a-z0-9_]{0,95}$")
 _VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:+/-]{0,159}$")
-_FLOW_CONFIRMED_RE = re.compile(
-    r"(?:flow_confirmed\s*[:=]\s*(?:true|1)|response_body_to_exec)",
-    re.IGNORECASE,
-)
-_FLOW_DENIED_RE = re.compile(
-    r"(?:flow_confirmed\s*[:=]\s*(?:false|0)|未确认|unconfirmed)",
-    re.IGNORECASE,
-)
 
 TRANSIENT_RETRYABLE_ERROR_CODES = RETRYABLE_REVIEWER_CODES | frozenset(
     {
@@ -77,16 +70,6 @@ _CHECK_TO_FINDING_SOURCE: dict[CheckId, str] = {
 }
 
 _MODEL_CHECK_IDS = frozenset({CheckId.TRIAGE_SMALL_LLM, CheckId.OCR_DEEP_REVIEW})
-_DETERMINISTIC_CHECK_IDS = frozenset(
-    {
-        CheckId.ARCHIVE_VERIFY,
-        CheckId.STATIC_AST_GRAPH,
-        CheckId.YARA_OFFLINE,
-        CheckId.RUNTIME,
-        CheckId.OSV_DEPENDENCY,
-        CheckId.EGRESS_OBSERVATION,
-    }
-)
 
 _TOOL_TO_COMPONENT: dict[str, str] = {
     "reviewer": "reviewer",
@@ -146,7 +129,6 @@ def materialize_review_report(
     run_lookup: dict[tuple[CheckId, str], dict[str, Any]] = {}
     runtime_checks_by_target: dict[str, RuntimeCheck] = {}
     egress_events_by_id: dict[str, dict[str, Any]] = {}
-    static_flow_confirmed = False
 
     for check in report.checks:
         if isinstance(check, RuntimeCheck):
@@ -154,13 +136,6 @@ def materialize_review_report(
         elif isinstance(check, EgressObservationCheck):
             for event in check.evidence.events:
                 egress_events_by_id[event.event_id] = event.model_dump(mode="json")
-        elif isinstance(check, StaticAstGraphCheck):
-            meta_dict = _meta_dict(check.evidence)
-            static_flow_confirmed = bool(
-                meta_dict.get("flow_confirmed") is True
-                or meta_dict.get("py006_flow_confirmed") is True
-                or str(meta_dict.get("dataflow_proof") or "") == "response_body_to_exec"
-            )
 
     for check in report.checks:
         if isinstance(check, StaticAstGraphCheck):
@@ -267,7 +242,6 @@ def materialize_review_report(
             run=target_run,
             files_by_path=files_by_path,
             egress_events_by_id=egress_events_by_id,
-            static_flow_confirmed=static_flow_confirmed,
             verification_issues=verification_issues,
         )
         fp = str(materialized_finding["fingerprint"])
@@ -1197,21 +1171,11 @@ def _materialize_finding(
     run: Mapping[str, Any],
     files_by_path: Mapping[str, Mapping[str, Any]],
     egress_events_by_id: Mapping[str, Mapping[str, Any]],
-    static_flow_confirmed: bool,
     verification_issues: list[str],
 ) -> dict[str, Any]:
     source = _CHECK_TO_FINDING_SOURCE[finding.check_id]
     severity = finding.severity.value
     deterministic = False if finding.check_id in _MODEL_CHECK_IDS else bool(finding.deterministic)
-
-    if finding.rule_id == "PY006":
-        confirmed = _is_py006_flow_confirmed(finding, static_flow_confirmed=static_flow_confirmed)
-        if confirmed:
-            severity = "critical"
-            deterministic = True
-        else:
-            severity = "medium"
-            deterministic = False
 
     message = redact_llm_text(finding.message, maximum=500)
     suggestion = redact_llm_text(finding.suggestion, maximum=500) if finding.suggestion else ""
@@ -1277,6 +1241,10 @@ def _materialize_finding(
         }
         metadata["file_verification_issue"] = "file_sha256_without_path"
 
+    if finding.rule_id == "PY006":
+        deterministic = _is_py006_flow_confirmed(finding, verified_file_sha256)
+        severity = "critical" if deterministic else "medium"
+
     if finding.target is not None:
         metadata["target"] = finding.target.model_dump(mode="json")
 
@@ -1334,25 +1302,30 @@ def _materialize_finding(
     }
 
 
-def _is_py006_flow_confirmed(
-    finding: ReportFinding,
-    *,
-    static_flow_confirmed: bool,
-) -> bool:
-    if getattr(finding, "flow_confirmed", None) is True:
-        return True
-    excerpt = str(finding.evidence_excerpt or "")
-    msg = str(finding.message or "")
-    combined = f"{excerpt}\n{msg}"
-    if _FLOW_DENIED_RE.search(combined):
+def _is_py006_flow_confirmed(finding: ReportFinding, file_sha256: str | None) -> bool:
+    """Accept only a file-bound static flow witness for this particular finding."""
+    if (
+        finding.check_id is not CheckId.STATIC_AST_GRAPH
+        or finding.category != "download_and_execute"
+        or not file_sha256
+        or finding.file_sha256 != file_sha256
+        or finding.line_start is None
+        or finding.line_end is None
+    ):
         return False
-    if _FLOW_CONFIRMED_RE.search(combined):
-        return True
-    if "响应来源：" in combined and "执行入口：" in combined:
-        return True
-    if static_flow_confirmed and finding.category == "download_and_execute":
-        return True
-    return False
+    try:
+        proof = json.loads(finding.evidence_excerpt)
+    except (ValueError, RecursionError):
+        return False
+    return (
+        isinstance(proof, dict)
+        and proof.get("source") == "response_body"
+        and proof.get("sink") == "execution"
+        and type(proof.get("source_line")) is int
+        and type(proof.get("sink_line")) is int
+        and proof["source_line"] == finding.line_start
+        and proof["sink_line"] == finding.line_end
+    )
 
 
 def _base_run_dict(
