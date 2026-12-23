@@ -15,6 +15,7 @@ from app.artifacts.runner_contract import (
     runtime_result_object_key,
     runtime_sbom_object_key,
     runtime_result_sha256,
+    validate_runtime_result_identity,
 )
 
 
@@ -199,6 +200,19 @@ def test_request_rejects_unknown_fields_and_credential_material() -> None:
     secret["expected_plugin"]["version"] = "Bearer abcdefghijklmnopqrstuvwxyz"
     with pytest.raises(ValidationError, match="credential material"):
         RuntimeDispatchRequest.model_validate(secret)
+
+
+def test_runtime_metadata_matches_only_case_variations() -> None:
+    payload = request_payload()
+    payload["expected_plugin"]["name"] = "astrbot_plugin_Demo"
+    request = RuntimeDispatchRequest.model_validate(payload)
+    result = result_payload()
+    result["smoke"]["metadata"]["name"] = "astrbot_plugin_DEMO"
+    validate_runtime_result_identity(request, build_runtime_dispatch_result(result))
+
+    result["smoke"]["metadata"]["name"] = "astrbot_plugin_other"
+    with pytest.raises(ValueError, match="metadata result does not match"):
+        validate_runtime_result_identity(request, build_runtime_dispatch_result(result))
 
 
 def test_result_hash_roundtrip_detects_any_mutation() -> None:

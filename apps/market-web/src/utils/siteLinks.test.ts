@@ -91,4 +91,21 @@ describe("extractNotificationActions", () => {
     });
     expect(canonicalActionPath("/settings/personal?section=profile")).toBe("/settings/personal");
   });
+  it("maps author page links and strips dangling labels", () => {
+    const fromUrl = extractNotificationActions(
+      "送审已暂停。\n我的插件：https://plugins.eloina.cn/author/Alice",
+      ORIGIN,
+    );
+    expect(fromUrl.body).toBe("送审已暂停。");
+    expect(fromUrl.actions).toEqual([
+      {
+        path: "/author/Alice",
+        url: "https://plugins.eloina.cn/author/Alice",
+        label: "我的插件",
+        presentation: "button",
+      },
+    ]);
+    expect(canonicalActionPath("/author/Alice?extra=1")).toBe("/author/Alice");
+    expect(describeSitePath("/author/")).toBeNull();
+  });
 });

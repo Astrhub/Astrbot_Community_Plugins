@@ -12,7 +12,7 @@ Presentation = Literal["button", "text"]
 
 _URL_PATTERN = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 _DANGLING_LABEL = re.compile(
-    r"(?m)^(?:查看详情|工作台|插件详情|插件审查工作台|审查策略|账号设置|协同管理)[：:]\s*$"
+    r"(?m)^(?:查看详情|工作台|我的插件|插件详情|插件审查工作台|审查策略|账号设置|协同管理)[：:]\s*$"
 )
 _TRAILING_URL_PUNCTUATION = ").,;]。、，）】》"
 
@@ -54,6 +54,8 @@ def describe_site_path(path_and_query: str) -> tuple[str, Presentation] | None:
     parts = pathname.split("/")
     if len(parts) == 4 and parts[1] == "plugin" and parts[2] and parts[3]:
         return ("插件详情", "button")
+    if len(parts) == 3 and parts[1] == "author" and parts[2]:
+        return ("我的插件", "button")
     if pathname == "/settings/personal":
         if query.get("section") == ["collaboration"]:
             return ("协同管理", "button")

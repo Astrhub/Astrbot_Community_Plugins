@@ -17,10 +17,10 @@ import yaml
 from packaging.version import InvalidVersion, Version
 
 from ..config import ArtifactSettings
+from ..plugin_name import PLUGIN_NAME_INVALID_MESSAGE, is_valid_plugin_name
 from .policy import resolve_plugin_category
 
 PRECHECK_RULESET_VERSION = "precheck-v2"
-PLUGIN_NAME_PATTERN = re.compile(r"^astrbot_plugin_[a-z0-9_]+$")
 GITHUB_HOSTS = {"github.com", "www.github.com"}
 NATIVE_SUFFIXES = {
     ".a",
@@ -487,8 +487,8 @@ def _validate_metadata(metadata: dict[str, Any], *, expected_repo: str) -> tuple
             "metadata 缺少必填字段：" + ", ".join(missing),
         )
     name = str(metadata["name"]).strip()
-    if not PLUGIN_NAME_PATTERN.fullmatch(name):
-        raise PrecheckError("plugin_name_invalid", "插件名必须使用 astrbot_plugin_ 小写命名")
+    if not is_valid_plugin_name(name):
+        raise PrecheckError("plugin_name_invalid", PLUGIN_NAME_INVALID_MESSAGE)
     author = str(metadata["author"]).strip()
     if "/" in author or any(ord(ch) < 32 or ord(ch) == 127 for ch in author):
         raise PrecheckError("plugin_author_invalid", "metadata author 不能包含斜杠或控制字符")

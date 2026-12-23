@@ -3105,8 +3105,10 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                 )
         return _record(row)
 
-    async def enqueue_outbox(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        return await self._insert_outbox(self._pool(), payload)
+    async def enqueue_outbox(
+        self, payload: Mapping[str, Any], *, connection: asyncpg.Connection | None = None
+    ) -> dict[str, Any]:
+        return await self._insert_outbox(connection or self._pool(), payload)
 
     @staticmethod
     async def _insert_outbox(

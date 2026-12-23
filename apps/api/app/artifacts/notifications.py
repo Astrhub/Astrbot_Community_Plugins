@@ -6,10 +6,12 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 from ..auth import is_admin, is_core_admin
 from ..config import Settings
+from ..plugin_name import PLUGIN_NAME_INVALID_MESSAGE
+from ..seo_render import canonical_author_username
 from ..site_links import site_action
 from .author_rereview_mail import QUIET_REVIEW_EVENTS, review_email_delivery
 from .mail import send_artifact_status_email
@@ -47,6 +49,12 @@ STATUS_COPY: dict[str, NotificationCopy] = {
         "该版本未通过基础校验，不会进入人工审查，也不会提供插件源 CDN 下载链接；用户仍可选择 GitHub 直连。",
         "基础校验未通过",
         "版本未通过基础校验",
+    ),
+    "cdn_review_blocked": NotificationCopy(
+        "[自动审查] 插件 CDN 送审已暂停",
+        "该版本已停止自动送审。请修正问题后，在「我的插件」中关闭再重新开启 CDN。",
+        "送审已暂停",
+        "请修正问题后，在「我的插件」中关闭再重新开启 CDN",
     ),
     "artifact_pending_review": NotificationCopy(
         "[自动审查] 插件等待人工复核",
@@ -234,7 +242,9 @@ class ArtifactNotificationDispatcher:
         event_type = str(event.get("event_type") or "")
         copy = STATUS_COPY.get(event_type, _DEFAULT_COPY)
         payload = event.get("payload") if isinstance(event.get("payload"), Mapping) else {}
-        subject = await self._notification_subject(event, payload, settings)
+        recipient_id = str(event.get("recipient_user_id") or "")
+        recipient = await self._call_store("get_user_by_id", recipient_id) if recipient_id else None
+        subject = await self._notification_subject(event, payload, settings, recipient)
         if payload.get("suppress_email") is True:
             settings = settings.with_updates(email_provider="disabled")
             subject["metadata"]["email_delivery"] = "suppressed_by_admin_request"
@@ -247,9 +257,16 @@ class ArtifactNotificationDispatcher:
                 f"版本：{subject['version']}",
                 f"状态：{copy.status}",
                 f"原因：{copy.email_reason}",
-                f"工作台：{subject['link']}",
+                f"{subject.get('link_label', '工作台')}：{subject['link']}",
             )
         )
+        if event_type == "cdn_review_blocked":
+            code = subject["metadata"]["error_code"]
+            reason = f"{subject['name']} {subject['version']}：{code}"
+            email_body += f"\n错误代码：{code}"
+            if code == "plugin_name_invalid":
+                reason += f"。{PLUGIN_NAME_INVALID_MESSAGE}"
+                email_body += f"\n{PLUGIN_NAME_INVALID_MESSAGE}"
         evaluation = await self._review_evaluation(event_type, subject["metadata"], payload)
         if evaluation:
             email_body += f"\n审查评价（不影响本次通过）：{evaluation}"
@@ -264,26 +281,23 @@ class ArtifactNotificationDispatcher:
                 "action_path": action.path,
                 "action_label": action.label,
             }
-        recipient_id = str(event.get("recipient_user_id") or "")
-        if recipient_id:
-            recipient = await self._call_store("get_user_by_id", recipient_id)
-            if recipient:
-                await self._notify_user(
-                    recipient,
-                    event_id=str(event["id"]),
-                    event_type=event_type,
-                    title=copy.title,
-                    body=full_body,
-                    email_body=email_body,
-                    settings=settings,
-                    metadata=subject["metadata"],
-                    notification_type=subject["notification_type"],
-                    email_preference=(
-                        "email_notify_unlist"
-                        if event_type in _UNLIST_EVENTS
-                        else "email_notify_plugin_review"
-                    ),
-                )
+        if recipient:
+            await self._notify_user(
+                recipient,
+                event_id=str(event["id"]),
+                event_type=event_type,
+                title=copy.title,
+                body=full_body,
+                email_body=email_body,
+                settings=settings,
+                metadata=subject["metadata"],
+                notification_type=subject["notification_type"],
+                email_preference=(
+                    "email_notify_unlist"
+                    if event_type in _UNLIST_EVENTS
+                    else "email_notify_plugin_review"
+                ),
+            )
 
         notify_admins = (
             event_type == "artifact_pending_review"
@@ -403,6 +417,7 @@ class ArtifactNotificationDispatcher:
         event: Mapping[str, Any],
         payload: Mapping[str, Any],
         settings: Settings,
+        recipient: Mapping[str, Any] | None,
     ) -> dict[str, Any]:
         event_type = str(event.get("event_type") or "")
         if event_type in _POLICY_EVENTS or event.get("aggregate_type") == "review_policy":
@@ -415,6 +430,21 @@ class ArtifactNotificationDispatcher:
                 "link": self._policy_link(settings),
                 "metadata": {"policy_id": policy_id},
                 "notification_type": "review_policy",
+            }
+
+        if event_type == "cdn_review_blocked":
+            owner = canonical_author_username(recipient)
+            path = f"/author/{quote(owner, safe='')}" if owner else "/settings/personal"
+            return {
+                "name": _mail_field(payload.get("plugin_name"), "未知插件"),
+                "version": _mail_field(payload.get("version"), "未知"),
+                "link": f"{settings.web_url.rstrip('/')}{path}",
+                "link_label": "我的插件" if owner else "账号设置",
+                "metadata": {
+                    "plugin_id": event["aggregate_id"],
+                    "error_code": _mail_field(payload.get("error_code"), "cdn_review_unavailable"),
+                },
+                "notification_type": "plugin_cdn",
             }
 
         artifact_id = str(payload.get("artifact_id") or event.get("aggregate_id") or "")

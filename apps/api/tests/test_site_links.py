@@ -111,3 +111,24 @@ def test_extract_stops_url_before_trailing_chinese_text() -> None:
     )
     assert "artifact-1%E3%80%82" not in rendered
     assert 'href="https://plugins.eloina.cn/plugin-workbench?artifact=artifact-1"' in rendered
+
+
+def test_author_page_action_link() -> None:
+    action = site_action(ORIGIN, "/author/Alice?ignored=1")
+    assert action is not None
+    assert action.label == "我的插件"
+    assert action.path == "/author/Alice"
+    assert action.presentation == "button"
+    assert describe_site_path("/author/") is None
+
+    remainder, actions = extract_site_actions(
+        "插件送审已暂停。\n我的插件：https://plugins.eloina.cn/author/Alice",
+        ORIGIN,
+    )
+    assert remainder == "插件送审已暂停。"
+    assert [item.label for item in actions] == ["我的插件"]
+    rendered = render_email_html(
+        "插件送审已暂停。\n我的插件：https://plugins.eloina.cn/author/Alice",
+        ORIGIN,
+    )
+    assert ">我的插件</a>" in rendered

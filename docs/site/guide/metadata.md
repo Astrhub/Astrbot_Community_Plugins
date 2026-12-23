@@ -29,7 +29,7 @@ tags:
 
 | 字段 | 规范与约束 |
 | --- | --- |
-| `name` | 插件唯一标识，必须以 `astrbot_plugin_` 开头，且与插件模块命名保持一致 |
+| `name` | 与插件模块名一致。`astrbot_plugin_` 后接 1 至 96 个英文字母、数字或下划线，首位不能是下划线。允许大小写混用，如 `astrbot_plugin_ScoreEcho`，不支持短横线 |
 | `desc` | 完整描述（当 `desc` 键缺失时兼容读取 `description`；若 `desc` 显式存在但为空，不会回退别名） |
 | `version` | 当前插件版本号（例如 `v1.0.0` 或 `1.0.0`） |
 | `author` | 作者标识，不能包含 `/` 或 ASCII 控制字符 |

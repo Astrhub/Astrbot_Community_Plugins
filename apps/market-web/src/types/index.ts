@@ -173,6 +173,8 @@ export interface Plugin {
   submission_id?: number | string;
   download_url?: string;
   cdn_enabled?: boolean;
+  cdn_state?: string;
+  last_error_code?: string;
   cdn_generation?: number;
   cdn_whitelist?: boolean;
   readme_url?: string;

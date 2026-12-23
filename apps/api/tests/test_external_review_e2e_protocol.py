@@ -857,6 +857,82 @@ async def open_e2e_harness(
         await admin_conn.close()
 
 
+def test_cdn_blocked_notification_and_mixed_case_recovery(tmp_path, monkeypatch):
+    async def scenario() -> None:
+        async with (
+            open_e2e_harness(tmp_path, monkeypatch) as h,
+            httpx.AsyncClient(
+                base_url=h.market.base_url, cookies=h.cookies["developer"], trust_env=False
+            ) as client,
+        ):
+            await h.activate_compatible_policy()
+            name = "astrbot_plugin_ScoreEcho"
+            full_name = f"{OWNER_LOGIN}/{PLUGIN_NAME}"
+            repo = f"https://github.com/{full_name}"
+            response = await client.post(
+                "/v1/plugins/registrations",
+                json={"name": name, "author": OWNER_LOGIN, "desc": "Legacy plugin", "repo": repo},
+            )
+            assert response.status_code == 200, response.text
+            plugin_id = response.json()["plugin"]["id"]
+            subscriptions = CdnSubscriptions(h.worker_store)
+
+            async def queue(version: str, commit: str, package_name: str) -> None:
+                h.github_upstream.archives[full_name, commit] = _build_plugin_zip(
+                    name=package_name, version=version, repo=repo
+                )
+                plugin = await h.worker_store.update_plugin_metadata(
+                    plugin_id, {"repo_version": version}
+                )
+                target = ReviewSource(
+                    repo, "default_branch", "main", commit, repo_external_id=REPO_ID
+                )
+                await subscriptions.queue_version(plugin, target)
+
+            async def run_worker() -> int:
+                return await process_cdn_reviews(
+                    h.worker_app,
+                    repository_loader=lambda url: fetch_publication_repository(h.worker_app, url),
+                )
+
+            await queue("v1.0.0", "1" * 40, "missing_prefix")
+            await h.admin_conn.execute(
+                "ALTER TABLE outbox_events ADD CONSTRAINT reject_notice "
+                "CHECK (event_type <> 'cdn_review_blocked')"
+            )
+            with pytest.raises(asyncpg.CheckViolationError):
+                await run_worker()
+            assert (await subscriptions.get(plugin_id))["state"] == "running"
+            await h.admin_conn.execute("ALTER TABLE outbox_events DROP CONSTRAINT reject_notice")
+            await h.admin_conn.execute(
+                "UPDATE plugin_cdn_review_requests SET lease_until=now()-interval '1 second' "
+                "WHERE plugin_id=$1",
+                plugin_id,
+            )
+            assert sum(await asyncio.gather(run_worker(), run_worker())) == 1
+            blocked = (await client.get("/v1/me/plugins")).json()["items"][0]
+            assert blocked["cdn_state"] == "blocked"
+            assert blocked["last_error_code"] == "plugin_name_invalid"
+            assert not await h.admin_conn.fetchval("SELECT count(*) FROM plugin_artifacts")
+            await h.worker_runner.run_once()
+            notices = (await client.get("/v1/me/notifications")).json()["items"]
+            (notice,) = [item for item in notices if item["type"] == "plugin_cdn"]
+            assert name in notice["body"] and "plugin_name_invalid" in notice["body"]
+            assert notice["metadata"]["action_path"].startswith("/author/")
+
+            await queue("v1.1.0", "2" * 40, name)
+            assert await run_worker() == 1
+            current = (await client.get("/v1/me/plugins")).json()["items"][0]
+            assert current["cdn_state"] == "submitted" and current["last_error_code"] == ""
+            assert current["name"] == name
+            row = await subscriptions.get(plugin_id)
+            request = await h.drive_to_dispatched(row["artifact_id"])
+            assert request["phase"] == "queued"
+            assert json.loads(request["request_body"])["plugin_id"] == name
+
+    asyncio.run(scenario())
+
+
 # ==============================================================================
 # 验收组 1：迁移与维护
 # ==============================================================================

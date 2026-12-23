@@ -334,7 +334,11 @@
 
                 <div class="owner-card-toolbar">
                   <div class="owner-card-meta">
+                    <span v-if="plugin.cdn_state === 'blocked'" class="cdn-chip cdn-chip--blocked">
+                      CDN 送审受阻
+                    </span>
                     <span
+                      v-else
                       class="cdn-chip"
                       :class="plugin.cdn_enabled === true ? 'cdn-chip--on' : 'cdn-chip--off'"
                     >
@@ -389,7 +393,7 @@
                       size="tiny"
                       disabled
                     >
-                      审查中
+                      {{ plugin.cdn_state === "blocked" ? "送审暂停" : "审查中" }}
                     </n-button>
 
                     <n-button
@@ -408,6 +412,9 @@
                     </n-button>
                   </div>
                 </div>
+                <p v-if="plugin.cdn_state === 'blocked'" class="cdn-blocked-notice">
+                  {{ cdnBlockedNotice(plugin) }}
+                </p>
               </template>
             </plugin-card>
           </div>
@@ -468,6 +475,13 @@
                   <div class="owner-card-toolbar">
                     <div class="owner-card-meta">
                       <span
+                        v-if="plugin.cdn_state === 'blocked'"
+                        class="cdn-chip cdn-chip--blocked"
+                      >
+                        CDN 送审受阻
+                      </span>
+                      <span
+                        v-else
                         class="cdn-chip"
                         :class="plugin.cdn_enabled === true ? 'cdn-chip--on' : 'cdn-chip--off'"
                       >
@@ -509,7 +523,7 @@
                         size="tiny"
                         disabled
                       >
-                        审查中
+                        {{ plugin.cdn_state === "blocked" ? "送审暂停" : "审查中" }}
                       </n-button>
 
                       <n-button
@@ -528,6 +542,9 @@
                       </n-button>
                     </div>
                   </div>
+                  <p v-if="plugin.cdn_state === 'blocked'" class="cdn-blocked-notice">
+                    {{ cdnBlockedNotice(plugin) }}
+                  </p>
                 </template>
               </plugin-card>
             </div>
@@ -1041,6 +1058,24 @@ function pluginStatusMeta(plugin: Plugin): StatusMeta {
   return STATUS_META[status] || { label: status, className: "owner-status-tag--pending" };
 }
 
+const CDN_ERROR_LABELS: Record<string, string> = {
+  plugin_name_invalid:
+    "请检查 metadata.yaml 的 name：以 astrbot_plugin_ 开头，后缀为 1 至 96 个英文字母、数字或下划线，首位不能是下划线，允许大小写混用",
+  metadata_required_field_missing: "包内 metadata 缺少必填字段",
+  metadata_repo_mismatch: "包内 repo 与登记仓库不一致",
+  plugin_author_invalid: "包内 author 字段不合法",
+  cdn_repository_changed: "仓库归属或 CDN 授权已变化",
+  github_repository_changed: "GitHub 仓库已变更或转移",
+  github_repository_mismatch: "GitHub 仓库地址不匹配",
+};
+
+function cdnBlockedNotice(plugin: Plugin): string {
+  const code = plugin.last_error_code || "";
+  const detail = CDN_ERROR_LABELS[code] || "请检查插件包和仓库授权";
+  const reason = code ? `${detail}（${code}）` : detail;
+  return `${reason}。修正后，先关闭 CDN 再重新开启。`;
+}
+
 function pluginBusyAction(plugin: Plugin): string {
   return pluginBusyIds[String(plugin.id)] || "";
 }
@@ -1093,7 +1128,11 @@ async function withPluginBusy(
       isOwnProfile.value;
     if (applied) {
       ownerMutationVersion += 1;
-      replacePlugin(updated);
+      if (action === "cdn" && updated.cdn_enabled !== plugin.cdn_enabled) {
+        replacePlugin({ ...updated, cdn_state: "", last_error_code: "" });
+      } else {
+        replacePlugin(updated);
+      }
     }
     return { updated, applied };
   } finally {
@@ -1762,6 +1801,20 @@ watch(username, () => {
   color: var(--success-color);
   background: color-mix(in srgb, var(--success-color) 10%, transparent);
   border-color: color-mix(in srgb, var(--success-color) 32%, transparent);
+}
+
+.cdn-chip--blocked {
+  color: var(--error-color);
+  background: color-mix(in srgb, var(--error-color) 10%, transparent);
+  border-color: color-mix(in srgb, var(--error-color) 32%, transparent);
+}
+
+.cdn-blocked-notice {
+  margin: 8px 0 0;
+  color: var(--error-color);
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 1.5;
 }
 
 .cdn-chip--off {

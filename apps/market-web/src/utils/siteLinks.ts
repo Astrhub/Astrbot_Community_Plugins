@@ -7,7 +7,7 @@ export type SiteAction = {
 
 const URL_PATTERN = /https?:\/\/[^\s<>"']+/gi;
 const DANGLING_LABEL =
-  /^(?:查看详情|工作台|插件详情|插件审查工作台|审查策略|账号设置|协同管理)[：:]\s*$/gm;
+  /^(?:查看详情|工作台|我的插件|插件详情|插件审查工作台|审查策略|账号设置|协同管理)[：:]\s*$/gm;
 
 export function siteOrigin(webUrl: string): string {
   return String(webUrl || "")
@@ -54,6 +54,9 @@ export function describeSitePath(
   const parts = pathname.split("/");
   if (parts.length === 4 && parts[1] === "plugin" && parts[2] && parts[3]) {
     return { label: "插件详情", presentation: "button" };
+  }
+  if (parts.length === 3 && parts[1] === "author" && parts[2]) {
+    return { label: "我的插件", presentation: "button" };
   }
   if (pathname === "/settings/personal") {
     if (params.get("section") === "collaboration") {

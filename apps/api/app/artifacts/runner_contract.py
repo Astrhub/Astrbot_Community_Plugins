@@ -11,6 +11,8 @@ from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from ..plugin_name import is_valid_plugin_name, plugin_name_key
+
 RUNTIME_CONTRACT_SCHEMA_VERSION = "1"
 ASTRBOT_4266_SOURCE_COMMIT = "5d10e0d428b41308cc63215db00359c61ee17195"
 MAX_RUNTIME_REQUEST_BYTES = 64 * 1024
@@ -24,7 +26,6 @@ _COMMIT_SHA = re.compile(r"^[a-f0-9]{7,40}$")
 _ASTRBOT_VERSION = re.compile(r"^(?:[0-9]+!)?[0-9]+(?:\.[0-9]+)*(?:\.post[0-9]+)?$")
 _PYTHON_VERSION = re.compile(r"^[0-9]+\.[0-9]+(?:\.[0-9]+)?$")
 _PACKAGE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-_PLUGIN_NAME = re.compile(r"^astrbot_plugin_[a-z0-9][a-z0-9_]{0,95}$")
 _OBJECT_KEY_SEGMENT = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _CONTROL_CHARACTER = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _SECRET_PATTERNS = (
@@ -136,7 +137,7 @@ class ExpectedPluginMetadata(ContractModel):
     @field_validator("name")
     @classmethod
     def validate_plugin_name(cls, value: str) -> str:
-        if not _PLUGIN_NAME.fullmatch(value):
+        if not is_valid_plugin_name(value):
             raise ValueError("Plugin name must use the astrbot_plugin_<name> format")
         return value
 
@@ -257,7 +258,7 @@ class MetadataProbeResult(ProbeResult):
     @model_validator(mode="after")
     def validate_passed_metadata(self) -> Self:
         if self.status == ProbeStatus.PASSED:
-            if not _PLUGIN_NAME.fullmatch(self.name) or not self.version or not self.author:
+            if not is_valid_plugin_name(self.name) or not self.version or not self.author:
                 raise ValueError("Passed metadata probes require valid name, version, and author")
         return self
 
@@ -722,7 +723,7 @@ def validate_runtime_result_identity(
         ):
             raise ValueError("minimum probe lacks a verified installation snapshot")
     if result.smoke.metadata.status == ProbeStatus.PASSED and (
-        result.smoke.metadata.name != request.expected_plugin.name
+        plugin_name_key(result.smoke.metadata.name) != plugin_name_key(request.expected_plugin.name)
         or result.smoke.metadata.version != request.expected_plugin.version
     ):
         raise ValueError("runtime metadata result does not match the submitted plugin")

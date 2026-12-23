@@ -26,6 +26,8 @@ from pydantic import (
     model_validator,
 )
 
+from ..plugin_name import is_valid_plugin_name, plugin_name_key
+
 PROTOCOL_HEADER = "1"
 SCHEMA_VERSION = "1.2"
 # Name of the directory that stores the published contract documents.
@@ -490,7 +492,7 @@ class ReviewRequest(ContractModel):
     @field_validator("plugin_id")
     @classmethod
     def validate_plugin_id(cls, value: str) -> str:
-        if not re.fullmatch(r"astrbot_plugin_[a-z0-9][a-z0-9_]{0,95}", value):
+        if not is_valid_plugin_name(value):
             raise ValueError("Plugin name must use the astrbot_plugin_<name> format")
         return value
 
@@ -501,7 +503,10 @@ class ReviewRequest(ContractModel):
 
     @model_validator(mode="after")
     def validate_identity(self) -> Self:
-        if self.metadata.name != self.plugin_id or self.metadata.version != self.version:
+        if not is_valid_plugin_name(self.metadata.name):
+            raise ValueError("Invalid metadata plugin name")
+        same_name = plugin_name_key(self.metadata.name) == plugin_name_key(self.plugin_id)
+        if not same_name or self.metadata.version != self.version:
             raise ValueError("metadata must echo the plugin identity of the request")
         if self.base_source is not None and (
             self.base_source.archive_sha256 == self.source.archive_sha256

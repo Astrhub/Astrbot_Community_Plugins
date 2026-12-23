@@ -120,7 +120,7 @@ it("persistently shows GitHub one-click batch import before selecting a repo and
   const context = setup();
   vi.mocked(context.store.fetchPluginSubmissionMetadata)
     .mockResolvedValueOnce({
-      name: "astrbot_plugin_a",
+      name: "astrbot_plugin_ScoreEcho",
       desc: "导入简介 A",
       author: "作者 A",
       repo: repositories[0]!.repo,
@@ -173,6 +173,9 @@ it("persistently shows GitHub one-click batch import before selecting a repo and
     true,
   );
   expect(context.store.submitPlugin).toHaveBeenCalledTimes(2);
+  expect(vi.mocked(context.store.submitPlugin).mock.calls[0]![0].name).toBe(
+    "astrbot_plugin_ScoreEcho",
+  );
   wrapper.unmount();
 });
 

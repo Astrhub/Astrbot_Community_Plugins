@@ -16,6 +16,7 @@ from fastapi import HTTPException
 from ..cdn import _same_cdn_repo, cdn_enabled, cdn_error, cdn_generation
 from ..git_sources.models import RepositoryRef, parse_repository_ref
 from ..github_app_recheck import lock_installation_grant, matches_binding, uses_installation
+from ..plugin_name import plugin_name_key
 from .author_rereview_mail import suppress_review_email
 from .author_rereview_observation import accept_observation
 from .manual_review import REVIEW_JOB_TYPES
@@ -469,10 +470,11 @@ class AuthorRereviewStore:
                 raise cdn_error("idempotency_key_conflict", "重审模式与预留请求不一致", 409)
             _validate_target_source_type(target, mode)
             await _require_replaceable(db, target)
-            if (
-                target["plugin_name"]
-                != candidate["submitted_by_snapshot"]["author_rereview"]["plugin_name"]
-            ):
+            current_name = plugin_name_key(target["plugin_name"])
+            reserved_name = plugin_name_key(
+                candidate["submitted_by_snapshot"]["author_rereview"]["plugin_name"]
+            )
+            if current_name != reserved_name:
                 raise cdn_error("plugin_name_changed", "取包期间登记名称已变化")
             version = candidate["normalized_version"]
             if await db.fetchval(

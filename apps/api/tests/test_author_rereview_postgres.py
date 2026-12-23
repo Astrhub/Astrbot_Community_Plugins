@@ -293,6 +293,31 @@ async def market(root: Path):
         await m.db.close()
 
 
+def test_rereview_accepts_case_only_difference_and_rejects_another_name(tmp_path):
+    async def run():
+        async with market(tmp_path) as m:
+            origin, old = await m.add()
+            await m.db.execute(
+                "UPDATE market_plugins SET name='astrbot_plugin_other' WHERE repo=$1", origin.repo
+            )
+            mismatch = await m.call(old)
+            assert mismatch.status_code == 400, mismatch.text
+            assert mismatch.json()["code"] == "plugin_name_changed"
+
+            legacy_name = origin.name.replace("source", "Source")
+            await m.db.execute(
+                "UPDATE market_plugins SET name=$1 WHERE repo=$2", legacy_name, origin.repo
+            )
+            response = await m.call(old)
+            assert response.status_code == 202, response.text
+            assert (
+                await m.db.fetchval("SELECT name FROM market_plugins WHERE repo=$1", origin.repo)
+                == legacy_name
+            )
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize(
     "provider,version,admin,token_free_context",
     [
