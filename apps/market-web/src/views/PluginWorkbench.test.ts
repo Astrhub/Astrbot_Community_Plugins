@@ -4,6 +4,7 @@ import { flushPromises, mount } from "@vue/test-utils";
 import { createPinia, type Pinia } from "pinia";
 import { NMessageProvider } from "naive-ui";
 import { createMemoryHistory, createRouter, RouterView } from "vue-router";
+import { watch } from "vue";
 import ArtifactSubmissionPanel from "@/components/workbench/ArtifactSubmissionPanel.vue";
 import ReviewCommentThread from "@/components/workbench/ReviewCommentThread.vue";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
@@ -944,6 +945,342 @@ describe("collaborator rereview and external review integration", () => {
       expect(postCall).toBeDefined();
       const bodyText = typeof postCall?.[1]?.body === "string" ? postCall[1].body : "";
       expect(JSON.parse(bodyText).mode).toBe("reuse_existing");
+    } finally {
+      wrapper.unmount();
+      router.options.history.destroy();
+    }
+  });
+});
+
+describe("artifact review progress auto-refresh", () => {
+  function progressExternalStatus(phase: "running" | "completed") {
+    return {
+      request_id: "req-progress-role",
+      attempt: 2,
+      reviewer_id: "ext-reviewer",
+      policy_version_id: "policy-1",
+      phase,
+      request_state: phase === "running" ? "active" : "terminal",
+      queue_position: null,
+      last_heartbeat_at: "2026-07-10T00:00:40Z",
+    };
+  }
+
+  it.each([
+    { roleName: "author", role: "user" as const, userId: "owner-user", delegated: false },
+    {
+      roleName: "effective collaborator",
+      role: "user" as const,
+      userId: "collab-user",
+      delegated: true,
+    },
+    { roleName: "reviewer", role: "admin" as const, userId: "reviewer-user", delegated: false },
+  ])(
+    "shows selected version progress for $roleName through the authorized detail endpoint",
+    async ({ role, userId, delegated }) => {
+      const pinia = createPinia();
+      const auth = useAuthStore(pinia);
+      auth.currentUser = { id: userId, role };
+      vi.spyOn(auth, "loadCurrentUser").mockResolvedValue();
+
+      const target = {
+        ...artifact("v-role", "astrbot_plugin_role"),
+        owner_user_id: "owner-user",
+        review_status: "scanning",
+      };
+      const externalReview = {
+        ...progressExternalStatus("running"),
+        phase: "queued",
+        request_state: "active",
+        queue_position: 5,
+      };
+      let detailReads = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: string | URL | Request) => {
+          const raw =
+            typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          const url = new URL(raw, "https://market.example");
+          if (url.pathname === "/v1/me/plugins") {
+            return Response.json({
+              items: [],
+              delegated_items: delegated ? [{ id: target.plugin_id, name: target.plugin_id }] : [],
+            });
+          }
+          if (url.pathname === "/v1/me/artifacts") {
+            return Response.json({ items: [target] });
+          }
+          if (url.pathname.startsWith(groupsPath)) return queuePage([queueGroup(1)]);
+          if (url.pathname === "/v1/artifacts/v-role/review-context") {
+            return Response.json({ artifact: target, decisions: [] });
+          }
+          if (url.pathname === "/v1/artifacts/v-role") {
+            detailReads += 1;
+            return Response.json({
+              artifact: target,
+              external_review: externalReview,
+              runs: [],
+              findings: [],
+              decisions: [],
+            });
+          }
+          return artifactResponse(url.pathname);
+        }),
+      );
+
+      const { router, wrapper } = await openWorkbench(pinia, "/plugin-workbench?artifact=v-role", {
+        renderEvidence: true,
+      });
+      try {
+        expect(detailReads).toBeGreaterThanOrEqual(1);
+        expect(router.currentRoute.value.query.artifact).toBe("v-role");
+        const progress = wrapper.get(".review-progress-card").text();
+        expect(progress).toContain("排队中");
+        expect(progress).toContain("第 5 位");
+        expect(progress).toContain("第 2 次尝试");
+        expect(wrapper.text()).not.toContain("静态扫描");
+      } finally {
+        wrapper.unmount();
+        router.options.history.destroy();
+      }
+    },
+  );
+
+  it("silently polls without touching drafts or subresources, then clears evidence and stops on 403", async () => {
+    vi.useFakeTimers();
+    const pinia = createPinia();
+    const auth = useAuthStore(pinia);
+    auth.currentUser = { id: "reviewer", role: "admin" };
+    vi.spyOn(auth, "loadCurrentUser").mockResolvedValue();
+
+    const artifactStore = useArtifactStore(pinia);
+    const workspaceStore = useReviewWorkspaceStore(pinia);
+    let reviewStatus = "scanning";
+    let revoked = false;
+    let detailCalls = 0;
+    let subresourceCalls = 0;
+    const decision = {
+      id: "dec-progress-1",
+      artifact_id: "v-life",
+      action: "comment",
+      from_status: "pending_review",
+      to_status: "pending_review",
+      reason: "请补充网络调用说明",
+      source: "admin",
+      input_run_ids: [],
+      input_fingerprints: [],
+      metadata: {},
+      created_at: "2026-07-10T00:02:00Z",
+    };
+    const currentArtifact = () => ({
+      ...artifact("v-life"),
+      owner_user_id: "owner-user",
+      review_status: reviewStatus,
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request) => {
+        const raw =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        const url = new URL(raw, "https://market.example");
+        if (url.pathname.startsWith(groupsPath)) return queuePage([queueGroup(1)]);
+        if (url.pathname === "/v1/artifacts/v-life") {
+          detailCalls += 1;
+          if (revoked) {
+            return Response.json(
+              { detail: { code: "artifact_forbidden", message: "无权查看该 Artifact" } },
+              { status: 403 },
+            );
+          }
+          return Response.json({
+            artifact: currentArtifact(),
+            external_review: progressExternalStatus(
+              reviewStatus === "pending_review" ? "completed" : "running",
+            ),
+            runs: [],
+            findings: [],
+            decisions: reviewStatus === "pending_review" ? [decision] : [],
+          });
+        }
+        if (url.pathname.startsWith("/v1/artifacts/v-life/")) {
+          subresourceCalls += 1;
+          if (revoked) {
+            return Response.json(
+              { detail: { code: "artifact_forbidden", message: "无权查看" } },
+              { status: 403 },
+            );
+          }
+          if (url.pathname === "/v1/artifacts/v-life/review-context") {
+            return Response.json({ artifact: currentArtifact(), decisions: [] });
+          }
+        }
+        return artifactResponse(url.pathname);
+      }),
+    );
+
+    const { router, wrapper } = await openWorkbench(pinia, "/plugin-workbench?artifact=v-life", {
+      renderEvidence: true,
+    });
+    let stopLoadingWatch: (() => void) | undefined;
+    try {
+      await flushPromises();
+      expect(wrapper.get(".review-progress-card").text()).toContain("执行中");
+      await wrapper.get('[aria-label="版本级审查意见"] textarea').setValue("尚未提交的审查草稿");
+
+      const routeBefore = router.currentRoute.value.fullPath;
+      const subresourcesBefore = subresourceCalls;
+      let loadingFlickered = false;
+      stopLoadingWatch = watch(
+        () => artifactStore.loadingDetail,
+        (value) => {
+          if (value) loadingFlickered = true;
+        },
+      );
+
+      reviewStatus = "pending_review";
+      await vi.advanceTimersByTimeAsync(5_000);
+      await flushPromises();
+
+      expect(artifactStore.detail?.artifact.review_status).toBe("pending_review");
+      expect(artifactStore.reviewContext?.artifact.review_status).toBe("pending_review");
+      expect(artifactStore.selectedArtifact?.review_status).toBe("pending_review");
+      expect(
+        artifactStore.reviewContext?.decisions.some((item) => item.id === "dec-progress-1"),
+      ).toBe(true);
+      expect(wrapper.text()).toContain("请补充网络调用说明");
+      const progressText = wrapper.get(".review-progress-card").text();
+      expect(progressText).toContain("待人工审查");
+      expect(progressText).toContain("每 30 秒");
+      expect(
+        (wrapper.get('[aria-label="版本级审查意见"] textarea').element as HTMLTextAreaElement)
+          .value,
+      ).toBe("尚未提交的审查草稿");
+      expect(loadingFlickered).toBe(false);
+      expect(subresourceCalls).toBe(subresourcesBefore);
+      expect(router.currentRoute.value.fullPath).toBe(routeBefore);
+
+      const afterManualEntry = detailCalls;
+      await vi.advanceTimersByTimeAsync(5_000);
+      await flushPromises();
+      expect(detailCalls).toBe(afterManualEntry);
+
+      await vi.advanceTimersByTimeAsync(25_000);
+      await flushPromises();
+      expect(detailCalls).toBe(afterManualEntry + 1);
+      expect(subresourceCalls).toBe(subresourcesBefore);
+
+      revoked = true;
+      await vi.advanceTimersByTimeAsync(30_000);
+      await flushPromises();
+
+      expect(artifactStore.detail).toBeNull();
+      expect(artifactStore.reviewContext).toBeNull();
+      expect(artifactStore.selectedArtifact).toBeNull();
+      expect(workspaceStore.activeArtifactId).toBe("");
+      expect(workspaceStore.files).toBeNull();
+      expect(workspaceStore.comments).toBeNull();
+      expect(wrapper.get(".review-progress-error").text()).toContain("403");
+      expect(wrapper.find(".review-progress-card").exists()).toBe(false);
+      expect(router.currentRoute.value.fullPath).toBe(routeBefore);
+
+      const afterForbidden = detailCalls;
+      await vi.advanceTimersByTimeAsync(60_000);
+      document.dispatchEvent(new Event("visibilitychange"));
+      await flushPromises();
+      expect(detailCalls).toBe(afterForbidden);
+    } finally {
+      stopLoadingWatch?.();
+      vi.useRealTimers();
+      wrapper.unmount();
+      router.options.history.destroy();
+    }
+  });
+
+  it("clears old admin detail immediately on account switch and ignores its late response", async () => {
+    const pinia = adminPinia();
+    const auth = useAuthStore(pinia);
+    const artifactStore = useArtifactStore(pinia);
+    const workspaceStore = useReviewWorkspaceStore(pinia);
+    const adminArtifact = {
+      ...artifact("v-admin"),
+      owner_user_id: "reviewer",
+      review_status: "scanning",
+    };
+    const slowPoll = Promise.withResolvers<Response>();
+    const nextDetail = Promise.withResolvers<Response>();
+    let detailCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request) => {
+        const raw =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        const url = new URL(raw, "https://market.example");
+        if (url.pathname.startsWith(groupsPath)) return queuePage([queueGroup(1)]);
+        if (url.pathname === "/v1/artifacts/v-admin/review-context") {
+          return Response.json({ artifact: adminArtifact, decisions: [] });
+        }
+        if (url.pathname === "/v1/artifacts/v-admin") {
+          detailCalls += 1;
+          if (detailCalls === 1) {
+            return Response.json({
+              artifact: adminArtifact,
+              external_review: progressExternalStatus("running"),
+              runs: [],
+              findings: [],
+              decisions: [],
+            });
+          }
+          if (detailCalls === 2) return slowPoll.promise;
+          return nextDetail.promise;
+        }
+        return artifactResponse(url.pathname);
+      }),
+    );
+
+    const { router, wrapper } = await openWorkbench(pinia, "/plugin-workbench?artifact=v-admin", {
+      renderEvidence: true,
+    });
+    try {
+      await flushPromises();
+      expect(artifactStore.detail?.artifact.id).toBe("v-admin");
+
+      const pendingPoll = artifactStore.loadDetail("v-admin", { silent: true });
+      expect(detailCalls).toBe(2);
+
+      auth.currentUser = { id: "member", role: "user" };
+
+      expect(artifactStore.detail).toBeNull();
+      expect(artifactStore.reviewContext).toBeNull();
+      expect(artifactStore.selectedArtifact).toBeNull();
+      expect(artifactStore.items).toEqual([]);
+      expect(workspaceStore.activeArtifactId).toBe("");
+      expect(workspaceStore.files).toBeNull();
+
+      slowPoll.resolve(
+        Response.json({
+          artifact: { ...adminArtifact, version: "9.9.9" },
+          runs: [],
+          findings: [],
+          decisions: [],
+        }),
+      );
+      await pendingPoll;
+      await flushPromises();
+
+      expect(artifactStore.detail).toBeNull();
+      expect(artifactStore.reviewContext?.artifact.version).toBe("1.0.0");
+
+      nextDetail.resolve(
+        Response.json({
+          artifact: { ...adminArtifact, owner_user_id: "member", version: "1.0.1" },
+          runs: [],
+          findings: [],
+          decisions: [],
+        }),
+      );
+      await flushPromises();
+      expect(artifactStore.detail?.artifact.version).toBe("1.0.1");
     } finally {
       wrapper.unmount();
       router.options.history.destroy();

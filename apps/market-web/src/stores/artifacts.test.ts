@@ -3,6 +3,7 @@
 import { createPinia, setActivePinia } from "pinia";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { ArtifactReceiptError, useArtifactStore } from "./artifacts";
+import { useAuthStore } from "./auth";
 
 function artifact(overrides: Record<string, unknown> = {}) {
   return {
@@ -539,5 +540,237 @@ describe("useArtifactStore", () => {
     expect(migrateBody.target_policy_id).toBe("policy-active-2");
     expect(migrateBody.reason).toBe("迁移至现行外部审查策略");
     expect(migrateBody.idempotency_key).toEqual(expect.any(String));
+  });
+
+  it("silently refreshes detail and syncs reviewContext, selectedArtifact and list items without overlap", async () => {
+    const initialArtifact = artifact({ id: "artifact-a", review_status: "scanning" });
+    const updatedArtifact = artifact({
+      id: "artifact-a",
+      version: "v1.0.1",
+      review_status: "pending_review",
+    });
+    const decision = {
+      id: "decision-1",
+      artifact_id: "artifact-a",
+      action: "comment",
+      from_status: "scanning",
+      to_status: "scanning",
+      reason: "继续观察",
+      source: "admin",
+      input_run_ids: [],
+      input_fingerprints: [],
+      metadata: {},
+      created_at: "2026-07-10T00:01:00Z",
+    };
+    const externalReview = {
+      request_id: "req-1",
+      attempt: 2,
+      reviewer_id: "reviewer-ext",
+      policy_version_id: "policy-1",
+      phase: "completed",
+      request_state: "terminal",
+    };
+    const initialFetch = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ items: [initialArtifact] }))
+      .mockResolvedValueOnce(Response.json({ artifact: initialArtifact, decisions: [] }));
+    vi.stubGlobal("fetch", initialFetch);
+    const store = useArtifactStore();
+    await store.loadMine();
+    await store.loadContext("artifact-a");
+    expect(store.selectedArtifact?.review_status).toBe("scanning");
+
+    const silentFetch = vi.fn().mockResolvedValue(
+      Response.json({
+        artifact: updatedArtifact,
+        external_review: externalReview,
+        runs: [],
+        findings: [],
+        decisions: [decision],
+      }),
+    );
+    vi.stubGlobal("fetch", silentFetch);
+    const first = store.loadDetail("artifact-a", { silent: true });
+    const second = store.loadDetail("artifact-a", { silent: true });
+    expect(silentFetch).toHaveBeenCalledTimes(1);
+    expect(store.loadingDetail).toBe(false);
+    expect(store.selectedArtifact?.id).toBe("artifact-a");
+
+    await Promise.all([first, second]);
+    expect(store.loadingDetail).toBe(false);
+    expect(store.detail?.artifact.version).toBe("v1.0.1");
+    expect(store.reviewContext?.artifact.id).toBe("artifact-a");
+    expect(store.reviewContext?.artifact.review_status).toBe("pending_review");
+    expect(store.reviewContext?.decisions.map((item) => item.id)).toEqual(["decision-1"]);
+    expect(store.selectedArtifact?.review_status).toBe("pending_review");
+    expect(store.items[0]?.review_status).toBe("pending_review");
+
+    const pending = Promise.withResolvers<Response>();
+    const sharedFetch = vi.fn().mockReturnValue(pending.promise);
+    vi.stubGlobal("fetch", sharedFetch);
+    const silent = store.loadDetail("artifact-a", { silent: true });
+    expect(store.loadingDetail).toBe(false);
+    expect(store.detail?.artifact.id).toBe("artifact-a");
+    const visible = store.loadDetail("artifact-a");
+    expect(store.loadingDetail).toBe(true);
+    expect(sharedFetch).toHaveBeenCalledTimes(1);
+
+    pending.resolve(
+      Response.json({
+        artifact: updatedArtifact,
+        runs: [],
+        findings: [],
+        decisions: [decision],
+      }),
+    );
+    await Promise.all([silent, visible]);
+    expect(store.loadingDetail).toBe(false);
+    expect(store.detail?.artifact.id).toBe("artifact-a");
+  });
+
+  it("keeps data on network errors but clears detail, reviewContext and stale context on 403", async () => {
+    const item = artifact({ id: "artifact-a", review_status: "scanning" });
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json(detail({ id: "artifact-a", review_status: "scanning" })))
+      .mockResolvedValueOnce(Response.json({ artifact: item, decisions: [] }))
+      .mockRejectedValueOnce(new TypeError("network offline"))
+      .mockResolvedValueOnce(
+        Response.json(
+          { detail: { code: "artifact_forbidden", message: "无权查看该 Artifact" } },
+          { status: 403 },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    const store = useArtifactStore();
+    await store.loadDetail("artifact-a");
+    await store.loadContext("artifact-a");
+
+    await expect(store.loadDetail("artifact-a", { silent: true })).rejects.toThrow(
+      "network offline",
+    );
+    expect(store.detail?.artifact.id).toBe("artifact-a");
+    expect(store.reviewContext?.artifact.id).toBe("artifact-a");
+
+    await expect(store.loadDetail("artifact-a", { silent: true })).rejects.toMatchObject({
+      status: 403,
+      code: "artifact_forbidden",
+    });
+    expect(store.detail).toBeNull();
+    expect(store.reviewContext).toBeNull();
+    expect(store.selectedArtifact).toBeNull();
+
+    const slowContext = Promise.withResolvers<Response>();
+    vi.stubGlobal("fetch", vi.fn().mockReturnValueOnce(slowContext.promise));
+    const contextPromise = store.loadContext("artifact-a");
+    store.clearDetail();
+    slowContext.resolve(Response.json({ artifact: item, decisions: [] }));
+    await contextPromise;
+    expect(store.reviewContext).toBeNull();
+  });
+
+  it("reuses only the current A in-flight request across A→B→A and ignores late responses", async () => {
+    const firstA = Promise.withResolvers<Response>();
+    const b = Promise.withResolvers<Response>();
+    const secondA = Promise.withResolvers<Response>();
+    const fetchMock = vi
+      .fn()
+      .mockReturnValueOnce(firstA.promise)
+      .mockReturnValueOnce(b.promise)
+      .mockReturnValueOnce(secondA.promise);
+    vi.stubGlobal("fetch", fetchMock);
+    const store = useArtifactStore();
+
+    const oldA = store.loadDetail("artifact-a");
+    const loadB = store.loadDetail("artifact-b");
+    const currentA = store.loadDetail("artifact-a");
+    const concurrentA = store.loadDetail("artifact-a", { silent: true });
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(store.loadingDetail).toBe(true);
+
+    secondA.resolve(
+      Response.json(detail({ id: "artifact-a", version: "3.0.0", review_status: "approved" })),
+    );
+    await Promise.all([currentA, concurrentA]);
+    expect(store.detail?.artifact.version).toBe("3.0.0");
+    expect(store.loadingDetail).toBe(false);
+
+    b.resolve(Response.json(detail({ id: "artifact-b", version: "2.0.0" })));
+    firstA.resolve(Response.json(detail({ id: "artifact-a", version: "1.0.0" })));
+    await Promise.all([loadB, oldA]);
+
+    expect(store.detail?.artifact.id).toBe("artifact-a");
+    expect(store.detail?.artifact.version).toBe("3.0.0");
+    expect(store.selectedArtifact?.version).toBe("3.0.0");
+    expect(store.loadingDetail).toBe(false);
+  });
+
+  it("clears detail, context and lists immediately on account switch and on 403", async () => {
+    const auth = useAuthStore();
+    auth.currentUser = { id: "admin-1", role: "admin" };
+    const slowAdminDetail = Promise.withResolvers<Response>();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ items: [artifact({ id: "artifact-a" })] }))
+      .mockResolvedValueOnce(
+        Response.json({ artifact: artifact({ id: "artifact-a" }), decisions: [] }),
+      )
+      .mockReturnValueOnce(slowAdminDetail.promise)
+      .mockResolvedValueOnce(Response.json({ items: [artifact({ id: "artifact-a" })] }))
+      .mockResolvedValueOnce(Response.json({ detail: { error: "无权查看" } }, { status: 403 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const store = useArtifactStore();
+
+    await store.loadMine();
+    await store.loadContext("artifact-a");
+    const stale = store.loadDetail("artifact-a", { silent: true });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    auth.currentUser = { id: "user-2", role: "user" };
+
+    expect(store.detail).toBeNull();
+    expect(store.reviewContext).toBeNull();
+    expect(store.selectedArtifact).toBeNull();
+    expect(store.items).toEqual([]);
+    expect(store.loadingDetail).toBe(false);
+
+    slowAdminDetail.resolve(Response.json(detail({ id: "artifact-a", version: "9.9.9" })));
+    await stale;
+    expect(store.detail).toBeNull();
+    expect(store.reviewContext).toBeNull();
+
+    await store.loadMine();
+    expect(store.items).toHaveLength(1);
+    await expect(store.loadDetail("artifact-a")).rejects.toMatchObject({ status: 403 });
+    expect(store.items).toEqual([]);
+    expect(store.detail).toBeNull();
+  });
+
+  it("does not reuse a slow pre-decision poll for the post-decision detail refresh", async () => {
+    const slowPoll = Promise.withResolvers<Response>();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json(detail({ id: "artifact-a", review_status: "scanning" })))
+      .mockReturnValueOnce(slowPoll.promise)
+      .mockResolvedValueOnce(
+        Response.json({ artifact: artifact({ id: "artifact-a", review_status: "rejected" }) }),
+      )
+      .mockResolvedValueOnce(
+        Response.json(detail({ id: "artifact-a", review_status: "rejected" })),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    const store = useArtifactStore();
+
+    await store.loadDetail("artifact-a");
+    const poll = store.loadDetail("artifact-a", { silent: true });
+    await store.reject("artifact-a", "存在风险");
+
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(store.detail?.artifact.review_status).toBe("rejected");
+
+    slowPoll.resolve(Response.json(detail({ id: "artifact-a", review_status: "scanning" })));
+    await poll;
+    expect(store.detail?.artifact.review_status).toBe("rejected");
   });
 });

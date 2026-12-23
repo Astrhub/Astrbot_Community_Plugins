@@ -277,6 +277,8 @@ describe("ReviewSummaryPanel", () => {
     expect(text).toContain("外部审查状态");
     expect(text).toContain("降级完成");
     expect(text).toContain("第 3 位");
+    expect(text).toContain("历史排队位置");
+    expect(wrapper.get(".review-progress-card").text()).not.toContain("第 3 位");
     expect(text).toContain("1 分 30 秒");
     expect(text).toContain("运行时沙盒超时");
     expect(text).toContain("深度推理仅部分完成");
@@ -288,5 +290,168 @@ describe("ReviewSummaryPanel", () => {
     expect(text).toContain("归档完整性校验");
     expect(text).toContain("深度推理复核");
     expect(text).toContain("ocr_partial");
+  });
+
+  function progressExternal(
+    overrides: Partial<NonNullable<ArtifactDetail["external_review"]>> = {},
+  ): NonNullable<ArtifactDetail["external_review"]> {
+    return {
+      request_id: "req-progress",
+      attempt: 3,
+      reviewer_id: "ext-reviewer",
+      policy_version_id: "policy-1",
+      phase: "queued",
+      request_state: "active",
+      queue_position: null,
+      last_heartbeat_at: null,
+      ...overrides,
+    };
+  }
+
+  interface ProgressCase {
+    name: string;
+    status: ArtifactDetail["artifact"]["review_status"];
+    externalReview?: NonNullable<ArtifactDetail["external_review"]> | null;
+    label: string;
+    pollText: string;
+    hasPosition?: boolean;
+    externalPhase?: string;
+  }
+
+  const progressCases: ProgressCase[] = [
+    { name: "quarantined", status: "quarantined", label: "隔离中", pollText: "每 5 秒" },
+    { name: "prechecking", status: "prechecking", label: "预检中", pollText: "每 5 秒" },
+    {
+      name: "scanning without external request",
+      status: "scanning",
+      externalReview: null,
+      label: "待派发",
+      pollText: "每 5 秒",
+    },
+    {
+      name: "accepted without position or heartbeat",
+      status: "scanning",
+      externalReview: progressExternal(),
+      label: "已受理，等待进度",
+      pollText: "每 5 秒",
+    },
+    {
+      name: "queued with position",
+      status: "scanning",
+      externalReview: progressExternal({ queue_position: 4 }),
+      label: "排队中",
+      pollText: "每 5 秒",
+      hasPosition: true,
+    },
+    {
+      name: "queued with heartbeat but no position",
+      status: "scanning",
+      externalReview: progressExternal({ last_heartbeat_at: "2026-07-10T00:01:00Z" }),
+      label: "排队中",
+      pollText: "每 5 秒",
+    },
+    {
+      name: "running external review",
+      status: "scanning",
+      externalReview: progressExternal({ phase: "running" }),
+      label: "执行中",
+      pollText: "每 5 秒",
+      externalPhase: "远端执行中",
+    },
+    {
+      name: "terminal external request awaiting main",
+      status: "scanning",
+      externalReview: progressExternal({
+        phase: "completed",
+        request_state: "terminal",
+        queue_position: 4,
+      }),
+      label: "等待主站处理",
+      pollText: "每 5 秒",
+    },
+    { name: "pending review", status: "pending_review", label: "待人工审查", pollText: "每 30 秒" },
+    {
+      name: "processing failed",
+      status: "processing_failed",
+      label: "处理失败",
+      pollText: "每 30 秒",
+    },
+    {
+      name: "approved",
+      status: "approved",
+      externalReview: progressExternal({ queue_position: 4 }),
+      label: "已批准",
+      pollText: "已停止自动更新",
+    },
+    { name: "rejected", status: "rejected", label: "已拒绝", pollText: "已停止自动更新" },
+    {
+      name: "changes requested",
+      status: "changes_requested",
+      label: "需要修改",
+      pollText: "已停止自动更新",
+    },
+    { name: "withdrawn", status: "withdrawn", label: "已撤回", pollText: "已停止自动更新" },
+  ];
+
+  it.each(progressCases)(
+    "renders $name at the top of the summary",
+    ({ status, externalReview, label, pollText, hasPosition, externalPhase }) => {
+      const detail = detailFixture();
+      detail.artifact.review_status = status;
+      detail.external_review = externalReview ?? null;
+      detail.artifact.reviewed_at = "2026-07-10T00:05:00Z";
+      const wrapper = mount(ReviewSummaryPanel, { props: { detail, loading: false } });
+
+      expect(
+        wrapper
+          .get(".summary-grid")
+          .element.firstElementChild?.classList.contains("review-progress-card"),
+      ).toBe(true);
+      const card = wrapper.get(".review-progress-card").text();
+      expect(card).toContain(label);
+      if (externalReview) expect(card).toContain("第 3 次尝试");
+      expect(card).toContain(pollText);
+      if (hasPosition) {
+        expect(card.match(/第\s*4\s*位/g)).toHaveLength(1);
+      } else {
+        expect(card).not.toMatch(/第\s*\d+\s*位/);
+      }
+      if (["approved", "rejected", "changes_requested", "withdrawn"].includes(status)) {
+        expect(card).toContain("判定时间");
+      } else {
+        expect(card).not.toContain("判定时间");
+      }
+      if (label.includes("已受理")) {
+        expect(wrapper.text()).not.toContain("远端排队中");
+      }
+      if (externalPhase) expect(wrapper.text()).toContain(externalPhase);
+      expect(card).not.toContain("%");
+      expect(wrapper.text()).not.toContain("静态扫描");
+      expect(wrapper.text()).not.toContain("静默更新");
+    },
+  );
+
+  it("shows progress retry alerts and keeps fatal alerts after detail cleanup", async () => {
+    const wrapper = mount(ReviewSummaryPanel, {
+      props: {
+        detail: detailFixture(),
+        loading: false,
+        progressError: "审查进度更新失败：网络连接异常。已保留最近数据并自动重试。",
+        progressFatal: false,
+      },
+    });
+    const alert = wrapper.get(".review-progress-error");
+    expect(alert.attributes("role")).toBe("alert");
+    expect(alert.text()).toContain("网络连接异常");
+    await alert.get("button").trigger("click");
+    expect(wrapper.emitted("retryProgress")).toHaveLength(1);
+
+    await wrapper.setProps({
+      detail: null,
+      progressFatal: true,
+      progressError: "当前账号无权查看该版本（403），已停止自动刷新并清除当前版本数据。",
+    });
+    expect(wrapper.get(".review-progress-error").text()).toContain("403");
+    expect(wrapper.find(".summary-grid").exists()).toBe(false);
   });
 });
