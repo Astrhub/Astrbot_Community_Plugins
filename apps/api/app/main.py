@@ -168,6 +168,7 @@ from .object_storage import (
 from .object_storage.models import ObjectStorageError, StoragePurpose
 from .media_proxy import detect_safe_image_mime
 from .plugin_identity import PluginIdentityConflict, plugin_canonical_path
+from .plugin_name import PLUGIN_NAME_INVALID_MESSAGE, is_valid_plugin_name
 from .plugin_ranking import (
     RANKING_WINDOW_DAYS,
     VIEW_RATE_LIMIT_RPM,
@@ -247,7 +248,6 @@ from .store import UserIdentityConflict
 GITHUB_REPO_PATTERN = re.compile(
     r"^https://github\.com/(?P<owner>[\w.-]+)/(?P<repo>[\w.-]+?)(?:\.git)?/?$"
 )
-PLUGIN_NAME_PATTERN = re.compile(r"^astrbot_plugin_[a-z0-9_-]+$", re.IGNORECASE)
 EMAIL_PATTERN = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 MASKED_SECRET = "********"
 CLOUDFLARE_EMAIL_SEND_ENDPOINT = (
@@ -1256,7 +1256,7 @@ def register_routes(app: FastAPI) -> None:
         "/v1/me/plugins",
         tags=["developer"],
         summary="获取我提交的插件",
-        description="返回当前用户提交的所有插件（包括未上架的）。",
+        description="返回本人和协助管理的插件，包括 CDN 送审状态 cdn_state 和最近错误码 last_error_code。",
         responses={401: {"description": "未登录"}, 403: {"description": "需要开发者权限"}},
     )
     async def my_plugins(request: Request) -> dict[str, list[dict[str, Any]]]:
@@ -1285,6 +1285,10 @@ def register_routes(app: FastAPI) -> None:
             else []
         )
         delegated = await call_store(request, "list_delegated_plugins_for_user", user["id"])
+        plugins = items + delegated
+        states = await CdnSubscriptions(store).states_for_plugins([item["id"] for item in plugins])
+        for plugin in plugins:
+            plugin["cdn_state"], plugin["last_error_code"] = states.get(plugin["id"], ("", ""))
         return {"items": items, "delegated_items": delegated}
 
     @app.get(
@@ -5069,8 +5073,8 @@ def validate_plugin_author(author: Any) -> str:
 
 
 def validate_plugin_name(name: str) -> None:
-    if not PLUGIN_NAME_PATTERN.match(name or ""):
-        raise error(400, "Plugin name must use astrbot_plugin_ prefix")
+    if not is_valid_plugin_name(name):
+        raise error(400, PLUGIN_NAME_INVALID_MESSAGE)
 
 
 def validate_git_repo(repo: str) -> RepositoryRef:
@@ -6909,8 +6913,9 @@ def normalize_plugin_credits(raw_metadata: Any) -> dict[str, Any]:
 def normalize_plugin_metadata_field(field: str, value: Any) -> Any:
     if field not in {"tags", "support_platforms"} and not isinstance(value, str):
         return ""
-    if field == "name" and value and not PLUGIN_NAME_PATTERN.match(str(value)):
-        return ""
+    if field == "name":
+        name = value.strip()
+        return name if is_valid_plugin_name(name) else ""
     if field == "author":
         cleaned = value.strip()
         return cleaned if is_valid_plugin_author(cleaned) else ""

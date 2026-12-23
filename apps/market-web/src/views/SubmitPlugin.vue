@@ -73,7 +73,7 @@
           </p>
           <ul>
             <li>仓库必须是 GitHub、GitLab、Gitee、AtomGit 或 Gitea 上的公开 HTTPS 仓库。</li>
-            <li>插件名必须使用 `astrbot_plugin_` 前缀。</li>
+            <li>插件名须以 astrbot_plugin_ 开头，允许大小写混用，不支持短横线。</li>
           </ul>
           <p class="rule-tip">
             {{
@@ -814,6 +814,7 @@ import type {
   PluginSubmissionMetadataPreview,
 } from "@/types";
 
+const PLUGIN_NAME_PATTERN = /^astrbot_plugin_[a-z0-9][a-z0-9_]{0,95}$/i;
 const router = useRouter();
 const goBack = () => router.back();
 const { brandName } = useSeoContext();
@@ -1487,7 +1488,7 @@ async function submitSelectedBatchRepos(): Promise<void> {
       const name = cleanText(preview.name);
       const desc = cleanText(preview.desc);
       const author = cleanText(preview.author);
-      if (!/^astrbot_plugin_[a-z0-9_-]+$/i.test(name) || !desc || !author) {
+      if (!PLUGIN_NAME_PATTERN.test(name) || !desc || !author) {
         batchStates[repo.id] = {
           status: "error",
           preview,
@@ -1573,8 +1574,8 @@ const rules = {
   name: [
     { required: true, message: "请输入插件名", trigger: "blur" },
     {
-      pattern: /^astrbot_plugin_[a-z0-9_-]+$/i,
-      message: "插件名必须以 astrbot_plugin_ 开头，仅含字母、数字、下划线、短横线",
+      pattern: PLUGIN_NAME_PATTERN,
+      message: "请以 astrbot_plugin_ 开头，后接 1 至 96 个英文字母、数字或下划线，首位不能是下划线",
       trigger: "blur",
     },
   ],

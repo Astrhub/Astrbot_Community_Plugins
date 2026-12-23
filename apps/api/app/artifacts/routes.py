@@ -14,7 +14,8 @@ from ..auth import is_admin, is_core_admin, resolve_plugin_management_access
 from ..github_authorization import require_plugin_repository_access, require_repository_access
 from ..github_app_recheck import store_call
 from ..oauth_identities import has_submission_authorization, is_developer_tier, resolve_account_tier
-from .archive import PLUGIN_NAME_PATTERN, PrecheckError, normalize_supported_git_repo
+from ..plugin_name import PLUGIN_NAME_INVALID_MESSAGE, is_valid_plugin_name
+from .archive import PrecheckError, normalize_supported_git_repo
 from .author_rereview import request_author_rereview, request_author_upload_rereview
 from .comments import ReviewCommentError
 from .content import ArtifactContentError
@@ -247,8 +248,8 @@ def build_artifact_router() -> APIRouter:
             canonical_repo = normalize_supported_git_repo(data["repo"])
         except PrecheckError as exc:
             raise _http_error(400, exc.code, str(exc)) from exc
-        if not PLUGIN_NAME_PATTERN.fullmatch(data["name"]):
-            raise _http_error(400, "plugin_name_invalid", "插件名必须使用 astrbot_plugin_ 小写命名")
+        if not is_valid_plugin_name(data["name"]):
+            raise _http_error(400, "plugin_name_invalid", PLUGIN_NAME_INVALID_MESSAGE)
         proof = await require_repository_access(request, user, canonical_repo, admin_override=True)
         data["repo"] = proof["repo"]
         data["repo_provider"] = str(proof.get("provider") or "")

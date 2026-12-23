@@ -494,7 +494,7 @@ paths:
     get:
       tags: [Me]
       summary: 我的插件与协助管理插件
-      description: 返回 items（自己名下插件）与 delegated_items（通过 active 协作授权协助管理的插件，附 management_role=collaborator）。纯邮箱用户持有有效被授权记录时也可访问。
+      description: 返回本人名下的 items 和有效协作授权范围内的 delegated_items（management_role=collaborator）。两类条目均含 cdn_state（当前 CDN 送审状态）和 last_error_code（最近一次送审错误码），无对应值时返回空字符串。blocked 表示送审暂停，不再自动重试。纯邮箱用户持有有效协作授权时也可访问。
       security:
         - cookieAuth: []
       responses:

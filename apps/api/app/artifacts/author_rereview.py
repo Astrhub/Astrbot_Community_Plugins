@@ -21,6 +21,7 @@ from ..github_app_recheck import runtime_github_app_settings, uses_installation
 from ..github_authorization import _adapter_for_app, require_repository_access
 from ..oauth_identities import is_developer_tier, list_active_oauth_identities, resolve_account_tier
 from ..plugin_grant_store import require_active_delegated_grant
+from ..plugin_name import plugin_name_key
 from .archive import ArchivePrechecker, PrecheckError
 from .author_rereview_store import (
     FETCH_SECONDS,
@@ -322,7 +323,7 @@ async def _git_refresh_rereview(
                 checked = await asyncio.to_thread(
                     checker.inspect, path, expected_repo=consent.ref.repo_url
                 )
-                if str(checked.metadata["name"]).strip() != plugin["name"]:
+                if plugin_name_key(checked.metadata["name"]) != plugin_name_key(plugin["name"]):
                     raise PrecheckError("plugin_name_changed", "源码中的插件名与登记名称不符")
                 artifact_id = new_domain_id("artifact")
                 reuse = await ledger.find_source(
@@ -466,7 +467,7 @@ async def _reuse_existing_rereview(
                 checked = await asyncio.to_thread(
                     checker.inspect, stored_path, expected_repo=consent.ref.repo_url
                 )
-                if str(checked.metadata["name"]).strip() != plugin["name"]:
+                if plugin_name_key(checked.metadata["name"]) != plugin_name_key(plugin["name"]):
                     raise PrecheckError("plugin_name_changed", "源码中的插件名与登记名称不符")
                 reuse = await ledger.find_source(
                     plugin["id"],
@@ -583,7 +584,7 @@ async def request_author_upload_rereview(
         path = Path(tmp) / "upload.zip"
         digest, size = await _download(stream, path, service.max_upload_bytes)
         checked = await asyncio.to_thread(checker.inspect, path, expected_repo=consent.ref.repo_url)
-        if str(checked.metadata["name"]).strip() != plugin["name"]:
+        if plugin_name_key(checked.metadata["name"]) != plugin_name_key(plugin["name"]):
             raise PrecheckError("plugin_name_changed", "源码中的插件名与登记名称不符")
         request_sha256 = rereview_request_digest(
             mode="upload_new",

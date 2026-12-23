@@ -880,6 +880,8 @@ describe("AuthorPage visitor vs owner views and external link aggregation", () =
       delegated_owner_display_name: "Bob Dev",
       cdn_enabled: true,
       cdn_whitelist: true,
+      cdn_state: "blocked",
+      last_error_code: "git_binding_changed",
     };
     const { wrapper, fetchMock } = await mountAuthorPage({
       currentUser: {
@@ -908,6 +910,9 @@ describe("AuthorPage visitor vs owner views and external link aggregation", () =
     );
     expect(wrapper.text()).toContain("协助管理的插件");
     expect(wrapper.text()).toContain("Delegated Plugin");
+    expect(wrapper.get(".delegated-plugins .cdn-blocked-notice").text()).toContain(
+      "git_binding_changed",
+    );
     expect(wrapper.get(".delegated-owner-badge").text()).toBe("由 @Bob 授权");
     expect(wrapper.get('a[href="/settings/personal?section=collaboration"]').text()).toContain(
       "管理协作授权",
@@ -1042,5 +1047,38 @@ describe("AuthorPage visitor vs owner views and external link aggregation", () =
     expect(editLink.exists()).toBe(true);
     expect(editLink.attributes("href")).toBe("/settings/personal#profile-bio");
     filledMount.wrapper.unmount();
+  });
+
+  it("clears the blocked notice after disabling CDN", async () => {
+    const { wrapper } = await mountAuthorPage({
+      currentUser: { id: "u1", public_username: "Alice", role: "user", is_developer: true },
+      myPlugins: [
+        {
+          ...pendingPlugin,
+          cdn_enabled: true,
+          cdn_state: "blocked",
+          last_error_code: "plugin_name_invalid",
+        },
+        { ...listedPlugin, cdn_state: "queued" },
+      ],
+      patchResponse: { ok: true, body: { ...pendingPlugin, cdn_enabled: false } },
+    });
+    try {
+      expect(wrapper.findAll(".cdn-blocked-notice")).toHaveLength(1);
+      expect(wrapper.text()).toContain("CDN 送审受阻");
+      expect(wrapper.text()).toContain("plugin_name_invalid");
+      expect(wrapper.text()).toContain("允许大小写混用");
+      const card = wrapper.get(".cdn-chip--blocked").element.closest(".owner-card-toolbar")!;
+      expect(card.textContent).not.toContain("审查中");
+      card.querySelector("button")!.click();
+      await vi.dynamicImportSettled();
+      await flushPromises();
+      await wrapper.get('[aria-labelledby="modal-cdn-label-p2"]').trigger("click");
+      await flushPromises();
+      expect(wrapper.text()).toContain("CDN 未开启");
+      expect(wrapper.find(".cdn-blocked-notice").exists()).toBe(false);
+    } finally {
+      wrapper.unmount();
+    }
   });
 });

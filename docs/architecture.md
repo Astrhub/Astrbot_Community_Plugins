@@ -135,6 +135,8 @@ create_app(settings, store)
 
 `plugin_cdn_review_requests` 按插件、CDN 授权代次和版本记录送审目标。`author_rereview_requests`（迁移 `020` 与 `028`）记录 Git 刷新（`git_refresh`）与手工 ZIP 重审（`reuse_existing` / `upload_new`）请求及 `request_sha256` 幂等摘要，同一插件同时只允许一个作者重审请求取包。迁移 `027` 新增 `external_review_requests`（同一 artifact 至多一个 `active` 请求）与 `external_review_reports`（按 `(request_id, sequence)` 保存逐轮报告原文与摘要），用于协调外部审查服务的异步派发、进度回调、补查与重试替换。
 
+当前版本的 CDN 自动送审进入 `blocked` 时，主站在同一事务中更新送审请求和订阅，并将 `cdn_review_blocked` 写入 `outbox_events`。事件按插件、授权代次、版本和错误码去重，无需关联 `plugin_artifacts`。临时错误进入 `error` 等待重试，不发送受阻通知。
+
 插件协作管理由迁移 `20261211_024_plugin_management_grants.sql` 建立：`plugin_management_grants` 记录主号（`owner_user_id`）向协作者（`grantee_user_id`）发出的授权，`scope` 为 `selected`（指定插件，关联表 `plugin_management_grant_plugins`）或 `all_future`（含未来新增插件），`status` 在 `pending`、`active`、`declined`、`revoked`、`left`、`expired` 间流转；邀请默认 7 天有效（`expires_at`），读取与变更时会将过期 `pending` 归一化为 `expired`。部分唯一索引 `uq_plugin_management_grants_live (owner_user_id, grantee_user_id) WHERE status IN ('pending', 'active')` 保证同一对主号与协作者最多只有一条有效授权；两张表均对用户与插件外键设置 `ON DELETE CASCADE`。
 
 同一插件的相同 ZIP 只存一份；新的审查批次可以引用原包，但不继承旧结论。已发布的 `(plugin_id, normalized_version)`、发布对象 key 和决策或任务的 `idempotency_key` 保持唯一。发布事务锁定插件和工件，复核包与授权；只有候选版本仍与仓库最新版本匹配时才更新 `current_artifact_id`。

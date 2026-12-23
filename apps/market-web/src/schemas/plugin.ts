@@ -143,6 +143,8 @@ const pluginItemSchema = z
       .unknown()
       .optional()
       .transform((value) => value === true),
+    cdn_state: pluginTextSchema.optional(),
+    last_error_code: pluginTextSchema.optional(),
   })
   .loose();
 

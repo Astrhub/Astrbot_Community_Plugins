@@ -143,8 +143,9 @@ class CdnObservation:
 
 
 class CdnSubscriptions:
-    def __init__(self, store: Any) -> None:
+    def __init__(self, store: Any, *, repository: Any = None) -> None:
         self.store = store
+        self.repository = repository
         if not hasattr(store, "_pool"):
             if not hasattr(store, "_cdn_subscriptions"):
                 store._cdn_subscriptions = {}
@@ -167,6 +168,19 @@ class CdnSubscriptions:
             return dict(row) if row else None
         sub = self.rows.get(plugin_id)
         return deepcopy({**sub, **self.requests.get(self.key(sub), {})}) if sub else None
+
+    async def states_for_plugins(self, plugin_ids: list[str]) -> dict[str, tuple[str, str]]:
+        if not plugin_ids:
+            return {}
+        if hasattr(self.store, "_pool"):
+            rows = await self.store._pool().fetch(
+                "SELECT plugin_id, state, last_error_code FROM plugin_cdn_subscriptions "
+                "WHERE plugin_id = ANY($1::text[])",
+                plugin_ids,
+            )
+        else:
+            rows = [self.rows[pid] for pid in plugin_ids if pid in self.rows]
+        return {row["plugin_id"]: (row["state"], row.get("last_error_code") or "") for row in rows}
 
     @staticmethod
     def key(row: Mapping[str, Any]) -> tuple[str, int, str]:
@@ -508,6 +522,7 @@ class CdnSubscriptions:
         sub.update(
             requested_version=key[2],
             state="queued" if row["state"] == "awaiting_observation" else row["state"],
+            last_error_code=row["last_error_code"],
         )
 
     async def queue_version(
@@ -658,6 +673,7 @@ class CdnSubscriptions:
         artifact_id: str | None = None,
         error_code: str = "",
         blocked: bool = False,
+        notification: Mapping[str, Any] | None = None,
     ) -> None:
         state = "blocked" if blocked else ("error" if error_code else "submitted")
         if hasattr(self.store, "_pool"):
@@ -700,14 +716,16 @@ class CdnSubscriptions:
                            WHERE (r.plugin_id,r.generation,r.requested_version)=($1,$2,$3) AND s.plugin_id=$1""",
                         *self.key(claim),
                     )
+                    if notification is not None:
+                        await self.repository.enqueue_outbox(notification, connection=connection)
             return
         async with self.lock:
             try:
                 row = self.active_request(claim)
             except CdnPublicationError:
                 return
+            sub = self.rows[claim["plugin_id"]]
             if state == "submitted":
-                sub = self.rows[claim["plugin_id"]]
                 if not artifact_id or sub["authorization"] != claim["authorization"]:
                     return
                 self.check_memory_binding(
@@ -723,6 +741,9 @@ class CdnSubscriptions:
                         or plugin.get("current_artifact_id") != artifact_id
                     ):
                         return
+            current = sub["requested_version"] == claim["requested_version"]
+            if current and notification is not None:
+                await self.repository.enqueue_outbox(notification)
             row.update(
                 state=state,
                 artifact_id=row["artifact_id"] or artifact_id,
@@ -731,9 +752,9 @@ class CdnSubscriptions:
                 lease_until=None,
                 available_at=datetime.now(UTC) + timedelta(minutes=5),
             )
-            sub = self.rows[claim["plugin_id"]]
-            if sub["requested_version"] == claim["requested_version"]:
+            if current:
                 sub["state"] = state
+                sub["last_error_code"] = error_code
 
 
 def _check_review_binding(proof: Mapping[str, Any], binding: Mapping[str, Any] | None) -> None:
@@ -992,6 +1013,24 @@ async def verify_subscription(
     return user, current
 
 
+def _cdn_blocked_event(
+    claim: Mapping[str, Any], plugin: Mapping[str, Any], error_code: str
+) -> dict[str, Any]:
+    plugin_id, generation, version = CdnSubscriptions.key(claim)
+    return {
+        "event_type": "cdn_review_blocked",
+        "aggregate_type": "plugin_cdn_subscription",
+        "aggregate_id": plugin_id,
+        "recipient_user_id": plugin["owner_user_id"],
+        "payload": {
+            "plugin_name": plugin["name"],
+            "version": claim["observed_version"] or version,
+            "error_code": error_code,
+        },
+        "dedupe_key": f"cdn_review_blocked:{plugin_id}:{generation}:{version}:{error_code}",
+    }
+
+
 async def process_cdn_reviews(
     app: Any,
     *,
@@ -1010,10 +1049,11 @@ async def process_cdn_reviews(
     if review_maintenance_enabled(runtime):
         return 0
     settings = await runtime_github_app_settings(app)
-    subscriptions = CdnSubscriptions(app.state.store)
+    subscriptions = CdnSubscriptions(app.state.store, repository=runtime.repository)
     claims = await subscriptions.claim(limit)
 
     async def process_claim(claim: Mapping[str, Any]) -> None:
+        plugin: Mapping[str, Any] | None = None
         try:
             async with asyncio.timeout(180):
                 plugin = await store_call(app.state.store, "get_plugin", claim["plugin_id"])
@@ -1111,13 +1151,12 @@ async def process_cdn_reviews(
                             ) from exc
                         await runtime.repository.enqueue_job(job)
                 await subscriptions.finish(claim, artifact_id=artifact["id"])
+                return
         except HTTPException as exc:
             code = (
                 exc.detail.get("code") if isinstance(exc.detail, dict) else None
             ) or "cdn_review_unavailable"
-            await subscriptions.finish(
-                claim, error_code=code, blocked=exc.status_code in PERMANENT_CDN_HTTP_STATUSES
-            )
+            blocked = exc.status_code in PERMANENT_CDN_HTTP_STATUSES
         except Exception as exc:
             blocked = (
                 (isinstance(exc, GithubSourceError) and not exc.retryable)
@@ -1133,11 +1172,14 @@ async def process_cdn_reviews(
                     and exc.status_code in PERMANENT_CDN_HTTP_STATUSES
                 )
             )
-            await subscriptions.finish(
-                claim,
-                error_code=str(getattr(exc, "code", "cdn_review_unavailable")),
-                blocked=blocked,
-            )
+            code = str(getattr(exc, "code", "cdn_review_unavailable"))
+
+        notification = None
+        if blocked and plugin and plugin.get("owner_user_id"):
+            notification = _cdn_blocked_event(claim, plugin, code)
+        await subscriptions.finish(
+            claim, error_code=code, blocked=blocked, notification=notification
+        )
 
     await asyncio.gather(*(process_claim(claim) for claim in claims))
     return len(claims)

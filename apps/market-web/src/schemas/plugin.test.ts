@@ -8,6 +8,23 @@ import {
 } from "./plugin";
 
 describe("plugin schemas", () => {
+  it("keeps optional cdn_state and last_error_code fields", () => {
+    const parsed = parsePluginItem(
+      {
+        id: "p1",
+        name: "astrbot_plugin_ScoreEcho",
+        cdn_state: "blocked",
+        last_error_code: "plugin_name_invalid",
+      },
+      0,
+    );
+    expect(parsed).toMatchObject({
+      name: "astrbot_plugin_ScoreEcho",
+      cdn_state: "blocked",
+      last_error_code: "plugin_name_invalid",
+    });
+    expect(parsePluginItem({ id: "p2" }, 0)?.cdn_state).toBeUndefined();
+  });
   it("rejects non-objects and records without a valid identifier", () => {
     expect(parsePluginItem(null, 0)).toBeNull();
     expect(parsePluginItem(undefined, 0)).toBeNull();
