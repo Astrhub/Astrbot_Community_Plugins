@@ -170,7 +170,15 @@ async def _review_fixture(
                 "tool_name": "artifact-diff",
                 "tool_version": DIFF_TOOL_VERSION,
                 "policy_version_id": policy["id"],
-                "coverage": {"outcome": "completed", "stage_name": "diff"},
+                "coverage": {
+                    "outcome": "completed",
+                    "stage_name": "diff",
+                    "complete": True,
+                    "full_review_required": False,
+                    "current_tree_sha256": artifact["tree_sha256"],
+                    "requested_base_artifact_id": artifact.get("base_artifact_id"),
+                    "compared_base_artifact_id": None,
+                },
             }
         )
     return repository, artifact, policy
@@ -266,7 +274,15 @@ def test_orchestrator_enqueues_missing_diff_once_and_blocks_without_external_con
                 "tool_name": "artifact-diff",
                 "tool_version": DIFF_TOOL_VERSION,
                 "policy_version_id": policy["id"],
-                "coverage": {"outcome": "completed", "stage_name": "diff"},
+                "coverage": {
+                    "outcome": "completed",
+                    "stage_name": "diff",
+                    "complete": True,
+                    "full_review_required": False,
+                    "current_tree_sha256": artifact["tree_sha256"],
+                    "requested_base_artifact_id": artifact.get("base_artifact_id"),
+                    "compared_base_artifact_id": None,
+                },
             }
         )
         await repository.complete_job(claimed[0]["id"], "diff-worker")
@@ -386,7 +402,15 @@ def test_terminal_request_enqueues_route_review_once_and_resets_after_retry_or_m
                 "tool_name": "artifact-diff",
                 "tool_version": DIFF_TOOL_VERSION,
                 "policy_version_id": policy["id"],
-                "coverage": {"outcome": "completed", "stage_name": "diff"},
+                "coverage": {
+                    "outcome": "completed",
+                    "stage_name": "diff",
+                    "complete": True,
+                    "full_review_required": False,
+                    "current_tree_sha256": artifact["tree_sha256"],
+                    "requested_base_artifact_id": artifact.get("base_artifact_id"),
+                    "compared_base_artifact_id": None,
+                },
             }
         )
         await repository.complete_job(diff_job["id"], "retry-diff-worker")
@@ -531,7 +555,15 @@ class _AttemptStage:
             {
                 "status": "succeeded",
                 "summary": "recovered",
-                "coverage": {"outcome": "completed", "stage_name": "diff"},
+                "coverage": {
+                    "outcome": "completed",
+                    "stage_name": "diff",
+                    "complete": True,
+                    "full_review_required": False,
+                    "current_tree_sha256": context.artifact["tree_sha256"],
+                    "requested_base_artifact_id": context.artifact.get("base_artifact_id"),
+                    "compared_base_artifact_id": None,
+                },
             },
         )
         return StageOutcome.completed("recovered")

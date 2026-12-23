@@ -655,7 +655,15 @@ def test_rerun_releases_routing_dedupe_keys_and_dispatches_new_external_attempt(
                 "tool_name": "artifact-diff",
                 "tool_version": DIFF_TOOL_VERSION,
                 "policy_version_id": policy["id"],
-                "coverage": {"outcome": "completed", "stage_name": "diff"},
+                "coverage": {
+                    "outcome": "completed",
+                    "stage_name": "diff",
+                    "complete": True,
+                    "full_review_required": False,
+                    "current_tree_sha256": artifact["tree_sha256"],
+                    "requested_base_artifact_id": artifact.get("base_artifact_id"),
+                    "compared_base_artifact_id": None,
+                },
             }
         )
         await repo.complete_job(jobs[0]["id"], "rescan")

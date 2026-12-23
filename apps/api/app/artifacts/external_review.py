@@ -20,6 +20,7 @@ from .external_review_contract import (
     DISPATCH_PATH,
     HEADER_IDEMPOTENCY_KEY,
     MARKET_SENDER,
+    MAX_ARCHIVE_BYTES,
     MAX_DISPATCH_BYTES,
     MAX_HEARTBEAT_BYTES,
     MAX_REPORT_BYTES,
@@ -244,6 +245,7 @@ def build_external_review_request_record(
     policy_row: Mapping[str, Any],
     base_artifact: Mapping[str, Any] | None,
     settings: ExternalReviewSettings,
+    full_review_required: bool = False,
     attempt: int = 1,
     request_id: str | None = None,
     deadline_at: datetime | None = None,
@@ -308,10 +310,10 @@ def build_external_review_request_record(
     base_source, base_snapshot = _resolve_base_source(
         request_id=req_id,
         current_archive_sha256=archive_sha256,
+        current_artifact_id=artifact_id,
+        current_plugin_id=str(artifact.get("plugin_id") or ""),
         base_artifact=base_artifact,
     )
-    full_review_required = base_source is None
-
     source_snapshot: dict[str, Any] = {
         "artifact_id": artifact_id,
         "quarantine_key": str(artifact.get("quarantine_key") or ""),
@@ -335,7 +337,7 @@ def build_external_review_request_record(
         runtime_targets=runtime_targets,
         runtime_selection=runtime_selection,
         required_checks=required_checks,
-        full_review_required=full_review_required,
+        full_review_required=full_review_required or base_source is None,
         allowed_categories=tuple(cat.value for cat in policy.category.allowed_categories),
         ocr_policy=OcrPolicy(mode=ocr_mode, min_skip_confidence=ocr_min_skip),
         egress_observation=EgressObservationPolicy(
@@ -1131,6 +1133,8 @@ def _resolve_base_source(
     *,
     request_id: str,
     current_archive_sha256: str,
+    current_artifact_id: str,
+    current_plugin_id: str,
     base_artifact: Mapping[str, Any] | None,
 ) -> tuple[BaseArchiveSource | None, dict[str, Any] | None]:
     if not base_artifact:
@@ -1144,12 +1148,16 @@ def _resolve_base_source(
     )
     if (
         not base_id
+        or base_id == current_artifact_id
+        or not current_plugin_id
+        or base_artifact.get("plugin_id") != current_plugin_id
+        or not str(base_artifact.get("quarantine_key") or "")
         or not _SHA256_RE.fullmatch(base_sha)
         or base_sha == current_archive_sha256
         or not _SHA256_RE.fullmatch(base_tree)
         or not isinstance(base_size, int)
         or isinstance(base_size, bool)
-        or base_size <= 0
+        or not 0 < base_size <= MAX_ARCHIVE_BYTES
         or not base_version
     ):
         return None, None

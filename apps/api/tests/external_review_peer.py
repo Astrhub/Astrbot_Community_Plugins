@@ -1265,6 +1265,7 @@ def build_outcome_report(
     base_archive_sha256: str | None = None,
     base_tree_sha256: str | None = None,
     sequence: int = 2,
+    scope: Literal["full", "incremental"] | None = None,
     runtime_targets: Sequence[RuntimeTargetRef | Mapping[str, Any]] | None = None,
     required_checks: Sequence[CheckId | str] | None = None,
     install_profile: str | None = None,
@@ -1301,9 +1302,17 @@ def build_outcome_report(
     req_checks: tuple[CheckId, ...] = identity["required_checks"]
     profile: str = identity["install_profile"]
     category: str = identity["suggested_category"]
-    scope: Literal["full", "incremental"] = (
-        "incremental" if identity["base_archive_sha256"] else "full"
+    resolved_scope: Literal["full", "incremental"] = scope or (
+        "incremental"
+        if identity["base_archive_sha256"]
+        and identity["base_tree_sha256"]
+        and not identity["full_review_required"]
+        else "full"
     )
+    base_archive_for_report = (
+        identity["base_archive_sha256"] if resolved_scope == "incremental" else None
+    )
+    base_tree_for_report = identity["base_tree_sha256"] if resolved_scope == "incremental" else None
 
     if scenario == "source_anomaly":
         err = error_code or "source_digest_mismatch"
@@ -1343,9 +1352,9 @@ def build_outcome_report(
                 archive_sha256=identity["archive_sha256"],
                 tree_sha256=identity["tree_sha256"],
                 archive_size_bytes=identity["archive_size_bytes"],
-                base_archive_sha256=identity["base_archive_sha256"],
-                base_tree_sha256=identity["base_tree_sha256"],
-                scope=scope,
+                base_archive_sha256=base_archive_for_report,
+                base_tree_sha256=base_tree_for_report,
+                scope=resolved_scope,
             ),
             suggested_category=category,
             summary="Reviewer encountered a transient internal error.",
@@ -1510,14 +1519,16 @@ def build_outcome_report(
             version="archive-verify-1.0.0",
             reason="",
             evidence=ArchiveVerifyEvidence(
-                scope=scope,
+                scope=resolved_scope,
                 archive_sha256=identity["archive_sha256"],
                 tree_sha256=identity["tree_sha256"],
                 archive_size_bytes=identity["archive_size_bytes"],
-                base_archive_sha256=identity["base_archive_sha256"],
-                base_tree_sha256=identity["base_tree_sha256"],
-                changed_path_count=2 if scope == "incremental" else 0,
-                changed_paths=("main.py", "metadata.yaml") if scope == "incremental" else (),
+                base_archive_sha256=base_archive_for_report,
+                base_tree_sha256=base_tree_for_report,
+                changed_path_count=2 if resolved_scope == "incremental" else 0,
+                changed_paths=(
+                    ("main.py", "metadata.yaml") if resolved_scope == "incremental" else ()
+                ),
             ),
         )
 
@@ -1829,9 +1840,9 @@ def build_outcome_report(
             archive_sha256=identity["archive_sha256"],
             tree_sha256=identity["tree_sha256"],
             archive_size_bytes=identity["archive_size_bytes"],
-            base_archive_sha256=identity["base_archive_sha256"],
-            base_tree_sha256=identity["base_tree_sha256"],
-            scope=scope,
+            base_archive_sha256=base_archive_for_report,
+            base_tree_sha256=base_tree_for_report,
+            scope=resolved_scope,
         ),
         checks=ordered_checks,
         coverage=coverage,
@@ -2109,6 +2120,7 @@ def _extract_request_identity(
                 if base_tree_sha256 is not None
                 else (req_model.base_source.tree_sha256 if req_model.base_source else None)
             ),
+            "full_review_required": req_model.technical_context.full_review_required,
             "runtime_targets": tuple(_as_target_ref(item) for item in raw_targets),
             "required_checks": tuple(CheckId(item) for item in raw_checks),
             "install_profile": resolved_profile,
@@ -2127,6 +2139,7 @@ def _extract_request_identity(
         "archive_size_bytes": archive_size_bytes or 1024,
         "base_archive_sha256": base_archive_sha256,
         "base_tree_sha256": base_tree_sha256,
+        "full_review_required": False,
         "runtime_targets": tuple(_as_target_ref(item) for item in raw_targets),
         "required_checks": tuple(CheckId(item) for item in raw_checks),
         "install_profile": install_profile or "pypi-only-v1",
