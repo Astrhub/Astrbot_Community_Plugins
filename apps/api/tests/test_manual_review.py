@@ -155,8 +155,31 @@ def test_manual_approve_closes_external_request_and_is_atomic_and_idempotent(sta
     asyncio.run(scenario())
 
 
-def test_core_admin_may_self_approve_but_admin_cannot():
+def test_admin_and_core_admin_may_self_approve():
     async def scenario():
+        for role in ("admin", "core_admin"):
+            repo, owner, plugin = make_repository()
+            owner = repo.store.update_user_role(owner["id"], role)
+            artifact = await repo.create_artifact(
+                {**artifact_payload(plugin, owner), "tree_sha256": "b" * 64}
+            )
+            aid = artifact["id"]
+            await _bind_policy(repo, aid)
+            repo.artifacts[aid]["review_status"] = "pending_review"
+            approved = await repo.review_action(
+                aid,
+                action="manual_approve",
+                actor={"id": owner["id"], "role": role},
+                reason="已人工核对本人名下提交包",
+                archive_sha256=artifact["archive_sha256"],
+                confirmed=True,
+                idempotency_key=f"self-{role}",
+            )
+            assert approved["review_status"] == "approved"
+            decision = next(iter(repo.decisions.values()))
+            assert decision["reviewer_user_id"] == owner["id"]
+            assert decision["action"] == "manual_approve"
+
         repo, owner, plugin = make_repository()
         artifact = await repo.create_artifact(
             {**artifact_payload(plugin, owner), "tree_sha256": "b" * 64}
@@ -170,20 +193,28 @@ def test_core_admin_may_self_approve_but_admin_cannot():
             archive_sha256=artifact["archive_sha256"],
             confirmed=True,
         )
+        with pytest.raises(ValueError, match="review_admin_required"):
+            await repo.review_action(
+                aid,
+                **base,
+                actor={"id": owner["id"], "role": "user"},
+                idempotency_key="owner-user",
+            )
+
+        collab_admin = repo.store.upsert_github_user({"id": "c-admin", "login": "c-admin"})
+        repo.store.update_user_role(collab_admin["id"], "admin")
+        grant = repo.store.create_plugin_management_grant(
+            owner["id"], collab_admin["id"], "selected", [plugin["id"]]
+        )
+        repo.store.accept_plugin_management_grant(grant["id"], collab_admin["id"])
         with pytest.raises(ValueError, match="self_approval_forbidden"):
             await repo.review_action(
                 aid,
                 **base,
-                actor={"id": owner["id"], "role": "admin"},
-                idempotency_key="self-admin",
+                actor={"id": collab_admin["id"], "role": "admin"},
+                idempotency_key="collab-admin",
             )
-        approved = await repo.review_action(
-            aid,
-            **base,
-            actor={"id": owner["id"], "role": "core_admin"},
-            idempotency_key="self-core-admin",
-        )
-        assert approved["review_status"] == "approved"
+        assert not repo.decisions
 
     asyncio.run(scenario())
 

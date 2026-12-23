@@ -1223,6 +1223,39 @@ def test_collaborator_workbench_comments_supersedes_and_admin_self_approval(tmp_
         )
         assert core_ok.status_code == 200, core_ok.text
 
+        store.update_plugin_metadata(p1["id"], {"repo_version": "v1.0.2"})
+        core_target = asyncio.run(
+            repository.create_artifact(
+                {
+                    "plugin_id": p1["id"],
+                    "version": "v1.0.2",
+                    "normalized_version": "1.0.2",
+                    "source_type": "upload",
+                    "source_repo": p1["repo"],
+                    "archive_sha256": "e" * 64,
+                    "tree_sha256": "f" * 64,
+                    "size_bytes": 64,
+                    "quarantine_key": "q/e.zip",
+                    "submitted_by": alice["id"],
+                }
+            )
+        )
+        for status in ("prechecking", "scanning", "pending_review"):
+            asyncio.run(repository.transition_review_status(core_target["id"], status))
+        for run_type in ("precheck", "static"):
+            asyncio.run(
+                repository.create_review_run(
+                    {"artifact_id": core_target["id"], "type": run_type, "status": "succeeded"}
+                )
+            )
+        core_approve = client.post(
+            f"/v1/admin/artifacts/{core_target['id']}/approve",
+            headers=_headers("core"),
+            json={"reason": "core admin approve with grant", "idempotency_key": "core-approve"},
+        )
+        assert core_approve.status_code == 200, core_approve.text
+        assert core_approve.json()["artifact"]["review_status"] == "approved"
+
         # Revoking the grant immediately hides the workbench artifact from the collaborator.
         store.revoke_plugin_management_grant(grant["id"], alice["id"])
         assert (

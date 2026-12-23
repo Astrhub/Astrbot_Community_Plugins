@@ -2248,14 +2248,10 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                         str(current["review_status"]),
                         ReviewStatus.APPROVED.value,
                     )
-                if str(current["owner_user_id"] or "") == str(reviewer.get("id") or ""):
-                    raise ArtifactStateError(
-                        "self_approval_forbidden",
-                        str(current["review_status"]),
-                        ReviewStatus.APPROVED.value,
-                    )
-                if is_admin(reviewer) and await _pg_has_collaborator_grant(
-                    connection, current, reviewer
+                if (
+                    reviewer.get("role") != "core_admin"
+                    and is_admin(reviewer)
+                    and await _pg_has_collaborator_grant(connection, current, reviewer)
                 ):
                     raise ArtifactStateError(
                         "self_approval_forbidden",
@@ -4268,14 +4264,9 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
                     artifact["review_status"],
                     ReviewStatus.APPROVED.value,
                 )
-            if str(plugin.get("owner_user_id") or "") == str(reviewer.get("id") or ""):
-                raise ArtifactStateError(
-                    "self_approval_forbidden",
-                    artifact["review_status"],
-                    ReviewStatus.APPROVED.value,
-                )
             if (
-                is_admin(reviewer)
+                reviewer.get("role") != "core_admin"
+                and is_admin(reviewer)
                 and self.store is not None
                 and await store_call(
                     self.store,
