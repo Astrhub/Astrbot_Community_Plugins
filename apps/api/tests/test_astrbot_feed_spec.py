@@ -791,3 +791,110 @@ def test_github_sync_publishes_and_clears_plugin_credits(monkeypatch) -> None:
     )
     assert stale is not None
     assert stale["contributors"] == [{"name": "New"}]
+
+
+def seed_listed_feed_plugin(
+    store: InMemoryMarketStore, name: str, author: str, version: str
+) -> dict:
+    owner = store.upsert_github_user(
+        {"id": f"gh-{author}", "login": author.lower(), "name": author}
+    )
+    plugin = store.submit_plugin(
+        owner,
+        {
+            "name": name,
+            "display_name": name,
+            "desc": f"Description for {name}",
+            "author": author,
+            "repo": f"https://github.com/{author.lower()}/{name}",
+            "version": version,
+            "repo_version": version,
+            "tags": ["tool"],
+        },
+    )
+    listed = store.update_plugin_status(plugin["id"], "listed", None)
+    assert listed is not None
+    return listed
+
+
+def test_feed_endpoints_skip_ranking_and_preserve_contract(monkeypatch) -> None:
+    client = make_client(WEB_URL="https://plugins.example.test")
+    seed_listed_feed_plugin(client.app.state.store, "astrbot_plugin_alpha", "Alice", "1.0.0")
+    seed_listed_feed_plugin(client.app.state.store, "astrbot_plugin_beta", "Bob", "2.0.0")
+
+    def forbid_ranking(*args, **kwargs):
+        raise AssertionError("feed must not compute or sort by default ranking")
+
+    monkeypatch.setattr(main_module, "load_plugin_ranking_signals", forbid_ranking)
+    monkeypatch.setattr(main_module, "sort_plugins_by_default_ranking", forbid_ranking)
+
+    json_paths = ("/plugins.json", "/v1/astrbot/plugins", "/v1/astrbot/plugins.json")
+    md5_paths = ("/plugins-md5.json", "/v1/astrbot/plugins-md5.json")
+    bodies = [client.get(path) for path in json_paths]
+    md5_resps = [client.get(path) for path in md5_paths]
+    for resp in (*bodies, *md5_resps):
+        assert resp.status_code == 200
+        assert resp.headers["cache-control"] == "public, max-age=300"
+        assert resp.headers["content-type"] == "application/json"
+
+    feed = bodies[0].json()
+    assert list(feed) == ["$meta", "Alice/astrbot_plugin_alpha", "Bob/astrbot_plugin_beta"]
+    assert all(resp.content == bodies[0].content for resp in bodies)
+
+    expected_md5 = main_module.digest_plugin_source(feed)
+    for resp in md5_resps:
+        assert resp.json() == {"md5": expected_md5}
+
+
+def test_feed_skips_ranking_but_v1_plugins_keeps_default_ranking(monkeypatch) -> None:
+    client = make_client()
+    seed_listed_feed_plugin(client.app.state.store, "astrbot_plugin_ranked", "Alice", "1.0.0")
+
+    calls: list[int] = []
+    real_signals = main_module.load_plugin_ranking_signals
+    real_sort = main_module.sort_plugins_by_default_ranking
+
+    async def spy_signals(request):
+        calls.append(1)
+        return await real_signals(request)
+
+    def spy_sort(plugins, signals):
+        return real_sort(plugins, signals)
+
+    monkeypatch.setattr(main_module, "load_plugin_ranking_signals", spy_signals)
+    monkeypatch.setattr(main_module, "sort_plugins_by_default_ranking", spy_sort)
+
+    assert client.get("/plugins.json").status_code == 200
+    assert calls == []
+
+    assert client.get("/v1/plugins").status_code == 200
+    assert len(calls) == 1
+
+
+def test_feed_reflects_direct_store_updates_without_stale_cache() -> None:
+    client = make_client()
+    store = client.app.state.store
+    plugin = seed_listed_feed_plugin(store, "astrbot_plugin_fresh", "Alice", "1.0.0")
+    plugin_key = "Alice/astrbot_plugin_fresh"
+
+    before = client.get("/plugins.json")
+    assert before.json()[plugin_key]["version"] == "1.0.0"
+    before_md5 = client.get("/plugins-md5.json").json()["md5"]
+
+    updated = store.update_plugin_metadata(plugin["id"], {"repo_version": "1.1.0"})
+    assert updated is not None
+
+    after = client.get("/plugins.json")
+    assert after.json()[plugin_key]["version"] == "1.1.0"
+    assert client.get("/plugins-md5.json").json()["md5"] != before_md5
+
+
+def test_feed_routes_keep_openapi_response_schema() -> None:
+    client = make_client()
+    paths = client.get("/openapi.json").json()["paths"]
+    for path in ("/plugins.json", "/v1/astrbot/plugins", "/v1/astrbot/plugins.json"):
+        resp_schema = paths[path]["get"]["responses"]["200"]["content"]["application/json"][
+            "schema"
+        ]
+        assert resp_schema["type"] == "object"
+        assert resp_schema["additionalProperties"]["type"] == "object"
