@@ -245,15 +245,17 @@ class ReviewOrchestrator:
                     route_job_id=None,
                     waiting_on=("diff",),
                 )
-            stale_job_ids = [
-                str(item["id"])
-                for item in jobs
-                if item.get("type") == JobType.DIFF_GRAPH.value
-                and str(item.get("policy_version_id") or "") == policy_version_id
-                and (_job_stage_name(item) == "diff" or item.get("idempotency_key") == diff_key)
-                and str(item.get("status") or "")
-                not in {JobStatus.QUEUED.value, JobStatus.RUNNING.value}
-            ]
+            if status != JobStatus.SUCCEEDED.value:
+                return OrchestrationResult(
+                    artifact_id=artifact_id,
+                    policy_version_id=policy_version_id,
+                    stage_states=MappingProxyType({"diff": StageState.FAILED}),
+                    enqueued_job_ids=(),
+                    recorded_run_ids=(),
+                    route_job_id=None,
+                    waiting_on=("diff",),
+                    blocked_reason="diff_job_failed_without_run",
+                )
             has_prior_diff_run = any(
                 run.get("type") == "diff"
                 and run.get("status") == "succeeded"
@@ -271,6 +273,15 @@ class ReviewOrchestrator:
                     waiting_on=("diff",),
                     blocked_reason="diff_job_failed_without_run",
                 )
+            stale_job_ids = [
+                str(item["id"])
+                for item in jobs
+                if item.get("type") == JobType.DIFF_GRAPH.value
+                and str(item.get("policy_version_id") or "") == policy_version_id
+                and (_job_stage_name(item) == "diff" or item.get("idempotency_key") == diff_key)
+                and str(item.get("status") or "")
+                not in {JobStatus.QUEUED.value, JobStatus.RUNNING.value}
+            ]
             await self.repository.supersede_jobs(artifact_id, stale_job_ids)
 
         job = await self.repository.enqueue_job(

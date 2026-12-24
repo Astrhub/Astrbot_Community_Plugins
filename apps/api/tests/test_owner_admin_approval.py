@@ -666,3 +666,99 @@ def test_terminal_diff_job_is_superseded_and_rebuilt(harness: _Harness) -> None:
         assert len(await harness.repo.list_artifact_jobs(cur["id"])) == 1
 
     harness.portal.call(scenario)
+
+
+def test_failed_rebuilt_diff_job_is_not_rebuilt_again(harness: _Harness) -> None:
+    from test_artifact_orchestration import _external_settings
+
+    from app.artifacts.models import JobStatus
+    from app.artifacts.orchestration import ReviewOrchestrator, StageState
+
+    owner = harness.add_user("difffailed", "user")
+    plugin = harness.add_plugin(owner, "astrbot_plugin_diff_failed_once")
+    cur = harness.add_pending(plugin, owner, "v1.0.0")
+    policy_id = f"pol_{cur['id']}"
+
+    async def scenario() -> None:
+        if harness.pool is not None:
+            await harness.pool.execute(
+                "INSERT INTO review_policies (id, version, schema_version, policy_sha256) "
+                "VALUES ($1, $2, 'v1', $3)",
+                policy_id,
+                policy_id,
+                "0" * 64,
+            )
+            await harness.pool.execute(
+                "UPDATE plugin_artifacts SET policy_version_id=$2 WHERE id=$1",
+                cur["id"],
+                policy_id,
+            )
+        else:
+            harness.repo.artifacts[cur["id"]]["policy_version_id"] = policy_id
+        diff_key = f"diff:{cur['id']}:{policy_id}"
+        old_job = await harness.repo.enqueue_job(
+            {
+                "artifact_id": cur["id"],
+                "type": "diff_graph",
+                "policy_version_id": policy_id,
+                "stage_name": "diff",
+                "idempotency_key": diff_key,
+                "payload": {"stage": "diff", "tool_version": "artifact-diff-v0"},
+            }
+        )
+        if harness.pool is not None:
+            await harness.pool.execute(
+                "UPDATE artifact_jobs SET status='succeeded' WHERE id=$1", old_job["id"]
+            )
+        else:
+            harness.repo.jobs[old_job["id"]]["status"] = JobStatus.SUCCEEDED.value
+        runs = [
+            await harness.repo.create_review_run(
+                {
+                    "artifact_id": cur["id"],
+                    "type": "diff",
+                    "status": "succeeded",
+                    "policy_version_id": policy_id,
+                    "tool_version": "artifact-diff-v0",
+                    "coverage": {"stage_name": "diff", "outcome": "completed"},
+                }
+            )
+        ]
+
+        orchestrator = ReviewOrchestrator(
+            harness.repo, external_review_settings=_external_settings()
+        )
+        jobs = await harness.repo.list_artifact_jobs(cur["id"])
+        first = await orchestrator._reconcile_diff(
+            artifact={**cur, "policy_version_id": policy_id},
+            policy_version_id=policy_id,
+            runs=runs,
+            jobs=jobs,
+            existing_job_ids={str(j["id"]) for j in jobs},
+        )
+        assert first.stage_states == {"diff": StageState.RUNNING}
+        rebuilt = (await harness.repo.list_artifact_jobs(cur["id"]))[0]
+        if harness.pool is not None:
+            await harness.pool.execute(
+                "UPDATE artifact_jobs SET status='failed' WHERE id=$1", rebuilt["id"]
+            )
+        else:
+            harness.repo.jobs[rebuilt["id"]]["status"] = JobStatus.FAILED.value
+
+        for _ in range(3):
+            jobs = await harness.repo.list_artifact_jobs(cur["id"])
+            result = await orchestrator._reconcile_diff(
+                artifact={**cur, "policy_version_id": policy_id},
+                policy_version_id=policy_id,
+                runs=runs,
+                jobs=jobs,
+                existing_job_ids={str(j["id"]) for j in jobs},
+            )
+            assert result.stage_states == {"diff": StageState.FAILED}
+            assert result.blocked_reason == "diff_job_failed_without_run"
+            assert result.enqueued_job_ids == ()
+            remaining = await harness.repo.list_artifact_jobs(cur["id"])
+            assert len(remaining) == 1 and remaining[0]["id"] == rebuilt["id"]
+            assert remaining[0]["status"] == JobStatus.FAILED.value
+
+    harness.portal.call(scenario)
