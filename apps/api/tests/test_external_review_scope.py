@@ -145,6 +145,17 @@ def test_valid_incremental_and_full_reports_materialize(
     assert _archive_run(evidence)["coverage"]["scope"] == scope
 
 
+def test_completed_report_allows_source_omitted_archive_size() -> None:
+    row = _request_row(_base_artifact(), full_review_required=False)
+    report = _report(row, scope="incremental")
+    data = report.model_dump(mode="json")
+    data["source_verification"].pop("archive_size_bytes", None)
+    legacy = ReviewReport.model_validate(data)
+    evidence = _materialize(row, legacy)
+    assert evidence.retryable_failure is False
+    assert _archive_run(evidence)["coverage"]["scope"] == "incremental"
+
+
 def test_source_anomaly_reports_preserve_measured_size_on_forced_full() -> None:
     row = _request_row(_base_artifact(), full_review_required=True)
     digest_ev = _materialize(

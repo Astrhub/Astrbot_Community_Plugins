@@ -169,6 +169,7 @@ jobs:
           uv run --project apps/api pytest
           apps/api/tests/test_external_review_*.py
           apps/api/tests/test_advanced_artifact_postgres.py
+          apps/api/tests/test_owner_admin_approval.py
 
   web:
     name: Vue market

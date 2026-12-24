@@ -740,7 +740,7 @@ async function refreshAfterDecision(
   }
   await Promise.allSettled([
     detail ? artifactStore.loadDetail(artifactId, { fresh: true }) : Promise.resolve(),
-    artifactStore.loadContext(artifactId),
+    artifactStore.loadContext(artifactId, { fresh: true }),
     workspaceStore.loadComments(artifactId),
     workspaceStore.loadHistory(artifactId, { reset: true }),
   ]);
@@ -920,13 +920,13 @@ function errorMessage(error: unknown, fallback: string): string {
 }
 
 watch(
-  () =>
-    [
-      isCoreAdmin.value,
-      detail.value?.artifact.id,
+  [
+    isCoreAdmin,
+    () => detail.value?.artifact.id,
+    () =>
       detail.value?.policy_compatible === false ||
-        detail.value?.external_review?.policy_compatible === false,
-    ] as const,
+      detail.value?.external_review?.policy_compatible === false,
+  ],
   ([coreAdmin, artifactId, incompatible]) => {
     if (
       initialized.value &&
@@ -941,7 +941,7 @@ watch(
   },
 );
 watch(
-  () => [policyMode.value, selectedId.value] as const,
+  [policyMode, selectedId],
   ([policy, artifactId], [prevPolicy]) => {
     if (policy !== prevPolicy) {
       selectedLoadSeq += 1;
@@ -1010,7 +1010,7 @@ async function loadManagedPlugins(): Promise<void> {
 }
 
 watch(
-  () => [currentUser.value?.id, authStore.authEpoch] as const,
+  [() => currentUser.value?.id, () => authStore.authEpoch],
   () => {
     myPlugins.value = [];
     portfolioLoaded = false;
@@ -1019,14 +1019,11 @@ watch(
   },
   { flush: "sync" },
 );
-watch(
-  () => [currentUser.value?.id, authStore.authEpoch] as const,
-  () => {
-    if (!initialized.value || !currentUser.value) return;
-    void refreshList();
-    if (!policyMode.value && selectedId.value) void loadSelected(selectedId.value);
-  },
-);
+watch([() => currentUser.value?.id, () => authStore.authEpoch], () => {
+  if (!initialized.value || !currentUser.value) return;
+  void refreshList();
+  if (!policyMode.value && selectedId.value) void loadSelected(selectedId.value);
+});
 watch(
   [selectedArtifact, () => currentUser.value?.id, initialized, isAdmin, () => authStore.authEpoch],
   ([artifact, userId, ready, admin]) => {

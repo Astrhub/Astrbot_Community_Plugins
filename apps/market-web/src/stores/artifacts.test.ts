@@ -773,4 +773,196 @@ describe("useArtifactStore", () => {
     await poll;
     expect(store.detail?.artifact.review_status).toBe("rejected");
   });
+
+  describe("detail and context request ordering", () => {
+    const artifactId = "artifact-a";
+    const pendingDecision = {
+      id: "decision-pending",
+      artifact_id: artifactId,
+      action: "comment",
+      from_status: "scanning",
+      to_status: "pending_review",
+      reason: "请继续处理",
+      source: "admin",
+      input_run_ids: [],
+      input_fingerprints: [],
+      metadata: {},
+      created_at: "2026-07-10T00:02:00Z",
+    };
+
+    it("refreshes context with fresh after a decision and ignores a slow pre-decision context", async () => {
+      const scanningItem = artifact({ id: artifactId, review_status: "scanning" });
+      const approvedItem = artifact({ id: artifactId, review_status: "approved" });
+      const approveDecision = { ...pendingDecision, id: "decision-approve", action: "approve" };
+      const slowContext = Promise.withResolvers<Response>();
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(Response.json(detail({ id: artifactId, review_status: "scanning" })))
+        .mockResolvedValueOnce(Response.json({ artifact: scanningItem, decisions: [] }))
+        .mockReturnValueOnce(slowContext.promise)
+        .mockResolvedValueOnce(Response.json({ artifact: approvedItem }))
+        .mockResolvedValueOnce(
+          Response.json({
+            artifact: approvedItem,
+            runs: [],
+            findings: [],
+            decisions: [approveDecision],
+          }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({ artifact: approvedItem, decisions: [approveDecision] }),
+        );
+      vi.stubGlobal("fetch", fetchMock);
+      const store = useArtifactStore();
+      await store.loadDetail(artifactId);
+      await store.loadContext(artifactId);
+
+      const staleContext = store.loadContext(artifactId);
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+
+      await store.approve(artifactId, "核对通过");
+      await store.loadContext(artifactId, { fresh: true });
+
+      expect(fetchMock).toHaveBeenCalledTimes(6);
+      expect(store.reviewContext?.artifact.review_status).toBe("approved");
+      expect(store.reviewContext?.decisions.map((item) => item.id)).toEqual(["decision-approve"]);
+
+      slowContext.resolve(Response.json({ artifact: scanningItem, decisions: [] }));
+      await staleContext;
+
+      expect(store.reviewContext?.artifact.review_status).toBe("approved");
+      expect(store.reviewContext?.decisions.map((item) => item.id)).toEqual(["decision-approve"]);
+      expect(store.detail?.artifact.review_status).toBe("approved");
+      expect(store.detail?.decisions.map((item) => item.id)).toEqual(["decision-approve"]);
+      expect(store.selectedArtifact?.review_status).toBe("approved");
+    });
+
+    it.each(["poll-first", "context-first"] as const)(
+      "keeps newer context state over an older silent poll (%s)",
+      async (order) => {
+        const scanningItem = artifact({ id: artifactId, review_status: "scanning" });
+        const pendingItem = artifact({ id: artifactId, review_status: "pending_review" });
+        const oldPoll = Promise.withResolvers<Response>();
+        const freshContext = Promise.withResolvers<Response>();
+        const fetchMock = vi
+          .fn()
+          .mockResolvedValueOnce(Response.json({ items: [scanningItem] }))
+          .mockResolvedValueOnce(
+            Response.json(detail({ id: artifactId, review_status: "scanning" })),
+          )
+          .mockReturnValueOnce(oldPoll.promise)
+          .mockReturnValueOnce(freshContext.promise);
+        vi.stubGlobal("fetch", fetchMock);
+        const store = useArtifactStore();
+        await store.loadMine();
+        await store.loadDetail(artifactId);
+
+        const pollPromise = store.loadDetail(artifactId, { silent: true });
+        const contextPromise = store.loadContext(artifactId, { fresh: true });
+
+        if (order === "poll-first") {
+          oldPoll.resolve(Response.json(detail({ id: artifactId, review_status: "scanning" })));
+          await pollPromise;
+          freshContext.resolve(
+            Response.json({ artifact: pendingItem, decisions: [pendingDecision] }),
+          );
+          await contextPromise;
+        } else {
+          freshContext.resolve(
+            Response.json({ artifact: pendingItem, decisions: [pendingDecision] }),
+          );
+          await contextPromise;
+          oldPoll.resolve(Response.json(detail({ id: artifactId, review_status: "scanning" })));
+          await pollPromise;
+        }
+
+        expect(fetchMock).toHaveBeenCalledTimes(4);
+        expect(store.reviewContext?.artifact.review_status).toBe("pending_review");
+        expect(store.reviewContext?.decisions.map((item) => item.id)).toEqual(["decision-pending"]);
+        expect(store.selectedArtifact?.review_status).toBe("pending_review");
+        expect(store.detail?.artifact.review_status).toBe("pending_review");
+        expect(store.detail?.decisions.map((item) => item.id)).toEqual(["decision-pending"]);
+        expect(store.items[0]?.review_status).toBe("pending_review");
+      },
+    );
+
+    it("syncs reviewContext and group versions when a silent poll joins a non-silent loadDetail", async () => {
+      const scanningItem = artifact({ id: artifactId, review_status: "scanning" });
+      const pendingItem = artifact({ id: artifactId, review_status: "pending_review" });
+      const group = {
+        plugin_id: "astrbot_plugin_demo",
+        plugin_name: "demo",
+        plugin_repo: "",
+        version_count: 1,
+        first_artifact_id: artifactId,
+      };
+      const sharedDetail = Promise.withResolvers<Response>();
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(queuePage([group]))
+        .mockResolvedValueOnce(queuePage([scanningItem]))
+        .mockResolvedValueOnce(Response.json({ artifact: scanningItem, decisions: [] }))
+        .mockReturnValueOnce(sharedDetail.promise);
+      vi.stubGlobal("fetch", fetchMock);
+      const store = useArtifactStore();
+      await store.loadGroups({ status: "pending_review", risk: "" }, 1);
+      await store.loadGroupVersions("astrbot_plugin_demo");
+      await store.loadContext(artifactId);
+
+      const visible = store.loadDetail(artifactId);
+      const silent = store.loadDetail(artifactId, { silent: true });
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+
+      sharedDetail.resolve(
+        Response.json({
+          artifact: pendingItem,
+          runs: [],
+          findings: [],
+          decisions: [pendingDecision],
+        }),
+      );
+      await Promise.all([visible, silent]);
+
+      expect(store.detail?.artifact.review_status).toBe("pending_review");
+      expect(store.reviewContext?.artifact.review_status).toBe("pending_review");
+      expect(store.reviewContext?.decisions.map((item) => item.id)).toEqual(["decision-pending"]);
+      expect(store.groupVersions?.items[0]?.review_status).toBe("pending_review");
+    });
+
+    it("keeps detail, lists and context when currentUser is replaced with the same id and epoch", async () => {
+      const auth = useAuthStore();
+      auth.currentUser = { id: "admin-1", role: "admin" };
+      const item = artifact({ id: "artifact-a", review_status: "scanning" });
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(Response.json({ items: [item] }))
+        .mockResolvedValueOnce(Response.json({ artifact: item, decisions: [] }))
+        .mockResolvedValueOnce(
+          Response.json(detail({ id: "artifact-a", review_status: "scanning" })),
+        );
+      vi.stubGlobal("fetch", fetchMock);
+      const store = useArtifactStore();
+      await store.loadMine();
+      await store.loadContext(artifactId);
+      await store.loadDetail(artifactId);
+
+      const detailBefore = store.detail;
+      const contextBefore = store.reviewContext;
+      const itemsBefore = store.items;
+      const epochBefore = auth.authEpoch;
+
+      auth.currentUser = { id: "admin-1", role: "admin" };
+
+      expect(auth.authEpoch).toBe(epochBefore);
+      expect(store.detail).toBe(detailBefore);
+      expect(store.reviewContext).toBe(contextBefore);
+      expect(store.items).toBe(itemsBefore);
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+
+      auth.currentUser = { id: "user-2", role: "user" };
+      expect(store.detail).toBeNull();
+      expect(store.reviewContext).toBeNull();
+      expect(store.items).toEqual([]);
+    });
+  });
 });

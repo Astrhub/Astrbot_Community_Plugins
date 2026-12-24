@@ -64,6 +64,11 @@ async def _start_pg(
         if pool is not None:
             await pool.close()
         await control.close()
+        cleanup = await asyncpg.connect(url)
+        try:
+            await cleanup.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await cleanup.close()
         raise
     repo = PgArtifactRepository(PooledRepositoryStore(pool))
     runtime = app.state.artifact_runtime
@@ -444,12 +449,12 @@ def test_approve_artifact_idempotency_concurrency_and_reason(harness: _Harness) 
     empty_reason = harness.client.post(
         f"/v1/admin/artifacts/{other['id']}/approve",
         headers=harness.headers(owner),
-        json={"reason": "", "idempotency_key": "empty-reason-ok"},
+        json={"reason": "", "idempotency_key": "empty-reason"},
     )
-    assert empty_reason.status_code == 200
-    other_decisions = harness.decisions(other["id"], "approve")
-    assert len(other_decisions) == 1 and other_decisions[0]["reason"] == ""
-    assert len(harness.publish_jobs(other["id"])) == 1
+    assert empty_reason.status_code == 409
+    assert empty_reason.json()["code"] == "review_reason_required"
+    assert harness.decisions(other["id"], "approve") == []
+    assert harness.publish_jobs(other["id"]) == []
 
     manual_art = harness.add_pending(plugin, owner, "v1.0.2")
     blank_reason = harness.client.post(
@@ -572,3 +577,92 @@ def test_collaborator_admin_forbidden_and_core_exempt(harness: _Harness) -> None
     assert direct is not None and direct["review_status"] == "approved"
     assert len(harness.decisions(core_direct_art["id"], "approve")) == 1
     assert len(harness.publish_jobs(core_direct_art["id"])) == 1
+
+
+def test_terminal_diff_job_is_superseded_and_rebuilt(harness: _Harness) -> None:
+    from test_artifact_orchestration import _external_settings
+
+    from app.artifacts.models import JobStatus
+    from app.artifacts.orchestration import ReviewOrchestrator, StageState
+
+    owner = harness.add_user("diffbuilder", "user")
+    plugin = harness.add_plugin(owner, "astrbot_plugin_diff_rebuild")
+    cur = harness.add_pending(plugin, owner, "v1.0.0")
+    policy_id = f"pol_{cur['id']}"
+
+    async def scenario() -> None:
+        if harness.pool is not None:
+            await harness.pool.execute(
+                "INSERT INTO review_policies (id, version, schema_version, policy_sha256) "
+                "VALUES ($1, $2, 'v1', $3)",
+                policy_id,
+                policy_id,
+                "0" * 64,
+            )
+            await harness.pool.execute(
+                "UPDATE plugin_artifacts SET policy_version_id=$2 WHERE id=$1",
+                cur["id"],
+                policy_id,
+            )
+        else:
+            harness.repo.artifacts[cur["id"]]["policy_version_id"] = policy_id
+        diff_key = f"diff:{cur['id']}:{policy_id}"
+        old_job = await harness.repo.enqueue_job(
+            {
+                "artifact_id": cur["id"],
+                "type": "diff_graph",
+                "policy_version_id": policy_id,
+                "stage_name": "diff",
+                "idempotency_key": diff_key,
+                "payload": {"stage": "diff", "tool_version": "artifact-diff-v0"},
+            }
+        )
+        if harness.pool is not None:
+            await harness.pool.execute(
+                "UPDATE artifact_jobs SET status='succeeded' WHERE id=$1", old_job["id"]
+            )
+        else:
+            harness.repo.jobs[old_job["id"]]["status"] = JobStatus.SUCCEEDED.value
+        runs = [
+            await harness.repo.create_review_run(
+                {
+                    "artifact_id": cur["id"],
+                    "type": "diff",
+                    "status": "succeeded",
+                    "policy_version_id": policy_id,
+                    "tool_version": "artifact-diff-v0",
+                    "coverage": {"stage_name": "diff", "outcome": "completed"},
+                }
+            )
+        ]
+
+        orchestrator = ReviewOrchestrator(
+            harness.repo, external_review_settings=_external_settings()
+        )
+        jobs = await harness.repo.list_artifact_jobs(cur["id"])
+        result = await orchestrator._reconcile_diff(
+            artifact={**cur, "policy_version_id": policy_id},
+            policy_version_id=policy_id,
+            runs=runs,
+            jobs=jobs,
+            existing_job_ids={str(j["id"]) for j in jobs},
+        )
+        assert result.stage_states == {"diff": StageState.RUNNING}
+        assert not result.blocked_reason
+        remaining = await harness.repo.list_artifact_jobs(cur["id"])
+        assert len(remaining) == 1 and remaining[0]["id"] != old_job["id"]
+        assert remaining[0]["status"] == JobStatus.QUEUED.value
+        assert remaining[0]["idempotency_key"] == diff_key
+
+        jobs = await harness.repo.list_artifact_jobs(cur["id"])
+        second = await orchestrator._reconcile_diff(
+            artifact={**cur, "policy_version_id": policy_id},
+            policy_version_id=policy_id,
+            runs=runs,
+            jobs=jobs,
+            existing_job_ids={str(j["id"]) for j in jobs},
+        )
+        assert second.stage_states == {"diff": StageState.RUNNING}
+        assert len(await harness.repo.list_artifact_jobs(cur["id"])) == 1
+
+    harness.portal.call(scenario)

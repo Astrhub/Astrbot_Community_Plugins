@@ -2,7 +2,7 @@
   "files": [
     {
       "path": "README.md",
-      "sha256": "8aa9f052f1dde3a828cf5ae0264be50030adb5e35393efc0c9dede77c31c2fca"
+      "sha256": "9da5bbcb9c9a577a09586fb9c09d7a0dfed9162fb3c667cec0d58aec3de99cc2"
     },
     {
       "path": "examples/callback-result-applied-with-reason.json",

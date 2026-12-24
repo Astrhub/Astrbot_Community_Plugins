@@ -570,6 +570,9 @@ class ArtifactRepository(Protocol):
     async def list_artifact_jobs(self, artifact_id: str) -> list[dict[str, Any]]:
         """List the artifact's jobs in creation order, excluding superseded jobs."""
 
+    async def supersede_jobs(self, artifact_id: str, job_ids: Sequence[str]) -> int:
+        """Mark terminal jobs as superseded and release their idempotency keys."""
+
     async def claim_jobs(
         self, worker_id: str, limit: int, lease_seconds: int
     ) -> list[dict[str, Any]]:
@@ -1950,6 +1953,22 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
         )
         return [_record(row) for row in rows]
 
+    async def supersede_jobs(self, artifact_id: str, job_ids: Sequence[str]) -> int:
+        ids = [str(job_id) for job_id in job_ids]
+        if not ids:
+            return 0
+        rows = await self._pool().fetch(
+            """UPDATE artifact_jobs
+               SET superseded_at = now(), idempotency_key = idempotency_key || ':superseded:' || id,
+                   updated_at = now()
+               WHERE artifact_id = $1 AND id = ANY($2::text[]) AND superseded_at IS NULL
+                 AND status NOT IN ('queued', 'running')
+               RETURNING id""",
+            artifact_id,
+            ids,
+        )
+        return len(rows)
+
     async def claim_jobs(
         self, worker_id: str, limit: int, lease_seconds: int
     ) -> list[dict[str, Any]]:
@@ -2217,6 +2236,8 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
         expected_archive_sha256: str,
         idempotency_key: str,
     ) -> dict[str, Any] | None:
+        if not reason or not reason.strip():
+            raise ValueError("review_reason_required")
         async with self._pool().acquire() as connection:
             async with connection.transaction():
                 existing = await connection.fetchrow(
@@ -4045,6 +4066,23 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
         ]
         return deepcopy(sorted(values, key=lambda item: item["created_at"]))
 
+    async def supersede_jobs(self, artifact_id: str, job_ids: Sequence[str]) -> int:
+        wanted = {str(job_id) for job_id in job_ids}
+        now = _utc_now()
+        changed = 0
+        for job in self.jobs.values():
+            if (
+                job.get("artifact_id") == artifact_id
+                and job["id"] in wanted
+                and not job.get("superseded_at")
+                and job.get("status") not in {JobStatus.QUEUED.value, JobStatus.RUNNING.value}
+            ):
+                job["superseded_at"] = now
+                job["idempotency_key"] = f"{job['idempotency_key']}:superseded:{job['id']}"
+                job["updated_at"] = now
+                changed += 1
+        return changed
+
     async def claim_jobs(
         self, worker_id: str, limit: int, lease_seconds: int
     ) -> list[dict[str, Any]]:
@@ -4247,6 +4285,8 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
         expected_archive_sha256: str,
         idempotency_key: str,
     ) -> dict[str, Any] | None:
+        if not reason or not reason.strip():
+            raise ValueError("review_reason_required")
         async with self._lock:
             for decision in self.decisions.values():
                 if decision["idempotency_key"] == idempotency_key:

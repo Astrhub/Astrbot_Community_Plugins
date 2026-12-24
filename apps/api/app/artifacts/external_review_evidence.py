@@ -195,6 +195,7 @@ def materialize_review_report(
                 report=report,
                 expected_archive_sha=report.archive_sha256,
                 expected_tree_sha=str(artifact.get("tree_sha256") or ""),
+                expected_size=(request_row.get("source_snapshot") or {}).get("size_bytes"),
                 verification_issues=verification_issues,
             )
             runs.append(run)
@@ -508,13 +509,16 @@ def _verify_report_identity(
     )
     if not source_failure:
         completed = report.status is ReportStatus.COMPLETED
-        for actual, expected in (
-            (measured.archive_sha256, expected_archive_sha),
-            (measured.tree_sha256, expected_tree_sha),
-            (measured.archive_size_bytes, expected_size),
-        ):
-            if (completed or actual is not None) and (actual is None or actual != expected):
+        if completed or measured.archive_sha256 is not None:
+            if measured.archive_sha256 != expected_archive_sha:
                 raise ValueError("external_review_conflict")
+        if expected_tree_sha and (completed or measured.tree_sha256 is not None):
+            if measured.tree_sha256 != expected_tree_sha:
+                raise ValueError("external_review_conflict")
+        if measured.archive_size_bytes is not None and (
+            expected_size is None or measured.archive_size_bytes != expected_size
+        ):
+            raise ValueError("external_review_conflict")
     if measured.scope == "unverified":
         if report.status is ReportStatus.COMPLETED:
             raise ValueError("external_review_conflict")
@@ -581,6 +585,7 @@ def _materialize_archive_verify_check(
     report: ReviewReport,
     expected_archive_sha: str,
     expected_tree_sha: str = "",
+    expected_size: int | None = None,
     verification_issues: list[str],
 ) -> dict[str, Any]:
     ev = check.evidence
@@ -594,9 +599,17 @@ def _materialize_archive_verify_check(
             or ev.scope != measured.scope
             or ev.archive_sha256 != measured.archive_sha256
             or ev.tree_sha256 != measured.tree_sha256
-            or ev.archive_size_bytes != measured.archive_size_bytes
             or ev.base_archive_sha256 != measured.base_archive_sha256
             or ev.base_tree_sha256 != measured.base_tree_sha256
+        ):
+            raise ValueError("external_review_conflict")
+        for size in (ev.archive_size_bytes, measured.archive_size_bytes):
+            if size is not None and expected_size is not None and size != expected_size:
+                raise ValueError("external_review_conflict")
+        if (
+            ev.archive_size_bytes is not None
+            and measured.archive_size_bytes is not None
+            and ev.archive_size_bytes != measured.archive_size_bytes
         ):
             raise ValueError("external_review_conflict")
     elif ev.archive_sha256 is not None and ev.archive_sha256 != expected_archive_sha:

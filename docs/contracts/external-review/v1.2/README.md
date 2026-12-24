@@ -126,7 +126,7 @@ uv run --project apps/api python scripts/build_external_review_contract.py --che
 
 `archive_verify` 独立于预检。`static_ast_graph` 在 `evidence` 内分别提供 `static` 和 `import_graph`。每个运行目标的 `runtime` 与 `osv_dependency` 必须成对出现，目标身份和结果状态须与 `coverage.targets` 逐项一致。
 
-回调和补查都按派发快照核验范围。归档校验成功时，`source_verification` 与 `archive_verify.evidence` 的范围、当前包双摘要和大小必须一致，并与请求匹配。增量审查还需核对基准包双摘要；强制全量时不能提交增量结果。基准包不可用时可回退全量审查。
+回调和补查都按派发快照核验范围。归档校验成功时，`source_verification` 与 `archive_verify.evidence` 的范围和当前包双摘要必须一致且与请求匹配；`source_verification.archive_size_bytes` 可省略，省略时不额外校验大小，填写时必须等于请求包大小，并与非空时的 `archive_verify.evidence.archive_size_bytes` 一致。增量审查还需核对基准包双摘要；强制全量时不能提交增量结果。基准包不可用时可回退全量审查。
 
 模型类发现（`triage_small_llm`、`ocr_deep_review`）必须标记 `deterministic=false` 并提供置信度，其余检查的发现必须标记 `deterministic=true`。`EGRESS001` 只引用该次观察中实际被拒绝的事件。
 

@@ -7,6 +7,7 @@ import { createMemoryHistory, createRouter, RouterView } from "vue-router";
 import { watch } from "vue";
 import ArtifactSubmissionPanel from "@/components/workbench/ArtifactSubmissionPanel.vue";
 import ReviewCommentThread from "@/components/workbench/ReviewCommentThread.vue";
+import ReviewManualPanel from "@/components/workbench/ReviewManualPanel.vue";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { usePluginStore } from "@/stores/plugins";
 import { useAuthStore } from "@/stores/auth";
@@ -1281,6 +1282,126 @@ describe("artifact review progress auto-refresh", () => {
       );
       await flushPromises();
       expect(artifactStore.detail?.artifact.version).toBe("1.0.1");
+    } finally {
+      wrapper.unmount();
+      router.options.history.destroy();
+    }
+  });
+});
+
+describe("workbench account watch scope", () => {
+  it("keeps detail, queue and draft on same-id user replacement and clears on account switch", async () => {
+    const pinia = adminPinia();
+    const auth = useAuthStore(pinia);
+    const artifactStore = useArtifactStore(pinia);
+    const workspaceStore = useReviewWorkspaceStore(pinia);
+    serveQueue(() => queuePage([queueGroup(1)]));
+
+    const { router, wrapper } = await openWorkbench(pinia, "/plugin-workbench?artifact=v-keep", {
+      renderEvidence: true,
+    });
+    try {
+      await flushPromises();
+      expect(artifactStore.detail?.artifact.id).toBe("v-keep");
+      expect(artifactStore.groups?.items).toHaveLength(1);
+      await wrapper
+        .get('[aria-label="版本级审查意见"] textarea')
+        .setValue("同账号对象替换时保留的审查草稿");
+      const detailBefore = artifactStore.detail;
+      const groupsBefore = artifactStore.groups;
+      const epochBefore = auth.authEpoch;
+
+      auth.currentUser = { ...auth.currentUser! };
+      await flushPromises();
+      await flushPromises();
+
+      expect(auth.authEpoch).toBe(epochBefore);
+      expect(artifactStore.detail).toBe(detailBefore);
+      expect(artifactStore.groups).toBe(groupsBefore);
+      expect(artifactStore.reviewContext?.artifact.id).toBe("v-keep");
+      expect(workspaceStore.activeArtifactId).toBe("v-keep");
+      expect(
+        (wrapper.get('[aria-label="版本级审查意见"] textarea').element as HTMLTextAreaElement)
+          .value,
+      ).toBe("同账号对象替换时保留的审查草稿");
+
+      auth.currentUser = { id: "member", role: "user" };
+      expect(artifactStore.detail).toBeNull();
+      expect(artifactStore.reviewContext).toBeNull();
+      expect(artifactStore.groups).toBeNull();
+      expect(workspaceStore.activeArtifactId).toBe("");
+      await flushPromises();
+    } finally {
+      wrapper.unmount();
+      router.options.history.destroy();
+    }
+  });
+
+  it("requests fresh detail and context once after a manual review action", async () => {
+    const pinia = adminPinia();
+    const artifactStore = useArtifactStore(pinia);
+    let reviewStatus = "scanning";
+    const currentArtifact = () => ({ ...artifact("v-fresh"), review_status: reviewStatus });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request) => {
+        const raw =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        const url = new URL(raw, "https://market.example");
+        if (url.pathname.startsWith(groupsPath)) return queuePage([queueGroup(1)]);
+        if (url.pathname === "/v1/artifacts/v-fresh/review-context") {
+          return Response.json({ artifact: currentArtifact(), decisions: [] });
+        }
+        if (url.pathname === "/v1/artifacts/v-fresh") {
+          return Response.json({
+            artifact: currentArtifact(),
+            runs: [],
+            findings: [],
+            decisions: [],
+          });
+        }
+        if (url.pathname === "/v1/admin/artifacts/v-fresh/review-action") {
+          return Response.json({ artifact: currentArtifact() });
+        }
+        if (url.pathname === "/v1/artifacts/v-fresh/history") {
+          return Response.json({
+            artifact_id: "v-fresh",
+            items: [],
+            has_more: false,
+            next_cursor: null,
+          });
+        }
+        return artifactResponse(url.pathname);
+      }),
+    );
+    const { router, wrapper } = await openWorkbench(pinia, "/plugin-workbench?artifact=v-fresh", {
+      renderEvidence: true,
+    });
+    try {
+      await flushPromises();
+      expect(artifactStore.selectedArtifact?.review_status).toBe("scanning");
+      const detailSpy = vi.spyOn(artifactStore, "loadDetail");
+      const contextSpy = vi.spyOn(artifactStore, "loadContext");
+
+      reviewStatus = "approved";
+      wrapper
+        .getComponent(ReviewManualPanel)
+        .vm.$emit("action", { action: "manual_approve", reason: "核对通过" });
+      await flushPromises();
+      await flushPromises();
+
+      expect(detailSpy.mock.calls.filter(([, options]) => options?.fresh)).toHaveLength(1);
+      expect(contextSpy.mock.calls.filter(([, options]) => options?.fresh)).toHaveLength(1);
+      expect(detailSpy.mock.calls.filter(([, options]) => options?.fresh)[0]).toEqual([
+        "v-fresh",
+        { fresh: true },
+      ]);
+      expect(contextSpy.mock.calls.filter(([, options]) => options?.fresh)[0]).toEqual([
+        "v-fresh",
+        { fresh: true },
+      ]);
+      expect(artifactStore.selectedArtifact?.review_status).toBe("approved");
+      expect(artifactStore.detail?.artifact.review_status).toBe("approved");
     } finally {
       wrapper.unmount();
       router.options.history.destroy();
