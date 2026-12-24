@@ -209,7 +209,7 @@ def build_artifact_router() -> APIRouter:
                 "artifact_not_reviewable": "版本状态已变化，请刷新后重试",
                 "artifact_manifest_missing": "插件包尚未完成结构与完整性校验，暂不能发布",
                 "review_confirmation_required": "请确认人工决定",
-                "self_approval_forbidden": "不能批准自己名下的插件",
+                "self_approval_forbidden": "持有该插件协作者授权的管理员不能代为批准",
                 "review_version_mismatch": "送审目标与插件包内的版本不一致",
                 "review_snapshot_incomplete": "缺少可核实的提交包或来源快照",
                 "review_target_changed": "这个版本已选定其他工件或源码，不能放行当前包",

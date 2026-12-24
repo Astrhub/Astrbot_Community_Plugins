@@ -221,25 +221,46 @@ def test_artifact_routes_enforce_ownership_and_publish_feed(tmp_path: Path) -> N
         assert "quarantine_key" not in detail.json()["artifact"]
 
         owner = store.get_user_by_github_login("alice")
+        user_approval = client.post(
+            f"/v1/admin/artifacts/{artifact_id}/approve",
+            headers={"x-dev-github-login": "alice", "idempotency-key": "self-approval-user"},
+            json={"reason": "普通用户不能调用审批接口"},
+        )
+        assert user_approval.status_code == 403
+        assert user_approval.json()["code"] == "admin_required"
+
         store.update_user_role(owner["id"], "admin")
         self_approval = client.post(
             f"/v1/admin/artifacts/{artifact_id}/approve",
             headers={"x-dev-github-login": "alice", "idempotency-key": "self-approval"},
-            json={"reason": "must be rejected"},
+            json={"reason": "admin owner self approval"},
         )
-        assert self_approval.status_code == 403
-        assert self_approval.json()["code"] == "self_approval_forbidden"
-        store.update_user_role(owner["id"], "user")
+        assert self_approval.status_code == 200
+        assert self_approval.json()["artifact"]["review_status"] == "approved"
+        # 先发布 v1.0.0 清空任务队列；保留 owner 的 admin 角色供发布前复核。
+        assert asyncio.run(app.state.artifact_runtime.job_runner.run_once()) == 1
+        owner_detail = client.get(f"/v1/artifacts/{artifact_id}", headers=owner_headers).json()
+        assert owner_detail["artifact"]["publication_status"] == "published"
+
+        store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.1.0"})
+        app.state.rate_limit_counters.clear()
+        uploaded = client.post(
+            f"/v1/plugins/{plugin['id']}/artifacts/upload",
+            headers=owner_headers,
+            files={"file": ("plugin.zip", plugin_zip(version="v1.1.0"), "application/zip")},
+        )
+        assert uploaded.status_code == 202
+        reviewer_artifact_id = uploaded.json()["artifact"]["id"]
+        _drive_to_pending_review(app, reviewer_artifact_id)
 
         reviewer = store.upsert_github_user({"id": "200", "login": "reviewer", "name": "Reviewer"})
         store.update_user_role(reviewer["id"], "admin")
-        store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.1.0"})
         groups_url = "/v1/admin/artifact-groups"
         reviewer_headers = {"x-dev-github-login": "reviewer"}
         groups = client.get(groups_url, headers=reviewer_headers).json()["items"]
         assert [(g["plugin_id"], g["version_count"]) for g in groups] == [(plugin["id"], 1)]
         approved = client.post(
-            f"/v1/admin/artifacts/{artifact_id}/approve",
+            f"/v1/admin/artifacts/{reviewer_artifact_id}/approve",
             headers={"x-dev-github-login": "reviewer", "idempotency-key": "approve-route"},
             json={"reason": "manual review passed"},
         )
@@ -250,16 +271,19 @@ def test_artifact_routes_enforce_ownership_and_publish_feed(tmp_path: Path) -> N
             params={"status": "approved"},
             headers=reviewer_headers,
         )
-        assert [item["id"] for item in history.json()["items"]] == [artifact_id]
-        store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.0.0"})
+        assert sorted(item["id"] for item in history.json()["items"]) == sorted(
+            [artifact_id, reviewer_artifact_id]
+        )
+        store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.1.0"})
         asyncio.run(app.state.artifact_runtime.job_runner.run_once())
 
         feed = client.get("/plugins.json").json()
         plugin_key = f"{plugin['author']}/{plugin['name']}"
-        assert feed[plugin_key]["version"] == "v1.0.0"
+        assert feed[plugin_key]["version"] == "v1.1.0"
         assert feed[plugin_key]["download_url"].startswith(
             f"https://plugins.example.test/packages/{plugin['id']}/artifact_"
         )
+        assert feed[plugin_key]["download_url"].endswith(f"/{reviewer_artifact_id}")
         notifications = store.list_notifications(plugin["owner_user_id"])
         assert any(
             str((item.get("metadata") or {}).get("action_path") or "").startswith(
@@ -269,9 +293,9 @@ def test_artifact_routes_enforce_ownership_and_publish_feed(tmp_path: Path) -> N
         )
         assert all("print" not in item["body"] for item in notifications)
 
-        store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.1.0", "version": "v1.1.0"})
+        store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.2.0", "version": "v1.2.0"})
         changed_feed = client.get("/plugins.json").json()
-        assert changed_feed[plugin_key]["version"] == "v1.1.0"
+        assert changed_feed[plugin_key]["version"] == "v1.2.0"
         assert "download_url" not in changed_feed[plugin_key]
 
         revoke = client.post(
@@ -296,7 +320,9 @@ def test_artifact_routes_enforce_ownership_and_publish_feed(tmp_path: Path) -> N
 
         runtime.storage.revoke_published = fail_revoke
         asyncio.run(runtime.job_runner.run_once())
-        failed_revoke = client.get(f"/v1/artifacts/{artifact_id}", headers=owner_headers).json()
+        failed_revoke = client.get(
+            f"/v1/artifacts/{reviewer_artifact_id}", headers=owner_headers
+        ).json()
         assert failed_revoke["artifact"]["publication_status"] == "revoke_failed"
         assert plugin_key not in client.get("/plugins.json").json()
 
@@ -308,7 +334,7 @@ def test_artifact_routes_enforce_ownership_and_publish_feed(tmp_path: Path) -> N
         )
         assert retry_revoke.status_code == 200
         asyncio.run(runtime.job_runner.run_once())
-        revoked = client.get(f"/v1/artifacts/{artifact_id}", headers=owner_headers).json()
+        revoked = client.get(f"/v1/artifacts/{reviewer_artifact_id}", headers=owner_headers).json()
         assert revoked["artifact"]["publication_status"] == "revoked"
         assert any(item["action"] == "revoke" for item in revoked["decisions"])
         assert plugin_key not in client.get("/plugins.json").json()

@@ -110,12 +110,8 @@ def validate_action(
         raise ValueError("artifact_not_reviewable")
     if not confirmed:
         raise ValueError("review_confirmation_required")
-    if action == "manual_approve" and actor.get("role") != "core_admin":
-        if (
-            str(artifact.get("owner_user_id") or "") == str(actor.get("id") or "")
-            or collaborator_grant
-        ):
-            raise ValueError("self_approval_forbidden")
+    if action == "manual_approve" and actor.get("role") != "core_admin" and collaborator_grant:
+        raise ValueError("self_approval_forbidden")
 
 
 def decision_metadata(
@@ -457,8 +453,10 @@ class InMemoryManualReviewMixin:
                         raise ValueError("idempotency_key_conflict")
                     return deepcopy(artifact)
             row = self._with_plugin(artifact)
-            collaborator_grant = action == "manual_approve" and await _has_collaborator_grant(
-                self.store, row, actor
+            collaborator_grant = (
+                action == "manual_approve"
+                and actor.get("role") != "core_admin"
+                and await _has_collaborator_grant(self.store, row, actor)
             )
             validate_action(
                 row,

@@ -21,7 +21,9 @@ import {
   type ReviewSelection,
   type ReviewSelectionPatch,
 } from "@/composables/useReviewSelection";
-import { ArtifactReceiptError, useArtifactStore } from "@/stores/artifacts";
+import { useArtifactReviewProgress } from "@/composables/useArtifactReviewProgress";
+import { resolveArtifactReviewProgress } from "@/utils/artifacts";
+import { ArtifactReceiptError, isArtifactAccessError, useArtifactStore } from "@/stores/artifacts";
 import {
   useReviewWorkspaceStore,
   WorkspaceApiError,
@@ -113,6 +115,7 @@ const managedPluginIds = computed(() => {
 });
 const initialized = shallowRef(false);
 let disposed = false;
+let selectedLoadSeq = 0;
 const drawerOpen = shallowRef(false);
 const submissionSection = shallowRef<HTMLElement | null>(null);
 
@@ -153,6 +156,29 @@ const visibleItems = computed(() =>
       (!selection.value.risk || item.risk_level === selection.value.risk),
   ),
 );
+
+const {
+  progressError: reviewProgressError,
+  progressFatal: reviewProgressFatal,
+  refreshNow: refreshReviewProgress,
+  notifyError: notifyReviewProgressError,
+} = useArtifactReviewProgress({
+  artifactId: () =>
+    !initialized.value || policyMode.value || !currentUser.value ? "" : selectedId.value,
+  enabled: () => Boolean(currentUser.value),
+  accountKey: () => `${currentUser.value?.id ?? ""}:${authStore.authEpoch}`,
+  getIntervalMs: (artifactId) => {
+    const current = detail.value;
+    if (!current || current.artifact.id !== artifactId) return undefined;
+    return resolveArtifactReviewProgress(current.artifact, current.external_review).pollIntervalMs;
+  },
+  fetchProgress: (artifactId) => artifactStore.loadDetail(artifactId, { silent: true }),
+  clearProgress: () => {
+    artifactStore.clearDetail();
+    workspaceStore.resetForArtifact("");
+  },
+});
+
 const commandBusy = computed(
   () =>
     deciding.value ||
@@ -192,13 +218,22 @@ const selectedAnchor = computed<ReviewAnchor | null>(() => {
 
 async function refreshList({ selectFirst = true }: { selectFirst?: boolean } = {}): Promise<void> {
   if (disposed || !currentUser.value || policyMode.value) return;
+  const epoch = authStore.authEpoch;
   try {
     if (isAdmin.value) {
       const { risk, page, after, before } = selection.value;
       const filters = { status: queueStatus.value, risk };
       if (page > 1 && !after && !before) {
         const anchor = await artifactStore.legacyGroupAnchor(filters, page);
-        if (anchor === null || disposed || !isAdmin.value || policyMode.value) return;
+        if (
+          anchor === null ||
+          disposed ||
+          epoch !== authStore.authEpoch ||
+          !isAdmin.value ||
+          policyMode.value
+        ) {
+          return;
+        }
         if (anchor) await reviewRoute.replace({ after: anchor, before: "" });
         else await reviewRoute.setQueuePage(1);
         return;
@@ -207,12 +242,15 @@ async function refreshList({ selectFirst = true }: { selectFirst?: boolean } = {
       return;
     }
     await artifactStore.loadMine();
+    if (disposed || epoch !== authStore.authEpoch || !currentUser.value || policyMode.value) return;
     const firstId = visibleItems.value[0]?.id;
     if (selectFirst && firstId && initialized.value && !policyMode.value && !selectedId.value) {
       await reviewRoute.replace({ artifact: firstId });
     }
   } catch (error) {
-    message.error(errorMessage(error, "版本列表加载失败"));
+    if (!disposed && epoch === authStore.authEpoch) {
+      message.error(errorMessage(error, "版本列表加载失败"));
+    }
   }
 }
 
@@ -269,12 +307,15 @@ function changeQueuePage(page: number): void {
   void reviewRoute.setQueuePage(page, boundary);
 }
 
-async function refreshAll(): Promise<void> {
+async function refreshAll({ progress = true }: { progress?: boolean } = {}): Promise<void> {
   if (selection.value.view === "policy" && isAdmin.value) {
     await loadPolicyWorkspace();
     return;
   }
-  await Promise.all([refreshList(), selectedId.value ? loadSelected(selectedId.value) : undefined]);
+  const tasks: Promise<unknown>[] = [refreshList()];
+  if (progress) tasks.push(refreshReviewProgress());
+  if (selectedId.value) tasks.push(loadSelected(selectedId.value));
+  await Promise.all(tasks);
 }
 
 async function selectArtifact(artifactId: string): Promise<void> {
@@ -283,6 +324,7 @@ async function selectArtifact(artifactId: string): Promise<void> {
 }
 
 async function loadSelected(artifactId: string): Promise<void> {
+  const seq = ++selectedLoadSeq;
   if (!artifactId) {
     artifactStore.clearDetail();
     workspaceStore.resetForArtifact("");
@@ -296,9 +338,61 @@ async function loadSelected(artifactId: string): Promise<void> {
     workspaceStore.loadDiffs(artifactId),
     workspaceStore.loadComments(artifactId),
   ]);
-  if (!initialized.value || policyMode.value || selectedId.value !== artifactId) return;
+  if (
+    seq !== selectedLoadSeq ||
+    disposed ||
+    !initialized.value ||
+    !currentUser.value ||
+    policyMode.value ||
+    selectedId.value !== artifactId
+  ) {
+    return;
+  }
+  const accessFailure = results
+    .slice(0, 2)
+    .find((result) => result.status === "rejected" && isArtifactAccessError(result.reason));
+  if (accessFailure?.status === "rejected") {
+    notifyReviewProgressError(accessFailure.reason);
+    return;
+  }
   if (results[0]?.status === "rejected") {
-    message.error(errorMessage(results[0].reason, "审查详情加载失败"));
+    const reason = results[0].reason;
+    notifyReviewProgressError(reason);
+    message.error(errorMessage(reason, "审查详情加载失败"));
+  }
+  await ensureViewData();
+}
+
+async function retryReviewProgress(): Promise<void> {
+  const artifactId = selectedId.value;
+  await refreshReviewProgress();
+  if (
+    !artifactId ||
+    disposed ||
+    policyMode.value ||
+    selectedId.value !== artifactId ||
+    reviewProgressFatal.value ||
+    reviewProgressError.value
+  ) {
+    return;
+  }
+  const seq = ++selectedLoadSeq;
+  const tasks: Promise<unknown>[] = [];
+  if (reviewContext.value?.artifact.id !== artifactId) {
+    tasks.push(artifactStore.loadContext(artifactId));
+  }
+  if (activeArtifactId.value !== artifactId) {
+    tasks.push(
+      workspaceStore.loadFiles(artifactId),
+      workspaceStore.loadDiffs(artifactId),
+      workspaceStore.loadComments(artifactId),
+    );
+  }
+  const results = await Promise.allSettled(tasks);
+  if (seq !== selectedLoadSeq || disposed || selectedId.value !== artifactId) return;
+  const failure = results.find((result) => result.status === "rejected");
+  if (failure?.status === "rejected") {
+    if (isArtifactAccessError(failure.reason)) notifyReviewProgressError(failure.reason);
     return;
   }
   await ensureViewData();
@@ -635,12 +729,18 @@ async function submitGithub(payload: {
   }
 }
 
-async function refreshAfterDecision(artifactId: string): Promise<void> {
+async function refreshAfterDecision(
+  artifactId: string,
+  { detail = true }: { detail?: boolean } = {},
+): Promise<void> {
+  const epoch = authStore.authEpoch;
   await refreshList();
-  if (!artifactId || selectedId.value !== artifactId) return;
+  if (epoch !== authStore.authEpoch || disposed || !artifactId || selectedId.value !== artifactId) {
+    return;
+  }
   await Promise.allSettled([
-    artifactStore.loadDetail(artifactId),
-    artifactStore.loadContext(artifactId),
+    detail ? artifactStore.loadDetail(artifactId, { fresh: true }) : Promise.resolve(),
+    artifactStore.loadContext(artifactId, { fresh: true }),
     workspaceStore.loadComments(artifactId),
     workspaceStore.loadHistory(artifactId, { reset: true }),
   ]);
@@ -700,7 +800,7 @@ async function reject(reason: string): Promise<void> {
   try {
     await artifactStore.reject(artifactId, reason);
     message.success("版本已拒绝，不会提供 CDN 下载链接");
-    await refreshAfterDecision(artifactId);
+    await refreshAfterDecision(artifactId, { detail: false });
   } catch (error) {
     message.error(errorMessage(error, "拒绝失败"));
   }
@@ -712,7 +812,7 @@ async function requestChanges(reason: string): Promise<void> {
   try {
     await artifactStore.requestChanges(artifactId, reason);
     message.success("已要求作者修改，该版本不会发布 CDN 包");
-    await refreshAfterDecision(artifactId);
+    await refreshAfterDecision(artifactId, { detail: false });
   } catch (error) {
     message.error(errorMessage(error, "要求修改失败"));
   }
@@ -724,7 +824,7 @@ async function retryPublish(): Promise<void> {
   try {
     await artifactStore.retryPublish(artifactId);
     message.success("已重新加入发布队列");
-    await refreshAfterDecision(artifactId);
+    await refreshAfterDecision(artifactId, { detail: false });
   } catch (error) {
     message.error(errorMessage(error, "重试发布失败"));
   }
@@ -820,13 +920,13 @@ function errorMessage(error: unknown, fallback: string): string {
 }
 
 watch(
-  () =>
-    [
-      isCoreAdmin.value,
-      detail.value?.artifact.id,
+  [
+    isCoreAdmin,
+    () => detail.value?.artifact.id,
+    () =>
       detail.value?.policy_compatible === false ||
-        detail.value?.external_review?.policy_compatible === false,
-    ] as const,
+      detail.value?.external_review?.policy_compatible === false,
+  ],
   ([coreAdmin, artifactId, incompatible]) => {
     if (
       initialized.value &&
@@ -841,10 +941,17 @@ watch(
   },
 );
 watch(
-  () => (policyMode.value ? "" : selectedId.value),
-  (artifactId) => {
-    if (initialized.value) void loadSelected(artifactId);
+  [policyMode, selectedId],
+  ([policy, artifactId], [prevPolicy]) => {
+    if (policy !== prevPolicy) {
+      selectedLoadSeq += 1;
+      artifactStore.clearDetail();
+      artifactStore.resetQueue();
+      workspaceStore.resetForArtifact("");
+    }
+    if (initialized.value) void loadSelected(policy ? "" : artifactId);
   },
+  { flush: "sync" },
 );
 watch(
   [
@@ -857,9 +964,8 @@ watch(
     policyMode,
   ],
   () => {
-    if (!initialized.value) return;
-    if (policyMode.value) artifactStore.resetQueue();
-    else void refreshList();
+    if (!initialized.value || policyMode.value) return;
+    void refreshList();
   },
 );
 watch(
@@ -885,17 +991,18 @@ watch(
 let portfolioLoaded = false;
 async function loadManagedPlugins(): Promise<void> {
   const epoch = authStore.authEpoch;
+  const userId = currentUser.value?.id;
   portfolioLoaded = true;
   try {
     const owned = await pluginStore.loadMyPlugins();
-    if (disposed || epoch !== authStore.authEpoch) return;
+    if (disposed || epoch !== authStore.authEpoch || userId !== currentUser.value?.id) return;
     const seen = new Set(owned.map((item) => String(item.id)));
     myPlugins.value = [
       ...owned,
       ...pluginStore.myDelegatedPlugins.filter((item) => !seen.has(String(item.id))),
     ];
   } catch (error) {
-    if (!disposed && epoch === authStore.authEpoch) {
+    if (!disposed && epoch === authStore.authEpoch && userId === currentUser.value?.id) {
       portfolioLoaded = false;
       message.error(errorMessage(error, "加载协管插件失败"));
     }
@@ -903,13 +1010,20 @@ async function loadManagedPlugins(): Promise<void> {
 }
 
 watch(
-  () => authStore.authEpoch,
+  [() => currentUser.value?.id, () => authStore.authEpoch],
   () => {
     myPlugins.value = [];
     portfolioLoaded = false;
+    selectedLoadSeq += 1;
+    workspaceStore.resetForArtifact("");
   },
   { flush: "sync" },
 );
+watch([() => currentUser.value?.id, () => authStore.authEpoch], () => {
+  if (!initialized.value || !currentUser.value) return;
+  void refreshList();
+  if (!policyMode.value && selectedId.value) void loadSelected(selectedId.value);
+});
 watch(
   [selectedArtifact, () => currentUser.value?.id, initialized, isAdmin, () => authStore.authEpoch],
   ([artifact, userId, ready, admin]) => {
@@ -933,13 +1047,18 @@ onMounted(async () => {
   if (!isAdmin.value) await loadManagedPlugins();
   if (disposed || !currentUser.value) return;
   initialized.value = true;
-  await refreshAll();
+  await refreshAll({ progress: false });
 });
 
 onBeforeUnmount(() => {
   disposed = true;
   initialized.value = false;
+  selectedLoadSeq += 1;
+  myPlugins.value = [];
+  portfolioLoaded = false;
+  artifactStore.clearDetail();
   artifactStore.resetQueue();
+  workspaceStore.resetForArtifact("");
 });
 </script>
 
@@ -1002,7 +1121,14 @@ onBeforeUnmount(() => {
       @update:value="changeView"
     >
       <NTabPane name="summary" tab="摘要">
-        <ReviewSummaryPanel :detail="detail" :loading="loadingDetail" @open-finding="openFinding" />
+        <ReviewSummaryPanel
+          :detail="detail"
+          :loading="loadingDetail"
+          :progress-error="reviewProgressError"
+          :progress-fatal="reviewProgressFatal"
+          @open-finding="openFinding"
+          @retry-progress="retryReviewProgress"
+        />
       </NTabPane>
       <NTabPane name="files" tab="文件">
         <ReviewFileBrowser

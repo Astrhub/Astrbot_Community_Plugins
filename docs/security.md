@@ -71,7 +71,7 @@ Cookie 安全属性如下：
 - **显式邀请与最小授权**：主号通过 `/v1/me/plugin-grants` 按用户名显式邀请协作者，禁止自邀；同一主号与协作者最多存在一条 `pending` 或 `active` 授权。邀请默认 7 天有效，`pending` 状态不具备任何插件管理权限，过期后无法接受，必须重新邀请。
 - **范围与归属实时校验**：`selected` 授权仅覆盖主号当前拥有的指定插件，`all_future` 授权覆盖主号现有及未来新增的插件。每次解析权限都会核对 `grant.owner_user_id == plugin.owner_user_id`，插件转让、主号撤销、协作者退出或缩减范围后立即失效（403）。
 - **敏感操作保留给主号或管理员**：协作者不能修改插件 `repo`（`collaborator_repo_change_forbidden`），不能开启 CDN 白名单直发（`cdn_whitelist_admin_only`），也不能管理主号下的其他协作者；只有 `all_future` 协作者可传 `owner_user_id` 代主号提交新插件，且插件始终归属主号。
-- **防自审利益冲突**：普通 `admin` 若同时持有某插件的 `active` 协作授权，在 `manual_approve` 与 `approve_artifact` 中均返回 403 `self_approval_forbidden`；管理员身份不会掩盖其协作者冲突。
+- **审批与协作冲突边界**：普通 `admin` 若同时持有某插件的 `active` 协作授权，在 `manual_approve` 与 `approve_artifact` 中均返回 403 `self_approval_forbidden`；管理员身份不会掩盖其协作者冲突。插件所有者本人具有 `admin` 或 `core_admin` 角色时，可通过两条人工批准入口放行本人名下版本，理由、包哈希、版本槽位、发布前仓库授权复核和审计记录照常校验；这不改变白名单直发或自动批准资格。普通用户即使拥有插件也不能审批。
 - **撤销即失效**：协作者退出或被撤销后，立即无法查看 `/v1/me/artifacts` 中对应协管插件的产物、详情或回复审查评论；邀请、变更、接受、拒绝、撤销与退出均直接写入站内通知（不受点赞/评论偏好屏蔽），深链固定为 `/settings/personal?section=collaboration`。
 
 ### 接口文档裁剪与公开字段白名单

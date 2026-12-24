@@ -6,12 +6,14 @@ import type {
   AuthorRereviewMode,
   ExternalReviewPhase,
   ExternalReviewRequestState,
+  ExternalReviewStatus,
+  PluginArtifact,
 } from "@/types/artifacts";
 
 export const REVIEW_STATUS_LABELS: Record<ArtifactReviewStatus, string> = {
   quarantined: "隔离中",
   prechecking: "基础校验",
-  scanning: "静态扫描",
+  scanning: "自动审查中",
   pending_review: "待人工审查",
   changes_requested: "需要修改",
   approved: "已批准",
@@ -199,4 +201,108 @@ export function formatBytes(value: number): string {
   const units = ["B", "KB", "MB", "GB"];
   const index = Math.min(Math.floor(Math.log(value) / Math.log(1024)), units.length - 1);
   return `${(value / 1024 ** index).toFixed(index === 0 ? 0 : 1)} ${units[index]}`;
+}
+
+export const REVIEW_PROGRESS_ACTIVE_INTERVAL_MS = 5000;
+export const REVIEW_PROGRESS_MANUAL_INTERVAL_MS = 30000;
+
+export interface ArtifactReviewProgress {
+  label: string;
+  description: string;
+  tagType: ReturnType<typeof reviewTagType>;
+  pollIntervalMs: number | null;
+  queuePosition: number | null;
+  attempt: number | null;
+  lastHeartbeatAt: string | null;
+  reviewedAt: string | null;
+}
+
+export function awaitingFirstProgress(review: ExternalReviewStatus): boolean {
+  return (
+    review.request_state === "active" &&
+    review.phase === "queued" &&
+    review.queue_position == null &&
+    !review.last_heartbeat_at
+  );
+}
+
+function scanningProgress(
+  review: ExternalReviewStatus | null,
+): Pick<ArtifactReviewProgress, "label" | "description"> {
+  const active = review?.request_state === "active" ? review : null;
+  if (!review || active?.phase === "pending_dispatch") {
+    return {
+      label: EXTERNAL_REVIEW_PHASE_LABELS.pending_dispatch,
+      description: "主站正在准备派发审查任务。",
+    };
+  }
+  if (active?.phase === "queued") {
+    if (awaitingFirstProgress(active)) {
+      return {
+        label: "已受理，等待进度",
+        description: "审查服务已收到插件包的审查请求，还没有上报执行进度。",
+      };
+    }
+    return {
+      label: "排队中",
+      description: "审查服务正在等待空闲的执行资源。",
+    };
+  }
+  if (active?.phase === "running") {
+    return {
+      label: "执行中",
+      description: "审查服务正在隔离环境中检查插件包。",
+    };
+  }
+  const phaseLabel = externalReviewPhaseLabel(review.phase);
+  return {
+    label: "等待主站处理",
+    description: `外部审查${phaseLabel}，等待主站汇总结果并处理。`,
+  };
+}
+
+export function resolveArtifactReviewProgress(
+  artifact: PluginArtifact,
+  externalReview?: ExternalReviewStatus | null,
+): ArtifactReviewProgress {
+  const status = artifact.review_status;
+  const review = externalReview ?? null;
+  const activeQueue =
+    status === "scanning" && review?.request_state === "active" && review.phase === "queued";
+  let label: string;
+  let description: string;
+  let pollIntervalMs: number | null = REVIEW_PROGRESS_ACTIVE_INTERVAL_MS;
+
+  if (status === "quarantined") {
+    label = REVIEW_STATUS_LABELS.quarantined;
+    description = "插件包已进入隔离区，等待预检。";
+  } else if (status === "prechecking") {
+    label = "预检中";
+    description = "主站正在检查插件包的结构和完整性。";
+  } else if (status === "scanning") {
+    ({ label, description } = scanningProgress(review));
+  } else if (status === "pending_review") {
+    label = REVIEW_STATUS_LABELS.pending_review;
+    description = "正在等待审核人员处理这个版本。";
+    pollIntervalMs = REVIEW_PROGRESS_MANUAL_INTERVAL_MS;
+  } else if (status === "processing_failed") {
+    label = REVIEW_STATUS_LABELS.processing_failed;
+    description = "自动审查失败，审核人员可以重新审查或手动处理。";
+    pollIntervalMs = REVIEW_PROGRESS_MANUAL_INTERVAL_MS;
+  } else {
+    label = REVIEW_STATUS_LABELS[status];
+    description = `版本审查已有最终决定：${label}。`;
+    pollIntervalMs = null;
+  }
+
+  return {
+    label,
+    description,
+    tagType: reviewTagType(status),
+    pollIntervalMs,
+    queuePosition: activeQueue ? (review?.queue_position ?? null) : null,
+    attempt: review?.attempt ?? null,
+    lastHeartbeatAt: review?.last_heartbeat_at || null,
+    reviewedAt: pollIntervalMs === null ? (artifact.reviewed_at ?? null) : null,
+  };
 }

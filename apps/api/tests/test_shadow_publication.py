@@ -81,7 +81,15 @@ def test_manual_publish_and_routing_are_isolated_from_shadow_runtime(tmp_path, a
                 "tool_name": "artifact-diff",
                 "tool_version": DIFF_TOOL_VERSION,
                 "policy_version_id": policy["id"],
-                "coverage": {"outcome": "completed", "stage_name": "diff"},
+                "coverage": {
+                    "outcome": "completed",
+                    "stage_name": "diff",
+                    "complete": True,
+                    "full_review_required": False,
+                    "current_tree_sha256": artifact["tree_sha256"],
+                    "requested_base_artifact_id": artifact.get("base_artifact_id"),
+                    "compared_base_artifact_id": None,
+                },
             }
         )
         orchestrator = ReviewOrchestrator(repo, external_review_settings=_external_settings())

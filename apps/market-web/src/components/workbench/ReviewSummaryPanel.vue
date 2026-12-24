@@ -18,6 +18,7 @@ import {
   PUBLICATION_STATUS_LABELS,
   REVIEW_STATUS_LABELS,
   RISK_LABELS,
+  awaitingFirstProgress,
   externalReviewPhaseLabel,
   externalReviewPhaseTagType,
   externalReviewReasonLabel,
@@ -27,6 +28,7 @@ import {
   isLegacyReviewRunType,
   reviewRunTypeLabel,
   reviewTagType,
+  resolveArtifactReviewProgress,
   riskTagType,
 } from "@/utils/artifacts";
 import { reviewPolicyStageLabel } from "@/utils/reviewPolicy";
@@ -35,9 +37,12 @@ import { resolvePluginCredits } from "@/utils/pluginCredits";
 const props = defineProps<{
   detail: ArtifactDetail | null;
   loading: boolean;
+  progressError?: string;
+  progressFatal?: boolean;
 }>();
 defineEmits<{
   openFinding: [finding: ArtifactFinding];
+  retryProgress: [];
 }>();
 
 const pluginInfo = computed(() => {
@@ -72,6 +77,17 @@ const incompatibleStages = computed(() => {
   if (topLevel.length) return topLevel;
   return externalReview.value?.incompatible_stages || [];
 });
+
+const reviewProgress = computed(() =>
+  props.detail
+    ? resolveArtifactReviewProgress(props.detail.artifact, props.detail.external_review)
+    : null,
+);
+
+function pollingHint(intervalMs: number | null): string {
+  if (intervalMs === null) return "已停止自动更新";
+  return `每 ${Math.round(intervalMs / 1000)} 秒自动更新`;
+}
 
 const externalExecutionDuration = computed(() => {
   const review = externalReview.value;
@@ -156,8 +172,52 @@ function isShadowRun(run: ArtifactDetail["runs"][number]): boolean {
 
 <template>
   <NSpin :show="loading">
+    <NAlert
+      v-if="progressError"
+      class="review-progress-error"
+      :type="progressFatal ? 'error' : 'warning'"
+      :bordered="false"
+      role="alert"
+    >
+      <div class="review-progress-error__content">
+        <span>{{ progressError }}</span>
+        <NButton size="tiny" secondary @click="$emit('retryProgress')">重试</NButton>
+      </div>
+    </NAlert>
     <NEmpty v-if="!detail" class="summary-empty" description="选择一个版本查看审查结果" />
     <div v-else class="summary-grid">
+      <NCard v-if="reviewProgress" class="review-progress-card" title="审查进度" size="small">
+        <template #header-extra>
+          <div class="summary-tags">
+            <NTag :type="reviewProgress.tagType">{{ reviewProgress.label }}</NTag>
+          </div>
+        </template>
+        <p class="review-progress__description" aria-live="polite">
+          {{ reviewProgress.description }}
+        </p>
+        <dl class="review-progress__meta">
+          <div v-if="reviewProgress.queuePosition != null" class="review-progress__meta-item">
+            <dt>当前位置</dt>
+            <dd>第 {{ reviewProgress.queuePosition }} 位</dd>
+          </div>
+          <div v-if="reviewProgress.attempt != null" class="review-progress__meta-item">
+            <dt>当前任务</dt>
+            <dd>第 {{ reviewProgress.attempt }} 次尝试</dd>
+          </div>
+          <div v-if="reviewProgress.lastHeartbeatAt" class="review-progress__meta-item">
+            <dt>最近心跳</dt>
+            <dd>{{ formatArtifactTime(reviewProgress.lastHeartbeatAt) }}</dd>
+          </div>
+          <div class="review-progress__meta-item">
+            <dt>刷新频率</dt>
+            <dd>{{ pollingHint(reviewProgress.pollIntervalMs) }}</dd>
+          </div>
+          <div v-if="reviewProgress.reviewedAt" class="review-progress__meta-item">
+            <dt>判定时间</dt>
+            <dd>{{ formatArtifactTime(reviewProgress.reviewedAt) }}</dd>
+          </div>
+        </dl>
+      </NCard>
       <NCard title="版本摘要" size="small">
         <template #header-extra>
           <div class="summary-tags">
@@ -256,7 +316,11 @@ function isShadowRun(run: ArtifactDetail["runs"][number]): boolean {
         <template #header-extra>
           <div class="summary-tags">
             <NTag :type="externalReviewPhaseTagType(externalReview.phase)">
-              {{ externalReviewPhaseLabel(externalReview.phase) }}
+              {{
+                awaitingFirstProgress(externalReview)
+                  ? "已受理，等待进度"
+                  : externalReviewPhaseLabel(externalReview.phase)
+              }}
             </NTag>
             <NTag size="small" :bordered="false">
               {{ EXTERNAL_REVIEW_STATE_LABELS[externalReview.request_state] }}
@@ -271,11 +335,11 @@ function isShadowRun(run: ArtifactDetail["runs"][number]): boolean {
             {{ externalReview.reviewer_id || "—" }} ·
             {{ externalReview.policy_version_id || "—" }}
           </NDescriptionsItem>
-          <NDescriptionsItem label="排队位置">
-            <template v-if="externalReview.queue_position != null">
-              第 {{ externalReview.queue_position }} 位
-            </template>
-            <template v-else>—</template>
+          <NDescriptionsItem
+            v-if="reviewProgress?.queuePosition == null && externalReview.queue_position != null"
+            label="历史排队位置"
+          >
+            第 {{ externalReview.queue_position }} 位
           </NDescriptionsItem>
           <NDescriptionsItem label="执行耗时">
             {{ externalExecutionDuration }}
@@ -445,7 +509,72 @@ function isShadowRun(run: ArtifactDetail["runs"][number]): boolean {
 
 .summary-grid {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: 18px;
+}
+
+.summary-grid > * {
+  min-width: 0;
+}
+
+.summary-grid :deep(code),
+.summary-grid :deep(.n-descriptions-item-content) {
+  overflow-wrap: anywhere;
+}
+
+.review-progress-error {
+  margin-bottom: 14px;
+}
+
+.review-progress-error__content {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.review-progress-card :deep(.n-card-header) {
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+
+.review-progress-card :deep(.n-card-header__main),
+.review-progress-card :deep(.n-card-header__extra) {
+  min-width: 0;
+}
+
+.review-progress__description {
+  margin: 0 0 10px;
+  overflow-wrap: anywhere;
+}
+
+.review-progress__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  min-width: 0;
+  margin: 0;
+}
+
+.review-progress__meta-item {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  min-width: 0;
+  font-size: 13px;
+}
+
+.review-progress__meta-item dt {
+  flex-shrink: 0;
+  color: var(--text-secondary);
+}
+
+.review-progress__meta-item dd {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
 }
 
 .summary-tags,

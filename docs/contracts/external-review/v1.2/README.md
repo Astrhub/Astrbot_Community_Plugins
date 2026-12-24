@@ -100,7 +100,7 @@ uv run --project apps/api python scripts/build_external_review_contract.py --che
 | `runtime_targets` | 需要执行的运行目标，`name` 是主站的阶段名，`role` 为 `fixed`、`minimum` 或 `shadow`；`minimum` 必须带镜像摘要。`shadow` 结果不参与正式路由 |
 | `runtime_selection` | 主站自己的选版结果（`fixed`、`shadow`、`minimum`），可空 |
 | `required_checks` | 必需的检查：`archive_verify`、`static_ast_graph`、`yara_offline`、`runtime`、`osv_dependency`、`egress_observation`、`triage_small_llm`、`ocr_deep_review`。`runtime` 与 `osv_dependency` 必须成对出现 |
-| `full_review_required` | 是否要求全量审查 |
+| `full_review_required` | 无可用基准或主站 Diff 要求全量时为 `true`。即使提供了 `base_source`，也必须遵守全量要求。 |
 | `allowed_categories` | 策略现行的分类 ID |
 | `ocr_policy` | Open Code Review 深审采用 `disabled`、`optional` 或 `required`。`max_tokens_budget` 固定为 30000，增量 `review_effort` 固定为 `low`。`min_skip_confidence` 是允许跳过可选深审的最低置信度，默认为 0.95 |
 | `egress_observation` | 网络观测策略：是否启用、安装网络配置名、冒烟网络固定为 `none`、未验证时的处理 |
@@ -125,6 +125,8 @@ uv run --project apps/api python scripts/build_external_review_contract.py --che
 | `suggested_category`、`risk_level`、`recommendation`、`summary`、`key_points` | 结论与要点 |
 
 `archive_verify` 独立于预检。`static_ast_graph` 在 `evidence` 内分别提供 `static` 和 `import_graph`。每个运行目标的 `runtime` 与 `osv_dependency` 必须成对出现，目标身份和结果状态须与 `coverage.targets` 逐项一致。
+
+回调和补查都按派发快照核验范围。归档校验成功时，`source_verification` 与 `archive_verify.evidence` 的范围和当前包双摘要必须一致且与请求匹配；`source_verification.archive_size_bytes` 可省略，省略时不额外校验大小，填写时必须等于请求包大小，并与非空时的 `archive_verify.evidence.archive_size_bytes` 一致。增量审查还需核对基准包双摘要；强制全量时不能提交增量结果。基准包不可用时可回退全量审查。
 
 模型类发现（`triage_small_llm`、`ocr_deep_review`）必须标记 `deterministic=false` 并提供置信度，其余检查的发现必须标记 `deterministic=true`。`EGRESS001` 只引用该次观察中实际被拒绝的事件。
 

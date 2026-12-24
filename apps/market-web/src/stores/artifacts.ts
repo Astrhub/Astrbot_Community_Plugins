@@ -1,4 +1,4 @@
-import { computed, shallowRef } from "vue";
+import { computed, shallowRef, watch } from "vue";
 import { defineStore } from "pinia";
 import type {
   ArtifactDetail,
@@ -14,6 +14,7 @@ import type {
 } from "@/types/artifacts";
 import { withRetryAfter } from "@/utils/apiConfig";
 import { usePluginStore } from "./plugins";
+import { useAuthStore } from "./auth";
 import {
   artifactEnvelopeSchema,
   parseArtifactDetail,
@@ -52,6 +53,24 @@ export class ArtifactReceiptError extends Error {
     super("构件操作结果待确认，请先核对版本列表和审查记录");
     this.name = "ArtifactReceiptError";
   }
+}
+
+export class ArtifactApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code: string = "",
+  ) {
+    super(message);
+    this.name = "ArtifactApiError";
+  }
+}
+
+export function isArtifactAccessError(error: unknown): error is ArtifactApiError {
+  return (
+    error instanceof ArtifactApiError &&
+    (error.status === 401 || error.status === 403 || error.status === 404)
+  );
 }
 
 function generateIdempotencyUuid(): string {
@@ -111,9 +130,10 @@ export const useArtifactStore = defineStore("artifacts", () => {
   const reviewContext = shallowRef<ReviewContextResponse | null>(null);
   const contextError = shallowRef("");
   const loadingContext = shallowRef(false);
-  let contextRequest = 0;
   let contextTargetId = "";
+  let contextInFlight: { promise: Promise<void> } | null = null;
   const actionKeys = new Map<string, string>();
+  const authStore = useAuthStore();
   const loadingList = shallowRef(false);
   const loadingDetail = shallowRef(false);
   const submitting = shallowRef(false);
@@ -122,8 +142,11 @@ export const useArtifactStore = defineStore("artifacts", () => {
     () => reviewContext.value?.artifact ?? detail.value?.artifact ?? null,
   );
   let listRequest = 0;
-  let detailRequest = 0;
   let detailTargetId = "";
+  let requestSeq = 0;
+  let viewDataAppliedSeq = 0;
+  let stateEpoch = 0;
+  let detailInFlight: { artifactId: string; promise: Promise<ArtifactDetail> } | null = null;
 
   function apiBaseUrl(): string {
     return usePluginStore().apiBaseUrl;
@@ -145,7 +168,12 @@ export const useArtifactStore = defineStore("artifacts", () => {
         errorText(data.error) ||
         errorText(data.message) ||
         errorText(data.detail);
-      throw new Error(withRetryAfter(response, message || `请求失败（HTTP ${response.status}）`));
+      const code = errorText(detail.code) || errorText(data.code);
+      throw new ArtifactApiError(
+        withRetryAfter(response, message || `请求失败（HTTP ${response.status}）`),
+        response.status,
+        code,
+      );
     }
     return payload;
   }
@@ -159,6 +187,9 @@ export const useArtifactStore = defineStore("artifacts", () => {
       const result = parseOrThrow(response, parseArtifactListResponse).items;
       if (requestId === listRequest) items.value = result;
       return result;
+    } catch (error) {
+      if (requestId === listRequest && isArtifactAccessError(error)) items.value = [];
+      throw error;
     } finally {
       if (requestId === listRequest) loadingList.value = false;
     }
@@ -172,6 +203,7 @@ export const useArtifactStore = defineStore("artifacts", () => {
   }
 
   function resetQueue(): void {
+    items.value = [];
     listRequest++;
     groupQuery = "";
     groups.value = null;
@@ -258,40 +290,169 @@ export const useArtifactStore = defineStore("artifacts", () => {
     }
   }
 
-  async function loadDetail(artifactId: string): Promise<ArtifactDetail> {
-    const requestId = ++detailRequest;
-    detailTargetId = artifactId;
-    if (detail.value?.artifact.id !== artifactId) detail.value = null;
-    loadingDetail.value = true;
-    try {
-      const response = await request("/v1/artifacts/" + encodeURIComponent(artifactId));
-      const payload = parseOrThrow(response, parseArtifactDetail);
-      if (requestId === detailRequest && detailTargetId === artifactId) detail.value = payload;
-      return payload;
-    } finally {
-      if (requestId === detailRequest) loadingDetail.value = false;
+  function applyArtifactToLists(artifact: PluginArtifact): void {
+    if (items.value.some((item) => item.id === artifact.id)) {
+      items.value = items.value.map((item) => (item.id === artifact.id ? artifact : item));
+    }
+    if (groupVersions.value?.items.some((item) => item.id === artifact.id)) {
+      groupVersions.value = {
+        ...groupVersions.value,
+        items: groupVersions.value.items.map((item) => (item.id === artifact.id ? artifact : item)),
+      };
     }
   }
 
-  async function loadContext(artifactId: string): Promise<void> {
-    const requestId = ++contextRequest;
+  function applyDetailPayload(payload: ArtifactDetail, seq: number): void {
+    const currentDetail = detail.value?.artifact.id === payload.artifact.id ? detail.value : null;
+    if (seq < viewDataAppliedSeq && currentDetail) return;
+    detail.value = payload;
+    if (seq < viewDataAppliedSeq) return;
+    reviewContext.value =
+      reviewContext.value?.artifact.id === payload.artifact.id
+        ? {
+            ...reviewContext.value,
+            artifact: payload.artifact,
+            decisions: payload.decisions,
+          }
+        : { artifact: payload.artifact, decisions: payload.decisions };
+    contextError.value = "";
+    applyArtifactToLists(payload.artifact);
+    viewDataAppliedSeq = seq;
+  }
+
+  function applyContextPayload(payload: ReviewContextResponse, seq: number): void {
+    reviewContext.value = payload;
+    if (detail.value?.artifact.id === payload.artifact.id) {
+      detail.value = {
+        ...detail.value,
+        artifact: payload.artifact,
+        decisions: payload.decisions,
+      };
+    }
+    applyArtifactToLists(payload.artifact);
+    viewDataAppliedSeq = seq;
+  }
+
+  function clearDetailContextState(): void {
+    detailTargetId = "";
+    detailInFlight = null;
+    contextTargetId = "";
+    contextInFlight = null;
+    detail.value = null;
+    reviewContext.value = null;
+    contextError.value = "";
+    loadingContext.value = false;
+    loadingDetail.value = false;
+  }
+
+  function handleAccessError(artifactId: string): void {
+    stateEpoch += 1;
+    clearDetailContextState();
+    items.value = items.value.filter((item) => item.id !== artifactId);
+    if (groupVersions.value) {
+      groupVersions.value = {
+        ...groupVersions.value,
+        items: groupVersions.value.items.filter((item) => item.id !== artifactId),
+      };
+    }
+  }
+
+  function loadDetail(
+    artifactId: string,
+    options: { silent?: boolean; fresh?: boolean } = {},
+  ): Promise<ArtifactDetail> {
+    const silent = options.silent === true;
+    if (detailTargetId !== artifactId) {
+      detailTargetId = artifactId;
+      detailInFlight = null;
+      if (detail.value?.artifact.id !== artifactId) detail.value = null;
+      if (contextTargetId !== artifactId) {
+        contextTargetId = "";
+        contextInFlight = null;
+        reviewContext.value = null;
+        contextError.value = "";
+        loadingContext.value = false;
+      }
+    } else if (options.fresh) {
+      detailInFlight = null;
+    }
+    if (detailInFlight?.artifactId === artifactId) {
+      if (!silent) loadingDetail.value = true;
+      return detailInFlight.promise;
+    }
+    loadingDetail.value = !silent;
+    const seq = ++requestSeq;
+
+    let entry!: { artifactId: string; promise: Promise<ArtifactDetail> };
+    const promise = (async () => {
+      try {
+        const response = await request("/v1/artifacts/" + encodeURIComponent(artifactId));
+        const payload = parseOrThrow(response, parseArtifactDetail);
+        if (detailInFlight === entry && detailTargetId === artifactId) {
+          applyDetailPayload(payload, seq);
+        }
+        return payload;
+      } catch (error) {
+        if (
+          detailInFlight === entry &&
+          detailTargetId === artifactId &&
+          isArtifactAccessError(error)
+        ) {
+          handleAccessError(artifactId);
+        }
+        throw error;
+      } finally {
+        if (detailInFlight === entry) {
+          detailInFlight = null;
+          if (detailTargetId === artifactId) loadingDetail.value = false;
+        }
+      }
+    })();
+    entry = { artifactId, promise };
+    detailInFlight = entry;
+    return promise;
+  }
+
+  function loadContext(artifactId: string, options: { fresh?: boolean } = {}): Promise<void> {
+    if (!options.fresh && contextInFlight && contextTargetId === artifactId) {
+      return contextInFlight.promise;
+    }
     contextTargetId = artifactId;
+    const seq = ++requestSeq;
     if (reviewContext.value?.artifact.id !== artifactId) reviewContext.value = null;
     contextError.value = "";
     loadingContext.value = true;
-    try {
-      const response = await request(
-        `/v1/artifacts/${encodeURIComponent(artifactId)}/review-context`,
-      );
-      const payload = parseOrThrow(response, parseReviewContextResponse);
-      if (requestId === contextRequest) reviewContext.value = payload;
-    } catch (error) {
-      if (requestId === contextRequest)
-        contextError.value = error instanceof Error ? error.message : "版本信息加载失败";
-      throw error;
-    } finally {
-      if (requestId === contextRequest) loadingContext.value = false;
-    }
+
+    let entry!: { promise: Promise<void> };
+    const promise = (async () => {
+      try {
+        const response = await request(
+          `/v1/artifacts/${encodeURIComponent(artifactId)}/review-context`,
+        );
+        const payload = parseOrThrow(response, parseReviewContextResponse);
+        if (
+          contextInFlight === entry &&
+          contextTargetId === artifactId &&
+          seq >= viewDataAppliedSeq
+        ) {
+          applyContextPayload(payload, seq);
+        }
+      } catch (error) {
+        if (contextInFlight === entry && contextTargetId === artifactId) {
+          if (isArtifactAccessError(error)) handleAccessError(artifactId);
+          else contextError.value = error instanceof Error ? error.message : "版本信息加载失败";
+        }
+        throw error;
+      } finally {
+        if (contextInFlight === entry) {
+          contextInFlight = null;
+          loadingContext.value = false;
+        }
+      }
+    })();
+    entry = { promise };
+    contextInFlight = entry;
+    return promise;
   }
 
   async function authorRereview(
@@ -398,16 +559,6 @@ export const useArtifactStore = defineStore("artifacts", () => {
       if (!payload.idempotencyKey && actionKeys.get(key) === idempotencyKey) {
         actionKeys.delete(key);
       }
-      if (contextTargetId === artifactId) {
-        reviewContext.value = {
-          artifact: { ...(reviewContext.value?.artifact ?? updated), ...updated },
-          decisions: reviewContext.value?.decisions || [],
-        };
-      }
-      const refreshes: Promise<unknown>[] = [];
-      if (contextTargetId === artifactId) refreshes.push(loadContext(artifactId));
-      if (!detailTargetId || detailTargetId === artifactId) refreshes.push(loadDetail(artifactId));
-      if (refreshes.length) await Promise.allSettled(refreshes);
       return updated;
     } catch (error) {
       if (
@@ -455,14 +606,7 @@ export const useArtifactStore = defineStore("artifacts", () => {
           }),
         },
       );
-      const updated = parseReceipt(response, parseArtifactEnvelope);
-      if (contextTargetId === artifact.id) {
-        reviewContext.value = {
-          artifact: { ...artifact, ...updated },
-          decisions: reviewContext.value?.decisions || [],
-        };
-        await Promise.allSettled([loadContext(artifact.id), loadDetail(artifact.id)]);
-      }
+      parseReceipt(response, parseArtifactEnvelope);
     } finally {
       deciding.value = false;
     }
@@ -530,6 +674,7 @@ export const useArtifactStore = defineStore("artifacts", () => {
     reason: string,
   ): Promise<PluginArtifact> {
     deciding.value = true;
+    const stateAtStart = stateEpoch;
     try {
       const response = await request(
         `/v1/admin/artifacts/${encodeURIComponent(artifactId)}/${action}`,
@@ -540,7 +685,9 @@ export const useArtifactStore = defineStore("artifacts", () => {
         },
       );
       const result = parseReceipt(response, parseArtifactEnvelope);
-      if (!detailTargetId || detailTargetId === artifactId) await loadDetail(artifactId);
+      if (stateAtStart === stateEpoch && (!detailTargetId || detailTargetId === artifactId)) {
+        await loadDetail(artifactId, { fresh: true });
+      }
       return result;
     } finally {
       deciding.value = false;
@@ -549,6 +696,7 @@ export const useArtifactStore = defineStore("artifacts", () => {
 
   async function retryPublish(artifactId: string): Promise<void> {
     deciding.value = true;
+    const stateAtStart = stateEpoch;
     try {
       const path = `/v1/admin/artifacts/${encodeURIComponent(artifactId)}/retry-publish`;
       const response = await request(path, { method: "POST" });
@@ -559,7 +707,9 @@ export const useArtifactStore = defineStore("artifacts", () => {
         response,
         new ArtifactReceiptError(),
       );
-      if (!detailTargetId || detailTargetId === artifactId) await loadDetail(artifactId);
+      if (stateAtStart === stateEpoch && (!detailTargetId || detailTargetId === artifactId)) {
+        await loadDetail(artifactId, { fresh: true });
+      }
     } finally {
       deciding.value = false;
     }
@@ -591,16 +741,19 @@ export const useArtifactStore = defineStore("artifacts", () => {
   }
 
   function clearDetail(): void {
-    detailRequest += 1;
-    contextRequest += 1;
-    contextTargetId = "";
-    reviewContext.value = null;
-    contextError.value = "";
-    loadingContext.value = false;
-    detailTargetId = "";
-    detail.value = null;
-    loadingDetail.value = false;
+    stateEpoch += 1;
+    clearDetailContextState();
   }
+
+  watch(
+    [() => authStore.currentUser?.id, () => authStore.authEpoch],
+    () => {
+      actionKeys.clear();
+      resetQueue();
+      clearDetail();
+    },
+    { flush: "sync" },
+  );
 
   return {
     items,

@@ -163,20 +163,6 @@ class ReviewOrchestrator:
         jobs = await self.repository.list_artifact_jobs(artifact_id)
         existing_job_ids = {str(job["id"]) for job in jobs}
 
-        completed_diff = any(
-            run.get("type") == "diff"
-            and run.get("status") == "succeeded"
-            and str(run.get("policy_version_id") or "") == policy_version_id
-            for run in runs
-        )
-        if not completed_diff:
-            return await self._reconcile_diff(
-                artifact=artifact,
-                policy_version_id=policy_version_id,
-                jobs=jobs,
-                existing_job_ids=existing_job_ids,
-            )
-
         requests = await self.repository.list_external_review_requests(artifact_id)
         active_request = next(
             (item for item in requests if item.get("request_state") == "active"),
@@ -206,11 +192,22 @@ class ReviewOrchestrator:
                 existing_job_ids=existing_job_ids,
             )
 
+        diff_coverage = _current_diff_coverage(runs, artifact, policy_version_id)
+        if diff_coverage is None:
+            return await self._reconcile_diff(
+                artifact=artifact,
+                policy_version_id=policy_version_id,
+                runs=runs,
+                jobs=jobs,
+                existing_job_ids=existing_job_ids,
+            )
+
         return await self._register_new_external_request(
             artifact=artifact,
             policy_record=policy_record,
             policy_version_id=policy_version_id,
             runs=runs,
+            diff_coverage=diff_coverage,
             requests=requests,
             existing_job_ids=existing_job_ids,
         )
@@ -221,6 +218,7 @@ class ReviewOrchestrator:
         artifact: Mapping[str, Any],
         policy_version_id: str,
         jobs: list[dict[str, Any]],
+        runs: list[dict[str, Any]],
         existing_job_ids: set[str],
     ) -> OrchestrationResult:
         artifact_id = str(artifact["id"])
@@ -247,16 +245,44 @@ class ReviewOrchestrator:
                     route_job_id=None,
                     waiting_on=("diff",),
                 )
-            return OrchestrationResult(
-                artifact_id=artifact_id,
-                policy_version_id=policy_version_id,
-                stage_states=MappingProxyType({"diff": StageState.FAILED}),
-                enqueued_job_ids=(),
-                recorded_run_ids=(),
-                route_job_id=None,
-                waiting_on=("diff",),
-                blocked_reason="diff_job_failed_without_run",
+            if status != JobStatus.SUCCEEDED.value:
+                return OrchestrationResult(
+                    artifact_id=artifact_id,
+                    policy_version_id=policy_version_id,
+                    stage_states=MappingProxyType({"diff": StageState.FAILED}),
+                    enqueued_job_ids=(),
+                    recorded_run_ids=(),
+                    route_job_id=None,
+                    waiting_on=("diff",),
+                    blocked_reason="diff_job_failed_without_run",
+                )
+            has_prior_diff_run = any(
+                run.get("type") == "diff"
+                and run.get("status") == "succeeded"
+                and run.get("policy_version_id") == policy_version_id
+                for run in runs
             )
+            if not has_prior_diff_run:
+                return OrchestrationResult(
+                    artifact_id=artifact_id,
+                    policy_version_id=policy_version_id,
+                    stage_states=MappingProxyType({"diff": StageState.FAILED}),
+                    enqueued_job_ids=(),
+                    recorded_run_ids=(),
+                    route_job_id=None,
+                    waiting_on=("diff",),
+                    blocked_reason="diff_job_failed_without_run",
+                )
+            stale_job_ids = [
+                str(item["id"])
+                for item in jobs
+                if item.get("type") == JobType.DIFF_GRAPH.value
+                and str(item.get("policy_version_id") or "") == policy_version_id
+                and (_job_stage_name(item) == "diff" or item.get("idempotency_key") == diff_key)
+                and str(item.get("status") or "")
+                not in {JobStatus.QUEUED.value, JobStatus.RUNNING.value}
+            ]
+            await self.repository.supersede_jobs(artifact_id, stale_job_ids)
 
         job = await self.repository.enqueue_job(
             {
@@ -442,6 +468,7 @@ class ReviewOrchestrator:
         policy_record: Mapping[str, Any],
         policy_version_id: str,
         runs: list[dict[str, Any]],
+        diff_coverage: Mapping[str, Any],
         requests: list[dict[str, Any]],
         existing_job_ids: set[str],
     ) -> OrchestrationResult:
@@ -500,11 +527,12 @@ class ReviewOrchestrator:
             )
 
         plugin = await _load_plugin_snapshot(self.repository, artifact)
-        base_artifact = (
-            await self.repository.get_artifact(str(artifact["base_artifact_id"]))
-            if artifact.get("base_artifact_id")
-            else None
-        )
+        base_id = diff_coverage.get("compared_base_artifact_id")
+        base_artifact = None
+        if base_id and base_id == artifact.get("base_artifact_id"):
+            candidate = await self.repository.get_artifact(base_id)
+            if candidate and candidate.get("tree_sha256") == diff_coverage.get("base_tree_sha256"):
+                base_artifact = candidate
         now = self._clock()
         request_payload = build_external_review_request_record(
             artifact=artifact,
@@ -513,6 +541,10 @@ class ReviewOrchestrator:
             policy_row=policy_record,
             base_artifact=base_artifact,
             settings=settings,
+            full_review_required=(
+                diff_coverage.get("full_review_required") is not False
+                or diff_coverage.get("complete") is not True
+            ),
             attempt=attempt,
             now=now,
         )
@@ -603,6 +635,28 @@ def _blocked_result(
 def _job_stage_name(job: Mapping[str, Any]) -> str:
     payload = job.get("payload") if isinstance(job.get("payload"), Mapping) else {}
     return str(payload.get("stage") or job.get("stage_name") or "")
+
+
+def _current_diff_coverage(
+    runs: list[dict[str, Any]],
+    artifact: Mapping[str, Any],
+    policy_version_id: str,
+) -> Mapping[str, Any] | None:
+    for run in reversed(runs):
+        coverage = run.get("coverage")
+        if (
+            run.get("type") == "diff"
+            and run.get("status") == "succeeded"
+            and run.get("policy_version_id") == policy_version_id
+            and run.get("tool_version") == DIFF_TOOL_VERSION
+            and isinstance(coverage, Mapping)
+            and coverage.get("stage_name") == "diff"
+            and artifact.get("tree_sha256")
+            and coverage.get("current_tree_sha256") == artifact["tree_sha256"]
+            and coverage.get("requested_base_artifact_id") == artifact.get("base_artifact_id")
+        ):
+            return coverage
+    return None
 
 
 def _latest_precheck_run(

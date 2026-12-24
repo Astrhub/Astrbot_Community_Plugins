@@ -279,7 +279,7 @@ create_app(settings, store)
 
 核心权限函数定义在 `apps/api/app/auth.py` 与 `apps/api/app/oauth_identities.py`。
 
-插件级管理权限由 `resolve_plugin_management_access(store, user, plugin)` 统一解析为 `admin`、`owner`、`collaborator` 或 `none`：管理员短路为 `admin`，主号为 `owner`，其余用户只有在持有覆盖该插件且 `grant.owner_user_id == plugin.owner_user_id` 的 `active` 授权时才是 `collaborator`（插件转让后立即失效）。协作者可编辑展示元数据、刷新仓库信息、申请上架/下架、上传与重新提交版本、以作者身份回复审查评论、开关 CDN；但不能修改插件 `repo`、开启 CDN 白名单直发、管理其他协作者或替主号审批（管理员若同时是协作者，`manual_approve` 与 `approve_artifact` 均返回 403 `self_approval_forbidden`）。只有 `all_future` 协作者可代主号提交新插件。协作通知统一使用 `/settings/personal?section=collaboration` 深链，不受点赞/评论偏好开关影响。
+插件级管理权限由 `resolve_plugin_management_access(store, user, plugin)` 统一解析为 `admin`、`owner`、`collaborator` 或 `none`：管理员短路为 `admin`，主号为 `owner`，其余用户只有在持有覆盖该插件且 `grant.owner_user_id == plugin.owner_user_id` 的 `active` 授权时才是 `collaborator`（插件转让后立即失效）。协作者可编辑展示元数据、刷新仓库信息、申请上架/下架、上传与重新提交版本、以作者身份回复审查评论、开关 CDN；但不能修改插件 `repo`、开启 CDN 白名单直发、管理其他协作者或替主号审批（非 `core_admin` 的管理员若同时是协作者，`manual_approve` 与 `approve_artifact` 均返回 403 `self_approval_forbidden`；插件所有者本人具备 `admin` 或 `core_admin` 角色时可走人工批准）。只有 `all_future` 协作者可代主号提交新插件。协作通知统一使用 `/settings/personal?section=collaboration` 深链，不受点赞/评论偏好开关影响。
 
 ### 登录与注册方式
 

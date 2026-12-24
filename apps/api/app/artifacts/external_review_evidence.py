@@ -22,6 +22,7 @@ from .external_review_contract import (
     ReportStatus,
     RETRYABLE_REVIEWER_CODES,
     ReviewReport,
+    ReviewRequest,
     RuntimeCheck,
     SOURCE_ANOMALY_CODES,
     Severity,
@@ -118,11 +119,7 @@ def materialize_review_report(
     if report.status not in TERMINAL_REPORT_STATUSES or report.checks is None:
         raise ValueError("external_review_report_not_terminal")
 
-    expected_archive_sha, expected_tree_sha = _verify_report_identity(
-        report=report,
-        request_row=request_row,
-        artifact=artifact,
-    )
+    _verify_report_identity(report=report, request_row=request_row, artifact=artifact)
 
     verification_issues: list[str] = []
     runs: list[dict[str, Any]] = []
@@ -196,8 +193,9 @@ def materialize_review_report(
             run = _materialize_archive_verify_check(
                 check=check,
                 report=report,
-                expected_archive_sha=expected_archive_sha,
-                expected_tree_sha=expected_tree_sha,
+                expected_archive_sha=report.archive_sha256,
+                expected_tree_sha=str(artifact.get("tree_sha256") or ""),
+                expected_size=(request_row.get("source_snapshot") or {}).get("size_bytes"),
                 verification_issues=verification_issues,
             )
             runs.append(run)
@@ -457,7 +455,7 @@ def _verify_report_identity(
     report: ReviewReport,
     request_row: Mapping[str, Any],
     artifact: Mapping[str, Any],
-) -> tuple[str, str]:
+) -> None:
     source_snapshot = (
         request_row.get("source_snapshot")
         if isinstance(request_row.get("source_snapshot"), Mapping)
@@ -493,29 +491,92 @@ def _verify_report_identity(
     ):
         raise ValueError("external_review_conflict")
 
-    sv = report.source_verification
-    is_source_anomaly_failure = (
+    expected_size = source_snapshot.get("size_bytes")
+    if artifact.get("size_bytes") is not None and artifact["size_bytes"] != expected_size:
+        raise ValueError("external_review_conflict")
+    target = request_row.get("target_snapshot") or {}
+    base = source_snapshot.get("base")
+    requires_full = target.get("full_review_required")
+    if "request_body" in request_row:
+        _verify_dispatch_snapshot(request_row, source_snapshot, requires_full)
+
+    measured = report.source_verification
+    if measured is None:
+        raise ValueError("external_review_conflict")
+    # Source failures report the bytes actually received, not the expected digest or size.
+    source_failure = (
         report.status is ReportStatus.FAILED and report.error_code in SOURCE_ANOMALY_CODES
     )
-    if not is_source_anomaly_failure:
+    if not source_failure:
+        completed = report.status is ReportStatus.COMPLETED
+        if completed or measured.archive_sha256 is not None:
+            if measured.archive_sha256 != expected_archive_sha:
+                raise ValueError("external_review_conflict")
+        if expected_tree_sha and (completed or measured.tree_sha256 is not None):
+            if measured.tree_sha256 != expected_tree_sha:
+                raise ValueError("external_review_conflict")
+        if measured.archive_size_bytes is not None and (
+            expected_size is None or measured.archive_size_bytes != expected_size
+        ):
+            raise ValueError("external_review_conflict")
+    if measured.scope == "unverified":
         if report.status is ReportStatus.COMPLETED:
-            if (
-                sv is None
-                or sv.archive_sha256 != expected_archive_sha
-                or (expected_tree_sha and sv.tree_sha256 != expected_tree_sha)
-            ):
-                raise ValueError("external_review_conflict")
-        elif sv is not None:
-            if sv.archive_sha256 is not None and sv.archive_sha256 != expected_archive_sha:
-                raise ValueError("external_review_conflict")
-            if (
-                sv.tree_sha256 is not None
-                and expected_tree_sha
-                and sv.tree_sha256 != expected_tree_sha
-            ):
-                raise ValueError("external_review_conflict")
+            raise ValueError("external_review_conflict")
+        return
+    if measured.scope == "incremental" and requires_full is not False:
+        raise ValueError("external_review_conflict")
 
-    return expected_archive_sha, expected_tree_sha
+    # A full scan can discard an unavailable base even if the request supplied one.
+    if (
+        measured.scope == "full"
+        and measured.base_archive_sha256 is None
+        and measured.base_tree_sha256 is None
+    ):
+        return
+    if (
+        not isinstance(base, Mapping)
+        or not measured.base_archive_sha256
+        or not measured.base_tree_sha256
+        or measured.base_archive_sha256 == expected_archive_sha
+        or measured.base_archive_sha256 != base.get("archive_sha256")
+        or measured.base_tree_sha256 != base.get("tree_sha256")
+    ):
+        raise ValueError("external_review_conflict")
+
+
+def _verify_dispatch_snapshot(
+    row: Mapping[str, Any], source: Mapping[str, Any], requires_full: bool | None
+) -> None:
+    """Check the stored scope and archive bindings against the original dispatch bytes."""
+    try:
+        request = ReviewRequest.model_validate_json(row["request_body"])
+    except ValueError as exc:
+        raise ValueError("external_review_conflict") from exc
+    if (
+        request.request_id != row["request_id"]
+        or request.attempt != row["attempt"]
+        or request.artifact_id != row["artifact_id"]
+        or request.policy_version_id != row["policy_version_id"]
+        or request.technical_context.full_review_required is not requires_full
+        or request.source.archive_sha256 != source.get("archive_sha256")
+        or request.source.tree_sha256 != source.get("tree_sha256")
+        or request.source.archive_size_bytes != source.get("size_bytes")
+    ):
+        raise ValueError("external_review_conflict")
+
+    base = source.get("base")
+    bound = request.base_source
+    if base is None and bound is None:
+        return
+    if (
+        not isinstance(base, Mapping)
+        or bound is None
+        or bound.artifact_id != base.get("artifact_id")
+        or bound.archive_sha256 != base.get("archive_sha256")
+        or bound.tree_sha256 != base.get("tree_sha256")
+        or bound.archive_size_bytes != base.get("size_bytes")
+    ):
+        raise ValueError("external_review_conflict")
 
 
 def _materialize_archive_verify_check(
@@ -523,14 +584,32 @@ def _materialize_archive_verify_check(
     check: ArchiveVerifyCheck,
     report: ReviewReport,
     expected_archive_sha: str,
-    expected_tree_sha: str,
+    expected_tree_sha: str = "",
+    expected_size: int | None = None,
     verification_issues: list[str],
 ) -> dict[str, Any]:
     ev = check.evidence
     status, outcome, complete, error_code = _map_check_status(check.status, check.reason)
     if check.status is CheckStatus.COMPLETED:
-        if ev.archive_sha256 != expected_archive_sha or (
-            expected_tree_sha and ev.tree_sha256 != expected_tree_sha
+        measured = report.source_verification
+        if (
+            ev.archive_sha256 != expected_archive_sha
+            or (expected_tree_sha and ev.tree_sha256 != expected_tree_sha)
+            or measured is None
+            or ev.scope != measured.scope
+            or ev.archive_sha256 != measured.archive_sha256
+            or ev.tree_sha256 != measured.tree_sha256
+            or ev.base_archive_sha256 != measured.base_archive_sha256
+            or ev.base_tree_sha256 != measured.base_tree_sha256
+        ):
+            raise ValueError("external_review_conflict")
+        for size in (ev.archive_size_bytes, measured.archive_size_bytes):
+            if size is not None and expected_size is not None and size != expected_size:
+                raise ValueError("external_review_conflict")
+        if (
+            ev.archive_size_bytes is not None
+            and measured.archive_size_bytes is not None
+            and ev.archive_size_bytes != measured.archive_size_bytes
         ):
             raise ValueError("external_review_conflict")
     elif ev.archive_sha256 is not None and ev.archive_sha256 != expected_archive_sha:
