@@ -1876,9 +1876,10 @@ def register_routes(app: FastAPI) -> None:
         tags=["integration"],
         summary="AstrBot 插件源",
         description="返回 AstrBot 插件市场的完整插件源数据（Schema Version 1，含 $meta 与 author/name 键）。无需登录。",
+        response_model=dict[str, dict[str, Any]],
     )
-    async def astrbot_plugin_source(request: Request) -> dict[str, dict[str, Any]]:
-        return await build_astrbot_plugin_source_for_request(request)
+    async def astrbot_plugin_source(request: Request) -> JSONResponse:
+        return JSONResponse(content=await build_astrbot_plugin_source_for_request(request))
 
     @app.get(
         "/plugins-md5.json",
@@ -1890,10 +1891,20 @@ def register_routes(app: FastAPI) -> None:
         feed = await build_astrbot_plugin_source_for_request(request)
         return {"md5": digest_plugin_source(feed)}
 
-    @app.get("/v1/astrbot/plugins", tags=["integration"], summary="AstrBot 插件源 v1")
-    @app.get("/v1/astrbot/plugins.json", tags=["integration"], summary="AstrBot 插件源 v1")
-    async def astrbot_plugin_source_v1(request: Request) -> dict[str, dict[str, Any]]:
-        return await build_astrbot_plugin_source_for_request(request)
+    @app.get(
+        "/v1/astrbot/plugins",
+        tags=["integration"],
+        summary="AstrBot 插件源 v1",
+        response_model=dict[str, dict[str, Any]],
+    )
+    @app.get(
+        "/v1/astrbot/plugins.json",
+        tags=["integration"],
+        summary="AstrBot 插件源 v1",
+        response_model=dict[str, dict[str, Any]],
+    )
+    async def astrbot_plugin_source_v1(request: Request) -> JSONResponse:
+        return JSONResponse(content=await build_astrbot_plugin_source_for_request(request))
 
     @app.get(
         "/v1/astrbot/plugins-md5.json",
@@ -8777,7 +8788,8 @@ async def build_astrbot_plugin_source_for_request(
     request: Request,
 ) -> dict[str, dict[str, Any]]:
     settings = await runtime_settings_for_app(request.app)
-    plugins = await list_public_plugins_with_artifacts(request)
+    # Feed output is ordered by (created_at, id) and plugin key, so ranking order is unused here.
+    plugins = await list_public_plugins_with_artifacts(request, sort_by_ranking=False)
     return build_astrbot_plugin_source(plugins, settings=settings)
 
 
@@ -8869,10 +8881,15 @@ async def load_plugin_ranking_signals(request: Request) -> dict[str, PluginRanki
     return await resolve_optional_awaitable(method(RANKING_WINDOW_DAYS))
 
 
-async def list_public_plugins_with_artifacts(request: Request) -> list[dict[str, Any]]:
+async def list_public_plugins_with_artifacts(
+    request: Request,
+    *,
+    sort_by_ranking: bool = True,
+) -> list[dict[str, Any]]:
     plugins = await call_store(request, "list_public_plugins")
-    signals = await load_plugin_ranking_signals(request)
-    plugins = sort_plugins_by_default_ranking(plugins, signals)
+    if sort_by_ranking:
+        signals = await load_plugin_ranking_signals(request)
+        plugins = sort_plugins_by_default_ranking(plugins, signals)
     runtime = request.app.state.artifact_runtime
     plugins = [{**plugin, "download_url": ""} for plugin in plugins]
     if not runtime.config.enabled:
