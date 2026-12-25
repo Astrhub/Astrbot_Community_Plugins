@@ -1,0 +1,385 @@
+{
+  "schema_version": "1.2",
+  "request_id": "xrv_01JC8Z3K7Q4M2X9B6T5W8R1V7E",
+  "attempt": 1,
+  "artifact_id": "artifact_01JC8Z3K7Q4M2X9B6T5W8R1V7E",
+  "policy_version_id": "policy_2026_12_external_v1",
+  "archive_sha256": "aef217199c1b0be784fa72f1a38f87b2d3096d910459855780fe6aa948a018b1",
+  "sequence": 2,
+  "status": "failed",
+  "error_code": "queue_timeout",
+  "engine": {
+    "name": "astrbot-external-reviewer",
+    "version": "1.2.0",
+    "snapshot": {
+      "meta": {
+        "image": "reviewer-1.2.0",
+        "build": "20261219"
+      }
+    }
+  },
+  "completed_at": "2026-12-19T03:06:05Z",
+  "source_verification": {
+    "archive_sha256": null,
+    "tree_sha256": null,
+    "archive_size_bytes": null,
+    "base_archive_sha256": null,
+    "base_tree_sha256": null,
+    "scope": "unverified"
+  },
+  "checks": [
+    {
+      "id": "archive_verify",
+      "status": "skipped",
+      "duration_ms": 0,
+      "version": "not-executed",
+      "reason": "queue_timeout",
+      "evidence": {
+        "meta": {},
+        "scope": "unverified",
+        "archive_sha256": null,
+        "tree_sha256": null,
+        "archive_size_bytes": null,
+        "base_archive_sha256": null,
+        "base_tree_sha256": null,
+        "changed_path_count": 0,
+        "changed_paths": []
+      }
+    },
+    {
+      "id": "static_ast_graph",
+      "status": "skipped",
+      "duration_ms": 0,
+      "version": "not-executed",
+      "reason": "queue_timeout",
+      "evidence": {
+        "meta": {},
+        "static": {
+          "ruleset_version": "py-rules-v3",
+          "scanned_file_count": 0,
+          "finding_count": 0,
+          "entrypoints": []
+        },
+        "import_graph": {
+          "tool_version": "import-graph-v2",
+          "complete": false,
+          "node_count": 0,
+          "edge_count": 0,
+          "reachable_path_count": 0,
+          "unreachable_path_count": 0,
+          "entrypoints": []
+        }
+      }
+    },
+    {
+      "id": "yara_offline",
+      "status": "skipped",
+      "duration_ms": 0,
+      "version": "not-executed",
+      "reason": "queue_timeout",
+      "evidence": {
+        "meta": {},
+        "ruleset_version": "",
+        "ruleset_sha256": "",
+        "ruleset_activated_at": null,
+        "scanned_file_count": 0,
+        "match_count": 0
+      }
+    },
+    {
+      "id": "runtime",
+      "status": "skipped",
+      "duration_ms": 0,
+      "version": "not-executed",
+      "reason": "queue_timeout",
+      "evidence": {
+        "meta": {},
+        "astrbot_version": "",
+        "python_version": "",
+        "resolved_python_version": "",
+        "container_image_digest": "",
+        "astrbot_commit": "",
+        "install": "skipped",
+        "smoke": "skipped",
+        "network": "skipped",
+        "install_profile": "",
+        "smoke_profile": "none",
+        "violation_count": 0,
+        "install_message": "",
+        "smoke_message": "",
+        "sbom_sha256": null
+      },
+      "target": {
+        "name": "runtime:4.26.6:python-3.12",
+        "role": "fixed",
+        "astrbot": "4.26.6",
+        "python": "3.12",
+        "image_digest": "",
+        "astrbot_commit": "5d10e0d428b41308cc63215db00359c61ee17195"
+      }
+    },
+    {
+      "id": "runtime",
+      "status": "skipped",
+      "duration_ms": 0,
+      "version": "not-executed",
+      "reason": "queue_timeout",
+      "evidence": {
+        "meta": {},
+        "astrbot_version": "",
+        "python_version": "",
+        "resolved_python_version": "",
+        "container_image_digest": "",
+        "astrbot_commit": "",
+        "install": "skipped",
+        "smoke": "skipped",
+        "network": "skipped",
+        "install_profile": "",
+        "smoke_profile": "none",
+        "violation_count": 0,
+        "install_message": "",
+        "smoke_message": "",
+        "sbom_sha256": null
+      },
+      "target": {
+        "name": "runtime:minimum",
+        "role": "minimum",
+        "astrbot": "4.27.1",
+        "python": "3.12",
+        "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+        "astrbot_commit": ""
+      }
+    },
+    {
+      "id": "runtime",
+      "status": "skipped",
+      "duration_ms": 0,
+      "version": "not-executed",
+      "reason": "queue_timeout",
+      "evidence": {
+        "meta": {},
+        "astrbot_version": "",
+        "python_version": "",
+        "resolved_python_version": "",
+        "container_image_digest": "",
+        "astrbot_commit": "",
+        "install": "skipped",
+        "smoke": "skipped",
+        "network": "skipped",
+        "install_profile": "",
+        "smoke_profile": "none",
+        "violation_count": 0,
+        "install_message": "",
+        "smoke_message": "",
+        "sbom_sha256": null
+      },
+      "target": {
+        "name": "runtime:shadow",
+        "role": "shadow",
+        "astrbot": "4.27.1",
+        "python": "3.12",
+        "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+        "astrbot_commit": ""
+      }
+    },
+    {
+      "id": "osv_dependency",
+      "status": "skipped",
+      "duration_ms": 0,
+      "version": "not-executed",
+      "reason": "queue_timeout",
+      "evidence": {
+        "meta": {},
+        "astrbot_version": "",
+        "python_version": "",
+        "advisory_source": "",
+        "advisory_generated_at": null,
+        "advisory_sha256": "",
+        "sbom_sha256": null,
+        "package_count": 0,
+        "vulnerability_count": 0,
+        "denied_license_count": 0,
+        "dependency_conflict_count": 0,
+        "direct_url_count": 0,
+        "vcs_count": 0
+      },
+      "target": {
+        "name": "runtime:4.26.6:python-3.12",
+        "role": "fixed",
+        "astrbot": "4.26.6",
+        "python": "3.12",
+        "image_digest": "",
+        "astrbot_commit": "5d10e0d428b41308cc63215db00359c61ee17195"
+      }
+    },
+    {
+      "id": "osv_dependency",
+      "status": "skipped",
+      "duration_ms": 0,
+      "version": "not-executed",
+      "reason": "queue_timeout",
+      "evidence": {
+        "meta": {},
+        "astrbot_version": "",
+        "python_version": "",
+        "advisory_source": "",
+        "advisory_generated_at": null,
+        "advisory_sha256": "",
+        "sbom_sha256": null,
+        "package_count": 0,
+        "vulnerability_count": 0,
+        "denied_license_count": 0,
+        "dependency_conflict_count": 0,
+        "direct_url_count": 0,
+        "vcs_count": 0
+      },
+      "target": {
+        "name": "runtime:minimum",
+        "role": "minimum",
+        "astrbot": "4.27.1",
+        "python": "3.12",
+        "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+        "astrbot_commit": ""
+      }
+    },
+    {
+      "id": "osv_dependency",
+      "status": "skipped",
+      "duration_ms": 0,
+      "version": "not-executed",
+      "reason": "queue_timeout",
+      "evidence": {
+        "meta": {},
+        "astrbot_version": "",
+        "python_version": "",
+        "advisory_source": "",
+        "advisory_generated_at": null,
+        "advisory_sha256": "",
+        "sbom_sha256": null,
+        "package_count": 0,
+        "vulnerability_count": 0,
+        "denied_license_count": 0,
+        "dependency_conflict_count": 0,
+        "direct_url_count": 0,
+        "vcs_count": 0
+      },
+      "target": {
+        "name": "runtime:shadow",
+        "role": "shadow",
+        "astrbot": "4.27.1",
+        "python": "3.12",
+        "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+        "astrbot_commit": ""
+      }
+    },
+    {
+      "id": "egress_observation",
+      "status": "skipped",
+      "duration_ms": 0,
+      "version": "not-executed",
+      "reason": "queue_timeout",
+      "evidence": {
+        "meta": {},
+        "install_profile": "pypi-only-v1",
+        "observed_domain_count": 0,
+        "violation_count": 0,
+        "event_count": 0,
+        "events": []
+      }
+    },
+    {
+      "id": "triage_small_llm",
+      "status": "skipped",
+      "duration_ms": 0,
+      "version": "not-executed",
+      "reason": "queue_timeout",
+      "evidence": {
+        "meta": {},
+        "model": "",
+        "prompt_version": "",
+        "deterministic": false,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cost_microusd": 0,
+        "truncated": false
+      }
+    }
+  ],
+  "coverage": {
+    "required_checks": [
+      "archive_verify",
+      "static_ast_graph",
+      "yara_offline",
+      "runtime",
+      "osv_dependency",
+      "egress_observation",
+      "triage_small_llm"
+    ],
+    "completed": [],
+    "blocked": [],
+    "skipped": [
+      "archive_verify",
+      "static_ast_graph",
+      "yara_offline",
+      "runtime",
+      "osv_dependency",
+      "egress_observation",
+      "triage_small_llm"
+    ],
+    "degraded": [],
+    "failed": [],
+    "complete": false,
+    "targets": [
+      {
+        "target": {
+          "name": "runtime:4.26.6:python-3.12",
+          "role": "fixed",
+          "astrbot": "4.26.6",
+          "python": "3.12",
+          "image_digest": "",
+          "astrbot_commit": "5d10e0d428b41308cc63215db00359c61ee17195"
+        },
+        "checks": {
+          "runtime": "skipped",
+          "osv_dependency": "skipped"
+        }
+      },
+      {
+        "target": {
+          "name": "runtime:minimum",
+          "role": "minimum",
+          "astrbot": "4.27.1",
+          "python": "3.12",
+          "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+          "astrbot_commit": ""
+        },
+        "checks": {
+          "runtime": "skipped",
+          "osv_dependency": "skipped"
+        }
+      },
+      {
+        "target": {
+          "name": "runtime:shadow",
+          "role": "shadow",
+          "astrbot": "4.27.1",
+          "python": "3.12",
+          "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+          "astrbot_commit": ""
+        },
+        "checks": {
+          "runtime": "skipped",
+          "osv_dependency": "skipped"
+        }
+      }
+    ]
+  },
+  "findings": [],
+  "suggested_category": "utility",
+  "risk_level": "medium",
+  "recommendation": "manual_review",
+  "summary": "Queue deadline elapsed before the request started; source is unverified.",
+  "key_points": [
+    "Never dequeued; started_at is omitted and routing goes to manual review."
+  ]
+}

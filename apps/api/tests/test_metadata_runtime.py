@@ -456,6 +456,9 @@ def test_zip_snapshot_drives_external_dispatch_materialization_and_route(
                         "path": "requirements.txt",
                         "line_start": 1,
                         "line_end": 1,
+                        "advisory_id": "GHSA-dep001-fixed",
+                        "package_name": "fixed-dep",
+                        "package_version": "1.2.3",
                     }
                 )
             targets_payload.append(

@@ -2318,3 +2318,184 @@ async def run_category_migration_scenario(url: str) -> None:
     finally:
         await transaction.rollback()
         await connection.close()
+
+
+def test_persist_external_evidence_correlation_matches_between_pg_and_memory() -> None:
+    asyncio.run(_run_correlation_parity_scenario(database_url()))
+
+
+async def _run_correlation_parity_scenario(url: str) -> None:
+    from types import SimpleNamespace
+
+    from app.artifacts.repository import InMemoryArtifactRepository
+
+    connection, transaction = await begin_isolated_schema(url)
+    try:
+        await apply_schema_migrations(connection, discover_schema_migrations())
+        await seed_market(connection)
+        await connection.execute(
+            """
+            INSERT INTO plugin_artifacts (
+                id, plugin_id, source_type, source_repo, archive_sha256,
+                size_bytes, quarantine_key, path_suffix
+            )
+            VALUES (
+                'artifact-corr-1', 'plugin-1', 'upload', $1, $2, 128,
+                'artifacts/corr-1/source.zip', 'abcdef1234'
+            )
+            """,
+            "https://github.com/alice/astrbot_plugin_advanced",
+            "a" * 64,
+        )
+        pg_repo = PgArtifactRepository(RepositoryStore(connection))
+        memory_repo = InMemoryArtifactRepository()
+        memory_artifact: dict[str, Any] = {"id": "artifact-corr-1", "review_status": "scanning"}
+        memory_repo.artifacts["artifact-corr-1"] = memory_artifact
+        now_dt = datetime.now(UTC)
+
+        def build_evidence(run_id: str, correlation: dict[str, Any]) -> Any:
+            return SimpleNamespace(
+                runs=[
+                    {
+                        "id": run_id,
+                        "type": "dependency",
+                        "status": "succeeded",
+                        "attempt": 1,
+                        "summary": "dependency correlation parity",
+                        "coverage": {},
+                        "raw_result": {},
+                        "queued_at": now_dt,
+                        "started_at": now_dt,
+                        "completed_at": now_dt,
+                    }
+                ],
+                findings=[
+                    {
+                        "run_id": run_id,
+                        "fingerprint": "fp-corr-parity",
+                        "rule_id": "GHSA-corr-parity",
+                        "file_path": "requirements.txt",
+                        "severity": "high",
+                        "category": "dependency",
+                        "message": "correlation parity",
+                        "suggestion": "",
+                        "evidence_excerpt": "",
+                        "confidence": None,
+                        "metadata": {"origin": "plugin"},
+                        "source": "dependency",
+                        "deterministic": True,
+                        "correlation": correlation,
+                    }
+                ],
+                suggested_category="",
+                category_confidence=None,
+                category_reason="",
+            )
+
+        first = build_evidence(
+            "run-corr-pg-1",
+            {
+                "admin_note": "initial",
+                "origin_trace": "first-insert",
+                "verification": {"round": 1},
+                "egress": {"round": 1},
+                "dependency": {"origin": "plugin", "round": 1},
+            },
+        )
+        async with connection.transaction():
+            await pg_repo._pg_persist_external_evidence(
+                connection,
+                artifact_id="artifact-corr-1",
+                policy_version_id="",
+                evidence=first,
+                now_dt=now_dt,
+            )
+        memory_repo._memory_persist_external_evidence(
+            artifact=memory_artifact,
+            policy_version_id="",
+            evidence=build_evidence(
+                "run-corr-mem-1",
+                {
+                    "admin_note": "initial",
+                    "origin_trace": "first-insert",
+                    "verification": {"round": 1},
+                    "egress": {"round": 1},
+                    "dependency": {"origin": "plugin", "round": 1},
+                },
+            ),
+            now_dt=now_dt,
+        )
+
+        await connection.execute(
+            """
+            UPDATE review_findings
+               SET correlation = correlation
+                   || '{"admin_note": "admin-edited", "stable_artifact_id": "art-base"}'::jsonb
+             WHERE artifact_id = 'artifact-corr-1' AND fingerprint = 'fp-corr-parity'
+            """
+        )
+        for values in memory_repo.findings.values():
+            for item in values:
+                if item["fingerprint"] == "fp-corr-parity":
+                    item["correlation"]["admin_note"] = "admin-edited"
+                    item["correlation"]["stable_artifact_id"] = "art-base"
+
+        second_correlation = {
+            "admin_note": "reviewer-must-not-overwrite",
+            "incoming_non_evidence_drop": "drop-me",
+            "verification": {"round": 2},
+            "dependency": {"origin": "plugin", "round": 2},
+        }
+        async with connection.transaction():
+            await pg_repo._pg_persist_external_evidence(
+                connection,
+                artifact_id="artifact-corr-1",
+                policy_version_id="",
+                evidence=build_evidence("run-corr-pg-2", second_correlation),
+                now_dt=now_dt + timedelta(minutes=1),
+            )
+        memory_repo._memory_persist_external_evidence(
+            artifact=memory_artifact,
+            policy_version_id="",
+            evidence=build_evidence("run-corr-mem-2", second_correlation),
+            now_dt=now_dt + timedelta(minutes=1),
+        )
+
+        pg_row = await connection.fetchrow(
+            "SELECT correlation FROM review_findings "
+            "WHERE artifact_id = 'artifact-corr-1' AND fingerprint = 'fp-corr-parity'"
+        )
+        assert pg_row is not None
+        pg_corr = pg_row["correlation"]
+        mem_items = [
+            item
+            for values in memory_repo.findings.values()
+            for item in values
+            if item["artifact_id"] == "artifact-corr-1" and item["fingerprint"] == "fp-corr-parity"
+        ]
+        assert len(mem_items) == 1
+        expected = {
+            "origin_trace": "first-insert",
+            "admin_note": "admin-edited",
+            "stable_artifact_id": "art-base",
+            "verification": {"round": 2},
+            "dependency": {"origin": "plugin", "round": 2},
+        }
+        assert pg_corr == expected
+        assert mem_items[0]["correlation"] == expected
+        assert pg_corr == mem_items[0]["correlation"]
+
+        counts = await connection.fetchrow(
+            """
+            SELECT
+              (SELECT count(*) FROM review_findings
+                WHERE artifact_id = 'artifact-corr-1' AND fingerprint = 'fp-corr-parity') AS f_count,
+              (SELECT count(*) FROM review_runs WHERE artifact_id = 'artifact-corr-1') AS r_count
+            """
+        )
+        assert counts is not None
+        assert counts["f_count"] == 1
+        assert counts["r_count"] == 2
+    finally:
+        await transaction.rollback()
+        await connection.close()

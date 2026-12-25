@@ -78,6 +78,7 @@ _SIGNATURE_TOKEN = re.compile(r"^[A-Za-z0-9_-]{86}$")
 _META_KEY = re.compile(rf"^[^\x00-\x1f\x7f]{{1,{MAX_META_KEY_LENGTH}}}$")
 _HOSTNAME = re.compile(r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")
 _TOOL_NAME = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+_CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _CATEGORY_ID = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 _RUNTIME_NAME = re.compile(r"^runtime(?::[A-Za-z0-9._-]+){0,2}$")
 _ASTRBOT_VERSION = re.compile(r"^(?:[0-9]+!)?[0-9]+(?:\.[0-9]+)*(?:\.post[0-9]+)?$")
@@ -97,6 +98,7 @@ class CheckId(StrEnum):
     EGRESS_OBSERVATION = "egress_observation"
     TRIAGE_SMALL_LLM = "triage_small_llm"
     OCR_DEEP_REVIEW = "ocr_deep_review"
+    PYRIGHT_TYPECHECK = "pyright_typecheck"
 
 
 class CheckStatus(StrEnum):
@@ -134,6 +136,7 @@ TERMINAL_REPORT_STATUSES = frozenset(
 )
 PER_TARGET_CHECKS = frozenset({CheckId.RUNTIME, CheckId.OSV_DEPENDENCY})
 MODEL_CHECKS = frozenset({CheckId.TRIAGE_SMALL_LLM, CheckId.OCR_DEEP_REVIEW})
+ADVISORY_OPTIONAL_CHECKS = frozenset({CheckId.PYRIGHT_TYPECHECK})
 # Worst status first; a per-target check takes the worst status of its target results.
 _CHECK_STATUS_ORDER = (
     CheckStatus.FAILED,
@@ -605,6 +608,9 @@ class ReportFinding(ContractModel):
     advisory_id: str | None = Field(default=None, max_length=128)
     package_name: str | None = Field(default=None, max_length=128)
     package_version: str | None = Field(default=None, max_length=128)
+    dependency_origin: Literal["framework", "plugin"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator("rule_id")
     @classmethod
@@ -637,6 +643,12 @@ class ReportFinding(ContractModel):
                 raise ValueError("model findings are non-deterministic and carry a confidence")
         elif not self.deterministic:
             raise ValueError("deterministic checks report deterministic findings")
+        if self.check_id is CheckId.PYRIGHT_TYPECHECK and (
+            self.severity is not Severity.INFO or not self.deterministic
+        ):
+            raise ValueError("pyright_typecheck findings must be info and deterministic")
+        if self.dependency_origin is not None and self.check_id is not CheckId.OSV_DEPENDENCY:
+            raise ValueError("dependency_origin is only allowed on osv_dependency findings")
         if self.event_id is not None and self.check_id is not CheckId.EGRESS_OBSERVATION:
             raise ValueError("only egress findings carry an event ID")
         if self.rule_id == "EGRESS001" and (
@@ -709,7 +721,7 @@ class RuntimeEvidence(EvidenceBase):
     astrbot_commit: str = Field(default="", max_length=40)
     install: Literal["passed", "failed", "skipped", "timed_out"]
     smoke: Literal["passed", "failed", "skipped", "timed_out"]
-    network: Literal["passed", "failed", "unknown"]
+    network: Literal["passed", "failed", "unknown", "skipped"]
     install_profile: str = Field(default="", max_length=64)
     smoke_profile: Literal["none"] = "none"
     violation_count: int = Field(default=0, ge=0, le=100_000)
@@ -743,6 +755,37 @@ class OsvDependencyEvidence(EvidenceBase):
     dependency_conflict_count: int = Field(default=0, ge=0, le=5000)
     direct_url_count: int = Field(default=0, ge=0, le=5000)
     vcs_count: int = Field(default=0, ge=0, le=5000)
+    framework_package_count: int | None = Field(
+        default=None, ge=0, le=5000, exclude_if=lambda value: value is None
+    )
+    plugin_package_count: int | None = Field(
+        default=None, ge=0, le=5000, exclude_if=lambda value: value is None
+    )
+    framework_vulnerability_count: int | None = Field(
+        default=None, ge=0, le=5000, exclude_if=lambda value: value is None
+    )
+    plugin_vulnerability_count: int | None = Field(
+        default=None, ge=0, le=5000, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="after")
+    def validate_attribution_counts(self) -> Self:
+        package_sum = (self.framework_package_count or 0) + (self.plugin_package_count or 0)
+        if (
+            self.framework_package_count is not None or self.plugin_package_count is not None
+        ) and package_sum > self.package_count:
+            raise ValueError("attributed package counts cannot exceed package_count")
+        vulnerability_sum = (self.framework_vulnerability_count or 0) + (
+            self.plugin_vulnerability_count or 0
+        )
+        if (
+            self.framework_vulnerability_count is not None
+            or self.plugin_vulnerability_count is not None
+        ) and vulnerability_sum != self.vulnerability_count:
+            raise ValueError(
+                "framework and plugin vulnerability counts must sum to vulnerability_count"
+            )
+        return self
 
     @field_validator("advisory_source")
     @classmethod
@@ -818,6 +861,27 @@ class OcrDeepReviewEvidence(EvidenceBase):
     reviewed_files: int = Field(default=0, ge=0, le=5000)
     partial: bool = False
     budget_exhausted: bool = False
+
+
+class PyrightTypecheckEvidence(EvidenceBase):
+    mode: Literal["basic", "standard", "strict"] = "basic"
+    config_source: Literal["default_basic", "repo_sanitized", "repo_upgraded_to_basic"] = (
+        "default_basic"
+    )
+    venv_mode: Literal["runtime_venv", "no_venv_fallback"] = "no_venv_fallback"
+    checked_file_count: int = Field(default=0, ge=0, le=5000)
+    error_count: int = Field(default=0, ge=0, le=100_000)
+    warning_count: int = Field(default=0, ge=0, le=100_000)
+    information_count: int = Field(default=0, ge=0, le=100_000)
+    truncated: bool = False
+    config_warnings: tuple[str, ...] = Field(default=(), max_length=32)
+
+    @field_validator("config_warnings")
+    @classmethod
+    def validate_config_warnings(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if any(len(item) > 256 or _CONTROL_CHARACTER.search(item) for item in value):
+            raise ValueError("config_warnings items are at most 256 printable characters")
+        return value
 
 
 class CheckResultBase(ContractModel):
@@ -950,6 +1014,11 @@ class OcrDeepReviewCheck(CheckResultBase):
         return self
 
 
+class PyrightTypecheckCheck(CheckResultBase):
+    id: Literal[CheckId.PYRIGHT_TYPECHECK]
+    evidence: PyrightTypecheckEvidence
+
+
 CheckResult = Annotated[
     ArchiveVerifyCheck
     | StaticAstGraphCheck
@@ -958,7 +1027,8 @@ CheckResult = Annotated[
     | OsvDependencyCheck
     | EgressObservationCheck
     | TriageSmallLlmCheck
-    | OcrDeepReviewCheck,
+    | OcrDeepReviewCheck
+    | PyrightTypecheckCheck,
     Field(discriminator="id"),
 ]
 
@@ -971,12 +1041,12 @@ class TargetCoverage(ContractModel):
 class ReportCoverage(ContractModel):
     """The reviewer's own coverage summary; the market recomputes coverage and risk."""
 
-    required_checks: tuple[CheckId, ...] = Field(min_length=1, max_length=8)
-    completed: tuple[CheckId, ...] = Field(default=(), max_length=8)
-    blocked: tuple[CheckId, ...] = Field(default=(), max_length=8)
-    skipped: tuple[CheckId, ...] = Field(default=(), max_length=8)
-    degraded: tuple[CheckId, ...] = Field(default=(), max_length=8)
-    failed: tuple[CheckId, ...] = Field(default=(), max_length=8)
+    required_checks: tuple[CheckId, ...] = Field(min_length=1, max_length=9)
+    completed: tuple[CheckId, ...] = Field(default=(), max_length=9)
+    blocked: tuple[CheckId, ...] = Field(default=(), max_length=9)
+    skipped: tuple[CheckId, ...] = Field(default=(), max_length=9)
+    degraded: tuple[CheckId, ...] = Field(default=(), max_length=9)
+    failed: tuple[CheckId, ...] = Field(default=(), max_length=9)
     complete: bool
     targets: tuple[TargetCoverage, ...] = Field(default=(), max_length=16)
 
@@ -1103,7 +1173,6 @@ class ReviewReport(ContractModel):
 
     def _validate_terminal_report(self) -> Self:
         terminal_values = (
-            self.started_at,
             self.completed_at,
             self.source_verification,
             self.checks,
@@ -1121,8 +1190,16 @@ class ReviewReport(ContractModel):
             )
         if self.progress is not None:
             raise ValueError("terminal reports do not carry a progress object")
-        assert self.started_at is not None and self.completed_at is not None
-        if self.completed_at < self.started_at:
+        unstarted_queue_timeout = (
+            self.status is ReportStatus.FAILED
+            and self.error_code == "queue_timeout"
+            and self.source_verification is not None
+            and self.source_verification.scope == "unverified"
+        )
+        if self.started_at is None and not unstarted_queue_timeout:
+            raise ValueError("only unstarted queue_timeout failures omit started_at")
+        assert self.completed_at is not None
+        if self.started_at is not None and self.completed_at < self.started_at:
             raise ValueError("completed_at cannot precede started_at")
         checks = self.checks or ()
         if self.status is ReportStatus.FAILED and not self.error_code:
@@ -1138,19 +1215,139 @@ class ReviewReport(ContractModel):
         self._validate_coverage_buckets(checks, self.coverage)
         self._validate_target_coverage(checks, self.coverage)
         self._validate_egress_findings(self.findings or (), checks)
+        if self.started_at is None:
+            coverage = self.coverage
+            assert coverage is not None
+            if (
+                any(
+                    check.status is not CheckStatus.SKIPPED or check.reason != "queue_timeout"
+                    for check in checks
+                )
+                or coverage.complete
+                or coverage.completed
+                or coverage.blocked
+                or coverage.degraded
+                or coverage.failed
+                or self.findings
+            ):
+                raise ValueError(
+                    "unstarted queue_timeout reports allow only queue_timeout skipped "
+                    "checks and empty findings"
+                )
+            self._validate_unstarted_evidence(checks)
+            measured = self.source_verification
+            assert measured is not None
+            if any(
+                value is not None
+                for value in (
+                    measured.archive_sha256,
+                    measured.tree_sha256,
+                    measured.archive_size_bytes,
+                    measured.base_archive_sha256,
+                    measured.base_tree_sha256,
+                )
+            ):
+                raise ValueError(
+                    "unstarted queue_timeout reports must not carry measured source fields"
+                )
         if self.status is ReportStatus.COMPLETED:
             required = set(self.coverage.required_checks)
             for check in checks:
                 if check.id in required and check.status is not CheckStatus.COMPLETED:
                     raise ValueError("completed reports complete every required check")
-                if check.id not in required and check.status not in {
-                    CheckStatus.COMPLETED,
-                    CheckStatus.SKIPPED,
-                }:
+                if (
+                    check.id not in required
+                    and check.id not in ADVISORY_OPTIONAL_CHECKS
+                    and check.status not in {CheckStatus.COMPLETED, CheckStatus.SKIPPED}
+                ):
                     raise ValueError(
                         "optional checks are completed or skipped in a completed report"
                     )
         return self
+
+    @staticmethod
+    def _validate_unstarted_evidence(checks: tuple[CheckResult, ...]) -> None:
+        for check in checks:
+            ev = check.evidence
+            unexecuted = True
+            if isinstance(ev, ArchiveVerifyEvidence):
+                unexecuted = (
+                    ev.scope == "unverified"
+                    and ev.archive_sha256 is None
+                    and ev.tree_sha256 is None
+                    and ev.archive_size_bytes is None
+                    and ev.base_archive_sha256 is None
+                    and ev.base_tree_sha256 is None
+                    and ev.changed_path_count == 0
+                    and not ev.changed_paths
+                )
+            elif isinstance(ev, RuntimeEvidence):
+                unexecuted = (
+                    ev.install == "skipped"
+                    and ev.smoke == "skipped"
+                    and ev.network == "skipped"
+                    and ev.violation_count == 0
+                    and ev.sbom_sha256 is None
+                )
+            elif isinstance(ev, StaticAstGraphEvidence):
+                unexecuted = (
+                    ev.static.scanned_file_count == 0
+                    and ev.static.finding_count == 0
+                    and ev.import_graph.complete is False
+                    and ev.import_graph.node_count == 0
+                    and ev.import_graph.edge_count == 0
+                    and ev.import_graph.reachable_path_count == 0
+                    and ev.import_graph.unreachable_path_count == 0
+                )
+            elif isinstance(ev, YaraOfflineEvidence):
+                unexecuted = ev.scanned_file_count == 0 and ev.match_count == 0
+            elif isinstance(ev, OsvDependencyEvidence):
+                unexecuted = (
+                    ev.sbom_sha256 is None
+                    and ev.package_count == 0
+                    and ev.vulnerability_count == 0
+                    and ev.denied_license_count == 0
+                    and ev.dependency_conflict_count == 0
+                    and ev.direct_url_count == 0
+                    and ev.vcs_count == 0
+                    and (ev.framework_package_count or 0) == 0
+                    and (ev.plugin_package_count or 0) == 0
+                    and (ev.framework_vulnerability_count or 0) == 0
+                    and (ev.plugin_vulnerability_count or 0) == 0
+                )
+            elif isinstance(ev, EgressObservationEvidence):
+                unexecuted = (
+                    ev.observed_domain_count == 0
+                    and ev.violation_count == 0
+                    and ev.event_count == 0
+                    and not ev.events
+                )
+            elif isinstance(ev, TriageSmallLlmEvidence):
+                unexecuted = (
+                    ev.input_tokens == 0
+                    and ev.output_tokens == 0
+                    and ev.cost_microusd == 0
+                    and ev.truncated is False
+                )
+            elif isinstance(ev, OcrDeepReviewEvidence):
+                unexecuted = (
+                    ev.command is None
+                    and ev.reviewed_files == 0
+                    and ev.input_tokens == 0
+                    and ev.output_tokens == 0
+                    and ev.partial is False
+                    and ev.budget_exhausted is False
+                )
+            elif isinstance(ev, PyrightTypecheckEvidence):
+                unexecuted = (
+                    ev.checked_file_count == 0
+                    and ev.error_count == 0
+                    and ev.warning_count == 0
+                    and ev.information_count == 0
+                    and ev.truncated is False
+                )
+            if check.duration_ms != 0 or not unexecuted:
+                raise ValueError("unstarted queue_timeout checks must carry unexecuted evidence")
 
     @staticmethod
     def _validate_check_uniqueness(checks: tuple[BaseModel, ...]) -> None:
@@ -1236,6 +1433,7 @@ class ReviewerHeartbeat(ContractModel):
     ready: bool
     reason: ErrorCode = ""
     ruleset_updated_at: Timestamp | None = None
+    component_data_updated_at: dict[str, Timestamp] = Field(default_factory=dict, max_length=16)
 
     @field_validator("tool_versions")
     @classmethod
@@ -1245,6 +1443,15 @@ class ReviewerHeartbeat(ContractModel):
             for name, version in value.items()
         ):
             raise ValueError("tool_versions maps bounded tool names to versions")
+        return value
+
+    @field_validator("component_data_updated_at")
+    @classmethod
+    def validate_component_data_updated_at(
+        cls, value: dict[str, Timestamp]
+    ) -> dict[str, Timestamp]:
+        if any(not _TOOL_NAME.fullmatch(name) for name in value):
+            raise ValueError("component_data_updated_at keys use bounded tool names")
         return value
 
     @model_validator(mode="after")
@@ -1404,6 +1611,9 @@ __all__ = [
     "CALLBACK_PATH",
     "CallbackResult",
     "CheckId",
+    "ADVISORY_OPTIONAL_CHECKS",
+    "PyrightTypecheckCheck",
+    "PyrightTypecheckEvidence",
     "CheckResult",
     "CheckStatus",
     "ContractModel",

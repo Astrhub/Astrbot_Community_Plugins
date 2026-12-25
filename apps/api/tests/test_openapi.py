@@ -162,7 +162,17 @@ def test_artifact_report_openapi_is_typed_and_role_filtered():
     assert {"source", "deterministic", "advisory", "label"} <= finding_fields
     assert {"policy_version_id", "input_run_ids", "coverage_sha256"} <= decision_fields
     assert {"raw_result", "raw_result_key", "worker_id"}.isdisjoint(run_fields)
-    assert "metadata" not in finding_fields
+    assert "correlation" not in finding_fields
+    assert "metadata" in finding_fields
+    meta_prop = schemas["PublicReviewFinding"]["properties"]["metadata"]
+    meta_ref = meta_prop.get("$ref") or meta_prop["allOf"][0]["$ref"]
+    meta_schema = schemas[meta_ref.rsplit("/", 1)[-1]]
+    assert set(meta_schema["properties"]) == {
+        "check_id",
+        "origin",
+        "framework_baseline",
+        "advisory_side_check",
+    }
     assert "idempotency_key" not in decision_fields
 
     file_fields = set(schemas["PublicArtifactFile"]["properties"])

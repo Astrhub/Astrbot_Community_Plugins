@@ -127,11 +127,11 @@ function operations(): ReviewOperationsResponse {
   };
 }
 
-function mountPanel(isCoreAdmin: boolean, item = policy()) {
+function mountPanel(isCoreAdmin: boolean, item = policy(), ops?: ReviewOperationsResponse) {
   return mount(ReviewPolicyPanel, {
     props: {
       policies: [item],
-      operations: isCoreAdmin ? operations() : null,
+      operations: isCoreAdmin ? (ops ?? operations()) : null,
       lastDiff: null,
       loading: false,
       busy: false,
@@ -269,5 +269,63 @@ describe("ReviewPolicyPanel", () => {
     });
     expect(emitted.policy.ocr).toEqual({ mode: "disabled", min_skip_confidence: 0.95 });
     expect(emitted.policy.egress_observation).toEqual({ enabled: false });
+  });
+
+  it("shows independent component data timestamps and pyright labels", async () => {
+    const yaraUpdatedAt = "2026-12-25T01:00:00Z";
+    const osvUpdatedAt = "2026-12-20T02:00:00Z";
+    const pyrightUpdatedAt = "2026-12-25T03:00:00Z";
+    const tool = (
+      name: ReviewOperationsResponse["health"]["tools"][number]["name"],
+      dataUpdatedAt: string,
+      freshness: "current" | "stale" | "not_applicable",
+    ): ReviewOperationsResponse["health"]["tools"][number] => ({
+      name,
+      enabled: true,
+      configured: true,
+      ready: freshness !== "stale",
+      degraded: freshness === "stale",
+      status: freshness === "stale" ? "degraded" : "ready",
+      reasons: [],
+      version: name === "pyright_typecheck" ? "1.1.405" : "v1",
+      data_updated_at: dataUpdatedAt,
+      freshness,
+      observed_at: "2026-12-25T04:00:00Z",
+    });
+    const ops = operations();
+    ops.health.tools = [
+      tool("yara_offline", yaraUpdatedAt, "current"),
+      tool("osv_dependency", osvUpdatedAt, "stale"),
+      tool("pyright_typecheck", pyrightUpdatedAt, "not_applicable"),
+    ];
+    ops.metrics.stages = [
+      {
+        run_type: "pyright_typecheck",
+        sample_count: 2,
+        failure_count: 0,
+        timeout_count: 0,
+        average_duration_ms: 120,
+        p95_duration_ms: 200,
+      },
+    ];
+
+    const wrapper = mountPanel(true, policy("active"), ops);
+    await flushPromises();
+
+    const rows = wrapper.findAll("tbody tr");
+    const yaraRow = rows.find((row) => row.text().includes("yara_offline"));
+    const osvRow = rows.find((row) => row.text().includes("osv_dependency"));
+    const pyrightRow = rows.find((row) => row.text().includes("pyright_typecheck"));
+    expect(yaraRow).toBeDefined();
+    expect(osvRow).toBeDefined();
+    expect(pyrightRow).toBeDefined();
+    expect(yaraRow?.text()).toContain(`数据更新：${new Date(yaraUpdatedAt).toLocaleString()}`);
+    expect(yaraRow?.text()).not.toContain(new Date(osvUpdatedAt).toLocaleString());
+    expect(osvRow?.text()).toContain(`数据更新：${new Date(osvUpdatedAt).toLocaleString()}`);
+    expect(osvRow?.text()).not.toContain(new Date(yaraUpdatedAt).toLocaleString());
+    expect(pyrightRow?.text()).toContain("Pyright 类型侧照");
+    expect(pyrightRow?.text()).toContain(new Date(pyrightUpdatedAt).toLocaleString());
+    expect(wrapper.text()).toContain("新鲜度与数据更新");
+    expect(wrapper.findAll("h1")).toHaveLength(0);
   });
 });

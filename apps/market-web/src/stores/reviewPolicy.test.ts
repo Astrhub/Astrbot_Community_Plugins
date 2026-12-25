@@ -303,4 +303,59 @@ describe("useReviewPolicyStore", () => {
     expect(parsedBody.policy.ocr).toEqual({ mode: "optional", min_skip_confidence: 0.92 });
     expect(parsedBody.policy.egress_observation).toEqual({ enabled: true });
   });
+
+  it("loads pyright tool health and independent component data timestamps through the store", async () => {
+    const base = operations();
+    const payload = {
+      ...base,
+      health: {
+        ...base.health,
+        review: {
+          ...base.health.review,
+          components: {
+            yara_offline: { ready: true, data_updated_at: "2026-12-25T01:00:00Z" },
+            osv_dependency: { ready: true, data_updated_at: "2026-12-20T02:00:00Z" },
+          },
+        },
+        tools: [
+          {
+            name: "pyright_typecheck",
+            enabled: true,
+            configured: true,
+            ready: true,
+            degraded: false,
+            status: "ready",
+            reasons: [],
+            version: "1.1.405",
+            data_updated_at: "2026-12-25T03:00:00Z",
+            freshness: "not_applicable",
+            observed_at: "2026-12-25T04:00:00Z",
+          },
+        ],
+      },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) =>
+        requestUrl(input).includes("review-tools/health")
+          ? jsonResponse(payload)
+          : jsonResponse({ items: [policy()], limit: 100, offset: 0 }),
+      ),
+    );
+    const store = useReviewPolicyStore();
+
+    await store.load(true);
+
+    expect(store.error).toBe("");
+    expect(store.operations?.health.tools[0]).toMatchObject({
+      name: "pyright_typecheck",
+      data_updated_at: "2026-12-25T03:00:00Z",
+    });
+    const components = store.operations?.health.review.components as Record<
+      string,
+      { data_updated_at: string }
+    >;
+    expect(components.yara_offline.data_updated_at).toBe("2026-12-25T01:00:00Z");
+    expect(components.osv_dependency.data_updated_at).toBe("2026-12-20T02:00:00Z");
+  });
 });

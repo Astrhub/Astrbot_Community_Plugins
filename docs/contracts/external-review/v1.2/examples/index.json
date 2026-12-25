@@ -35,7 +35,23 @@
     "expect": "invalid",
     "model": "ReviewReport"
   },
+  "review-report-completed-pyright-and-framework-dep.json": {
+    "expect": "valid",
+    "model": "ReviewReport"
+  },
+  "review-report-completed-pyright-degraded.json": {
+    "expect": "valid",
+    "model": "ReviewReport"
+  },
+  "review-report-completed-pyright-failed.json": {
+    "expect": "valid",
+    "model": "ReviewReport"
+  },
   "review-report-completed-with-failed-check.json": {
+    "expect": "invalid",
+    "model": "ReviewReport"
+  },
+  "review-report-completed-without-start-time.json": {
     "expect": "invalid",
     "model": "ReviewReport"
   },
@@ -44,6 +60,14 @@
     "model": "ReviewReport"
   },
   "review-report-degraded.json": {
+    "expect": "valid",
+    "model": "ReviewReport"
+  },
+  "review-report-failed-other-error-without-start-time.json": {
+    "expect": "invalid",
+    "model": "ReviewReport"
+  },
+  "review-report-failed-queue-timeout.json": {
     "expect": "valid",
     "model": "ReviewReport"
   },
@@ -75,7 +99,27 @@
     "expect": "invalid",
     "model": "ReviewReport"
   },
+  "review-report-non-osv-finding-with-dependency-origin.json": {
+    "expect": "invalid",
+    "model": "ReviewReport"
+  },
   "review-report-progress-with-terminal-fields.json": {
+    "expect": "invalid",
+    "model": "ReviewReport"
+  },
+  "review-report-pyright-finding-low-severity.json": {
+    "expect": "invalid",
+    "model": "ReviewReport"
+  },
+  "review-report-queue-timeout-with-blocked-check.json": {
+    "expect": "invalid",
+    "model": "ReviewReport"
+  },
+  "review-report-queue-timeout-with-completed-checks.json": {
+    "expect": "invalid",
+    "model": "ReviewReport"
+  },
+  "review-report-queue-timeout-with-findings.json": {
     "expect": "invalid",
     "model": "ReviewReport"
   },

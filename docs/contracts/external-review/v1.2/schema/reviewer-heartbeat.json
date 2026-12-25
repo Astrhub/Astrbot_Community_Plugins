@@ -16,6 +16,15 @@
       "title": "Capacity",
       "type": "integer"
     },
+    "component_data_updated_at": {
+      "additionalProperties": {
+        "format": "date-time",
+        "type": "string"
+      },
+      "maxProperties": 16,
+      "title": "Component Data Updated At",
+      "type": "object"
+    },
     "heartbeat_id": {
       "title": "Heartbeat Id",
       "type": "string"

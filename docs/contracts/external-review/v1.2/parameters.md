@@ -38,7 +38,7 @@
 | `EXTERNAL_REVIEW_QUEUE_WAIT_ALERT_SECONDS` | 900 | API 在工作台显示本地待派发和远端排队超时告警 |
 | `EXTERNAL_REVIEW_PROGRESS_RETENTION_DAYS` | 30 | Worker 按接收时间清理已结束请求的非终态报告；活动请求和终态报告保留 |
 
-不随配置变化的规则：`deadline_at` 在首次登记时写入派发报文，之后的补查、重复进度、服务重启和自动重派都不会延长它；排队不消耗执行预算；心跳失联先补查再决定是否重派；队列已满时遵守审查端的 `429 Retry-After`。超时分别记录为 `queue_timeout`、`execution_timeout`、`external_review_timeout`，关单后转人工并保留独立阻断。
+不随配置变化的规则：`deadline_at` 在首次登记时写入派发报文，之后的补查、重复进度、服务重启和自动重派都不会延长它；排队不消耗执行预算；心跳失联先补查再决定是否重派；队列已满时遵守审查端的 `429 Retry-After`。超时分别记录为 `queue_timeout`、`execution_timeout`、`external_review_timeout`，关单后转人工并保留独立阻断。审查端未出队上报 `failed` + `error_code=queue_timeout` + `source_verification.scope=unverified` 时允许省略 `started_at`，同样不自动重派并转人工。
 
 ## 联调验收
 

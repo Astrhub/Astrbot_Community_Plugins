@@ -425,6 +425,7 @@ async def check_external_reviewer_readiness(
     repository: ArtifactRepository,
     policy: ReviewPolicyV1,
     *,
+    reviewer_id: str = "",
     now: datetime | None = None,
 ) -> list[dict[str, str]]:
     """Verify live external_reviewer heartbeats, required capabilities, and ruleset freshness."""
@@ -443,8 +444,12 @@ async def check_external_reviewer_readiness(
             }
         ]
     heartbeats = list(await list_heartbeats(100))
+    target_reviewer_id = str(reviewer_id or "").strip()
     reviewer_rows = [
-        row for row in heartbeats if str(row.get("worker_kind") or "") == "external_reviewer"
+        row
+        for row in heartbeats
+        if str(row.get("worker_kind") or "") == "external_reviewer"
+        and (not target_reviewer_id or str(row.get("worker_id") or "") == target_reviewer_id)
     ]
     live_rows = [row for row in reviewer_rows if row.get("live") is True]
     if not live_rows:
@@ -486,47 +491,24 @@ async def check_external_reviewer_readiness(
 
     moment = (now or datetime.now(UTC)).astimezone(UTC)
     required_components = _required_external_components(policy)
-    for component_name in required_components:
-        matched_component = _best_component_state(ready_reviewers, component_name)
-        if matched_component is None:
-            continue
-        if matched_component.get("ready") is not True:
-            issues.append(
-                {
-                    "path": f"tools.{component_name}",
-                    "code": str(matched_component.get("reason") or f"{component_name}_not_ready"),
-                    "message": f"External reviewer capability {component_name} is not ready",
-                }
-            )
-            continue
-
     freshness_targets: list[tuple[str, int]] = []
     if policy.malware.yara_ruleset or ReviewPolicyStage.YARA in policy.required_stages:
         freshness_targets.append(("yara_offline", policy.malware.max_database_age_hours))
     if "osv_dependency" in required_components:
         freshness_targets.append(("osv_dependency", policy.dependency.max_data_age_hours))
 
-    for component_name, max_age_hours in freshness_targets:
-        updated_at = _latest_component_data_timestamp(ready_reviewers, component_name)
-        if updated_at is None:
-            issues.append(
-                {
-                    "path": f"tools.{component_name}",
-                    "code": f"{component_name}_data_unknown",
-                    "message": f"Freshness timestamp is missing for {component_name}",
-                }
-            )
-        elif updated_at > moment + timedelta(minutes=5) or (
-            moment - updated_at > timedelta(hours=max_age_hours)
-        ):
-            issues.append(
-                {
-                    "path": f"tools.{component_name}",
-                    "code": f"{component_name}_data_stale",
-                    "message": f"Ruleset or advisory data for {component_name} is stale",
-                }
-            )
-    return issues
+    candidates: list[tuple[int, int, list[dict[str, str]]]] = []
+    for index, row in enumerate(ready_reviewers):
+        row_issues = _external_instance_issues(
+            row,
+            required_components=required_components,
+            freshness_targets=freshness_targets,
+            moment=moment,
+        )
+        if not row_issues:
+            return []
+        candidates.append((len(row_issues), index, row_issues))
+    return min(candidates, key=lambda item: (item[0], item[1]))[2]
 
 
 def _required_external_components(policy: ReviewPolicyV1) -> tuple[str, ...]:
@@ -555,43 +537,71 @@ def _required_external_components(policy: ReviewPolicyV1) -> tuple[str, ...]:
     return tuple(components)
 
 
-def _best_component_state(
-    rows: Sequence[Mapping[str, Any]],
-    component_name: str,
-) -> Mapping[str, Any] | None:
-    candidates: list[Mapping[str, Any]] = []
-    for row in rows:
-        components = row.get("components")
-        if not isinstance(components, Mapping):
-            continue
+def _external_instance_issues(
+    row: Mapping[str, Any],
+    *,
+    required_components: tuple[str, ...],
+    freshness_targets: list[tuple[str, int]],
+    moment: datetime,
+) -> list[dict[str, str]]:
+    raw_components = row.get("components")
+    components = raw_components if isinstance(raw_components, Mapping) else {}
+    issues: list[dict[str, str]] = []
+    missing: set[str] = set()
+    for component_name in required_components:
         component = components.get(component_name)
-        if isinstance(component, Mapping):
-            candidates.append(component)
-    if not candidates:
+        if not isinstance(component, Mapping):
+            missing.add(component_name)
+            issues.append(
+                {
+                    "path": f"tools.{component_name}",
+                    "code": f"{component_name}_missing",
+                    "message": f"External reviewer capability {component_name} is missing",
+                }
+            )
+        elif component.get("ready") is not True:
+            issues.append(
+                {
+                    "path": f"tools.{component_name}",
+                    "code": str(component.get("reason") or f"{component_name}_not_ready"),
+                    "message": f"External reviewer capability {component_name} is not ready",
+                }
+            )
+
+    for component_name, max_age_hours in freshness_targets:
+        if component_name in missing:
+            continue
+        updated_at = _instance_component_data_timestamp(row, components.get(component_name))
+        if updated_at is None:
+            issues.append(
+                {
+                    "path": f"tools.{component_name}",
+                    "code": f"{component_name}_data_unknown",
+                    "message": f"Freshness timestamp is missing for {component_name}",
+                }
+            )
+        elif updated_at > moment + timedelta(minutes=5) or (
+            moment - updated_at > timedelta(hours=max_age_hours)
+        ):
+            issues.append(
+                {
+                    "path": f"tools.{component_name}",
+                    "code": f"{component_name}_data_stale",
+                    "message": f"Ruleset or advisory data for {component_name} is stale",
+                }
+            )
+    return issues
+
+
+def _instance_component_data_timestamp(row: Mapping[str, Any], component: Any) -> datetime | None:
+    if not isinstance(component, Mapping):
         return None
-    for component in candidates:
-        if component.get("ready") is True:
-            return component
-    return candidates[0]
-
-
-def _latest_component_data_timestamp(
-    rows: Sequence[Mapping[str, Any]],
-    component_name: str,
-) -> datetime | None:
-    timestamps: list[datetime] = []
-    for row in rows:
-        components = row.get("components")
-        if isinstance(components, Mapping):
-            component = components.get(component_name)
-            if isinstance(component, Mapping):
-                parsed = parse_heartbeat_timestamp(component.get("data_updated_at"))
-                if parsed is not None:
-                    timestamps.append(parsed)
-        fallback = parse_heartbeat_timestamp(row.get("ruleset_updated_at"))
-        if fallback is not None:
-            timestamps.append(fallback)
-    return max(timestamps) if timestamps else None
+    raw = str(component.get("data_updated_at") or "").strip()
+    if raw:
+        return parse_heartbeat_timestamp(raw)
+    if component.get("data_updated_at_independent") is True:
+        return None
+    return parse_heartbeat_timestamp(row.get("ruleset_updated_at"))
 
 
 def redacted_policy_diff(

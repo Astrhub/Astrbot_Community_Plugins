@@ -48,6 +48,7 @@ ReviewRunType = Literal[
     "egress_observation",
     "triage_small_llm",
     "ocr_deep_review",
+    "pyright_typecheck",
 ]
 ReviewRunStatus = Literal[
     "queued",
@@ -150,7 +151,9 @@ class PublicReviewRun(PublicResponseModel):
     status: ReviewRunStatus
     attempt: int = Field(default=1, ge=1)
     advisory: bool
-    label: Literal["自动审查建议", "确定性检查", "影子检查（不参与审核）"]
+    label: Literal[
+        "自动审查建议", "确定性检查", "影子检查（不参与审核）", "静态类型侧照（不参与审核）"
+    ]
     summary: str = ""
     error_code: str = ""
     model: str = ""
@@ -171,6 +174,13 @@ class PublicReviewRun(PublicResponseModel):
     started_at: datetime | None = None
     completed_at: datetime | None = None
     created_at: datetime
+
+
+class PublicReviewFindingMetadata(PublicResponseModel):
+    check_id: str = ""
+    origin: Literal["framework", "plugin"] | None = None
+    framework_baseline: bool = False
+    advisory_side_check: bool = False
 
 
 class PublicReviewFinding(PublicResponseModel):
@@ -197,6 +207,7 @@ class PublicReviewFinding(PublicResponseModel):
     version: int = Field(default=1, ge=1)
     created_at: datetime
     status_updated_at: datetime | None = None
+    metadata: PublicReviewFindingMetadata = Field(default_factory=PublicReviewFindingMetadata)
 
 
 class PublicReviewDecision(PublicResponseModel):
@@ -857,6 +868,7 @@ class ReviewToolHealth(PublicResponseModel):
         "egress_observation",
         "triage_small_llm",
         "ocr_deep_review",
+        "pyright_typecheck",
     ]
     enabled: bool
     configured: bool
@@ -873,7 +885,7 @@ class ReviewToolHealth(PublicResponseModel):
 class ReviewOperationsHealth(PublicResponseModel):
     review: ReviewAggregateHealth
     workers: list[ReviewWorkerHealth] = Field(max_length=3)
-    tools: list[ReviewToolHealth] = Field(max_length=13)
+    tools: list[ReviewToolHealth] = Field(max_length=14)
 
 
 class ReviewQueueMetric(PublicResponseModel):

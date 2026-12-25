@@ -44,6 +44,7 @@ export const artifactReviewRunTypeSchema = z.enum([
   "egress_observation",
   "triage_small_llm",
   "ocr_deep_review",
+  "pyright_typecheck",
 ]);
 
 export const externalReviewPhaseSchema = z.enum([
@@ -81,6 +82,7 @@ export const artifactReviewLabelSchema = z.enum([
   "自动审查建议",
   "确定性检查",
   "影子检查（不参与审核）",
+  "静态类型侧照（不参与审核）",
 ]);
 
 export const reviewSeveritySchema = z.enum(["info", "low", "medium", "high", "critical"]);
@@ -253,6 +255,7 @@ export const artifactFindingSchema = z
     version: z.int().positive(),
     created_at: z.string(),
     status_updated_at: z.string().nullable().optional(),
+    metadata: z.record(z.string(), z.unknown()).optional(),
   })
   .loose();
 

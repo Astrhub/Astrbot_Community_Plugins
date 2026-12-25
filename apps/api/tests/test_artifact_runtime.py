@@ -539,7 +539,13 @@ def test_static_only_active_policy_requires_live_external_reviewer_heartbeat() -
                     "reason": "",
                     "version": "reviewer-v1",
                     "data_updated_at": "",
-                }
+                },
+                "static_ast_graph": {
+                    "ready": True,
+                    "reason": "",
+                    "version": "static-v1",
+                    "data_updated_at": datetime.now(UTC).isoformat(),
+                },
             },
             ttl_seconds=30,
             capacity=2,
@@ -617,6 +623,12 @@ def test_configured_runtime_stays_degraded_until_real_health_is_reported() -> No
                     "reason": "",
                     "version": "runtime-runner-v1",
                     "data_updated_at": "",
+                },
+                "static_ast_graph": {
+                    "ready": True,
+                    "reason": "",
+                    "version": "static-v1",
+                    "data_updated_at": datetime.now(UTC).isoformat(),
                 },
                 "osv_dependency": {
                     "ready": True,

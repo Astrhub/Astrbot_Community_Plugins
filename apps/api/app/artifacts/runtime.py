@@ -22,7 +22,11 @@ from .policy import (
     parse_review_policy,
     policy_matches_sha256,
 )
-from .policy_service import check_external_reviewer_readiness
+from .policy_service import (
+    _external_instance_issues,
+    _required_external_components,
+    check_external_reviewer_readiness,
+)
 from .publication_authorization import PublicationAuthorizationClient
 from .repository import InMemoryArtifactRepository, PgArtifactRepository
 from .service import ArtifactService
@@ -333,6 +337,7 @@ class ArtifactRuntime:
             latest_runs,
             heartbeat_error=heartbeat_error,
             require_freshness=True,
+            reviewer_id=self.config.external_review.reviewer_id,
             now=self.clock() if self.clock else None,
         )
         return _finalize_review_status(
@@ -360,6 +365,7 @@ class ArtifactRuntime:
         issues = await check_external_reviewer_readiness(
             self.repository,
             policy,
+            reviewer_id=self.config.external_review.reviewer_id,
             now=now,
         )
         if policy.metadata_runtime and not self.config.external_review.runtime_image_digest:
@@ -406,6 +412,7 @@ class ArtifactRuntime:
             latest_runs,
             heartbeat_error=heartbeat_error,
             require_freshness=True,
+            reviewer_id=self.config.external_review.reviewer_id,
             now=now,
         )
         snapshot = _empty_observability_snapshot(now - timedelta(hours=24))
@@ -418,7 +425,11 @@ class ArtifactRuntime:
                 metrics_available = True
             except Exception as exc:
                 LOGGER.warning("Artifact review metrics unavailable: %s", type(exc).__name__)
-        workers = _worker_health_projection(heartbeats, heartbeat_error=heartbeat_error)
+        workers = _worker_health_projection(
+            heartbeats,
+            heartbeat_error=heartbeat_error,
+            reviewer_id=self.config.external_review.reviewer_id,
+        )
         oldest = _parse_timestamp(snapshot.get("oldest_queued_at"))
         alert_after = self.config.external_review.queue_wait_alert_seconds
         if oldest and (now - oldest).total_seconds() >= alert_after:
@@ -565,7 +576,14 @@ def _finalize_review_status(
                 reference_errors=[],
                 health=tool_health.get(name),
             )
+        ocr_required = ReviewPolicyStage.OCR_DEEP_REVIEW in required or (
+            policy_model.ocr is not None and policy_model.ocr.mode == "required"
+        )
         for remote_name in _REMOTE_TOOL_NAMES:
+            if remote_name == "pyright_typecheck":
+                continue
+            if remote_name == "ocr_deep_review" and not ocr_required:
+                continue
             remote_entry = tool_health.get(remote_name)
             if isinstance(remote_entry, Mapping) and remote_entry.get("enabled"):
                 if not remote_entry.get("ready"):
@@ -671,6 +689,7 @@ _TOOL_HEARTBEAT_SOURCE = {
     "egress_observation": (("external_reviewer", "egress_observation"),),
     "triage_small_llm": (("external_reviewer", "triage_small_llm"),),
     "ocr_deep_review": (("external_reviewer", "ocr_deep_review"),),
+    "pyright_typecheck": (("external_reviewer", "pyright_typecheck"),),
 }
 _REMOTE_TOOL_NAMES = (
     "archive_verify",
@@ -680,6 +699,7 @@ _REMOTE_TOOL_NAMES = (
     "egress_observation",
     "triage_small_llm",
     "ocr_deep_review",
+    "pyright_typecheck",
 )
 _REMOTE_TOOL_RUN_TYPES = {
     "runtime": {"runtime"},
@@ -692,6 +712,7 @@ _REMOTE_TOOL_RUN_TYPES = {
     "egress_observation": {"egress_observation"},
     "triage_small_llm": {"triage_small_llm"},
     "ocr_deep_review": {"ocr_deep_review"},
+    "pyright_typecheck": {"pyright_typecheck"},
 }
 _TOOL_NAMES = (
     "policy",
@@ -717,17 +738,39 @@ def _resolved_tool_health(
     *,
     heartbeat_error: bool,
     require_freshness: bool,
+    reviewer_id: str = "",
     now: datetime | None = None,
 ) -> dict[str, dict[str, object]]:
+    reference_now = (now or datetime.now(UTC)).astimezone(UTC)
+    selected_row = _select_reviewer_heartbeat(
+        heartbeats,
+        policy=policy,
+        reviewer_id=reviewer_id,
+        require_freshness=require_freshness,
+        now=reference_now,
+    )
+    target_reviewer_id = str(reviewer_id or "").strip()
+    has_reviewer_rows = any(
+        item.get("worker_kind") == "external_reviewer"
+        and (not target_reviewer_id or str(item.get("worker_id") or "") == target_reviewer_id)
+        for item in heartbeats
+    )
+    detail_reason = (
+        "external_reviewer_heartbeat_stale"
+        if has_reviewer_rows
+        else "external_reviewer_heartbeat_missing"
+    )
     result = {
         name: _heartbeat_component_status(
             name,
-            heartbeats,
+            selected_row,
             heartbeat_error=heartbeat_error,
+            detail_reason=detail_reason,
         )
         for name in _TOOL_HEARTBEAT_SOURCE
     }
     if policy is None:
+        result["pyright_typecheck"]["enabled"] = True
         return result
 
     required = set(policy.external_stages)
@@ -755,8 +798,8 @@ def _resolved_tool_health(
             ReviewPolicyStage.OCR_DEEP_REVIEW in required
             or (policy.ocr is not None and policy.ocr.mode != "disabled")
         ),
+        "pyright_typecheck": True,
     }
-    reference_now = (now or datetime.now(UTC)).astimezone(UTC)
     for name, is_enabled in enabled.items():
         result[name]["enabled"] = is_enabled
         if not is_enabled:
@@ -776,11 +819,56 @@ def _resolved_tool_health(
     return result
 
 
-def _heartbeat_component_status(
-    name: str,
+def _select_reviewer_heartbeat(
     heartbeats: list[dict[str, Any]],
     *,
+    policy: ReviewPolicyV1 | None,
+    reviewer_id: str,
+    require_freshness: bool,
+    now: datetime,
+) -> dict[str, Any] | None:
+    target_reviewer_id = str(reviewer_id or "").strip()
+    ready_rows: list[dict[str, Any]] = []
+    for row in heartbeats:
+        if row.get("worker_kind") != "external_reviewer" or row.get("live") is not True:
+            continue
+        if target_reviewer_id and str(row.get("worker_id") or "") != target_reviewer_id:
+            continue
+        components = row.get("components")
+        reviewer = components.get("reviewer") if isinstance(components, Mapping) else None
+        if isinstance(reviewer, Mapping) and reviewer.get("ready") is True:
+            ready_rows.append(row)
+    if not ready_rows:
+        return None
+    if policy is None:
+        return ready_rows[0]
+
+    required_components = _required_external_components(policy)
+    freshness_targets: list[tuple[str, int]] = []
+    if require_freshness:
+        if policy.malware.yara_ruleset or ReviewPolicyStage.YARA in policy.required_stages:
+            freshness_targets.append(("yara_offline", policy.malware.max_database_age_hours))
+        if "osv_dependency" in required_components:
+            freshness_targets.append(("osv_dependency", policy.dependency.max_data_age_hours))
+
+    candidates: list[tuple[int, int]] = []
+    for index, row in enumerate(ready_rows):
+        issues = _external_instance_issues(
+            row,
+            required_components=required_components,
+            freshness_targets=freshness_targets,
+            moment=now,
+        )
+        candidates.append((len(issues), index))
+    return ready_rows[min(candidates)[1]]
+
+
+def _heartbeat_component_status(
+    name: str,
+    row: Mapping[str, Any] | None,
+    *,
     heartbeat_error: bool,
+    detail_reason: str = "external_reviewer_heartbeat_missing",
 ) -> dict[str, object]:
     if heartbeat_error:
         return {
@@ -792,38 +880,19 @@ def _heartbeat_component_status(
             "observed_at": "",
         }
     sources = _TOOL_HEARTBEAT_SOURCE[name]
-    source_rows = 0
-    for worker_kind, component_name in sources:
-        rows = [item for item in heartbeats if item.get("worker_kind") == worker_kind]
-        source_rows += len(rows)
-        live_rows = [item for item in rows if item.get("live") is True]
-        candidates: list[tuple[dict[str, Any], dict[str, Any]]] = []
-        for row in live_rows:
-            components = row.get("components")
-            if not isinstance(components, Mapping):
-                continue
-            component = components.get(component_name)
-            if isinstance(component, Mapping):
-                candidates.append((row, dict(component)))
-                continue
-            reviewer_component = components.get("reviewer")
-            if worker_kind == "external_reviewer" and isinstance(reviewer_component, Mapping):
-                fallback = dict(reviewer_component)
-                if not fallback.get("data_updated_at") and row.get("ruleset_updated_at"):
-                    fallback["data_updated_at"] = row.get("ruleset_updated_at")
-                candidates.append((row, fallback))
-        selected = next((item for item in candidates if item[1].get("ready") is True), None)
-        if selected is None and candidates:
-            selected = candidates[0]
-        if selected is None:
-            continue
-        row, component = selected
+    components = row.get("components") if row is not None else None
+    component = (
+        components.get(sources[0][1]) if sources and isinstance(components, Mapping) else None
+    )
+    if isinstance(component, Mapping):
         ready = component.get("ready") is True
         data_updated_at = str(component.get("data_updated_at") or "")
         if (
             not data_updated_at
             and name in {"yara_offline", "yara", "osv_dependency", "dependency"}
+            and row is not None
             and row.get("ruleset_updated_at")
+            and component.get("data_updated_at_independent") is not True
         ):
             parsed = _parse_timestamp(row.get("ruleset_updated_at"))
             if parsed is not None:
@@ -833,17 +902,14 @@ def _heartbeat_component_status(
             "reason": str(component.get("reason") or ("" if ready else f"{name}_degraded")),
             "version": str(component.get("version") or ""),
             "data_updated_at": data_updated_at,
+            "data_updated_at_independent": component.get("data_updated_at_independent") is True,
             "freshness": "unknown",
-            "observed_at": str(row.get("observed_at") or ""),
+            "observed_at": str(row.get("observed_at") or "") if row is not None else "",
         }
     return {
         "ready": False,
         "reason": "health_unknown",
-        "detail_reason": (
-            "external_reviewer_heartbeat_stale"
-            if source_rows
-            else "external_reviewer_heartbeat_missing"
-        ),
+        "detail_reason": detail_reason,
         "version": "",
         "data_updated_at": "",
         "freshness": "unknown",
@@ -877,18 +943,8 @@ def _tool_data_updated_at(
     health: Mapping[str, object],
     latest: Mapping[str, Any] | None,
 ) -> str:
-    candidates = [str(health.get("data_updated_at") or "")]
-    coverage = latest.get("coverage") if isinstance(latest, Mapping) else None
-    if isinstance(coverage, Mapping):
-        if name in {"yara_offline", "yara"}:
-            candidates.append(str(coverage.get("ruleset_activated_at") or ""))
-        elif name in {"osv_dependency", "dependency"}:
-            candidates.append(str(coverage.get("advisory_generated_at") or ""))
-            candidates.append(str(coverage.get("database_generated_at") or ""))
-    parsed = [value for value in (_parse_timestamp(item) for item in candidates) if value]
-    if not parsed:
-        return ""
-    return max(parsed).isoformat().replace("+00:00", "Z")
+    observed = _parse_timestamp(str(health.get("data_updated_at") or ""))
+    return observed.isoformat().replace("+00:00", "Z") if observed else ""
 
 
 def _freshness_status(
@@ -944,10 +1000,20 @@ def _worker_health_projection(
     heartbeats: list[dict[str, Any]],
     *,
     heartbeat_error: bool,
+    reviewer_id: str = "",
 ) -> list[dict[str, Any]]:
     result = []
     for worker_kind in _WORKER_KINDS:
-        rows = [item for item in heartbeats if item.get("worker_kind") == worker_kind]
+        rows = [
+            item
+            for item in heartbeats
+            if item.get("worker_kind") == worker_kind
+            and (
+                worker_kind != "external_reviewer"
+                or not reviewer_id
+                or str(item.get("worker_id") or "") == reviewer_id
+            )
+        ]
         live = [item for item in rows if item.get("live") is True]
         observed = [
             value for value in (_parse_timestamp(item.get("observed_at")) for item in rows) if value

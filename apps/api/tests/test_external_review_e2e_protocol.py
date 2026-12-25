@@ -512,11 +512,12 @@ class E2EHarness:
         runner: ArtifactJobRunner | None = None,
     ) -> dict[str, Any]:
         active_runner = runner or self.worker_runner
-        for _ in range(6):
+        for _ in range(30):
             await active_runner.run_once(limit=1)
             req = await self.worker_repo.get_active_external_review_request(artifact_id)
             if req is not None and req.get("phase") == "queued":
                 return req
+            await asyncio.sleep(0.01)
         req = await self.worker_repo.get_active_external_review_request(artifact_id)
         assert req is not None
         return req
@@ -961,13 +962,14 @@ def test_e2e_migrations_idempotent_and_legacy_read_only_compatibility(
             await admin_conn.execute(SCHEMA_SQL)
 
             migrations = discover_schema_migrations()
-            assert [item.version for item in migrations[-2:]] == [
+            assert [item.version for item in migrations[-3:]] == [
                 "20261219_027_external_review_requests",
                 "20261219_028_author_rereview_modes",
+                "20261225_029_pyright_and_review_extensions",
             ]
             # First upgrade schema up to 026 and seed legacy records.
-            applied_pre = await apply_schema_migrations(admin_conn, migrations[:-2])
-            assert applied_pre == [item.version for item in migrations[:-2]]
+            applied_pre = await apply_schema_migrations(admin_conn, migrations[:-3])
+            assert applied_pre == [item.version for item in migrations[:-3]]
 
             await admin_conn.execute(
                 """
@@ -1089,10 +1091,11 @@ def test_e2e_migrations_idempotent_and_legacy_read_only_compatibility(
                 """
             )
 
-            # Incremental upgrade to 027 + 028, then verify full repeat idempotency.
+            # Incremental upgrade to 027 + 028 + 029, then verify full repeat idempotency.
             assert await apply_schema_migrations(admin_conn, migrations) == [
                 "20261219_027_external_review_requests",
                 "20261219_028_author_rereview_modes",
+                "20261225_029_pyright_and_review_extensions",
             ]
             assert await apply_schema_migrations(admin_conn, migrations) == []
             assert await apply_schema_migrations(admin_conn) == []

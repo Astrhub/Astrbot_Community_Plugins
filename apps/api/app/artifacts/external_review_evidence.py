@@ -11,13 +11,17 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from packaging.utils import canonicalize_name
+
 from .external_review_contract import (
+    ADVISORY_OPTIONAL_CHECKS,
     ArchiveVerifyCheck,
     CheckId,
     CheckStatus,
     EgressObservationCheck,
     OcrDeepReviewCheck,
     OsvDependencyCheck,
+    PyrightTypecheckCheck,
     ReportFinding,
     ReportStatus,
     RETRYABLE_REVIEWER_CODES,
@@ -32,7 +36,7 @@ from .external_review_contract import (
     YaraOfflineCheck,
 )
 from .metadata_runtime import MINIMUM_STAGE, SHADOW_STAGE, SHADOW_TOOL
-from .models import risk_rank
+from .models import is_framework_baseline_dependency_finding, risk_rank
 from .policy import ReviewPolicyV1, policy_is_external_compatible
 from .redaction import redact_llm_text
 
@@ -68,6 +72,7 @@ _CHECK_TO_FINDING_SOURCE: dict[CheckId, str] = {
     CheckId.EGRESS_OBSERVATION: "runtime",
     CheckId.TRIAGE_SMALL_LLM: "llm",
     CheckId.OCR_DEEP_REVIEW: "llm",
+    CheckId.PYRIGHT_TYPECHECK: "static",
 }
 
 _MODEL_CHECK_IDS = frozenset({CheckId.TRIAGE_SMALL_LLM, CheckId.OCR_DEEP_REVIEW})
@@ -90,6 +95,8 @@ _TOOL_TO_COMPONENT: dict[str, str] = {
     "triage_small_llm": "triage_small_llm",
     "ocr": "ocr_deep_review",
     "ocr_deep_review": "ocr_deep_review",
+    "pyright": "pyright_typecheck",
+    "pyright_typecheck": "pyright_typecheck",
 }
 
 
@@ -221,6 +228,12 @@ def materialize_review_report(
             run_lookup[(CheckId.EGRESS_OBSERVATION, "")] = run
             continue
 
+        if isinstance(check, PyrightTypecheckCheck):
+            run = _materialize_pyright_check(check=check, report=report)
+            runs.append(run)
+            run_lookup[(CheckId.PYRIGHT_TYPECHECK, "")] = run
+            continue
+
     files_by_path = {str(item["path"]): item for item in artifact_files if item.get("path")}
     findings: list[dict[str, Any]] = []
     findings_by_fp: dict[str, dict[str, Any]] = {}
@@ -243,9 +256,22 @@ def materialize_review_report(
             verification_issues=verification_issues,
         )
         fp = str(materialized_finding["fingerprint"])
-        if fp not in findings_by_fp:
+        previous_fp = findings_by_fp.get(fp)
+        if previous_fp is None:
             findings_by_fp[fp] = materialized_finding
             findings.append(materialized_finding)
+        elif _should_replace_finding(previous_fp, materialized_finding):
+            findings_by_fp[fp] = materialized_finding
+            for index, entry in enumerate(findings):
+                if entry is previous_fp:
+                    findings[index] = materialized_finding
+                    break
+    _verify_osv_attribution_counts(
+        report=report,
+        run_lookup=run_lookup,
+        findings=findings,
+        verification_issues=verification_issues,
+    )
 
     allowed_categories = {cat.value for cat in policy.category.allowed_categories}
     raw_category = str(report.suggested_category or "").strip()
@@ -255,6 +281,7 @@ def materialize_review_report(
     shadow_run_ids = {str(run["id"]) for run in runs if _is_shadow_run_dict(run)}
     has_deterministic_finding_blocker = any(
         bool(finding.get("deterministic"))
+        and not is_framework_baseline_dependency_finding(finding)
         and str(finding.get("run_id") or "") not in shadow_run_ids
         and risk_rank(str(finding.get("severity") or "info")) >= reject_rank
         for finding in findings
@@ -312,6 +339,17 @@ def heartbeat_to_worker_payload(
         if heartbeat.ruleset_updated_at is not None
         else ""
     )
+    raw_component_timestamps = getattr(heartbeat, "component_data_updated_at", None) or {}
+    has_component_timestamps = bool(raw_component_timestamps)
+    component_timestamps: dict[str, str] = {}
+    for raw_tool_name, raw_updated_at in raw_component_timestamps.items():
+        tool_name = str(raw_tool_name).strip()
+        component_name = _TOOL_TO_COMPONENT.get(tool_name)
+        if not component_name or component_name == "reviewer" or raw_updated_at is None:
+            continue
+        if component_name not in component_timestamps or tool_name == component_name:
+            component_timestamps[component_name] = _format_utc(raw_updated_at)
+
     reviewer_version = _sanitize_version(heartbeat.tool_versions.get("reviewer") or "")
     reviewer_reason = _sanitize_reason(heartbeat.reason) if not heartbeat.ready else ""
     components: dict[str, dict[str, Any]] = {
@@ -330,7 +368,7 @@ def heartbeat_to_worker_payload(
         existing = components.get(component_name)
         if existing is not None and existing.get("version"):
             continue
-        components[component_name] = {
+        component_entry: dict[str, Any] = {
             "ready": bool(heartbeat.ready),
             "reason": "" if heartbeat.ready else (reviewer_reason or f"{component_name}_not_ready"),
             "version": version_str,
@@ -338,6 +376,20 @@ def heartbeat_to_worker_payload(
                 ruleset_updated_at if component_name in {"yara_offline", "osv_dependency"} else ""
             ),
         }
+        if has_component_timestamps:
+            component_entry["data_updated_at_independent"] = True
+        components[component_name] = component_entry
+
+    for component_name, component_entry in components.items():
+        if component_name == "reviewer":
+            continue
+        if component_name in component_timestamps:
+            component_entry["data_updated_at"] = component_timestamps[component_name]
+        elif has_component_timestamps and component_name in {
+            "yara_offline",
+            "osv_dependency",
+        }:
+            component_entry["data_updated_at"] = ""
 
     return {
         "worker_kind": "external_reviewer",
@@ -408,12 +460,18 @@ def project_external_review_status(
     if isinstance(latest_report_payload, Mapping):
         if latest_report_payload.get("status") in {"degraded", "failed"}:
             _add_reason(latest_report_payload.get("error_code"))
+        advisory_optional_ids = {item.value for item in ADVISORY_OPTIONAL_CHECKS}
         for check in latest_report_payload.get("checks") or ():
-            if isinstance(check, Mapping) and check.get("status") in {
-                "degraded",
-                "failed",
-                "blocked",
-            }:
+            if (
+                isinstance(check, Mapping)
+                and check.get("id") not in advisory_optional_ids
+                and check.get("status")
+                in {
+                    "degraded",
+                    "failed",
+                    "blocked",
+                }
+            ):
                 _add_reason(check.get("reason"))
 
     terminal_status = str(selected.get("terminal_status") or "")
@@ -1038,6 +1096,15 @@ def _materialize_dependency_check(
         "vcs_count": ev.vcs_count,
         "error_code": error_code,
     }
+    for field_name in (
+        "framework_package_count",
+        "plugin_package_count",
+        "framework_vulnerability_count",
+        "plugin_vulnerability_count",
+    ):
+        value = getattr(ev, field_name)
+        if value is not None:
+            coverage[field_name] = value
     raw_result = {
         **ev.model_dump(mode="json"),
         "target": target.model_dump(mode="json"),
@@ -1243,6 +1310,46 @@ def _materialize_ocr_check(
     )
 
 
+def _materialize_pyright_check(
+    *,
+    check: PyrightTypecheckCheck,
+    report: ReviewReport,
+) -> dict[str, Any]:
+    ev = check.evidence
+    status, outcome, complete, error_code = _map_check_status(check.status, check.reason)
+    fields = {
+        "mode": ev.mode,
+        "config_source": ev.config_source,
+        "venv_mode": ev.venv_mode,
+        "checked_file_count": ev.checked_file_count,
+        "error_count": ev.error_count,
+        "warning_count": ev.warning_count,
+        "information_count": ev.information_count,
+        "truncated": ev.truncated,
+        "config_warnings": [redact_llm_text(item, maximum=256) for item in ev.config_warnings],
+        "outcome": outcome,
+        "complete": complete,
+        "stage_name": "pyright_typecheck",
+        "error_code": error_code,
+    }
+    coverage = dict(fields)
+    raw_result = dict(fields)
+    return _base_run_dict(
+        report=report,
+        run_type="pyright_typecheck",
+        stage_key="pyright_typecheck",
+        status=status,
+        summary=_check_summary("pyright_typecheck", outcome, error_code),
+        error_code=error_code,
+        tool_name="pyright",
+        tool_version=check.version,
+        input_sha256=report.archive_sha256,
+        output_sha256=_canonical_sha256(raw_result),
+        coverage=coverage,
+        raw_result=raw_result,
+    )
+
+
 def _materialize_finding(
     *,
     finding: ReportFinding,
@@ -1350,11 +1457,37 @@ def _materialize_finding(
             metadata["dependency"] = dep_info
             correlation["dependency"] = dep_info
 
-    fingerprint = hashlib.sha256(
-        f"{finding.rule_id}\x00{file_path}\x00{finding.line_start or 0}\x00{message}".encode(
-            "utf-8"
+    if finding.check_id is CheckId.PYRIGHT_TYPECHECK:
+        severity = "info"
+        metadata["advisory_side_check"] = True
+
+    if finding.check_id is CheckId.OSV_DEPENDENCY and finding.dependency_origin:
+        metadata["origin"] = finding.dependency_origin
+        dependency_correlation = dict(correlation.get("dependency") or {})
+        dependency_correlation["origin"] = finding.dependency_origin
+        correlation["dependency"] = dependency_correlation
+        if finding.dependency_origin == "framework":
+            metadata["framework_baseline"] = True
+
+    fingerprint_parts = [
+        str(finding.rule_id),
+        file_path,
+        str(finding.line_start or 0),
+        message,
+        finding.check_id.value,
+    ]
+    if finding.target is not None:
+        fingerprint_parts.extend([finding.target.name, finding.target.role])
+    if finding.check_id is CheckId.OSV_DEPENDENCY:
+        fingerprint_parts.extend(
+            [
+                canonicalize_name(str(finding.package_name or "").strip()),
+                str(finding.package_version or ""),
+                str(finding.advisory_id or ""),
+                str(finding.dependency_origin or "plugin"),
+            ]
         )
-    ).hexdigest()
+    fingerprint = hashlib.sha256("\x00".join(fingerprint_parts).encode("utf-8")).hexdigest()
 
     return {
         "artifact_id": artifact_id,
@@ -1407,6 +1540,39 @@ def _is_py006_flow_confirmed(finding: ReportFinding, file_sha256: str | None) ->
     )
 
 
+def _is_side_or_baseline_finding(finding: Mapping[str, Any]) -> bool:
+    metadata = finding.get("metadata")
+    meta = metadata if isinstance(metadata, Mapping) else {}
+    target = meta.get("target")
+    target_info = target if isinstance(target, Mapping) else {}
+    if (
+        meta.get("advisory_side_check") is True
+        or meta.get("framework_baseline") is True
+        or target_info.get("role") == "shadow"
+        or target_info.get("name") == SHADOW_STAGE
+        or meta.get("stage_key") == SHADOW_STAGE
+        or finding.get("stage_key") == SHADOW_STAGE
+    ):
+        return True
+    return is_framework_baseline_dependency_finding(finding)
+
+
+def _should_replace_finding(previous: Mapping[str, Any], candidate: Mapping[str, Any]) -> bool:
+    previous_side = _is_side_or_baseline_finding(previous)
+    candidate_side = _is_side_or_baseline_finding(candidate)
+    if previous_side != candidate_side:
+        return not candidate_side
+    previous_rank = (
+        risk_rank(str(previous.get("severity") or "info")),
+        1 if previous.get("deterministic") else 0,
+    )
+    candidate_rank = (
+        risk_rank(str(candidate.get("severity") or "info")),
+        1 if candidate.get("deterministic") else 0,
+    )
+    return candidate_rank > previous_rank
+
+
 def _base_run_dict(
     *,
     report: ReviewReport,
@@ -1437,7 +1603,7 @@ def _base_run_dict(
         if report.started_at is not None
         else _format_utc(report.completed_at or datetime.now(UTC))
     )
-    started_at = _format_utc(report.started_at) if report.started_at is not None else queued_at
+    started_at = _format_utc(report.started_at) if report.started_at is not None else None
     completed_at = (
         _format_utc(report.completed_at) if report.completed_at is not None else started_at
     )
@@ -1509,6 +1675,80 @@ def _check_summary(stage_name: str, outcome: str, error_code: str) -> str:
     if outcome == "degraded":
         return f"外部审查阶段 {stage_name} 已降级：{error_code or 'degraded'}"
     return f"外部审查阶段 {stage_name} 失败：{error_code or 'failed'}"
+
+
+def _verify_osv_attribution_counts(
+    *,
+    report: ReviewReport,
+    run_lookup: Mapping[tuple[CheckId, str], dict[str, Any]],
+    findings: Sequence[Mapping[str, Any]],
+    verification_issues: list[str],
+) -> None:
+    for check in report.checks or ():
+        if not isinstance(check, OsvDependencyCheck):
+            continue
+        run = run_lookup.get((CheckId.OSV_DEPENDENCY, check.target.name))
+        if run is None:
+            continue
+        ev = check.evidence
+        run_findings = [
+            item for item in findings if str(item.get("run_id") or "") == str(run.get("id") or "")
+        ]
+        plugin_ids: set[tuple[str, str, str]] = set()
+        framework_ids: set[tuple[str, str, str]] = set()
+        for item in run_findings:
+            metadata = item.get("metadata")
+            meta = metadata if isinstance(metadata, Mapping) else {}
+            dep = meta.get("dependency")
+            dep_info = dep if isinstance(dep, Mapping) else {}
+            package_name = str(item.get("package_name") or dep_info.get("name") or "").strip()
+            package_version = str(
+                item.get("package_version") or dep_info.get("version") or ""
+            ).strip()
+            advisory_id = str(item.get("advisory_id") or dep_info.get("advisory_id") or "").strip()
+            if not (package_name and package_version and advisory_id):
+                continue
+            identity = (canonicalize_name(package_name), package_version, advisory_id)
+            if is_framework_baseline_dependency_finding(item):
+                framework_ids.add(identity)
+            else:
+                plugin_ids.add(identity)
+        distinct_plugin = len(plugin_ids)
+        distinct_framework = len(framework_ids)
+        distinct_total = len(plugin_ids | framework_ids)
+        if not (
+            (
+                ev.plugin_vulnerability_count is not None
+                and ev.plugin_vulnerability_count > distinct_plugin
+            )
+            or (
+                ev.framework_vulnerability_count is not None
+                and ev.framework_vulnerability_count > distinct_framework
+            )
+            or ev.vulnerability_count > distinct_total
+        ):
+            continue
+        issue = f"dependency:{check.target.name}:osv_vulnerability_count_mismatch"
+        if issue not in verification_issues:
+            verification_issues.append(issue)
+        error_code = "osv_vulnerability_count_mismatch"
+        coverage = run.get("coverage")
+        if isinstance(coverage, dict):
+            coverage["integrity_error"] = error_code
+            coverage["complete"] = False
+            if coverage.get("outcome") == "blocked":
+                continue
+            coverage["outcome"] = "degraded"
+            coverage["error_code"] = error_code
+        run["status"] = "failed"
+        run["error_code"] = error_code
+        run["summary"] = _check_summary(
+            str(coverage.get("stage_name") or "dependency")
+            if isinstance(coverage, Mapping)
+            else "dependency",
+            "degraded",
+            error_code,
+        )
 
 
 def _meta_dict(evidence: Any) -> dict[str, Any]:

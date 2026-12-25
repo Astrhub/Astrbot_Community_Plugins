@@ -99,7 +99,8 @@
         "osv_dependency",
         "egress_observation",
         "triage_small_llm",
-        "ocr_deep_review"
+        "ocr_deep_review",
+        "pyright_typecheck"
       ],
       "title": "CheckId",
       "type": "string"

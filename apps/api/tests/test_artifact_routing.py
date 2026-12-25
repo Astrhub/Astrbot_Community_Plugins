@@ -1329,3 +1329,479 @@ def test_routing_stage_does_not_recover_an_admin_decision_as_policy(tmp_path: Pa
     assert routing_runs[0]["coverage"]["observed_status"] == "rejected"
     assert [item["action"] for item in decisions] == ["reject"]
     assert jobs == []
+
+
+@pytest.mark.parametrize(
+    "terminal_fields",
+    [
+        {"terminal_status": "failed", "terminal_reason": "failed", "phase": "failed"},
+        {"terminal_status": "queue_timeout", "terminal_reason": "queue_timeout", "phase": "failed"},
+        {
+            "terminal_status": "execution_timeout",
+            "terminal_reason": "execution_timeout",
+            "phase": "failed",
+        },
+        {
+            "terminal_status": "external_review_timeout",
+            "terminal_reason": "external_review_timeout",
+            "phase": "failed",
+        },
+        {"terminal_status": "failed", "terminal_reason": "upstream_timeout", "phase": "failed"},
+    ],
+)
+def test_routing_stage_blocks_auto_approve_on_failed_terminal_external_request(
+    tmp_path: Path, terminal_fields: dict[str, str]
+) -> None:
+    async def scenario() -> tuple[Any, dict[str, Any], list[dict[str, Any]]]:
+        repository, artifact, policy, _ = await _repository_fixture(auto_approve=True)
+        row = await repository.create_external_review_request(
+            {
+                "request_id": "xrv_terminal_failed",
+                "artifact_id": artifact["id"],
+                "attempt": 1,
+                "reviewer_id": "reviewer-lab-1",
+                "policy_version_id": policy["id"],
+                "source_snapshot": {"archive_sha256": artifact["archive_sha256"]},
+                "target_snapshot": {},
+                "request_body": b"{}",
+                "request_sha256": "d" * 64,
+                "queue_deadline_at": datetime.now(UTC) + timedelta(minutes=30),
+                "deadline_at": datetime.now(UTC) + timedelta(minutes=35),
+            }
+        )
+        stored = repository.external_review_requests[row["request_id"]]
+        stored.update(
+            {
+                **terminal_fields,
+                "request_state": "terminal",
+                "finished_at": datetime.now(UTC).isoformat(),
+            }
+        )
+        outcome = await RoutingStage(auto_approve_enabled=True).execute(
+            _stage_context(
+                repository,
+                LocalArtifactStorage(tmp_path, "https://cdn.example.test"),
+                artifact,
+                policy,
+            )
+        )
+        current = await repository.get_artifact(artifact["id"])
+        assert current is not None
+        decisions = await repository.list_review_decisions(artifact["id"])
+        return outcome, current, decisions
+
+    outcome, artifact, decisions = asyncio.run(scenario())
+    assert outcome.kind is StageOutcomeKind.COMPLETED
+    assert artifact["review_status"] == "pending_review"
+    assert not any(item["action"] == "auto_approve" for item in decisions)
+
+
+def test_routing_stage_keeps_deterministic_reject_and_allows_newer_completed_retry(
+    tmp_path: Path,
+) -> None:
+    async def reject_case() -> tuple[Any, dict[str, Any], list[dict[str, Any]]]:
+        repository, artifact, policy, _ = await _repository_fixture(auto_approve=True)
+        # 注入一条独立确认的 critical 确定性发现，同时外部审查终态失败。
+        runs = await repository.list_review_runs(artifact["id"])
+        static_run = next(r for r in runs if r["type"] == "static")
+        await repository.replace_findings(
+            artifact["id"],
+            static_run["id"],
+            [
+                {
+                    "fingerprint": "fp-independent-critical",
+                    "severity": "critical",
+                    "category": "code_execution",
+                    "message": "Confirmed independent deterministic critical",
+                    "source": "runtime",
+                    "deterministic": True,
+                }
+            ],
+        )
+        row = await repository.create_external_review_request(
+            {
+                "request_id": "xrv_terminal_with_block",
+                "artifact_id": artifact["id"],
+                "attempt": 1,
+                "reviewer_id": "reviewer-lab-1",
+                "policy_version_id": policy["id"],
+                "source_snapshot": {"archive_sha256": artifact["archive_sha256"]},
+                "target_snapshot": {},
+                "request_body": b"{}",
+                "request_sha256": "e" * 64,
+                "queue_deadline_at": datetime.now(UTC) + timedelta(minutes=30),
+                "deadline_at": datetime.now(UTC) + timedelta(minutes=35),
+            }
+        )
+        repository.external_review_requests[row["request_id"]].update(
+            {
+                "terminal_status": "failed",
+                "terminal_reason": "execution_timeout",
+                "phase": "failed",
+                "request_state": "terminal",
+                "finished_at": datetime.now(UTC).isoformat(),
+            }
+        )
+        outcome = await RoutingStage(auto_approve_enabled=True).execute(
+            _stage_context(
+                repository,
+                LocalArtifactStorage(tmp_path, "https://cdn.example.test"),
+                artifact,
+                policy,
+            )
+        )
+        current = await repository.get_artifact(artifact["id"])
+        assert current is not None
+        decisions = await repository.list_review_decisions(artifact["id"])
+        return outcome, current, decisions
+
+    outcome, artifact, decisions = asyncio.run(reject_case())
+    assert outcome.kind is StageOutcomeKind.COMPLETED
+    assert artifact["review_status"] == "rejected"
+    assert any(item["action"] == "auto_reject" for item in decisions)
+
+    async def retry_success_case() -> tuple[Any, dict[str, Any], list[dict[str, Any]]]:
+        repository, artifact, policy, _ = await _repository_fixture(auto_approve=True)
+        for req_id, attempt, terminal_status, reason, finished in (
+            (
+                "xrv_attempt_1_failed",
+                1,
+                "failed",
+                "queue_timeout",
+                (datetime.now(UTC) - timedelta(minutes=5)).isoformat(),
+            ),
+            (
+                "xrv_attempt_2_ok",
+                2,
+                "completed",
+                "",
+                datetime.now(UTC).isoformat(),
+            ),
+        ):
+            row = await repository.create_external_review_request(
+                {
+                    "request_id": req_id,
+                    "artifact_id": artifact["id"],
+                    "attempt": attempt,
+                    "reviewer_id": "reviewer-lab-1",
+                    "policy_version_id": policy["id"],
+                    "source_snapshot": {"archive_sha256": artifact["archive_sha256"]},
+                    "target_snapshot": {},
+                    "request_body": b"{}",
+                    "request_sha256": "f" * 64,
+                    "queue_deadline_at": datetime.now(UTC) + timedelta(minutes=30),
+                    "deadline_at": datetime.now(UTC) + timedelta(minutes=35),
+                }
+            )
+            repository.external_review_requests[row["request_id"]].update(
+                {
+                    "terminal_status": terminal_status,
+                    "terminal_reason": reason,
+                    "phase": "completed" if terminal_status == "completed" else "failed",
+                    "request_state": "terminal",
+                    "finished_at": finished,
+                }
+            )
+        outcome = await RoutingStage(auto_approve_enabled=True).execute(
+            _stage_context(
+                repository,
+                LocalArtifactStorage(tmp_path, "https://cdn.example.test"),
+                artifact,
+                policy,
+            )
+        )
+        current = await repository.get_artifact(artifact["id"])
+        assert current is not None
+        decisions = await repository.list_review_decisions(artifact["id"])
+        return outcome, current, decisions
+
+    outcome_ok, artifact_ok, decisions_ok = asyncio.run(retry_success_case())
+    assert outcome_ok.kind is StageOutcomeKind.COMPLETED
+    assert artifact_ok["review_status"] == "approved"
+    assert any(item["action"] == "auto_approve" for item in decisions_ok)
+
+
+def test_routing_stage_recovers_external_terminal_manual_review_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario() -> tuple[Any, dict[str, Any], list[dict[str, Any]], str, list[Any]]:
+        repository, artifact, policy, base_eval = await _repository_fixture(auto_approve=True)
+        assert base_eval.kind is RouteKind.AUTO_APPROVE
+        row = await repository.create_external_review_request(
+            {
+                "request_id": "xrv_crash_terminal_guard",
+                "artifact_id": artifact["id"],
+                "attempt": 1,
+                "reviewer_id": "reviewer-lab-1",
+                "policy_version_id": policy["id"],
+                "source_snapshot": {"archive_sha256": artifact["archive_sha256"]},
+                "target_snapshot": {},
+                "request_body": b"{}",
+                "request_sha256": "c" * 64,
+                "queue_deadline_at": datetime.now(UTC) + timedelta(minutes=30),
+                "deadline_at": datetime.now(UTC) + timedelta(minutes=35),
+            }
+        )
+        repository.external_review_requests[row["request_id"]].update(
+            {
+                "terminal_status": "failed",
+                "terminal_reason": "execution_timeout",
+                "phase": "failed",
+                "request_state": "terminal",
+                "finished_at": datetime.now(UTC).isoformat(),
+            }
+        )
+        storage = LocalArtifactStorage(tmp_path, "https://cdn.example.test")
+        real_complete = repository.complete_review_run
+        crashed = False
+
+        async def crash_before_run_completion(run_id: str, payload: dict[str, Any]) -> Any:
+            nonlocal crashed
+            if not crashed and payload.get("status") == "succeeded":
+                crashed = True
+                raise RuntimeError("simulated crash after manual review transition")
+            return await real_complete(run_id, payload)
+
+        monkeypatch.setattr(repository, "complete_review_run", crash_before_run_completion)
+        with pytest.raises(RuntimeError, match="simulated crash"):
+            await RoutingStage(auto_approve_enabled=True).execute(
+                _stage_context(repository, storage, artifact, policy)
+            )
+
+        mid_artifact = await repository.get_artifact(artifact["id"])
+        assert mid_artifact is not None
+        assert mid_artifact["review_status"] == "pending_review"
+        mid_routing = [
+            r for r in await repository.list_review_runs(artifact["id"]) if r["type"] == "routing"
+        ]
+        assert len(mid_routing) == 1
+        assert mid_routing[0]["status"] == "running"
+        saved_input_sha = str(mid_routing[0]["input_sha256"])
+        assert saved_input_sha != base_eval.coverage_sha256
+
+        monkeypatch.setattr(repository, "complete_review_run", real_complete)
+        recovered = await RoutingStage(auto_approve_enabled=True).execute(
+            _stage_context(repository, storage, mid_artifact, policy, attempts=2)
+        )
+        refreshed = await repository.get_artifact(artifact["id"])
+        assert refreshed is not None
+        routing_runs = [
+            r for r in await repository.list_review_runs(artifact["id"]) if r["type"] == "routing"
+        ]
+        events = [
+            item
+            for item in repository.outbox.values()
+            if item["event_type"] == "artifact_pending_review"
+        ]
+        return recovered, refreshed, routing_runs, saved_input_sha, events
+
+    recovered, artifact, routing_runs, saved_input_sha, events = asyncio.run(scenario())
+    assert recovered.kind is StageOutcomeKind.COMPLETED
+    assert recovered.coverage["recovered"] is True
+    assert recovered.coverage["route"] == "manual_review"
+    assert recovered.coverage["coverage_sha256"] == saved_input_sha
+    assert artifact["review_status"] == "pending_review"
+    assert artifact["automated_review_completed_at"] is not None
+    assert len(routing_runs) == 1
+    run = routing_runs[0]
+    assert run["status"] == "succeeded"
+    assert run["input_sha256"] == saved_input_sha
+    assert run["output_sha256"] == saved_input_sha
+    assert run["coverage"]["coverage_sha256"] == saved_input_sha
+    assert "external_review_terminal_failed" in run["coverage"]["reason_codes"]
+    assert len(events) == 1
+
+
+@pytest.mark.parametrize(
+    (
+        "case",
+        "started",
+        "terminal_status",
+        "terminal_reason",
+        "run_mode",
+        "expected_status",
+        "expected_route",
+    ),
+    [
+        (
+            "started_sandbox_timeout",
+            True,
+            "failed",
+            "sandbox_timeout",
+            "runtime_failed",
+            "rejected",
+            "auto_reject",
+        ),
+        (
+            "started_failed_other_reason",
+            True,
+            "failed",
+            "runtime_target_incomplete",
+            "runtime_failed",
+            "rejected",
+            "auto_reject",
+        ),
+        (
+            "started_queue_timeout_after_dequeue",
+            True,
+            "failed",
+            "queue_timeout",
+            "runtime_failed",
+            "rejected",
+            "auto_reject",
+        ),
+        (
+            "started_execution_timeout",
+            True,
+            "execution_timeout",
+            "execution_timeout",
+            "runtime_failed",
+            "rejected",
+            "auto_reject",
+        ),
+        (
+            "unstarted_queue_timeout_status",
+            False,
+            "queue_timeout",
+            "queue_timeout",
+            "all_skipped",
+            "pending_review",
+            "manual_review",
+        ),
+        (
+            "unstarted_queue_timeout_failed_status",
+            False,
+            "failed",
+            "queue_timeout",
+            "all_skipped",
+            "pending_review",
+            "manual_review",
+        ),
+        (
+            "auto_approve_blocks_failed",
+            True,
+            "failed",
+            "sandbox_timeout",
+            "clean",
+            "pending_review",
+            "manual_review",
+        ),
+        (
+            "auto_approve_blocks_queue_timeout",
+            False,
+            "failed",
+            "queue_timeout",
+            "clean",
+            "pending_review",
+            "manual_review",
+        ),
+        (
+            "auto_approve_blocks_execution_timeout",
+            True,
+            "execution_timeout",
+            "execution_timeout",
+            "clean",
+            "pending_review",
+            "manual_review",
+        ),
+        (
+            "auto_approve_blocks_external_review_timeout",
+            True,
+            "external_review_timeout",
+            "external_review_timeout",
+            "clean",
+            "pending_review",
+            "manual_review",
+        ),
+    ],
+)
+def test_fail_closed_terminal_guard_narrowed_to_unstarted_queue_timeout(
+    tmp_path: Path,
+    case: str,
+    started: bool,
+    terminal_status: str,
+    terminal_reason: str,
+    run_mode: str,
+    expected_status: str,
+    expected_route: str,
+) -> None:
+    async def scenario() -> tuple[dict[str, Any], dict[str, Any]]:
+        repository, artifact, policy, _ = await _repository_fixture(auto_approve=True)
+        context_policy = deepcopy(policy)
+        context_policy["policy"]["routing"]["degraded_action"] = "fail_closed"
+
+        if run_mode == "runtime_failed":
+            for value in repository.runs.values():
+                if value["type"] == "runtime":
+                    value["status"] = "failed"
+                    value["error_code"] = "sandbox_timeout"
+                    value["coverage"]["outcome"] = "failed"
+                    value["coverage"]["complete"] = False
+        elif run_mode == "all_skipped":
+            for value in repository.runs.values():
+                if value["type"] != "routing":
+                    value["status"] = "cancelled"
+                    value["coverage"]["outcome"] = "skipped"
+                    value["coverage"]["complete"] = False
+
+        now = datetime.now(UTC)
+        req_id = f"xrv-{case}"
+        repository.external_review_requests[req_id] = {
+            "request_id": req_id,
+            "artifact_id": artifact["id"],
+            "attempt": 1,
+            "policy_version_id": policy["id"],
+            "request_state": "terminal",
+            "phase": "failed",
+            "terminal_status": terminal_status,
+            "terminal_reason": terminal_reason,
+            "started_at": now.isoformat() if started else None,
+            "finished_at": now.isoformat(),
+            "created_at": now.isoformat(),
+            "updated_at": now.isoformat(),
+        }
+
+        raw_eval = RoutingEvaluator().evaluate(
+            artifact=artifact,
+            policy=ReviewPolicyV1.model_validate(context_policy["policy"]),
+            runs=await repository.list_review_runs(artifact["id"], include_shadow=True),
+            findings=await repository.list_findings(artifact["id"]),
+            auto_approve_enabled=True,
+        )
+        if run_mode == "clean":
+            assert raw_eval.kind is RouteKind.AUTO_APPROVE
+        else:
+            assert raw_eval.kind is RouteKind.AUTO_REJECT
+            assert "policy_fail_closed" in raw_eval.reason_codes
+
+        current = await repository.get_artifact(artifact["id"])
+        assert current is not None
+        outcome = await RoutingStage(auto_approve_enabled=True).execute(
+            _stage_context(
+                repository,
+                LocalArtifactStorage(tmp_path, "https://cdn.example.test"),
+                current,
+                context_policy,
+            )
+        )
+        assert outcome.kind is StageOutcomeKind.COMPLETED
+        after = await repository.get_artifact(artifact["id"])
+        assert after is not None
+        routing_runs = [
+            run
+            for run in await repository.list_review_runs(artifact["id"], include_shadow=True)
+            if run["type"] == "routing"
+        ]
+        assert len(routing_runs) == 1 and routing_runs[0]["status"] == "succeeded"
+        return after, routing_runs[0]["coverage"]
+
+    after, coverage = asyncio.run(scenario())
+    assert after["review_status"] == expected_status
+    assert coverage["route"] == expected_route
+    reasons = coverage["reason_codes"]
+    if expected_route == "manual_review" and run_mode != "clean":
+        assert "policy_fail_closed" not in reasons
+        assert "external_review_terminal_failed" in reasons
+    if expected_route == "auto_reject":
+        assert "policy_fail_closed" in reasons
+        assert "external_review_terminal_failed" not in reasons

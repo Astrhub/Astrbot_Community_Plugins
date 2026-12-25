@@ -953,6 +953,127 @@ describe("collaborator rereview and external review integration", () => {
   });
 });
 
+describe("v1.2 side-check and framework dependency findings", () => {
+  it("parses real API detail payloads and locates a pyright finding into the file view", async () => {
+    const pinia = adminPinia();
+    const pyrightRun = {
+      id: "run-py",
+      artifact_id: "v1",
+      type: "pyright_typecheck",
+      status: "succeeded",
+      attempt: 1,
+      advisory: true,
+      label: "静态类型侧照（不参与审核）",
+      summary: "类型侧照完成",
+      tool_name: "pyright",
+      tool_version: "1.1.405",
+      coverage: {
+        stage_name: "pyright_typecheck",
+        outcome: "completed",
+        complete: true,
+        mode: "basic",
+        config_source: "default_basic",
+        venv_mode: "runtime_venv",
+        checked_file_count: 3,
+        error_count: 1,
+        warning_count: 0,
+        information_count: 2,
+        truncated: false,
+        config_warnings: [],
+      },
+      created_at: "2026-07-10T00:00:00Z",
+    };
+    const findings = [
+      {
+        id: "f-fw",
+        artifact_id: "v1",
+        run_id: "run-dep",
+        fingerprint: "fp-fw",
+        rule_id: "GHSA-rr9w-vmjp-9cg9",
+        severity: "medium",
+        message: "框架自带 pillow 命中基线通告",
+        status: "open",
+        source: "dependency",
+        deterministic: true,
+        advisory: false,
+        label: "确定性检查",
+        metadata: { origin: "framework", framework_baseline: true },
+        version: 1,
+        created_at: "2026-07-10T00:00:00Z",
+      },
+      {
+        id: "f-py",
+        artifact_id: "v1",
+        run_id: "run-py",
+        fingerprint: "fp-py",
+        rule_id: "reportPrivateImportUsage",
+        severity: "info",
+        message: "私有导入类型提示",
+        status: "open",
+        source: "static",
+        deterministic: true,
+        advisory: false,
+        label: "确定性检查",
+        file_path: "main.py",
+        line_start: 1,
+        line_end: 1,
+        metadata: { check_id: "pyright_typecheck", advisory_side_check: true },
+        version: 1,
+        created_at: "2026-07-10T00:00:00Z",
+      },
+    ];
+
+    serveQueue(
+      () => queuePage([queueGroup(1)]),
+      (url) => {
+        if (url.pathname === "/v1/artifacts/v1") {
+          return Promise.resolve(
+            Response.json({
+              artifact: artifact("v1"),
+              runs: [pyrightRun],
+              findings,
+              decisions: [],
+            }),
+          );
+        }
+        if (url.pathname === "/v1/artifacts/v1/files") {
+          return Promise.resolve(evidencePage("v1", [file("v1", "file-main")]));
+        }
+        return undefined;
+      },
+    );
+
+    const { router, wrapper } = await openWorkbench(pinia, "/plugin-workbench?artifact=v1", {
+      renderEvidence: true,
+    });
+    try {
+      await flushPromises();
+      expect(wrapper.text()).toContain("静态类型侧照（不参与审核）");
+      expect(wrapper.text()).toContain("框架自带依赖 · 不参与阻断");
+      expect(wrapper.text()).toContain("Pyright 侧照");
+      expect(wrapper.findAll("h1")).toHaveLength(1);
+
+      const pyrightCard = wrapper
+        .findAll(".findings-card .finding-item")
+        .find((card) => card.text().includes("Pyright 侧照"));
+      expect(pyrightCard).toBeDefined();
+      await pyrightCard!.get('button[aria-label="在文件浏览器中定位风险发现"]').trigger("click");
+      await flushPromises();
+
+      expect(router.currentRoute.value.query).toMatchObject({
+        artifact: "v1",
+        view: "files",
+        file: "file-main",
+        line: "1",
+        line_end: "1",
+      });
+    } finally {
+      wrapper.unmount();
+      router.options.history.destroy();
+    }
+  });
+});
+
 describe("artifact review progress auto-refresh", () => {
   function progressExternalStatus(phase: "running" | "completed") {
     return {

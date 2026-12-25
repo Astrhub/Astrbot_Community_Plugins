@@ -296,6 +296,7 @@ def test_tool_projection_lists_remote_tools_without_worker_identity() -> None:
         "egress_observation",
         "triage_small_llm",
         "ocr_deep_review",
+        "pyright_typecheck",
     ]
     assert {item["name"]: item for item in tools}["archive_verify"][
         "version"
@@ -571,11 +572,12 @@ async def _run_migration_scenario(url: str) -> None:
         await connection.execute("SET LOCAL search_path TO pg_temp")
         await connection.execute(SCHEMA_SQL)
         migrations = discover_schema_migrations()
-        assert [item.version for item in migrations[-2:]] == [
+        assert [item.version for item in migrations[-3:]] == [
             "20261219_027_external_review_requests",
             "20261219_028_author_rereview_modes",
+            "20261225_029_pyright_and_review_extensions",
         ]
-        await apply_schema_migrations(connection, migrations[:-2])
+        await apply_schema_migrations(connection, migrations[:-3])
         await connection.execute(
             """
             INSERT INTO market_users (id, github_id, github_login, github_name, role)
@@ -626,10 +628,10 @@ async def _run_migration_scenario(url: str) -> None:
             )
             """
         )
-        assert await apply_schema_migrations(connection, migrations[:-1]) == [
+        assert await apply_schema_migrations(connection, migrations[:-2]) == [
             "20261219_027_external_review_requests"
         ]
-        assert await apply_schema_migrations(connection, migrations[:-1]) == []
+        assert await apply_schema_migrations(connection, migrations[:-2]) == []
 
         # Widened worker_kind accepts external_reviewer while legacy rows stay readable.
         await connection.execute(
@@ -764,9 +766,24 @@ async def _run_migration_scenario(url: str) -> None:
             """
         )
         assert await apply_schema_migrations(connection, migrations) == [
-            "20261219_028_author_rereview_modes"
+            "20261219_028_author_rereview_modes",
+            "20261225_029_pyright_and_review_extensions",
         ]
         assert await apply_schema_migrations(connection, migrations) == []
+        await connection.execute(
+            """
+            INSERT INTO review_runs (id, artifact_id, type, status)
+            VALUES ('run-pyright-side', 'artifact-1', 'pyright_typecheck', 'succeeded')
+            """
+        )
+        with pytest.raises(asyncpg.CheckViolationError):
+            async with connection.transaction():
+                await connection.execute(
+                    """
+                    INSERT INTO review_runs (id, artifact_id, type, status)
+                    VALUES ('run-unknown-type', 'artifact-1', 'pyright_unknown', 'succeeded')
+                    """
+                )
         legacy_row = await connection.fetchrow(
             "SELECT mode, request_sha256 FROM author_rereview_requests WHERE id = 'legacy-req-1'"
         )

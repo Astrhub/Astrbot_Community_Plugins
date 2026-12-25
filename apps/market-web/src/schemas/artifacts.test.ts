@@ -129,4 +129,101 @@ describe("artifact schemas", () => {
     ).toEqual({ items: [group], limit: 20, offset: 0, has_more: false });
     expect(parseArtifactGroupPage({ items: [{ plugin_id: "astrbot_plugin_demo" }] })).toBeNull();
   });
+
+  it("accepts pyright side-check runs, labels, coverage and origin metadata", () => {
+    expect(artifactReviewRunTypeSchema.safeParse("pyright_typecheck").success).toBe(true);
+
+    const detail = {
+      artifact: artifact(),
+      runs: [
+        {
+          id: "run-pyright",
+          artifact_id: "artifact-1",
+          type: "pyright_typecheck",
+          status: "succeeded",
+          attempt: 1,
+          advisory: true,
+          label: "静态类型侧照（不参与审核）",
+          tool_name: "pyright",
+          tool_version: "1.1.405",
+          coverage: {
+            stage_name: "pyright_typecheck",
+            outcome: "completed",
+            complete: true,
+            mode: "basic",
+            config_source: "repo_sanitized",
+            venv_mode: "no_venv_fallback",
+            checked_file_count: 12,
+            error_count: 1,
+            warning_count: 2,
+            information_count: 3,
+            truncated: false,
+            config_warnings: ["已移除仓库配置中的危险插件加载项"],
+            error_code: null,
+          },
+          created_at: "2026-07-10T00:00:00Z",
+        },
+        {
+          id: "run-dep",
+          artifact_id: "artifact-1",
+          type: "dependency",
+          status: "succeeded",
+          attempt: 1,
+          advisory: false,
+          label: "确定性检查",
+          coverage: {
+            stage_name: "osv_dependency",
+            framework_package_count: 40,
+            plugin_package_count: 9,
+            framework_vulnerability_count: 3,
+            plugin_vulnerability_count: 1,
+          },
+          created_at: "2026-07-10T00:00:00Z",
+        },
+      ],
+      findings: [
+        {
+          id: "finding-pyright",
+          artifact_id: "artifact-1",
+          run_id: "run-pyright",
+          fingerprint: "fp-pyright",
+          rule_id: "reportPrivateImportUsage",
+          severity: "info",
+          message: "类型注解不完整",
+          status: "open",
+          source: "static",
+          deterministic: true,
+          advisory: false,
+          label: "确定性检查",
+          metadata: { check_id: "pyright_typecheck", advisory_side_check: true },
+          version: 1,
+          created_at: "2026-07-10T00:00:00Z",
+        },
+        {
+          id: "finding-framework",
+          artifact_id: "artifact-1",
+          run_id: "run-dep",
+          fingerprint: "fp-framework",
+          severity: "medium",
+          message: "框架基线 pillow 漏洞",
+          status: "open",
+          source: "dependency",
+          deterministic: true,
+          advisory: false,
+          label: "确定性检查",
+          metadata: { origin: "framework", framework_baseline: true },
+          version: 1,
+          created_at: "2026-07-10T00:00:00Z",
+        },
+      ],
+      decisions: [],
+    };
+
+    const parsed = parseArtifactDetail(detail);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.runs[0]?.label).toBe("静态类型侧照（不参与审核）");
+    expect(parsed?.runs[1]?.coverage.framework_vulnerability_count).toBe(3);
+    expect(parsed?.findings[0]?.metadata?.check_id).toBe("pyright_typecheck");
+    expect(parsed?.findings[1]?.metadata?.origin).toBe("framework");
+  });
 });

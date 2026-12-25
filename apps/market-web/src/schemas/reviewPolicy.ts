@@ -257,6 +257,7 @@ export const reviewToolHealthSchema = z
       "egress_observation",
       "triage_small_llm",
       "ocr_deep_review",
+      "pyright_typecheck",
     ]),
     enabled: z.boolean(),
     configured: z.boolean(),
