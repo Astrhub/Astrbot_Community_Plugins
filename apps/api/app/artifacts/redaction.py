@@ -60,7 +60,8 @@ _SECRET_PATTERNS = (
     re.compile(
         r"(?<![A-Za-z0-9_./])(?:"
         r"/(?:tmp|srv|workspace|etc|root|opt|var|home|usr|proc|run|app)/[^\s,;\"'`]+"
-        r"|[A-Za-z]:[\\/][^\s,;\"'`]+)",
+        r"|[A-Za-z]:\\(?:[^\r\n\\/:;,\"'`<>]+\\)*[^\s\\/,:;\"'`<>]*"
+        r"|[A-Za-z]:/(?:[^\r\n\\/:;,\"'`<>]+/)*[^\s\\/,:;\"'`<>]*)",
         re.IGNORECASE,
     ),
     re.compile(

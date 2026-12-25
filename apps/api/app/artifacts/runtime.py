@@ -22,7 +22,11 @@ from .policy import (
     parse_review_policy,
     policy_matches_sha256,
 )
-from .policy_service import check_external_reviewer_readiness
+from .policy_service import (
+    _external_instance_issues,
+    _required_external_components,
+    check_external_reviewer_readiness,
+)
 from .publication_authorization import PublicationAuthorizationClient
 from .repository import InMemoryArtifactRepository, PgArtifactRepository
 from .service import ArtifactService
@@ -737,12 +741,31 @@ def _resolved_tool_health(
     reviewer_id: str = "",
     now: datetime | None = None,
 ) -> dict[str, dict[str, object]]:
+    reference_now = (now or datetime.now(UTC)).astimezone(UTC)
+    selected_row = _select_reviewer_heartbeat(
+        heartbeats,
+        policy=policy,
+        reviewer_id=reviewer_id,
+        require_freshness=require_freshness,
+        now=reference_now,
+    )
+    target_reviewer_id = str(reviewer_id or "").strip()
+    has_reviewer_rows = any(
+        item.get("worker_kind") == "external_reviewer"
+        and (not target_reviewer_id or str(item.get("worker_id") or "") == target_reviewer_id)
+        for item in heartbeats
+    )
+    detail_reason = (
+        "external_reviewer_heartbeat_stale"
+        if has_reviewer_rows
+        else "external_reviewer_heartbeat_missing"
+    )
     result = {
         name: _heartbeat_component_status(
             name,
-            heartbeats,
+            selected_row,
             heartbeat_error=heartbeat_error,
-            reviewer_id=reviewer_id,
+            detail_reason=detail_reason,
         )
         for name in _TOOL_HEARTBEAT_SOURCE
     }
@@ -777,7 +800,6 @@ def _resolved_tool_health(
         ),
         "pyright_typecheck": True,
     }
-    reference_now = (now or datetime.now(UTC)).astimezone(UTC)
     for name, is_enabled in enabled.items():
         result[name]["enabled"] = is_enabled
         if not is_enabled:
@@ -797,12 +819,56 @@ def _resolved_tool_health(
     return result
 
 
-def _heartbeat_component_status(
-    name: str,
+def _select_reviewer_heartbeat(
     heartbeats: list[dict[str, Any]],
     *,
+    policy: ReviewPolicyV1 | None,
+    reviewer_id: str,
+    require_freshness: bool,
+    now: datetime,
+) -> dict[str, Any] | None:
+    target_reviewer_id = str(reviewer_id or "").strip()
+    ready_rows: list[dict[str, Any]] = []
+    for row in heartbeats:
+        if row.get("worker_kind") != "external_reviewer" or row.get("live") is not True:
+            continue
+        if target_reviewer_id and str(row.get("worker_id") or "") != target_reviewer_id:
+            continue
+        components = row.get("components")
+        reviewer = components.get("reviewer") if isinstance(components, Mapping) else None
+        if isinstance(reviewer, Mapping) and reviewer.get("ready") is True:
+            ready_rows.append(row)
+    if not ready_rows:
+        return None
+    if policy is None:
+        return ready_rows[0]
+
+    required_components = _required_external_components(policy)
+    freshness_targets: list[tuple[str, int]] = []
+    if require_freshness:
+        if policy.malware.yara_ruleset or ReviewPolicyStage.YARA in policy.required_stages:
+            freshness_targets.append(("yara_offline", policy.malware.max_database_age_hours))
+        if "osv_dependency" in required_components:
+            freshness_targets.append(("osv_dependency", policy.dependency.max_data_age_hours))
+
+    candidates: list[tuple[int, int]] = []
+    for index, row in enumerate(ready_rows):
+        issues = _external_instance_issues(
+            row,
+            required_components=required_components,
+            freshness_targets=freshness_targets,
+            moment=now,
+        )
+        candidates.append((len(issues), index))
+    return ready_rows[min(candidates)[1]]
+
+
+def _heartbeat_component_status(
+    name: str,
+    row: Mapping[str, Any] | None,
+    *,
     heartbeat_error: bool,
-    reviewer_id: str = "",
+    detail_reason: str = "external_reviewer_heartbeat_missing",
 ) -> dict[str, object]:
     if heartbeat_error:
         return {
@@ -814,35 +880,17 @@ def _heartbeat_component_status(
             "observed_at": "",
         }
     sources = _TOOL_HEARTBEAT_SOURCE[name]
-    source_rows = 0
-    for worker_kind, component_name in sources:
-        rows = [
-            item
-            for item in heartbeats
-            if item.get("worker_kind") == worker_kind
-            and (not reviewer_id or str(item.get("worker_id") or "") == reviewer_id)
-        ]
-        source_rows += len(rows)
-        live_rows = [item for item in rows if item.get("live") is True]
-        candidates: list[tuple[dict[str, Any], dict[str, Any]]] = []
-        for row in live_rows:
-            components = row.get("components")
-            if not isinstance(components, Mapping):
-                continue
-            component = components.get(component_name)
-            if isinstance(component, Mapping):
-                candidates.append((row, dict(component)))
-        selected = next((item for item in candidates if item[1].get("ready") is True), None)
-        if selected is None and candidates:
-            selected = candidates[0]
-        if selected is None:
-            continue
-        row, component = selected
+    components = row.get("components") if row is not None else None
+    component = (
+        components.get(sources[0][1]) if sources and isinstance(components, Mapping) else None
+    )
+    if isinstance(component, Mapping):
         ready = component.get("ready") is True
         data_updated_at = str(component.get("data_updated_at") or "")
         if (
             not data_updated_at
             and name in {"yara_offline", "yara", "osv_dependency", "dependency"}
+            and row is not None
             and row.get("ruleset_updated_at")
             and component.get("data_updated_at_independent") is not True
         ):
@@ -856,16 +904,12 @@ def _heartbeat_component_status(
             "data_updated_at": data_updated_at,
             "data_updated_at_independent": component.get("data_updated_at_independent") is True,
             "freshness": "unknown",
-            "observed_at": str(row.get("observed_at") or ""),
+            "observed_at": str(row.get("observed_at") or "") if row is not None else "",
         }
     return {
         "ready": False,
         "reason": "health_unknown",
-        "detail_reason": (
-            "external_reviewer_heartbeat_stale"
-            if source_rows
-            else "external_reviewer_heartbeat_missing"
-        ),
+        "detail_reason": detail_reason,
         "version": "",
         "data_updated_at": "",
         "freshness": "unknown",

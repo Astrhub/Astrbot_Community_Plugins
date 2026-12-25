@@ -220,20 +220,35 @@ function pyrightNotice(run: ArtifactDetail["runs"][number]): string {
   return notes.join(" ");
 }
 
+function formatOriginCounts(
+  title: string,
+  pluginCount: number | null,
+  frameworkCount: number | null,
+  frameworkLabel: string,
+): string {
+  const items: string[] = [];
+  if (pluginCount !== null) items.push(`插件 ${pluginCount}`);
+  if (frameworkCount !== null) items.push(`${frameworkLabel} ${frameworkCount}`);
+  return items.length ? `${title}：${items.join(" · ")}` : "";
+}
+
 function dependencyOriginSummary(run: ArtifactDetail["runs"][number]): string {
   if (run.type !== "dependency") return "";
   const coverage = asRecord(run.coverage);
-  const frameworkVulns = finiteCount(coverage.framework_vulnerability_count);
-  const pluginVulns = finiteCount(coverage.plugin_vulnerability_count);
-  const frameworkPackages = finiteCount(coverage.framework_package_count);
-  const pluginPackages = finiteCount(coverage.plugin_package_count);
-  const parts: string[] = [];
-  if (pluginVulns !== null || frameworkVulns !== null) {
-    parts.push(`漏洞：插件 ${pluginVulns ?? 0} · 框架自带 ${frameworkVulns ?? 0}`);
-  }
-  if (pluginPackages !== null || frameworkPackages !== null) {
-    parts.push(`依赖包：插件 ${pluginPackages ?? 0} · 框架 ${frameworkPackages ?? 0}`);
-  }
+  const parts = [
+    formatOriginCounts(
+      "漏洞",
+      finiteCount(coverage.plugin_vulnerability_count),
+      finiteCount(coverage.framework_vulnerability_count),
+      "框架自带",
+    ),
+    formatOriginCounts(
+      "依赖包",
+      finiteCount(coverage.plugin_package_count),
+      finiteCount(coverage.framework_package_count),
+      "框架",
+    ),
+  ].filter(Boolean);
   return parts.join("；");
 }
 </script>

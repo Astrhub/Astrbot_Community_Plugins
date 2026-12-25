@@ -656,4 +656,39 @@ describe("ReviewSummaryPanel", () => {
     expect(summaries[0]?.text()).toContain("漏洞：插件 1 · 框架自带 4");
     expect(summaries[0]?.text()).toContain("依赖包：插件 8 · 框架 50");
   });
+
+  it.each([
+    [{ plugin_package_count: 8 }, "依赖包：插件 8"],
+    [{ framework_package_count: 50 }, "依赖包：框架 50"],
+    [{ plugin_package_count: 0 }, "依赖包：插件 0"],
+    [{ framework_package_count: 0 }, "依赖包：框架 0"],
+    [{ plugin_vulnerability_count: 2 }, "漏洞：插件 2"],
+    [{ framework_vulnerability_count: 4 }, "漏洞：框架自带 4"],
+    [{ plugin_vulnerability_count: 0 }, "漏洞：插件 0"],
+    [
+      { plugin_package_count: 0, framework_vulnerability_count: 0 },
+      "漏洞：框架自带 0；依赖包：插件 0",
+    ],
+  ])("omits missing origin count sides without replacing them with zero", (coverage, expected) => {
+    const detail = detailFixture();
+    detail.runs = [
+      {
+        ...detail.runs[0]!,
+        id: "run-dep-partial",
+        type: "dependency",
+        label: "确定性检查",
+        advisory: false,
+        coverage: {
+          stage_name: "osv_dependency",
+          target_status: "completed",
+          ...coverage,
+        },
+      },
+    ];
+
+    const wrapper = mount(ReviewSummaryPanel, { props: { detail, loading: false } });
+    const summaries = wrapper.findAll(".dependency-origin-summary");
+    expect(summaries).toHaveLength(1);
+    expect(summaries[0]?.text()).toBe(expected);
+  });
 });

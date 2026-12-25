@@ -1948,6 +1948,83 @@ def test_p2_r06_config_warnings_redacts_quoted_keys_and_internal_paths() -> None
     assert all(not any(bad in item for bad in forbidden) for item in public_items)
 
 
+def test_p2_r06_unquoted_windows_paths_with_spaces_redaction() -> None:
+    warnings = [
+        r"could not load C:\Users\Jane Smith\pyrightconfig.json",
+        r"open C:\Users\Jane Smith\sub dir\pyrightconfig.json and retry",
+        r"load C:/Users/Jane Smith/pyrightconfig.json",
+        r"load C:/Program Files/Reviewer/pyrightconfig.json failed",
+        r"open C:\Program Files\Reviewer\pyrightconfig.json",
+    ]
+    forbidden = (
+        "Jane",
+        "Smith",
+        "Program Files",
+        "sub dir",
+        "pyrightconfig.json",
+        "C:\\",
+        "C:/",
+    )
+    for item in warnings:
+        cleaned = redact_llm_text(item, maximum=256)
+        assert "[REDACTED]" in cleaned, (item, cleaned)
+        assert not any(secret in cleaned for secret in forbidden), (item, cleaned)
+
+    assert (
+        redact_llm_text(r"could not load C:\Users\Jane Smith\pyrightconfig.json", maximum=256)
+        == "could not load [REDACTED]"
+    )
+    assert (
+        redact_llm_text(
+            r"could not load C:\Users\Jane Smith\pyrightconfig.json and retry", maximum=256
+        )
+        == "could not load [REDACTED] and retry"
+    )
+    assert (
+        redact_llm_text(r"load C:/Users/Jane Smith/pyrightconfig.json failed", maximum=256)
+        == "load [REDACTED] failed"
+    )
+    assert (
+        redact_llm_text(r"could not load C:\Users\Jane Smith\pyrightconfig.json, next", maximum=256)
+        == "could not load [REDACTED], next"
+    )
+    assert (
+        redact_llm_text(
+            r"could not load C:\Users\Jane Smith\pyrightconfig.json and yes/no", maximum=256
+        )
+        == "could not load [REDACTED] and yes/no"
+    )
+    assert (
+        redact_llm_text(r"compare C:\Users\Jane Smith\a.py and /etc/passwd", maximum=256)
+        == "compare [REDACTED] and [REDACTED]"
+    )
+
+    for sentence in (
+        "could not load the config file and retry",
+        "drive C: is full, check ratio a:b and either/or",
+        "failed to read settings from disk, please retry",
+    ):
+        assert redact_llm_text(sentence, maximum=256) == sentence
+
+    policy_payload = _policy_payload()
+    row = _request_row(policy_payload)
+    report = _clean_report_with_extensions(row, pyright_status="degraded")
+    data = report.model_dump(mode="json")
+    for check in data["checks"]:
+        if check["id"] == "pyright_typecheck":
+            check["evidence"]["config_warnings"] = warnings
+            break
+    parsed = ReviewReport.model_validate(data)
+    evidence = _materialize(row, parsed, policy_payload)
+    py_runs = [r for r in evidence.runs if r["type"] == "pyright_typecheck"]
+    assert len(py_runs) == 1
+    public_items = public_review_run(py_runs[0])["coverage"]["config_warnings"]
+    assert public_items == [redact_llm_text(item, maximum=256) for item in warnings]
+    assert public_items[0] == "could not load [REDACTED]"
+    for item in public_items:
+        assert not any(secret in item for secret in forbidden)
+
+
 @pytest.mark.parametrize("order", ["pyright_first", "static_first"])
 def test_p0_r01_pyright_fingerprint_namespace_and_full_route(order: str) -> None:
     policy_payload = _policy_payload(manual_review_at="medium", deterministic_reject_at="high")
@@ -3659,3 +3736,153 @@ def test_p2_r05_optional_ocr_health_matches_readiness_and_route() -> None:
         _make_health_runtime(required_payload, [hb_row]).review_operations_status()
     )
     assert req_status["health"]["review"]["auto_approve_effective"] is False
+
+
+def test_health_never_stitches_across_same_reviewer_instances() -> None:
+    policy_payload = _policy_payload(
+        stages=[
+            "archive_verify",
+            "static",
+            "runtime",
+            "yara",
+            "dependency",
+            "triage_small_llm",
+        ]
+    )
+    policy_payload["malware"] = {
+        "clamav": False,
+        "yara_ruleset": "bundle-2026-12",
+        "max_database_age_hours": 24,
+    }
+    policy_payload["dependency"] = {"enabled": True, "max_data_age_hours": 24}
+    policy = parse_review_policy(policy_payload)
+    fresh = NOW - timedelta(minutes=5)
+
+    def make_row(
+        instance_id: str,
+        tools: dict[str, str],
+        timestamps: dict[str, datetime],
+        *,
+        sampled_at: datetime = NOW,
+    ) -> dict[str, Any]:
+        row = _instance_row(
+            _heartbeat(
+                reviewer_id="rev-shared",
+                instance_id=instance_id,
+                heartbeat_id=f"hb-{instance_id}",
+                sampled_at=sampled_at,
+                ruleset_updated_at=fresh,
+                tool_versions=tools,
+                component_data_updated_at=timestamps,
+            )
+        )
+        row["observed_at"] = _iso(sampled_at)
+        return row
+
+    common_tools = {
+        "reviewer": "1.2.0",
+        "runtime": "rt-1",
+        "archive_verify": "av-1",
+        "static": "st-1",
+        "triage_small_llm": "triage-1",
+    }
+    row_a = make_row(
+        "inst-a",
+        {**common_tools, "yara": "yara-only-a"},
+        {"yara_offline": fresh},
+    )
+    row_b = make_row(
+        "inst-b",
+        {**common_tools, "osv": "osv-only-b"},
+        {"osv_dependency": fresh},
+    )
+    assert row_a["worker_id"] == row_b["worker_id"] == "rev-shared"
+    assert row_a["live"] is True and row_b["live"] is True
+
+    # 对照：单台完整实例可以满足策略并开启有效自动批准。
+    full_row = make_row(
+        "inst-full",
+        {**common_tools, "yara": "yara-full", "osv": "osv-full"},
+        {"yara_offline": fresh, "osv_dependency": fresh},
+    )
+    full_status = asyncio.run(
+        _make_health_runtime(
+            policy_payload, [full_row], reviewer_id="rev-shared"
+        ).review_operations_status()
+    )
+    assert full_status["health"]["review"]["ready"] is True
+    assert full_status["health"]["review"]["auto_approve_effective"] is True
+    assert (
+        asyncio.run(
+            check_external_reviewer_readiness(
+                _StaticHeartbeatRepo([row_a, row_b, full_row]),
+                policy,
+                reviewer_id="rev-shared",
+                now=NOW,
+            )
+        )
+        == []
+    )
+
+    other_full_row = {**full_row, "worker_id": "rev-other", "instance_id": "inst-other"}
+
+    # A 缺 OSV、B 缺 YARA：无论顺序如何都不得跨实例拼接出完整能力，也不借用其他 reviewer。
+    for rows, expected_missing, expected_yara_ready, expected_osv_ready in (
+        ([row_a, row_b], "osv_dependency_missing", True, False),
+        ([row_b, row_a], "yara_offline_missing", False, True),
+    ):
+        combined_rows = [other_full_row, *rows]
+        status = asyncio.run(
+            _make_health_runtime(
+                policy_payload, combined_rows, reviewer_id="rev-shared"
+            ).review_operations_status()
+        )
+        model = ReviewOperationsResponse.model_validate(status)
+        review = status["health"]["review"]
+        assert review["ready"] is False
+        assert review["degraded"] is True
+        assert review["auto_approve_effective"] is False
+        assert model.health.review.auto_approve_effective is False
+
+        components = review["components"]
+        assert components["yara"]["ready"] is expected_yara_ready
+        assert components["dependency"]["ready"] is expected_osv_ready
+        assert not (components["yara"]["ready"] and components["dependency"]["ready"])
+
+        tools = {item["name"]: item for item in status["health"]["tools"]}
+        assert tools["yara_offline"]["ready"] is expected_yara_ready
+        assert tools["osv_dependency"]["ready"] is expected_osv_ready
+        if expected_yara_ready:
+            assert tools["yara_offline"]["version"] == "yara-only-a"
+            assert tools["yara_offline"]["data_updated_at"] == _iso(fresh)
+            assert tools["osv_dependency"]["version"] != "osv-only-b"
+            assert tools["osv_dependency"]["data_updated_at"] is None
+            assert tools["osv_dependency"]["freshness"] == "unknown"
+        else:
+            assert tools["osv_dependency"]["version"] == "osv-only-b"
+            assert tools["osv_dependency"]["data_updated_at"] == _iso(fresh)
+            assert tools["yara_offline"]["version"] != "yara-only-a"
+            assert tools["yara_offline"]["data_updated_at"] is None
+            assert tools["yara_offline"]["freshness"] == "unknown"
+
+        issues = asyncio.run(
+            check_external_reviewer_readiness(
+                _StaticHeartbeatRepo(combined_rows),
+                policy,
+                reviewer_id="rev-shared",
+                now=NOW,
+            )
+        )
+        assert [item["code"] for item in issues] == [expected_missing]
+
+    # 混入第三台完整达标实例时优先选中完整实例。
+    mixed_status = asyncio.run(
+        _make_health_runtime(
+            policy_payload, [row_b, full_row, row_a], reviewer_id="rev-shared"
+        ).review_operations_status()
+    )
+    assert mixed_status["health"]["review"]["ready"] is True
+    assert mixed_status["health"]["review"]["auto_approve_effective"] is True
+    mixed_tools = {item["name"]: item for item in mixed_status["health"]["tools"]}
+    assert mixed_tools["yara_offline"]["version"] == "yara-full"
+    assert mixed_tools["osv_dependency"]["version"] == "osv-full"
