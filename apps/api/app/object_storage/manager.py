@@ -174,7 +174,11 @@ class StorageManager:
         self.service.replace_bindings(await self.repository.list_bindings())
         get_revision = getattr(self.repository, "get_objects_revision", None)
         revision = await get_revision() if callable(get_revision) else None
-        if get_revision is None or revision != self._objects_revision:
+        if (
+            get_revision is None
+            or revision != self._objects_revision
+            or getattr(self.service, "has_dirty_object_cache", False)
+        ):
             records = await self.repository.list_objects()
             self.service.replace_object_records(records)
             self._objects_revision = revision

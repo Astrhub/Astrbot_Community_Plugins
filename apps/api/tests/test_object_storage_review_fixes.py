@@ -1038,4 +1038,52 @@ def test_storage_manager_skips_unchanged_object_record_scans() -> None:
         assert list_calls == 6
         assert manager.service.get_object_record(record.id) == failed_update
 
+        # Persist failure in ObjectStorageService marks cache dirty so refresh recovers even with unchanged revision.
+        from app.object_storage.models import StoredObject
+
+        pending = StorageObjectRecord(
+            id="object-dirty-cache",
+            purpose=StoragePurpose.ARTIFACT_PUBLISHED,
+            profile_id=record.profile_id,
+            backend="local",
+            namespace="",
+            key="dirty.zip",
+            size_bytes=0,
+            sha256="",
+            content_type="application/zip",
+            status=StorageObjectStatus.PENDING,
+        )
+        await repository.upsert_object(pending)
+        await manager.refresh()
+        assert list_calls == 7
+        assert manager.service.has_dirty_object_cache is False
+
+        original_upsert = repository.upsert_object
+
+        async def fail_upsert(*args: Any, **kwargs: Any) -> StorageObjectRecord:
+            raise RuntimeError("db write failed")
+
+        repository.upsert_object = fail_upsert  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="db write failed"):
+            await manager.service._activate_record_async(
+                pending.id,
+                StoredObject(
+                    profile_id=record.profile_id,
+                    backend="local",
+                    namespace="",
+                    key="dirty.zip",
+                    size_bytes=12,
+                    sha256="d" * 64,
+                    content_type="application/zip",
+                ),
+            )
+        assert manager.service.has_dirty_object_cache is True
+        assert manager.service.get_object_record(pending.id).status == StorageObjectStatus.ACTIVE
+
+        repository.upsert_object = original_upsert  # type: ignore[method-assign]
+        await manager.refresh()
+        assert list_calls == 8
+        assert manager.service.has_dirty_object_cache is False
+        assert manager.service.get_object_record(pending.id).status == StorageObjectStatus.PENDING
+
     asyncio.run(scenario())
