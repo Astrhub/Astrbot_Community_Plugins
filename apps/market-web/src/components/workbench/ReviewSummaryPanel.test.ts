@@ -454,4 +454,206 @@ describe("ReviewSummaryPanel", () => {
     expect(wrapper.get(".review-progress-error").text()).toContain("403");
     expect(wrapper.find(".summary-grid").exists()).toBe(false);
   });
+
+  it("renders pyright side-check coverage with mode, source, venv, counts and notices", async () => {
+    const detail = detailFixture();
+    const pyrightRun: ArtifactDetail["runs"][number] = {
+      id: "run-pyright",
+      artifact_id: detail.artifact.id,
+      type: "pyright_typecheck",
+      status: "succeeded",
+      attempt: 1,
+      advisory: true,
+      label: "静态类型侧照（不参与审核）",
+      summary: "静态类型侧照完成，仅供参考",
+      tool_name: "pyright",
+      tool_version: "1.1.405",
+      coverage: {
+        stage_name: "pyright_typecheck",
+        outcome: "completed",
+        complete: true,
+        mode: "basic",
+        config_source: "repo_upgraded_to_basic",
+        venv_mode: "no_venv_fallback",
+        checked_file_count: 42,
+        error_count: 2,
+        warning_count: 3,
+        information_count: 5,
+        truncated: true,
+        config_warnings: ["已忽略仓库配置中的 executionEnvironments 覆盖"],
+        error_code: null,
+      },
+      created_at: "2026-07-10T00:00:00Z",
+      completed_at: "2026-07-10T00:00:05Z",
+    };
+    detail.runs = [pyrightRun];
+
+    const wrapper = mount(ReviewSummaryPanel, { props: { detail, loading: false } });
+    const item = wrapper.get(".run-item");
+    expect(item.text()).toContain("Pyright 类型侧照");
+    expect(item.text()).toContain("静态类型侧照（不参与审核）");
+    expect(item.text()).not.toContain("历史执行器");
+    expect(item.text()).toContain("模式 basic");
+    expect(item.text()).toContain("仓库 off 已提档至 basic");
+    expect(item.text()).toContain("无依赖环境回退（无 venv）");
+    expect(item.text()).toContain("检查 42 个文件");
+    expect(item.text()).toContain("错误 2");
+    expect(item.text()).toContain("警告 3");
+    expect(item.text()).toContain("提示 5");
+    expect(item.get(".run-item__notice").text()).toContain("已截断");
+    expect(item.get(".run-item__notice").text()).toContain("配置告警");
+    expect(item.get(".run-item__notice").text()).toContain(
+      "已忽略仓库配置中的 executionEnvironments 覆盖",
+    );
+
+    await wrapper.setProps({
+      detail: {
+        ...detail,
+        runs: [
+          {
+            ...pyrightRun,
+            coverage: {
+              ...pyrightRun.coverage,
+              mode: "strict",
+              config_source: "default_basic",
+              venv_mode: "runtime_venv",
+              truncated: false,
+              config_warnings: [],
+            },
+          },
+        ],
+      },
+    });
+    const updatedItem = wrapper.get(".run-item");
+    expect(updatedItem.text()).toContain("模式 strict");
+    expect(updatedItem.text()).toContain("默认基线");
+    expect(updatedItem.text()).toContain("复用运行时环境（venv）");
+    expect(updatedItem.find(".run-item__notice").exists()).toBe(false);
+    expect(wrapper.findAll("h1")).toHaveLength(0);
+  });
+
+  it("tags framework and pyright findings without changing severity order or locate emit", async () => {
+    const detail = detailFixture();
+    detail.runs = [
+      {
+        ...detail.runs[0]!,
+        id: "run-pyright",
+        type: "pyright_typecheck",
+        label: "静态类型侧照（不参与审核）",
+        advisory: true,
+      },
+    ];
+    const baseFinding = detail.findings[0]!;
+    const criticalFinding = {
+      ...baseFinding,
+      id: "f-crit",
+      severity: "critical" as const,
+      message: "msg-f-crit",
+      file_path: "main.py",
+      line_start: 2,
+    };
+    const frameworkFinding = {
+      ...baseFinding,
+      id: "f-fw",
+      severity: "medium" as const,
+      source: "dependency",
+      message: "msg-f-fw",
+      file_path: "main.py",
+      line_start: 20,
+      metadata: { origin: "framework", framework_baseline: true },
+    };
+    const pluginFinding = {
+      ...baseFinding,
+      id: "f-pl",
+      severity: "medium" as const,
+      source: "dependency",
+      message: "msg-f-pl",
+      file_path: "main.py",
+      line_start: 21,
+      metadata: { origin: "plugin" },
+    };
+    const pyrightFinding = {
+      ...baseFinding,
+      id: "f-py",
+      run_id: "run-pyright",
+      severity: "info" as const,
+      deterministic: true,
+      advisory: false,
+      label: "确定性检查" as const,
+      message: "msg-f-py",
+      file_path: "main.py",
+      line_start: 8,
+      line_end: 9,
+      metadata: { check_id: "pyright_typecheck", advisory_side_check: true },
+    };
+    const fallbackPyrightFinding = {
+      ...baseFinding,
+      id: "f-py-run",
+      run_id: "run-pyright",
+      severity: "info" as const,
+      message: "msg-f-py-run",
+      file_path: "main.py",
+    };
+    detail.findings = [
+      pyrightFinding,
+      frameworkFinding,
+      pluginFinding,
+      fallbackPyrightFinding,
+      criticalFinding,
+    ];
+
+    const wrapper = mount(ReviewSummaryPanel, { props: { detail, loading: false } });
+    const cards = wrapper.findAll(".findings-card .finding-item");
+    expect(cards.map((card) => card.text().match(/msg-\S+/)?.[0])).toEqual([
+      "msg-f-crit",
+      "msg-f-fw",
+      "msg-f-pl",
+      "msg-f-py",
+      "msg-f-py-run",
+    ]);
+    expect(cards[1]?.text()).toContain("框架自带依赖 · 不参与阻断");
+    expect(cards[2]?.text()).not.toContain("框架自带依赖 · 不参与阻断");
+    expect(cards[3]?.text()).toContain("Pyright 侧照");
+    expect(cards[4]?.text()).toContain("Pyright 侧照");
+    expect(cards[1]?.text()).not.toContain("Pyright 侧照");
+
+    await cards[3]!.get('button[aria-label="在文件浏览器中定位风险发现"]').trigger("click");
+    expect(wrapper.emitted("openFinding")).toEqual([[pyrightFinding]]);
+  });
+
+  it("shows dependency origin counts only when coverage provides them", () => {
+    const detail = detailFixture();
+    const baseRun = detail.runs[0]!;
+    detail.runs = [
+      {
+        ...baseRun,
+        id: "run-dep-counted",
+        type: "dependency",
+        label: "确定性检查",
+        advisory: false,
+        coverage: {
+          stage_name: "osv_dependency",
+          target_status: "completed",
+          framework_package_count: 50,
+          plugin_package_count: 8,
+          framework_vulnerability_count: 4,
+          plugin_vulnerability_count: 1,
+        },
+      },
+      {
+        ...baseRun,
+        id: "run-dep-legacy",
+        type: "dependency",
+        label: "确定性检查",
+        advisory: false,
+        coverage: { stage_name: "osv_dependency", target_status: "completed" },
+      },
+    ];
+
+    const wrapper = mount(ReviewSummaryPanel, { props: { detail, loading: false } });
+    const summaries = wrapper.findAll(".dependency-origin-summary");
+    expect(summaries).toHaveLength(1);
+    expect(summaries[0]?.text()).toContain("漏洞：插件 1 · 框架自带 4");
+    expect(summaries[0]?.text()).toContain("依赖包：插件 8 · 框架 50");
+  });
 });

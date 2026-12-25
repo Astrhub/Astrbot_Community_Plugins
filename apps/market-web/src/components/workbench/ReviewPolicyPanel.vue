@@ -363,7 +363,7 @@ function formatDuration(milliseconds: number): string {
                   <th>组件</th>
                   <th>状态</th>
                   <th>版本</th>
-                  <th>规则库新鲜度</th>
+                  <th>新鲜度与数据更新</th>
                   <th>观测时间</th>
                 </tr>
               </thead>
@@ -386,7 +386,7 @@ function formatDuration(milliseconds: number): string {
                     <NTag size="small" :type="healthType(tool.freshness)" :bordered="false">
                       {{ REVIEW_FRESHNESS_LABELS[tool.freshness] }}
                     </NTag>
-                    <span class="cell-note">{{ formatTime(tool.data_updated_at) }}</span>
+                    <span class="cell-note">数据更新：{{ formatTime(tool.data_updated_at) }}</span>
                   </td>
                   <td>{{ formatTime(tool.observed_at) }}</td>
                 </tr>

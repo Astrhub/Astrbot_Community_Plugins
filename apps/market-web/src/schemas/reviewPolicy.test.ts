@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import { createDefaultReviewPolicy } from "@/utils/reviewPolicy";
+import { createDefaultReviewPolicy, reviewToolLabel } from "@/utils/reviewPolicy";
 import {
   parseActiveReviewPolicyResponse,
   parseReviewOperationsResponse,
@@ -158,5 +158,67 @@ describe("reviewPolicy schemas", () => {
     const parsed = reviewPolicyRecordSchema.parse(external);
     expect(parsed.policy.ocr?.mode).toBe("optional");
     expect(parsed.policy.egress_observation?.enabled).toBe(true);
+  });
+
+  it("accepts pyright_typecheck tools and preserves per-component data_updated_at", () => {
+    const tool = (name: string, dataUpdatedAt: string, freshness: string) => ({
+      name,
+      enabled: true,
+      configured: true,
+      ready: true,
+      degraded: false,
+      status: "ready",
+      reasons: [],
+      version: "v1",
+      data_updated_at: dataUpdatedAt,
+      freshness,
+      observed_at: "2026-12-25T04:00:00Z",
+    });
+    const response = {
+      health: {
+        review: {
+          enabled: true,
+          configured: true,
+          ready: true,
+          degraded: false,
+          auto_approve_enabled: false,
+          policy_auto_approve_enabled: false,
+          auto_approve_effective: false,
+          components: {
+            yara_offline: { ready: true, data_updated_at: "2026-12-25T01:00:00Z" },
+            osv_dependency: { ready: true, data_updated_at: "2026-12-20T02:00:00Z" },
+            pyright_typecheck: { ready: true, data_updated_at: null },
+          },
+        },
+        workers: [],
+        tools: [
+          tool("yara_offline", "2026-12-25T01:00:00Z", "current"),
+          tool("osv_dependency", "2026-12-20T02:00:00Z", "current"),
+          tool("pyright_typecheck", "2026-12-25T03:00:00Z", "not_applicable"),
+        ],
+      },
+      metrics: {
+        available: false,
+        window_started_at: "",
+        collected_at: "",
+        queue: [],
+        stages: [],
+        manual_wait: { waiting_count: 0, average_wait_seconds: 0, max_wait_seconds: 0 },
+        routing: [],
+        revoke: [],
+      },
+    };
+
+    expect(parseReviewOperationsResponse(response)).toEqual(response);
+    expect(reviewToolLabel("pyright_typecheck")).toBe("Pyright 类型侧照");
+    expect(
+      parseReviewOperationsResponse({
+        ...response,
+        health: {
+          ...response.health,
+          tools: [tool("unknown_future_tool", "2026-12-25T03:00:00Z", "unknown")],
+        },
+      }),
+    ).toBeNull();
   });
 });

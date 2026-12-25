@@ -25,7 +25,14 @@ import {
   formatArtifactTime,
   formatBytes,
   formatDurationBetween,
+  isAdvisorySideRun,
+  isFrameworkBaselineFinding,
   isLegacyReviewRunType,
+  isPyrightFinding,
+  isPyrightRun,
+  pyrightConfigSourceLabel,
+  pyrightModeLabel,
+  pyrightVenvModeLabel,
   reviewRunTypeLabel,
   reviewTagType,
   resolveArtifactReviewProgress,
@@ -66,6 +73,8 @@ const sortedFindings = computed(() => {
     (left, right) => order[right.severity] - order[left.severity],
   );
 });
+
+const runById = computed(() => new Map((props.detail?.runs || []).map((run) => [run.id, run])));
 
 const externalReview = computed(() => props.detail?.external_review ?? null);
 const policyIncompatible = computed(
@@ -117,6 +126,7 @@ function asRecord(value: unknown): Record<string, unknown> {
 
 function runTarget(run: ArtifactDetail["runs"][number]): string {
   const coverage = asRecord(run.coverage);
+  if (isPyrightRun(run)) return pyrightTarget(run);
   if (coverage.stage_name === "runtime:shadow" || coverage.stage_name === "runtime:minimum") {
     const selection = asRecord(coverage.runtime_selection);
     const mode = coverage.stage_name === "runtime:shadow" ? "影子检查 · " : "";
@@ -160,13 +170,71 @@ function runStatusLabel(status: ArtifactDetail["runs"][number]["status"]): strin
   }[status];
 }
 
-function isShadowRun(run: ArtifactDetail["runs"][number]): boolean {
+function finiteCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function pyrightTarget(run: ArtifactDetail["runs"][number]): string {
   const coverage = asRecord(run.coverage);
-  return (
-    coverage.stage_name === "runtime:shadow" ||
-    run.label === "影子检查（不参与审核）" ||
-    run.tool_name === "runtime-shadow"
-  );
+  const parts: string[] = [];
+  if (coverage.mode != null && coverage.mode !== "") {
+    parts.push(`模式 ${pyrightModeLabel(coverage.mode)}`);
+  }
+  if (coverage.config_source != null && coverage.config_source !== "") {
+    parts.push(pyrightConfigSourceLabel(coverage.config_source));
+  }
+  if (coverage.venv_mode != null && coverage.venv_mode !== "") {
+    parts.push(pyrightVenvModeLabel(coverage.venv_mode));
+  }
+  return parts.length ? parts.join(" · ") : "静态类型侧照";
+}
+
+function pyrightCounts(run: ArtifactDetail["runs"][number]): string {
+  if (!isPyrightRun(run)) return "";
+  const coverage = asRecord(run.coverage);
+  const files = finiteCount(coverage.checked_file_count) ?? 0;
+  const errors = finiteCount(coverage.error_count) ?? 0;
+  const warnings = finiteCount(coverage.warning_count) ?? 0;
+  const information = finiteCount(coverage.information_count) ?? 0;
+  return `检查 ${files} 个文件 · 错误 ${errors} · 警告 ${warnings} · 提示 ${information}`;
+}
+
+function pyrightNotice(run: ArtifactDetail["runs"][number]): string {
+  if (!isPyrightRun(run)) return "";
+  const coverage = asRecord(run.coverage);
+  const notes: string[] = [];
+  if (coverage.truncated === true) notes.push("诊断结果已截断，仅展示部分发现。");
+  if (coverage.config_source === "repo_sanitized") {
+    notes.push("仓库配置已净化，仅用于侧照参考。");
+  } else if (coverage.config_source === "repo_upgraded_to_basic") {
+    notes.push("仓库 off 配置已提档至 basic，仅用于侧照参考。");
+  }
+  const warnings = Array.isArray(coverage.config_warnings)
+    ? coverage.config_warnings.filter(
+        (item): item is string => typeof item === "string" && item.trim().length > 0,
+      )
+    : [];
+  if (warnings.length) notes.push(`配置告警：${warnings.join("；")}`);
+  const errorCode = typeof coverage.error_code === "string" ? coverage.error_code : "";
+  if (errorCode && !run.error_code) notes.push(`侧照错误码：${errorCode}`);
+  return notes.join(" ");
+}
+
+function dependencyOriginSummary(run: ArtifactDetail["runs"][number]): string {
+  if (run.type !== "dependency") return "";
+  const coverage = asRecord(run.coverage);
+  const frameworkVulns = finiteCount(coverage.framework_vulnerability_count);
+  const pluginVulns = finiteCount(coverage.plugin_vulnerability_count);
+  const frameworkPackages = finiteCount(coverage.framework_package_count);
+  const pluginPackages = finiteCount(coverage.plugin_package_count);
+  const parts: string[] = [];
+  if (pluginVulns !== null || frameworkVulns !== null) {
+    parts.push(`漏洞：插件 ${pluginVulns ?? 0} · 框架自带 ${frameworkVulns ?? 0}`);
+  }
+  if (pluginPackages !== null || frameworkPackages !== null) {
+    parts.push(`依赖包：插件 ${pluginPackages ?? 0} · 框架 ${frameworkPackages ?? 0}`);
+  }
+  return parts.join("；");
 }
 </script>
 
@@ -412,7 +480,7 @@ function isShadowRun(run: ArtifactDetail["runs"][number]): boolean {
               </NTag>
               <NTag
                 size="small"
-                :type="isShadowRun(run) ? 'default' : run.advisory ? 'warning' : 'default'"
+                :type="isAdvisorySideRun(run) ? 'info' : run.advisory ? 'warning' : 'default'"
               >
                 {{ run.label }}
               </NTag>
@@ -433,10 +501,23 @@ function isShadowRun(run: ArtifactDetail["runs"][number]): boolean {
             <div class="run-item__metadata">
               <span>{{ runTool(run) }}</span>
               <span>{{ runTarget(run) }}</span>
+              <span v-if="pyrightCounts(run)" class="pyright-counts">{{ pyrightCounts(run) }}</span>
+              <span v-if="dependencyOriginSummary(run)" class="dependency-origin-summary">
+                {{ dependencyOriginSummary(run) }}
+              </span>
               <span v-if="showRunAstrbotVersion(run)">AstrBot {{ run.astrbot_version }}</span>
               <span v-if="run.python_version">Python {{ run.python_version }}</span>
               <span v-if="run.error_code">错误码 {{ run.error_code }}</span>
             </div>
+            <NAlert
+              v-if="pyrightNotice(run)"
+              class="run-item__notice"
+              type="warning"
+              :show-icon="false"
+              :bordered="false"
+            >
+              {{ pyrightNotice(run) }}
+            </NAlert>
             <small>
               {{ formatArtifactTime(run.completed_at || run.created_at) }}
               <template v-if="run.started_at && run.completed_at">
@@ -467,6 +548,22 @@ function isShadowRun(run: ArtifactDetail["runs"][number]): boolean {
               </NTag>
               <NTag size="small" :type="finding.advisory ? 'warning' : 'default'">
                 {{ finding.label }}
+              </NTag>
+              <NTag
+                v-if="isFrameworkBaselineFinding(finding)"
+                size="small"
+                type="info"
+                :bordered="false"
+              >
+                框架自带依赖 · 不参与阻断
+              </NTag>
+              <NTag
+                v-if="isPyrightFinding(finding, runById.get(finding.run_id))"
+                size="small"
+                type="info"
+                :bordered="false"
+              >
+                Pyright 侧照
               </NTag>
               <code>{{ finding.rule_id || finding.category || "RULE" }}</code>
               <span
@@ -626,6 +723,10 @@ function isShadowRun(run: ArtifactDetail["runs"][number]): boolean {
   margin: 7px 0;
   color: var(--text-secondary);
   font-size: 12px;
+}
+
+.run-item__notice {
+  margin-top: 8px;
 }
 
 .plugin-description {

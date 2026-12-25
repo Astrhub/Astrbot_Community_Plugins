@@ -60,6 +60,7 @@ export const REVIEW_RUN_TYPE_LABELS: Record<ArtifactReviewRunType, string> = {
   egress_observation: "外连行为观测",
   triage_small_llm: "小模型初筛",
   ocr_deep_review: "深度推理复核",
+  pyright_typecheck: "Pyright 类型侧照",
   routing: "自动路由决策",
   clamav: "ClamAV 病毒扫描（历史记录）",
   category: "分类补全（历史记录）",
@@ -133,6 +134,93 @@ export function reviewRunTypeLabel(type: string): string {
 
 export function isLegacyReviewRunType(type: string): boolean {
   return LEGACY_REVIEW_RUN_TYPES.has(type as ArtifactReviewRunType);
+}
+
+export const PYRIGHT_MODE_LABELS: Record<string, string> = {
+  basic: "basic",
+  standard: "standard",
+  strict: "strict",
+};
+
+export const PYRIGHT_CONFIG_SOURCE_LABELS: Record<string, string> = {
+  default_basic: "默认基线",
+  repo_sanitized: "仓库配置净化",
+  repo_upgraded_to_basic: "仓库 off 已提档至 basic",
+};
+
+export const PYRIGHT_VENV_MODE_LABELS: Record<string, string> = {
+  runtime_venv: "复用运行时环境（venv）",
+  no_venv_fallback: "无依赖环境回退（无 venv）",
+};
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function lookupPyrightLabel(labels: Record<string, string>, value: unknown): string {
+  if ((typeof value !== "string" && typeof value !== "number") || value === "") return "—";
+  const key = String(value);
+  return labels[key] || key;
+}
+
+export function pyrightModeLabel(mode: unknown): string {
+  return lookupPyrightLabel(PYRIGHT_MODE_LABELS, mode);
+}
+
+export function pyrightConfigSourceLabel(configSource: unknown): string {
+  return lookupPyrightLabel(PYRIGHT_CONFIG_SOURCE_LABELS, configSource);
+}
+
+export function pyrightVenvModeLabel(venvMode: unknown): string {
+  return lookupPyrightLabel(PYRIGHT_VENV_MODE_LABELS, venvMode);
+}
+
+// 非阻断侧照 run 包括 Pyright 类型侧照与运行时影子检查，不影响必检与路由判定。
+export function isAdvisorySideRun(run: {
+  type?: string;
+  label?: string;
+  tool_name?: string;
+  coverage?: unknown;
+}): boolean {
+  if (isPyrightRun(run)) return true;
+  const coverage = asRecord(run.coverage);
+  return (
+    coverage.stage_name === "runtime:shadow" ||
+    run.label === "影子检查（不参与审核）" ||
+    run.tool_name === "runtime-shadow"
+  );
+}
+
+export function isPyrightRun(run: { type?: string; label?: string; coverage?: unknown }): boolean {
+  return (
+    run.type === "pyright_typecheck" ||
+    run.label === "静态类型侧照（不参与审核）" ||
+    asRecord(run.coverage).stage_name === "pyright_typecheck"
+  );
+}
+
+export function isPyrightFinding(
+  finding: { metadata?: unknown; run_id?: string },
+  run?: { type?: string; label?: string; coverage?: unknown } | null,
+): boolean {
+  const metadata = asRecord(finding.metadata);
+  if (metadata.check_id === "pyright_typecheck" || metadata.advisory_side_check === true) {
+    return true;
+  }
+  return run ? isPyrightRun(run) : false;
+}
+
+export function isFrameworkBaselineFinding(finding: {
+  source?: string;
+  metadata?: unknown;
+  correlation?: unknown;
+}): boolean {
+  if (finding.source && finding.source !== "dependency") return false;
+  const metadata = asRecord(finding.metadata);
+  if (metadata.origin === "framework" || metadata.framework_baseline === true) return true;
+  return asRecord(asRecord(finding.correlation).dependency).origin === "framework";
 }
 
 export function externalReviewPhaseLabel(phase: string): string {

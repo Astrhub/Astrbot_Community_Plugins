@@ -69,6 +69,7 @@ export const REVIEW_TOOL_LABELS: Record<ReviewToolHealth["name"], string> = {
   egress_observation: "外连行为观测",
   triage_small_llm: "小模型初筛",
   ocr_deep_review: "深度推理复核",
+  pyright_typecheck: "Pyright 类型侧照",
   llm: "LLM 审查（历史）",
   clamav: "ClamAV（已退役）",
   yara: "YARA（历史）",
