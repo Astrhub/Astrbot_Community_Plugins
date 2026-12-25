@@ -2248,82 +2248,105 @@ class StorageManager:
                     updated_at=now,
                 )
 
+            async def ensure_legacy_binding(
+                profile: StorageProfile,
+                purpose: StoragePurpose,
+                existing: StorageProfile | None,
+                label: str,
+            ) -> tuple[bool, StorageBinding | None]:
+                created_driver: Any | None = None
+                registered_on_current = False
+                keep_driver = False
+
+                async def close_created_driver() -> None:
+                    nonlocal created_driver, registered_on_current
+                    if created_driver is None:
+                        return
+                    if registered_on_current and self.repository is repository:
+                        self.service.unregister_profile(profile.id)
+                    registered_on_current = False
+                    await self._close_driver(created_driver)
+                    created_driver = None
+
+                try:
+                    if existing is None:
+                        created_driver = await self._build_driver(profile)
+                        if self.repository is not repository:
+                            return False, None
+                        saved_profile = await repository.upsert_profile(profile)
+                        if self.repository is not repository:
+                            return False, None
+                        self.service.register_profile(saved_profile, created_driver)
+                        registered_on_current = True
+                    elif existing.status == StorageProfileStatus.ACTIVE:
+                        saved_profile = existing
+                        if self._driver_for_profile_or_none(existing.id) is None:
+                            created_driver = await self._build_driver(existing)
+                            if self.repository is not repository:
+                                return False, None
+                            latest = await repository.get_profile(existing.id)
+                            if self.repository is not repository:
+                                return False, None
+                            if latest is None or latest.status != StorageProfileStatus.ACTIVE:
+                                return True, None
+                            saved_profile = latest
+                            self.service.register_profile(saved_profile, created_driver)
+                            registered_on_current = True
+                    else:
+                        return True, None
+
+                    if self.repository is not repository:
+                        return False, None
+                    saved_binding = await repository.upsert_binding(
+                        StorageBinding(
+                            purpose=purpose,
+                            profile_id=saved_profile.id,
+                            generation=1,
+                            updated_by="system",
+                            updated_at=now,
+                        )
+                    )
+                    if self.repository is not repository:
+                        return False, None
+                    self.service.set_binding(saved_binding)
+                    if self.repository is not repository:
+                        return False, None
+                    keep_driver = True
+                    return True, saved_binding
+                except Exception as exc:
+                    if self.repository is not repository:
+                        return False, None
+                    LOGGER.warning("Skipping legacy %s bootstrap: %s", label, exc)
+                    return True, None
+                finally:
+                    if not keep_driver:
+                        await close_created_driver()
+
             if q_profile is not None and q_binding is None:
                 existing_q = await repository.get_profile(q_profile.id)
                 if self.repository is not repository:
                     return False
-                if existing_q is None:
-                    try:
-                        driver_q = await self._build_driver(q_profile)
-                        if self.repository is not repository:
-                            await self._close_driver(driver_q)
-                            if self.repository is not repository:
-                                return False
-                            return False
-                        if self.repository is not repository:
-                            return False
-                        saved_q = await repository.upsert_profile(q_profile)
-                        if self.repository is not repository:
-                            return False
-                        self.service.register_profile(saved_q, driver_q)
-                        if self.repository is not repository:
-                            return False
-                        saved_qb = await repository.upsert_binding(
-                            StorageBinding(
-                                purpose=StoragePurpose.ARTIFACT_QUARANTINE,
-                                profile_id=saved_q.id,
-                                generation=1,
-                                updated_by="system",
-                                updated_at=now,
-                            )
-                        )
-                        if self.repository is not repository:
-                            return False
-                        self.service.set_binding(saved_qb)
-                        q_binding = saved_qb
-                    except Exception as exc:
-                        if self.repository is not repository:
-                            return False
-                        LOGGER.warning("Skipping legacy quarantine profile bootstrap: %s", exc)
+                current, q_binding = await ensure_legacy_binding(
+                    q_profile,
+                    StoragePurpose.ARTIFACT_QUARANTINE,
+                    existing_q,
+                    "quarantine",
+                )
+                if not current:
+                    return False
 
             if p_profile is not None and p_binding is None:
                 existing_p = await repository.get_profile(p_profile.id)
                 if self.repository is not repository:
                     return False
-                if existing_p is None:
-                    try:
-                        driver_p = await self._build_driver(p_profile)
-                        if self.repository is not repository:
-                            await self._close_driver(driver_p)
-                            if self.repository is not repository:
-                                return False
-                            return False
-                        if self.repository is not repository:
-                            return False
-                        saved_p = await repository.upsert_profile(p_profile)
-                        if self.repository is not repository:
-                            return False
-                        self.service.register_profile(saved_p, driver_p)
-                        if self.repository is not repository:
-                            return False
-                        saved_pb = await repository.upsert_binding(
-                            StorageBinding(
-                                purpose=StoragePurpose.ARTIFACT_PUBLISHED,
-                                profile_id=saved_p.id,
-                                generation=1,
-                                updated_by="system",
-                                updated_at=now,
-                            )
-                        )
-                        if self.repository is not repository:
-                            return False
-                        self.service.set_binding(saved_pb)
-                        p_binding = saved_pb
-                    except Exception as exc:
-                        if self.repository is not repository:
-                            return False
-                        LOGGER.warning("Skipping legacy published profile bootstrap: %s", exc)
-
+                current, p_binding = await ensure_legacy_binding(
+                    p_profile,
+                    StoragePurpose.ARTIFACT_PUBLISHED,
+                    existing_p,
+                    "published",
+                )
+                if not current:
+                    return False
         # Idempotently backfill pre-existing files on legacy profiles into market_storage_objects.
         if q_binding is not None and q_binding.profile_id == LEGACY_QUARANTINE_PROFILE_ID:
             legacy_q = await repository.get_profile(LEGACY_QUARANTINE_PROFILE_ID)

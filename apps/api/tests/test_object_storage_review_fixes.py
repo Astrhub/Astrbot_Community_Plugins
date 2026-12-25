@@ -22,6 +22,7 @@ from app.object_storage import (
     LocalFilesystemDriver,
     ObjectStorageService,
     create_object_storage_repository,
+    ObjectStorageError,
     StorageBackend,
     StorageBinding,
     StorageMigration,
@@ -1401,6 +1402,382 @@ def test_initialize_rebind_during_pending_recovery_preserves_new_object(tmp_path
         assert stored_new_object.key == "new.zip"
         assert manager._initialized is True
         assert manager.service.get_object_record(same_object_id) == new_object
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("failure_mode", ["profile_error", "profile_rebind", "binding_rebind"])
+def test_legacy_bootstrap_closes_created_driver_on_failure_or_rebind(
+    tmp_path: Path,
+    failure_mode: str,
+) -> None:
+    """Legacy bootstrap closes a newly built driver on errors and store rebinding."""
+
+    class ObservableDriver:
+        def __init__(self, profile: StorageProfile) -> None:
+            self.profile_id = profile.id
+            self.backend = profile.backend
+            self.close_calls = 0
+
+        async def close(self) -> None:
+            self.close_calls += 1
+
+    async def scenario() -> None:
+        store = InMemoryMarketStore()
+        settings = load_settings(
+            {
+                "ARTIFACTS_ENABLED": "true",
+                "ARTIFACT_STORAGE_BACKEND": "local",
+                "ARTIFACT_LOCAL_ROOT": str(tmp_path / "legacy-artifacts"),
+                "OAUTH_CREDENTIAL_KEY": "legacy-driver-cleanup-key",
+            }
+        )
+        manager = StorageManager(store=store, settings=settings)
+        repository = manager.repository
+        drivers: list[ObservableDriver] = []
+
+        async def build_driver(profile: StorageProfile) -> ObservableDriver:
+            driver = ObservableDriver(profile)
+            drivers.append(driver)
+            return driver
+
+        manager._build_driver = build_driver  # type: ignore[method-assign]
+
+        if failure_mode == "profile_error":
+
+            async def fail_upsert_profile(profile: StorageProfile) -> StorageProfile:
+                raise RuntimeError("profile bootstrap failed")
+
+            repository.upsert_profile = fail_upsert_profile  # type: ignore[method-assign]
+            assert await manager._ensure_legacy_artifact_profiles(repository) is True
+        elif failure_mode == "profile_rebind":
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            original_upsert_profile = repository.upsert_profile
+
+            async def block_upsert_profile(profile: StorageProfile) -> StorageProfile:
+                entered.set()
+                await release.wait()
+                return await original_upsert_profile(profile)
+
+            repository.upsert_profile = block_upsert_profile  # type: ignore[method-assign]
+            bootstrap_task = asyncio.create_task(
+                manager._ensure_legacy_artifact_profiles(repository)
+            )
+            await entered.wait()
+            manager.rebind_store(store)
+            release.set()
+            assert await bootstrap_task is False
+        else:
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            original_upsert_binding = repository.upsert_binding
+
+            async def block_upsert_binding(binding: StorageBinding) -> StorageBinding:
+                entered.set()
+                await release.wait()
+                return await original_upsert_binding(binding)
+
+            repository.upsert_binding = block_upsert_binding  # type: ignore[method-assign]
+            bootstrap_task = asyncio.create_task(
+                manager._ensure_legacy_artifact_profiles(repository)
+            )
+            await entered.wait()
+            manager.rebind_store(store)
+            release.set()
+            assert await bootstrap_task is False
+
+        assert drivers
+        assert all(driver.close_calls == 1 for driver in drivers)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("failure_stage", ["profile", "binding"])
+def test_legacy_bootstrap_propagates_cancellation_after_closing_driver(
+    tmp_path: Path,
+    failure_stage: str,
+) -> None:
+    """Legacy bootstrap closes and unregisters a driver before propagating cancellation."""
+
+    class ObservableDriver:
+        def __init__(self, profile: StorageProfile) -> None:
+            self.profile_id = profile.id
+            self.backend = profile.backend
+            self.close_calls = 0
+
+        async def close(self) -> None:
+            self.close_calls += 1
+
+    async def scenario() -> None:
+        settings = load_settings(
+            {
+                "ARTIFACTS_ENABLED": "true",
+                "ARTIFACT_STORAGE_BACKEND": "local",
+                "ARTIFACT_LOCAL_ROOT": str(tmp_path / "legacy-artifacts"),
+                "OAUTH_CREDENTIAL_KEY": "legacy-cancel-cleanup-key",
+            }
+        )
+        manager = StorageManager(store=InMemoryMarketStore(), settings=settings)
+        repository = manager.repository
+        drivers: list[ObservableDriver] = []
+
+        async def build_driver(profile: StorageProfile) -> ObservableDriver:
+            driver = ObservableDriver(profile)
+            drivers.append(driver)
+            return driver
+
+        manager._build_driver = build_driver  # type: ignore[method-assign]
+
+        if failure_stage == "profile":
+
+            async def cancel_upsert_profile(profile: StorageProfile) -> StorageProfile:
+                raise asyncio.CancelledError()
+
+            repository.upsert_profile = cancel_upsert_profile  # type: ignore[method-assign]
+        else:
+
+            async def cancel_upsert_binding(binding: StorageBinding) -> StorageBinding:
+                raise asyncio.CancelledError()
+
+            repository.upsert_binding = cancel_upsert_binding  # type: ignore[method-assign]
+
+        with pytest.raises(asyncio.CancelledError):
+            await manager._ensure_legacy_artifact_profiles(repository)
+
+        assert len(drivers) == 1
+        assert drivers[0].close_calls == 1
+        assert manager.service.list_profiles() == []
+
+    asyncio.run(scenario())
+
+
+def test_legacy_binding_exception_finishes_initialize_without_registered_profile(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A legacy binding error is logged and cleaned up without failing initialization."""
+
+    class ObservableDriver:
+        def __init__(self, profile: StorageProfile) -> None:
+            self.profile_id = profile.id
+            self.backend = profile.backend
+            self.close_calls = 0
+
+        async def close(self) -> None:
+            self.close_calls += 1
+
+    async def scenario() -> list[ObservableDriver]:
+        settings = load_settings(
+            {
+                "ARTIFACTS_ENABLED": "true",
+                "ARTIFACT_STORAGE_BACKEND": "local",
+                "ARTIFACT_LOCAL_ROOT": str(tmp_path / "legacy-artifacts"),
+                "OAUTH_CREDENTIAL_KEY": "legacy-binding-error-key",
+            }
+        )
+        manager = StorageManager(store=InMemoryMarketStore(), settings=settings)
+        repository = manager.repository
+        drivers: list[ObservableDriver] = []
+
+        async def build_driver(profile: StorageProfile) -> ObservableDriver:
+            driver = ObservableDriver(profile)
+            drivers.append(driver)
+            return driver
+
+        async def fail_upsert_binding(binding: StorageBinding) -> StorageBinding:
+            raise RuntimeError("binding bootstrap failed")
+
+        async def skip_service_sync(expected_repository: Any | None = None) -> bool:
+            return True
+
+        manager._build_driver = build_driver  # type: ignore[method-assign]
+        repository.upsert_binding = fail_upsert_binding  # type: ignore[method-assign]
+        manager._sync_service_from_repository = skip_service_sync  # type: ignore[method-assign]
+
+        await manager.initialize()
+
+        assert manager._initialized is True
+        assert manager.service.list_profiles() == []
+        return drivers
+
+    with caplog.at_level("WARNING"):
+        drivers = asyncio.run(scenario())
+
+    assert len(drivers) == 2
+    assert all(driver.close_calls == 1 for driver in drivers)
+    assert (
+        caplog.messages.count("Skipping legacy quarantine bootstrap: binding bootstrap failed") == 1
+    )
+    assert (
+        caplog.messages.count("Skipping legacy published bootstrap: binding bootstrap failed") == 1
+    )
+
+
+def test_initialize_registers_and_binds_existing_active_legacy_profiles(
+    tmp_path: Path,
+) -> None:
+    """Initialization rebuilds missing drivers for active legacy profiles before binding them."""
+
+    class ObservableDriver:
+        def __init__(self, profile: StorageProfile) -> None:
+            self.profile_id = profile.id
+            self.backend = profile.backend
+
+    async def scenario() -> None:
+        settings = load_settings(
+            {
+                "ARTIFACTS_ENABLED": "true",
+                "ARTIFACT_STORAGE_BACKEND": "local",
+                "ARTIFACT_LOCAL_ROOT": str(tmp_path / "legacy-artifacts"),
+                "OAUTH_CREDENTIAL_KEY": "legacy-active-driver-key",
+            }
+        )
+        manager = StorageManager(store=InMemoryMarketStore(), settings=settings)
+        for profile_id, name, root in (
+            (
+                "legacy-market-quarantine",
+                "Legacy Quarantine",
+                tmp_path / "quarantine",
+            ),
+            (
+                "legacy-market-published",
+                "Legacy Published",
+                tmp_path / "published",
+            ),
+        ):
+            await manager.repository.upsert_profile(
+                StorageProfile(
+                    id=profile_id,
+                    name=name,
+                    backend=StorageBackend.LOCAL,
+                    status=StorageProfileStatus.ACTIVE,
+                    config={"mode": "filesystem", "root": str(root)},
+                    legacy=True,
+                )
+            )
+
+        built: list[ObservableDriver] = []
+
+        async def build_driver(profile: StorageProfile) -> ObservableDriver:
+            driver = ObservableDriver(profile)
+            built.append(driver)
+            return driver
+
+        manager._build_driver = build_driver  # type: ignore[method-assign]
+
+        async def skip_service_sync(expected_repository: Any | None = None) -> bool:
+            return True
+
+        manager._sync_service_from_repository = skip_service_sync  # type: ignore[method-assign]
+        await manager.initialize()
+
+        assert manager._initialized is True
+        assert {driver.profile_id for driver in built} == {
+            "legacy-market-quarantine",
+            "legacy-market-published",
+        }
+        for purpose, profile_id in (
+            (StoragePurpose.ARTIFACT_QUARANTINE, "legacy-market-quarantine"),
+            (StoragePurpose.ARTIFACT_PUBLISHED, "legacy-market-published"),
+        ):
+            binding = await manager.repository.get_binding(purpose)
+            assert binding is not None
+            assert binding.profile_id == profile_id
+            assert manager.service.driver_for_profile(profile_id).profile_id == profile_id
+            assert manager.service.driver_for_purpose(purpose).profile_id == profile_id
+
+    asyncio.run(scenario())
+
+
+def test_initialize_retries_legacy_bindings_after_rebind_during_profile_bootstrap(
+    tmp_path: Path,
+) -> None:
+    """Rebinding after a legacy profile write retries and creates both purpose bindings."""
+
+    async def scenario() -> None:
+        store = InMemoryMarketStore()
+        settings = load_settings(
+            {
+                "ARTIFACTS_ENABLED": "true",
+                "ARTIFACT_STORAGE_BACKEND": "local",
+                "ARTIFACT_LOCAL_ROOT": str(tmp_path / "legacy-artifacts"),
+                "OAUTH_CREDENTIAL_KEY": "legacy-rebind-bootstrap-key",
+            }
+        )
+        manager = StorageManager(store=store, settings=settings)
+        repository = manager.repository
+        original_upsert_profile = repository.upsert_profile
+        rebound = False
+
+        async def upsert_profile_then_rebind(profile: StorageProfile) -> StorageProfile:
+            nonlocal rebound
+            saved_profile = await original_upsert_profile(profile)
+            if not rebound:
+                rebound = True
+                manager.rebind_store(store)
+            return saved_profile
+
+        repository.upsert_profile = upsert_profile_then_rebind  # type: ignore[method-assign]
+
+        await manager.initialize()
+
+        assert rebound is True
+        for purpose, profile_id in (
+            (StoragePurpose.ARTIFACT_QUARANTINE, "legacy-market-quarantine"),
+            (StoragePurpose.ARTIFACT_PUBLISHED, "legacy-market-published"),
+        ):
+            binding = await manager.repository.get_binding(purpose)
+            assert binding is not None
+            assert binding.profile_id == profile_id
+            assert manager.service.driver_for_purpose(purpose).profile_id == profile_id
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "status",
+    [StorageProfileStatus.RETIRED, StorageProfileStatus.REMOVED],
+)
+def test_legacy_retired_or_removed_profiles_are_not_rebound(
+    tmp_path: Path,
+    status: StorageProfileStatus,
+) -> None:
+    """Legacy profiles that are no longer active stay unbound during bootstrap."""
+
+    async def scenario() -> None:
+        settings = load_settings(
+            {
+                "ARTIFACTS_ENABLED": "true",
+                "ARTIFACT_STORAGE_BACKEND": "local",
+                "ARTIFACT_LOCAL_ROOT": str(tmp_path / "legacy-artifacts"),
+                "OAUTH_CREDENTIAL_KEY": "legacy-retired-bootstrap-key",
+            }
+        )
+        manager = StorageManager(store=InMemoryMarketStore(), settings=settings)
+        for profile_id, name in (
+            ("legacy-market-quarantine", "Legacy Quarantine"),
+            ("legacy-market-published", "Legacy Published"),
+        ):
+            await manager.repository.upsert_profile(
+                StorageProfile(
+                    id=profile_id,
+                    name=name,
+                    backend=StorageBackend.LOCAL,
+                    status=status,
+                    config={"mode": "filesystem", "root": str(tmp_path / profile_id)},
+                    legacy=True,
+                )
+            )
+
+        assert await manager._ensure_legacy_artifact_profiles(manager.repository) is True
+        for purpose in (
+            StoragePurpose.ARTIFACT_QUARANTINE,
+            StoragePurpose.ARTIFACT_PUBLISHED,
+        ):
+            assert await manager.repository.get_binding(purpose) is None
+            with pytest.raises(ObjectStorageError, match="No storage profile bound"):
+                manager.service.driver_for_purpose(purpose)
 
     asyncio.run(scenario())
 
