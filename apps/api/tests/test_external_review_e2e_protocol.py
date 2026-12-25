@@ -962,14 +962,22 @@ def test_e2e_migrations_idempotent_and_legacy_read_only_compatibility(
             await admin_conn.execute(SCHEMA_SQL)
 
             migrations = discover_schema_migrations()
-            assert [item.version for item in migrations[-3:]] == [
+            external_review_index = next(
+                index
+                for index, item in enumerate(migrations)
+                if item.version == "20261219_027_external_review_requests"
+            )
+            assert [item.version for item in migrations[external_review_index:]] == [
                 "20261219_027_external_review_requests",
                 "20261219_028_author_rereview_modes",
                 "20261225_029_pyright_and_review_extensions",
+                "20261226_030_worker_idle_perf_and_storage_revision",
             ]
             # First upgrade schema up to 026 and seed legacy records.
-            applied_pre = await apply_schema_migrations(admin_conn, migrations[:-3])
-            assert applied_pre == [item.version for item in migrations[:-3]]
+            applied_pre = await apply_schema_migrations(
+                admin_conn, migrations[:external_review_index]
+            )
+            assert applied_pre == [item.version for item in migrations[:external_review_index]]
 
             await admin_conn.execute(
                 """
@@ -1091,11 +1099,12 @@ def test_e2e_migrations_idempotent_and_legacy_read_only_compatibility(
                 """
             )
 
-            # Incremental upgrade to 027 + 028 + 029, then verify full repeat idempotency.
+            # Incremental upgrade to 027 through 030, then verify full repeat idempotency.
             assert await apply_schema_migrations(admin_conn, migrations) == [
                 "20261219_027_external_review_requests",
                 "20261219_028_author_rereview_modes",
                 "20261225_029_pyright_and_review_extensions",
+                "20261226_030_worker_idle_perf_and_storage_revision",
             ]
             assert await apply_schema_migrations(admin_conn, migrations) == []
             assert await apply_schema_migrations(admin_conn) == []

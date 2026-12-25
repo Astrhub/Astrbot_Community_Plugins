@@ -174,6 +174,7 @@ def test_artifact_foundation_migration_declares_required_schema() -> None:
         "20261219_027_external_review_requests",
         "20261219_028_author_rereview_modes",
         "20261225_029_pyright_and_review_extensions",
+        "20261226_030_worker_idle_perf_and_storage_revision",
     ]
     sql = migrations[0].sql
     for table in (
@@ -347,6 +348,7 @@ async def run_artifact_migrations(database_url: str) -> None:
             "20261219_027_external_review_requests",
             "20261219_028_author_rereview_modes",
             "20261225_029_pyright_and_review_extensions",
+            "20261226_030_worker_idle_perf_and_storage_revision",
         ]
         assert second == []
         table_names = await connection.fetch(
@@ -644,9 +646,11 @@ def test_author_rereview_modes_migration_declares_mode_and_hash_checks() -> None
 
 def test_pyright_review_extensions_migration_029_widens_only_run_types() -> None:
     migrations = discover_schema_migrations()
-    last = migrations[-1]
-    assert last.version == "20261225_029_pyright_and_review_extensions"
-    sql = last.sql
+    migration_029 = next(
+        item for item in migrations if item.version == "20261225_029_pyright_and_review_extensions"
+    )
+    assert migration_029.version == "20261225_029_pyright_and_review_extensions"
+    sql = migration_029.sql
     assert "DROP CONSTRAINT IF EXISTS review_runs_type_check" in sql
     assert "ADD CONSTRAINT review_runs_type_check" in sql
     assert "'pyright_typecheck'" in sql
@@ -673,3 +677,24 @@ def test_pyright_review_extensions_migration_029_widens_only_run_types() -> None
     assert "ADD COLUMN" not in sql
     assert "DROP TABLE" not in sql
     assert "artifact_jobs" not in sql
+
+
+def test_worker_idle_perf_migration_030_declares_revision_trigger_and_indexes() -> None:
+    migrations = discover_schema_migrations()
+    migration = migrations[-1]
+
+    assert migration.version == "20261226_030_worker_idle_perf_and_storage_revision"
+    sql = migration.sql
+    assert "CREATE TABLE IF NOT EXISTS market_storage_objects_meta" in sql
+    assert "CREATE OR REPLACE FUNCTION market_storage_objects_bump_revision()" in sql
+    assert "TG_TABLE_SCHEMA" in sql
+    assert "current_schema()" in sql
+    assert "CREATE TRIGGER market_storage_objects_revision_trg" in sql
+    assert "BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE ON %I.market_storage_objects" in sql
+    for index in (
+        "artifact_jobs_running_lease_idx",
+        "outbox_events_running_lease_idx",
+        "review_worker_heartbeats_expires_idx",
+        "external_review_reports_retention_idx",
+    ):
+        assert f"CREATE INDEX IF NOT EXISTS {index}" in sql

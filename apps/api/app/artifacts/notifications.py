@@ -212,6 +212,9 @@ class ArtifactNotificationDispatcher:
         self.store = store
 
     async def run_once(self, limit: int = 10) -> int:
+        has_pending = getattr(self.repository, "has_pending_outbox", None)
+        if callable(has_pending) and not await has_pending():
+            return 0
         events = await self.repository.claim_outbox(
             self.worker_id,
             limit,

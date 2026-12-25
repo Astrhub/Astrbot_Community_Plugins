@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
@@ -955,3 +956,86 @@ def test_p2_2_profile_update_resets_probe_fields_and_preserves_secret_on_failure
     )
     assert forbidden.status_code == 400, forbidden.text
     assert forbidden.json()["code"] == "local_root_inside_forbidden"
+
+
+def test_storage_manager_skips_unchanged_object_record_scans() -> None:
+    async def scenario() -> None:
+        store = InMemoryMarketStore()
+        settings = load_settings({"OAUTH_CREDENTIAL_KEY": "revision-test-key-123456"})
+        manager = StorageManager(store=store, settings=settings)
+        manager._initialized = True
+        repository = manager.repository
+        original_list_objects = repository.list_objects
+        list_calls = 0
+
+        async def counted_list_objects(*args: Any, **kwargs: Any) -> list[StorageObjectRecord]:
+            nonlocal list_calls
+            list_calls += 1
+            return await original_list_objects(*args, **kwargs)
+
+        repository.list_objects = counted_list_objects  # type: ignore[method-assign]
+        record = StorageObjectRecord(
+            id="revision-object",
+            purpose=StoragePurpose.ARTIFACT_PUBLISHED,
+            profile_id="revision-profile",
+            backend="local",
+            namespace="",
+            key="revision.zip",
+            size_bytes=1,
+            sha256="a" * 64,
+            content_type="application/zip",
+            status=StorageObjectStatus.ACTIVE,
+            created_at="2026-01-01T00:00:00Z",
+            updated_at="2026-01-01T00:00:00Z",
+        )
+
+        await manager.refresh()
+        await manager.refresh()
+        assert list_calls == 1
+
+        await repository.upsert_object(record)
+        await manager.refresh()
+        assert list_calls == 2
+        assert manager.service.get_object_record(record.id) == record
+
+        metadata_update = replace(
+            record,
+            key="revision-updated.zip",
+            sha256="b" * 64,
+            updated_at=record.updated_at,
+        )
+        await repository.upsert_object(metadata_update)
+        await manager.refresh()
+        assert list_calls == 3
+        assert manager.service.get_object_record(record.id) == metadata_update
+
+        await repository.delete_object_record(record.id)
+        await repository.upsert_object(metadata_update)
+        await manager.refresh()
+        assert list_calls == 4
+        assert manager.service.get_object_record(record.id) == metadata_update
+
+        previous_revision = manager._objects_revision
+        failed_update = replace(
+            metadata_update,
+            content_type="application/octet-stream",
+            updated_at=metadata_update.updated_at,
+        )
+        await repository.upsert_object(failed_update)
+
+        async def failing_list_objects(*args: Any, **kwargs: Any) -> list[StorageObjectRecord]:
+            nonlocal list_calls
+            list_calls += 1
+            raise RuntimeError("object scan failed")
+
+        repository.list_objects = failing_list_objects  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="object scan failed"):
+            await manager.refresh()
+        assert manager._objects_revision == previous_revision
+
+        repository.list_objects = counted_list_objects  # type: ignore[method-assign]
+        await manager.refresh()
+        assert list_calls == 6
+        assert manager.service.get_object_record(record.id) == failed_update
+
+    asyncio.run(scenario())

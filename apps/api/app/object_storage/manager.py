@@ -108,6 +108,7 @@ class StorageManager:
         self._initialized = False
         self._migration_lock = asyncio.Lock()
         self._refresh_lock = asyncio.Lock()
+        self._objects_revision: int | None = None
 
     def update_settings(self, settings: Settings) -> None:
         self.settings = settings
@@ -118,6 +119,7 @@ class StorageManager:
         self.service.reset()
         self.service.repository = self.repository
         self._initialized = False
+        self._objects_revision = None
 
     async def initialize(self) -> None:
         if self._initialized:
@@ -170,7 +172,12 @@ class StorageManager:
                 await self._close_and_unregister_driver(profile.id)
 
         self.service.replace_bindings(await self.repository.list_bindings())
-        self.service.replace_object_records(await self.repository.list_objects())
+        get_revision = getattr(self.repository, "get_objects_revision", None)
+        revision = await get_revision() if callable(get_revision) else None
+        if get_revision is None or revision != self._objects_revision:
+            records = await self.repository.list_objects()
+            self.service.replace_object_records(records)
+            self._objects_revision = revision
 
     async def _recover_running_migrations(self) -> None:
         migrations = await self.repository.list_migrations(
@@ -1228,6 +1235,7 @@ class StorageManager:
                 obj_id = existing.id if existing is not None else f"stobj_{secrets.token_hex(12)}"
                 if not public_url and migration.purpose in PUBLIC_PURPOSES:
                     public_url = f"/v1/storage/public/{obj_id}"
+                self._objects_revision = None
                 existing = await self.repository.upsert_object(
                     StorageObjectRecord(
                         id=obj_id,
@@ -1321,6 +1329,7 @@ class StorageManager:
             try:
                 driver = self.service.driver_for_profile(record.profile_id)
             except ObjectStorageError:
+                self._objects_revision = None
                 await self.repository.delete_object_record(record.id)
                 deleted += 1
                 continue
@@ -1332,6 +1341,7 @@ class StorageManager:
                 )
                 continue
             if stat is None:
+                self._objects_revision = None
                 await self.repository.delete_object_record(record.id)
                 deleted += 1
                 continue
@@ -1344,6 +1354,7 @@ class StorageManager:
             )
             if not public_url and record.purpose in PUBLIC_PURPOSES:
                 public_url = f"/v1/storage/public/{record.id}"
+            self._objects_revision = None
             await self.repository.upsert_object(
                 StorageObjectRecord(
                     id=record.id,
@@ -1554,6 +1565,7 @@ class StorageManager:
                 public_url="",
                 updated_at=utc_now_iso(),
             )
+            self._objects_revision = None
             await self.repository.upsert_object(deleted)
             self.service.cache_object_record(deleted)
             reconciled += 1
@@ -1798,6 +1810,7 @@ class StorageManager:
         now: str,
     ) -> str:
         deleted = replace(current, status=StorageObjectStatus.DELETED, updated_at=now)
+        self._objects_revision = None
         await self.repository.upsert_object(deleted)
         self.service.cache_object_record(deleted)
         if migration.purpose in PUBLIC_PURPOSES:
@@ -1954,6 +1967,7 @@ class StorageManager:
                 created_at=current.created_at,
                 updated_at=now,
             )
+            self._objects_revision = None
             await self.repository.upsert_object(updated_object)
             self.service.cache_object_record(updated_object)
 
@@ -2248,6 +2262,7 @@ class StorageManager:
                 object_id = f"stobj_{secrets.token_hex(12)}"
                 if not public_url and purpose in PUBLIC_PURPOSES:
                     public_url = f"/v1/storage/public/{object_id}"
+                self._objects_revision = None
                 await self.repository.upsert_object(
                     StorageObjectRecord(
                         id=object_id,

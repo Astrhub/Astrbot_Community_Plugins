@@ -573,6 +573,9 @@ class ArtifactRepository(Protocol):
     async def supersede_jobs(self, artifact_id: str, job_ids: Sequence[str]) -> int:
         """Mark terminal jobs as superseded and release their idempotency keys."""
 
+    async def has_runnable_jobs(self, now: datetime | None = None) -> bool:
+        """Return whether any job currently satisfies the claim predicate."""
+
     async def claim_jobs(
         self, worker_id: str, limit: int, lease_seconds: int
     ) -> list[dict[str, Any]]:
@@ -729,6 +732,9 @@ class ArtifactRepository(Protocol):
 
     async def list_pending_outbox(self, limit: int) -> list[dict[str, Any]]:
         """List queued or failed outbox events in creation order."""
+
+    async def has_pending_outbox(self, now: datetime | None = None) -> bool:
+        """Return whether any outbox event currently satisfies the claim predicate."""
 
     async def claim_outbox(
         self, worker_id: str, limit: int, lease_seconds: int
@@ -1969,6 +1975,34 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
         )
         return len(rows)
 
+    async def has_runnable_jobs(self, now: datetime | None = None) -> bool:
+        """Return whether any job currently satisfies the claim predicate."""
+        time_sql = "now()" if now is None else "$1::timestamptz"
+        args = () if now is None else (now,)
+        row = await self._pool().fetchrow(
+            f"""
+            SELECT (
+                EXISTS (
+                    SELECT 1
+                      FROM artifact_jobs
+                     WHERE attempts < max_attempts
+                       AND status = 'queued'
+                       AND available_at <= {time_sql}
+                )
+                OR EXISTS (
+                    SELECT 1
+                      FROM artifact_jobs
+                     WHERE attempts < max_attempts
+                       AND status = 'running'
+                       AND lease_expires_at IS NOT NULL
+                       AND lease_expires_at <= {time_sql}
+                )
+            ) AS has_runnable
+            """,
+            *args,
+        )
+        return bool(row["has_runnable"])
+
     async def claim_jobs(
         self, worker_id: str, limit: int, lease_seconds: int
     ) -> list[dict[str, Any]]:
@@ -1980,7 +2014,11 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                  WHERE attempts < max_attempts
                    AND (
                        (status = 'queued' AND available_at <= now())
-                       OR (status = 'running' AND lease_expires_at < now())
+                       OR (
+                           status = 'running'
+                           AND lease_expires_at IS NOT NULL
+                           AND lease_expires_at <= now()
+                       )
                    )
               ORDER BY available_at, created_at
                  FOR UPDATE SKIP LOCKED
@@ -3165,6 +3203,33 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
         )
         return [_record(row) for row in rows]
 
+    async def has_pending_outbox(self, now: datetime | None = None) -> bool:
+        """Return whether any outbox event currently satisfies the claim predicate."""
+        time_sql = "now()" if now is None else "$1::timestamptz"
+        args = () if now is None else (now,)
+        row = await self._pool().fetchrow(
+            f"""
+            SELECT (
+                EXISTS (
+                    SELECT 1
+                      FROM outbox_events
+                     WHERE attempts < 5
+                       AND status IN ('queued', 'failed')
+                       AND available_at <= {time_sql}
+                )
+                OR EXISTS (
+                    SELECT 1
+                      FROM outbox_events
+                     WHERE attempts < 5
+                       AND status = 'running'
+                       AND lease_expires_at < {time_sql}
+                )
+            ) AS has_pending
+            """,
+            *args,
+        )
+        return bool(row["has_pending"])
+
     async def claim_outbox(
         self, worker_id: str, limit: int, lease_seconds: int
     ) -> list[dict[str, Any]]:
@@ -4083,6 +4148,25 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
                 changed += 1
         return changed
 
+    async def has_runnable_jobs(self, now: datetime | None = None) -> bool:
+        """Return whether any job currently satisfies the claim predicate."""
+        current_time = now or datetime.now(UTC)
+        for job in self.jobs.values():
+            if job["attempts"] >= job["max_attempts"]:
+                continue
+            if (
+                job["status"] == JobStatus.QUEUED.value
+                and _parse_time(job["available_at"]) <= current_time
+            ):
+                return True
+            if (
+                job["status"] == JobStatus.RUNNING.value
+                and job.get("lease_expires_at")
+                and _parse_time(job["lease_expires_at"]) <= current_time
+            ):
+                return True
+        return False
+
     async def claim_jobs(
         self, worker_id: str, limit: int, lease_seconds: int
     ) -> list[dict[str, Any]]:
@@ -4092,7 +4176,7 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
             for job in self.jobs.values():
                 available = _parse_time(job["available_at"]) <= now
                 expired = job["status"] == "running" and (
-                    not job["lease_expires_at"] or _parse_time(job["lease_expires_at"]) < now
+                    job["lease_expires_at"] and _parse_time(job["lease_expires_at"]) <= now
                 )
                 if job["attempts"] < job["max_attempts"] and (
                     (job["status"] == "queued" and available) or expired
@@ -5106,6 +5190,25 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
         items.sort(key=lambda item: item["created_at"])
         return deepcopy(items[:limit])
 
+    async def has_pending_outbox(self, now: datetime | None = None) -> bool:
+        """Return whether any outbox event currently satisfies the claim predicate."""
+        current_time = now or datetime.now(UTC)
+        for event in self.outbox.values():
+            if event["attempts"] >= 5:
+                continue
+            if (
+                event["status"] in {"queued", "failed"}
+                and _parse_time(event["available_at"]) <= current_time
+            ):
+                return True
+            if (
+                event["status"] == "running"
+                and event.get("lease_expires_at")
+                and _parse_time(event["lease_expires_at"]) < current_time
+            ):
+                return True
+        return False
+
     async def claim_outbox(
         self, worker_id: str, limit: int, lease_seconds: int
     ) -> list[dict[str, Any]]:
@@ -5115,8 +5218,7 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
             for event in self.outbox.values():
                 available = _parse_time(event["available_at"]) <= now
                 expired = event["status"] == "running" and (
-                    not event.get("lease_expires_at")
-                    or _parse_time(event["lease_expires_at"]) < now
+                    event.get("lease_expires_at") and _parse_time(event["lease_expires_at"]) < now
                 )
                 if event["attempts"] < 5 and (
                     (event["status"] in {"queued", "failed"} and available) or expired

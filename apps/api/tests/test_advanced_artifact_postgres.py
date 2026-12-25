@@ -27,6 +27,17 @@ from app.schema_migrations import (
     discover_schema_migrations,
 )
 from app.store import SCHEMA_SQL
+from app.config import load_settings
+from app.object_storage.manager import StorageManager
+from app.object_storage.models import (
+    StorageBackend,
+    StorageObjectRecord,
+    StorageObjectStatus,
+    StorageProfile,
+    StorageProfileStatus,
+    StoragePurpose,
+)
+from app.object_storage.repository import PgObjectStorageRepository
 
 
 class ConnectionLease(AbstractAsyncContextManager[asyncpg.Connection]):
@@ -2499,3 +2510,388 @@ async def _run_correlation_parity_scenario(url: str) -> None:
     finally:
         await transaction.rollback()
         await connection.close()
+
+
+def test_worker_idle_perf_revision_and_predicates_against_postgres() -> None:
+    asyncio.run(run_worker_idle_perf_revision_scenario(database_url()))
+
+
+async def run_worker_idle_perf_revision_scenario(url: str) -> None:
+    connection, transaction = await begin_isolated_schema(url)
+    try:
+        await apply_schema_migrations(connection, discover_schema_migrations())
+        repository_store = RepositoryStore(connection)
+        object_repository = PgObjectStorageRepository(repository_store)
+        artifact_repository = PgArtifactRepository(repository_store)
+        await object_repository.upsert_profile(
+            StorageProfile(
+                id="pg-revision-profile",
+                name="PG revision fixture",
+                backend=StorageBackend.LOCAL,
+                status=StorageProfileStatus.RETIRED,
+            )
+        )
+        manager = StorageManager(
+            store=repository_store,
+            settings=load_settings({"OAUTH_CREDENTIAL_KEY": "pg-revision-test-key"}),
+            repository=object_repository,
+        )
+        manager._initialized = True
+        original_list_objects = object_repository.list_objects
+        list_calls = 0
+
+        async def counted_list_objects(*args: Any, **kwargs: Any) -> list[StorageObjectRecord]:
+            nonlocal list_calls
+            list_calls += 1
+            return await original_list_objects(*args, **kwargs)
+
+        object_repository.list_objects = counted_list_objects  # type: ignore[method-assign]
+        rev_initial = await object_repository.get_objects_revision()
+        assert rev_initial == 1
+        await manager.refresh()
+        await manager.refresh()
+        assert list_calls == 1
+
+        record = StorageObjectRecord(
+            id="pg-revision-object",
+            purpose=StoragePurpose.ARTIFACT_PUBLISHED,
+            profile_id="pg-revision-profile",
+            backend="local",
+            namespace="",
+            key="initial.zip",
+            size_bytes=1,
+            sha256="a" * 64,
+            content_type="application/zip",
+            status=StorageObjectStatus.ACTIVE,
+        )
+        await object_repository.upsert_object(record)
+        rev_after_insert = await object_repository.get_objects_revision()
+        assert rev_after_insert > rev_initial
+        await manager.refresh()
+        assert list_calls == 2
+        assert manager.service.get_object_record(record.id) is not None
+
+        await connection.execute(
+            """
+            UPDATE market_storage_objects
+               SET object_key = 'metadata-update.zip', sha256 = $1, updated_at = updated_at
+             WHERE id = $2
+            """,
+            "b" * 64,
+            record.id,
+        )
+        rev_after_update = await object_repository.get_objects_revision()
+        assert rev_after_update > rev_after_insert
+        await manager.refresh()
+        assert list_calls == 3
+        updated = manager.service.get_object_record(record.id)
+        assert updated is not None
+        assert updated.key == "metadata-update.zip"
+        assert updated.sha256 == "b" * 64
+
+        await object_repository.delete_object_record(record.id)
+        rev_after_delete = await object_repository.get_objects_revision()
+        assert rev_after_delete > rev_after_update
+        await connection.execute("DELETE FROM market_storage_objects")
+        rev_after_empty_delete = await object_repository.get_objects_revision()
+        assert rev_after_empty_delete > rev_after_delete
+        await connection.execute("TRUNCATE market_storage_objects CASCADE")
+        rev_after_truncate = await object_repository.get_objects_revision()
+        assert rev_after_truncate > rev_after_empty_delete
+        await object_repository.upsert_object(record)
+        rev_after_reinsert = await object_repository.get_objects_revision()
+        assert rev_after_reinsert > rev_after_truncate
+        await manager.refresh()
+        assert list_calls == 4
+        assert manager.service.get_object_record(record.id) is not None
+
+        previous_revision = manager._objects_revision
+        await connection.execute(
+            "UPDATE market_storage_objects SET sha256 = $1, updated_at = updated_at WHERE id = $2",
+            "c" * 64,
+            record.id,
+        )
+        failing_list_objects = object_repository.list_objects
+
+        async def fail_list_objects(*args: Any, **kwargs: Any) -> list[StorageObjectRecord]:
+            raise RuntimeError("object scan failed")
+
+        object_repository.list_objects = fail_list_objects  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="object scan failed"):
+            await manager.refresh()
+        assert manager._objects_revision == previous_revision
+        object_repository.list_objects = counted_list_objects  # type: ignore[method-assign]
+        await manager.refresh()
+        assert list_calls == 5
+        assert manager.service.get_object_record(record.id).sha256 == "c" * 64
+        object_repository.list_objects = failing_list_objects  # type: ignore[method-assign]
+
+        await connection.executemany(
+            """
+            INSERT INTO artifact_jobs (id, type, status, idempotency_key, available_at, lease_expires_at)
+            VALUES ($1, 'precheck', 'running', $2, now() - interval '1 hour', now() + interval '1 hour')
+            """,
+            [(f"active-running-job-{idx}", f"active-running-job-{idx}") for idx in range(25)],
+        )
+        await connection.execute("ANALYZE artifact_jobs")
+        await connection.execute("SET LOCAL enable_seqscan = off")
+        explain_plans = {
+            "revision": await connection.fetch(
+                "EXPLAIN (COSTS OFF) SELECT revision FROM market_storage_objects_meta WHERE singleton = TRUE"
+            ),
+            "runnable": await connection.fetch(
+                """
+                EXPLAIN (COSTS OFF)
+                SELECT (
+                    EXISTS (
+                        SELECT 1 FROM artifact_jobs
+                         WHERE attempts < max_attempts
+                           AND status = 'queued'
+                           AND available_at <= now()
+                    ) OR EXISTS (
+                        SELECT 1 FROM artifact_jobs
+                         WHERE attempts < max_attempts
+                           AND status = 'running'
+                           AND lease_expires_at IS NOT NULL
+                           AND lease_expires_at <= now()
+                    )
+                ) AS has_runnable
+                """
+            ),
+            "outbox": await connection.fetch(
+                """
+                EXPLAIN (COSTS OFF)
+                SELECT (
+                    EXISTS (
+                        SELECT 1 FROM outbox_events
+                         WHERE attempts < 5
+                           AND status IN ('queued', 'failed')
+                           AND available_at <= now()
+                    ) OR EXISTS (
+                        SELECT 1 FROM outbox_events
+                         WHERE attempts < 5
+                           AND status = 'running'
+                           AND lease_expires_at < now()
+                    )
+                ) AS has_pending
+                """
+            ),
+            "heartbeat_prune": await connection.fetch(
+                "EXPLAIN (COSTS OFF) DELETE FROM review_worker_heartbeats WHERE expires_at < now()"
+            ),
+            "progress_prune": await connection.fetch(
+                """
+                EXPLAIN (COSTS OFF)
+                DELETE FROM external_review_reports p
+                 USING external_review_requests r
+                 WHERE p.request_id = r.request_id
+                   AND r.request_state <> 'active'
+                   AND p.status IN ('queued', 'in_progress')
+                   AND p.received_at < now()
+                """
+            ),
+        }
+        assert all(explain_plans.values())
+        revision_plan = [str(row["QUERY PLAN"]) for row in explain_plans["revision"]]
+        assert all(" on market_storage_objects " not in line for line in revision_plan)
+        assert any(
+            "artifact_jobs_claim_idx" in str(row["QUERY PLAN"]) for row in explain_plans["runnable"]
+        )
+        assert any(
+            "artifact_jobs_running_lease_idx" in str(row["QUERY PLAN"])
+            for row in explain_plans["runnable"]
+        )
+        assert any(
+            "outbox_events_delivery_idx" in str(row["QUERY PLAN"])
+            for row in explain_plans["outbox"]
+        )
+        assert any(
+            "outbox_events_running_lease_idx" in str(row["QUERY PLAN"])
+            for row in explain_plans["outbox"]
+        )
+        assert any(
+            "review_worker_heartbeats_expires_idx" in str(row["QUERY PLAN"])
+            for row in explain_plans["heartbeat_prune"]
+        )
+        assert any(
+            "external_review_reports_retention_idx" in str(row["QUERY PLAN"])
+            for row in explain_plans["progress_prune"]
+        )
+        index_rows = await connection.fetch(
+            "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema()"
+        )
+        indexes = {str(row["indexname"]) for row in index_rows}
+        assert {
+            "artifact_jobs_claim_idx",
+            "artifact_jobs_running_lease_idx",
+            "outbox_events_delivery_idx",
+            "outbox_events_running_lease_idx",
+            "review_worker_heartbeats_expires_idx",
+            "external_review_reports_retention_idx",
+        } <= indexes
+
+        now = datetime.now(UTC)
+        await connection.execute(
+            """
+            INSERT INTO artifact_jobs (id, type, idempotency_key, available_at)
+            VALUES ('worker-idle-job', 'precheck', 'worker-idle-job-once', $1)
+            """,
+            now - timedelta(seconds=1),
+        )
+        assert await artifact_repository.has_runnable_jobs(now=now)
+        await connection.execute(
+            """
+            UPDATE artifact_jobs
+               SET status = 'running', lease_expires_at = $1
+             WHERE id = 'worker-idle-job'
+            """,
+            now - timedelta(seconds=1),
+        )
+        assert await artifact_repository.has_runnable_jobs(now=now)
+
+        await artifact_repository.enqueue_outbox(
+            {
+                "event_type": "artifact_pending_review",
+                "aggregate_type": "artifact",
+                "aggregate_id": "worker-idle-artifact",
+                "payload": {},
+                "dedupe_key": "worker-idle-outbox-once",
+            }
+        )
+        assert await artifact_repository.has_pending_outbox()
+        await connection.execute(
+            """
+            UPDATE outbox_events
+               SET status = 'running', lease_expires_at = $1
+             WHERE dedupe_key = 'worker-idle-outbox-once'
+            """,
+            now - timedelta(seconds=1),
+        )
+        assert await artifact_repository.has_pending_outbox()
+        await connection.execute(
+            "UPDATE outbox_events SET lease_expires_at = NULL WHERE dedupe_key = $1",
+            "worker-idle-outbox-once",
+        )
+        assert await artifact_repository.has_pending_outbox() is False
+        assert await artifact_repository.claim_outbox("null-lease-worker", 1, 60) == []
+
+        await artifact_repository.upsert_review_worker_heartbeat(
+            worker_kind="artifact_worker",
+            worker_id="retention-worker",
+            components={"artifact_worker": {"ready": True}},
+            ttl_seconds=60,
+            capacity=1,
+            active_count=0,
+        )
+        await connection.execute(
+            """
+            UPDATE review_worker_heartbeats
+               SET observed_at = $1, expires_at = $2
+             WHERE worker_kind = 'artifact_worker' AND worker_id = 'retention-worker'
+            """,
+            now - timedelta(days=8, seconds=60),
+            now - timedelta(days=8),
+        )
+        assert (
+            await artifact_repository.prune_expired_review_worker_heartbeats(
+                now - timedelta(days=7)
+            )
+            == 1
+        )
+        assert (
+            await connection.fetchrow(
+                """
+                SELECT 1 FROM review_worker_heartbeats
+                 WHERE worker_kind = 'artifact_worker' AND worker_id = 'retention-worker'
+                """
+            )
+            is None
+        )
+        await _run_storage_revision_concurrency_scenario(url)
+    finally:
+        await transaction.rollback()
+        await connection.close()
+
+
+async def _run_storage_revision_concurrency_scenario(url: str) -> None:
+    schema = f"worker_idle_revision_{uuid.uuid4().hex}"
+    setup: asyncpg.Connection | None = None
+    workers: list[asyncpg.Connection] = []
+    cleanup: asyncpg.Connection | None = None
+    try:
+        setup = await asyncpg.connect(url)
+        await setup.execute(f"CREATE SCHEMA {schema}")
+        await setup.execute(f"SET search_path TO {schema}")
+        await setup.execute(SCHEMA_SQL)
+        await apply_schema_migrations(setup)
+        await setup.execute(
+            "INSERT INTO market_storage_profiles (id, name, backend, status) "
+            "VALUES ('concurrency-profile', 'Concurrency fixture', 'local', 'retired')"
+        )
+        await setup.executemany(
+            """
+            INSERT INTO market_storage_objects (
+                id, purpose, profile_id, backend, namespace, object_key,
+                size_bytes, sha256, content_type, status
+            ) VALUES ($1, 'artifact-published', 'concurrency-profile', 'local', '', $2, 1, $3,
+                      'application/zip', 'active')
+            """,
+            [
+                ("concurrency-object-1", "object-1.zip", "1" * 64),
+                ("concurrency-object-2", "object-2.zip", "2" * 64),
+            ],
+        )
+        await setup.close()
+        setup = None
+
+        for _ in range(2):
+            worker = await asyncpg.connect(url)
+            await worker.execute(f"SET search_path TO {schema}")
+            workers.append(worker)
+
+        async def update_in_order(
+            connection: asyncpg.Connection,
+            first_id: str,
+            second_id: str,
+            marker: str,
+        ) -> None:
+            transaction = connection.transaction()
+            await transaction.start()
+            try:
+                await connection.execute(
+                    "UPDATE market_storage_objects SET sha256 = $1, updated_at = updated_at WHERE id = $2",
+                    marker,
+                    first_id,
+                )
+                await asyncio.sleep(0)
+                await connection.execute(
+                    "UPDATE market_storage_objects SET sha256 = $1, updated_at = updated_at WHERE id = $2",
+                    marker,
+                    second_id,
+                )
+                await transaction.commit()
+            except BaseException:
+                await transaction.rollback()
+                raise
+
+        await asyncio.wait_for(
+            asyncio.gather(
+                update_in_order(
+                    workers[0], "concurrency-object-1", "concurrency-object-2", "a" * 64
+                ),
+                update_in_order(
+                    workers[1], "concurrency-object-2", "concurrency-object-1", "b" * 64
+                ),
+            ),
+            timeout=5,
+        )
+    finally:
+        for worker in workers:
+            await worker.close()
+        if setup is not None:
+            await setup.close()
+        cleanup = await asyncpg.connect(url)
+        try:
+            await cleanup.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        finally:
+            await cleanup.close()

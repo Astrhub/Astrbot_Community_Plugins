@@ -120,6 +120,8 @@ class ArtifactJobRunner:
         self.redis_client = redis_client
         self._clock = clock or (lambda: datetime.now(UTC))
         self._next_prune: datetime | None = None
+        self._next_heartbeat_prune: datetime | None = None
+        self._next_external_reconcile_scan_at: datetime | None = None
         if external_review_client is not None:
             self.external_review_client: ExternalReviewClient | None = external_review_client
         elif external_review_settings is not None and external_review_settings.configured:
@@ -137,6 +139,8 @@ class ArtifactJobRunner:
         self._heartbeat_capacity = 1
         self._active_jobs = 0
 
+        self._last_heartbeat_at: datetime | None = None
+        self._last_heartbeat_state: tuple[int, int] | None = None
         tool_snapshots: dict[ReviewPolicyStage, StageToolSnapshot] = {
             ReviewPolicyStage.DIFF: StageToolSnapshot(DIFF_TOOL_VERSION),
         }
@@ -185,23 +189,39 @@ class ArtifactJobRunner:
                     await result
 
     async def run_forever(self) -> None:
+        reconcile_cadence = timedelta(seconds=max(float(self.poll_seconds), 10.0))
         while not self._stopping.is_set():
-            handled = await self.run_once(limit=4)
+            now = self._clock()
+            check_external_reconciles = (
+                self._next_external_reconcile_scan_at is None
+                or now >= self._next_external_reconcile_scan_at
+            )
+            handled = await self.run_once(
+                limit=4,
+                check_external_reconciles=check_external_reconciles,
+            )
             if handled:
+                self._next_external_reconcile_scan_at = None
                 continue
+            if check_external_reconciles:
+                self._next_external_reconcile_scan_at = now + reconcile_cadence
             with suppress(TimeoutError):
                 await asyncio.wait_for(self._stopping.wait(), timeout=self.poll_seconds)
 
-    async def run_once(self, *, limit: int = 1) -> int:
+    async def run_once(self, *, limit: int = 1, check_external_reconciles: bool = True) -> int:
         self._heartbeat_capacity = max(1, int(limit))
         await self._publish_worker_heartbeat(capacity=limit)
-        if self.storage_refresh is not None:
-            try:
-                await self.storage_refresh()
-            except Exception as exc:
-                LOGGER.warning("Artifact storage refresh failed; leaving jobs unclaimed: %s", exc)
-                return 0
         now = self._clock()
+        if self._next_heartbeat_prune is None or now >= self._next_heartbeat_prune:
+            self._next_heartbeat_prune = now + timedelta(hours=1)
+            prune_heartbeats = getattr(
+                self.repository, "prune_expired_review_worker_heartbeats", None
+            )
+            if callable(prune_heartbeats):
+                try:
+                    await prune_heartbeats(now - timedelta(days=7))
+                except Exception:
+                    LOGGER.exception("Failed to prune expired worker heartbeats")
         settings = self.external_review_settings
         if settings and (self._next_prune is None or now >= self._next_prune):
             self._next_prune = now + timedelta(hours=1)
@@ -211,13 +231,45 @@ class ArtifactJobRunner:
                 )
             except Exception:
                 LOGGER.exception("Failed to prune expired external review progress")
-        await self._enqueue_due_external_review_reconciles()
-        jobs = await self.repository.claim_jobs(
-            self.worker_id,
-            limit,
-            self.lease_seconds,
-        )
+        if check_external_reconciles:
+            await self._enqueue_due_external_review_reconciles()
+
+        has_runnable = getattr(self.repository, "has_runnable_jobs", None)
+        if has_runnable is not None:
+            runnable = await has_runnable()
+            jobs: list[dict[str, Any]] = []
+            if runnable:
+                if self.storage_refresh is not None:
+                    try:
+                        await self.storage_refresh()
+                    except Exception as exc:
+                        LOGGER.warning(
+                            "Artifact storage refresh failed; leaving jobs unclaimed: %s", exc
+                        )
+                        return 0
+                jobs = await self.repository.claim_jobs(
+                    self.worker_id,
+                    limit,
+                    self.lease_seconds,
+                )
+        else:
+            if self.storage_refresh is not None:
+                try:
+                    await self.storage_refresh()
+                except Exception as exc:
+                    LOGGER.warning(
+                        "Artifact storage refresh failed; leaving jobs unclaimed: %s", exc
+                    )
+                    return 0
+            jobs = await self.repository.claim_jobs(
+                self.worker_id,
+                limit,
+                self.lease_seconds,
+            )
+
         self._active_jobs = len(jobs)
+        if jobs:
+            await self._publish_worker_heartbeat(capacity=limit)
         try:
             for job in jobs:
                 await self._execute(job)
@@ -233,6 +285,11 @@ class ArtifactJobRunner:
         self.redis_client = getattr(store, "redis", None)
         if self.notification_dispatcher is not None:
             self.notification_dispatcher.rebind_store(store)
+
+        self._last_heartbeat_at = None
+        self._last_heartbeat_state = None
+        self._next_heartbeat_prune = None
+        self._next_external_reconcile_scan_at = None
 
     def configure_advanced_review(
         self, enabled: bool, *, auto_approve_enabled: bool = False
@@ -263,9 +320,20 @@ class ArtifactJobRunner:
             ),
         }
 
-    async def _publish_worker_heartbeat(self, *, capacity: int) -> None:
+    async def _publish_worker_heartbeat(self, *, capacity: int, force: bool = False) -> None:
         publish = getattr(self.repository, "upsert_review_worker_heartbeat", None)
         if publish is None:
+            return
+        normalized_capacity = max(1, int(capacity))
+        state = (normalized_capacity, min(self._active_jobs, normalized_capacity))
+        now = self._clock()
+        min_interval = timedelta(seconds=max(10, min(30, self._heartbeat_ttl_seconds // 4)))
+        if (
+            not force
+            and self._last_heartbeat_at is not None
+            and self._last_heartbeat_state == state
+            and now - self._last_heartbeat_at < min_interval
+        ):
             return
         try:
             await publish(
@@ -273,11 +341,14 @@ class ArtifactJobRunner:
                 worker_id=self.worker_id,
                 components=self.heartbeat_components(),
                 ttl_seconds=self._heartbeat_ttl_seconds,
-                capacity=max(1, int(capacity)),
-                active_count=min(self._active_jobs, max(1, int(capacity))),
+                capacity=normalized_capacity,
+                active_count=state[1],
             )
         except Exception as exc:
             LOGGER.warning("Artifact worker heartbeat failed: %s", type(exc).__name__)
+        else:
+            self._last_heartbeat_at = now
+            self._last_heartbeat_state = state
 
     async def _enqueue_due_external_review_reconciles(self) -> None:
         list_due = getattr(self.repository, "list_due_external_review_requests", None)
