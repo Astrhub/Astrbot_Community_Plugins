@@ -344,7 +344,7 @@ def build_external_review_request_record(
             mode=ocr_mode,
             max_tokens_budget=(
                 policy.ocr.max_tokens_budget
-                if policy.ocr is not None
+                if policy.ocr is not None and policy.ocr.max_tokens_budget is not None
                 else DEFAULT_OCR_MAX_TOKENS_BUDGET
             ),
             min_skip_confidence=ocr_min_skip,
