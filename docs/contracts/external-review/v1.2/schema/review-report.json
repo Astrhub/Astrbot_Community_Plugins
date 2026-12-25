@@ -151,7 +151,8 @@
         "osv_dependency",
         "egress_observation",
         "triage_small_llm",
-        "ocr_deep_review"
+        "ocr_deep_review",
+        "pyright_typecheck"
       ],
       "title": "CheckId",
       "type": "string"
@@ -646,6 +647,34 @@
           "title": "Direct Url Count",
           "type": "integer"
         },
+        "framework_package_count": {
+          "anyOf": [
+            {
+              "maximum": 5000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Framework Package Count"
+        },
+        "framework_vulnerability_count": {
+          "anyOf": [
+            {
+              "maximum": 5000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Framework Vulnerability Count"
+        },
         "meta": {
           "$ref": "#/$defs/Meta"
         },
@@ -655,6 +684,34 @@
           "minimum": 0,
           "title": "Package Count",
           "type": "integer"
+        },
+        "plugin_package_count": {
+          "anyOf": [
+            {
+              "maximum": 5000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Plugin Package Count"
+        },
+        "plugin_vulnerability_count": {
+          "anyOf": [
+            {
+              "maximum": 5000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Plugin Vulnerability Count"
         },
         "python_version": {
           "default": "",
@@ -756,6 +813,129 @@
       "title": "Progress",
       "type": "object"
     },
+    "PyrightTypecheckCheck": {
+      "additionalProperties": false,
+      "properties": {
+        "duration_ms": {
+          "default": 0,
+          "maximum": 7200000,
+          "minimum": 0,
+          "title": "Duration Ms",
+          "type": "integer"
+        },
+        "evidence": {
+          "$ref": "#/$defs/PyrightTypecheckEvidence"
+        },
+        "id": {
+          "const": "pyright_typecheck",
+          "title": "Id",
+          "type": "string"
+        },
+        "reason": {
+          "default": "",
+          "title": "Reason",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/CheckStatus"
+        },
+        "version": {
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "status",
+        "version",
+        "evidence"
+      ],
+      "title": "PyrightTypecheckCheck",
+      "type": "object"
+    },
+    "PyrightTypecheckEvidence": {
+      "additionalProperties": false,
+      "properties": {
+        "checked_file_count": {
+          "default": 0,
+          "maximum": 5000,
+          "minimum": 0,
+          "title": "Checked File Count",
+          "type": "integer"
+        },
+        "config_source": {
+          "default": "default_basic",
+          "enum": [
+            "default_basic",
+            "repo_sanitized",
+            "repo_upgraded_to_basic"
+          ],
+          "title": "Config Source",
+          "type": "string"
+        },
+        "config_warnings": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 32,
+          "title": "Config Warnings",
+          "type": "array"
+        },
+        "error_count": {
+          "default": 0,
+          "maximum": 100000,
+          "minimum": 0,
+          "title": "Error Count",
+          "type": "integer"
+        },
+        "information_count": {
+          "default": 0,
+          "maximum": 100000,
+          "minimum": 0,
+          "title": "Information Count",
+          "type": "integer"
+        },
+        "meta": {
+          "$ref": "#/$defs/Meta"
+        },
+        "mode": {
+          "default": "basic",
+          "enum": [
+            "basic",
+            "standard",
+            "strict"
+          ],
+          "title": "Mode",
+          "type": "string"
+        },
+        "truncated": {
+          "default": false,
+          "title": "Truncated",
+          "type": "boolean"
+        },
+        "venv_mode": {
+          "default": "no_venv_fallback",
+          "enum": [
+            "runtime_venv",
+            "no_venv_fallback"
+          ],
+          "title": "Venv Mode",
+          "type": "string"
+        },
+        "warning_count": {
+          "default": 0,
+          "maximum": 100000,
+          "minimum": 0,
+          "title": "Warning Count",
+          "type": "integer"
+        }
+      },
+      "title": "PyrightTypecheckEvidence",
+      "type": "object"
+    },
     "Recommendation": {
       "enum": [
         "approve",
@@ -774,7 +954,7 @@
           "items": {
             "$ref": "#/$defs/CheckId"
           },
-          "maxItems": 8,
+          "maxItems": 9,
           "title": "Blocked",
           "type": "array"
         },
@@ -787,7 +967,7 @@
           "items": {
             "$ref": "#/$defs/CheckId"
           },
-          "maxItems": 8,
+          "maxItems": 9,
           "title": "Completed",
           "type": "array"
         },
@@ -796,7 +976,7 @@
           "items": {
             "$ref": "#/$defs/CheckId"
           },
-          "maxItems": 8,
+          "maxItems": 9,
           "title": "Degraded",
           "type": "array"
         },
@@ -805,7 +985,7 @@
           "items": {
             "$ref": "#/$defs/CheckId"
           },
-          "maxItems": 8,
+          "maxItems": 9,
           "title": "Failed",
           "type": "array"
         },
@@ -813,7 +993,7 @@
           "items": {
             "$ref": "#/$defs/CheckId"
           },
-          "maxItems": 8,
+          "maxItems": 9,
           "minItems": 1,
           "title": "Required Checks",
           "type": "array"
@@ -823,7 +1003,7 @@
           "items": {
             "$ref": "#/$defs/CheckId"
           },
-          "maxItems": 8,
+          "maxItems": 9,
           "title": "Skipped",
           "type": "array"
         },
@@ -883,6 +1063,22 @@
           ],
           "default": null,
           "title": "Confidence"
+        },
+        "dependency_origin": {
+          "anyOf": [
+            {
+              "enum": [
+                "framework",
+                "plugin"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Dependency Origin"
         },
         "deterministic": {
           "title": "Deterministic",
@@ -1135,7 +1331,8 @@
           "enum": [
             "passed",
             "failed",
-            "unknown"
+            "unknown",
+            "skipped"
           ],
           "title": "Network",
           "type": "string"
@@ -1692,6 +1889,7 @@
                 "egress_observation": "#/$defs/EgressObservationCheck",
                 "ocr_deep_review": "#/$defs/OcrDeepReviewCheck",
                 "osv_dependency": "#/$defs/OsvDependencyCheck",
+                "pyright_typecheck": "#/$defs/PyrightTypecheckCheck",
                 "runtime": "#/$defs/RuntimeCheck",
                 "static_ast_graph": "#/$defs/StaticAstGraphCheck",
                 "triage_small_llm": "#/$defs/TriageSmallLlmCheck",
@@ -1723,6 +1921,9 @@
               },
               {
                 "$ref": "#/$defs/OcrDeepReviewCheck"
+              },
+              {
+                "$ref": "#/$defs/PyrightTypecheckCheck"
               }
             ]
           },

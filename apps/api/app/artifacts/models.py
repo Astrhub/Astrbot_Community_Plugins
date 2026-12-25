@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping
 from enum import StrEnum
+from typing import Any
 
 
 class ReviewStatus(StrEnum):
@@ -52,6 +54,7 @@ class ReviewRunType(StrEnum):
     EGRESS_OBSERVATION = "egress_observation"
     TRIAGE_SMALL_LLM = "triage_small_llm"
     OCR_DEEP_REVIEW = "ocr_deep_review"
+    PYRIGHT_TYPECHECK = "pyright_typecheck"
 
 
 class ReviewRunStatus(StrEnum):
@@ -428,6 +431,15 @@ def risk_rank(value: str | RiskLevel | FindingSeverity) -> int:
     if normalized == RiskLevel.NONE.value:
         return 0
     return SEVERITY_ORDER[FindingSeverity(normalized)] + 1
+
+
+def is_framework_baseline_dependency_finding(finding: Mapping[str, Any]) -> bool:
+    metadata = finding.get("metadata")
+    return (
+        finding.get("source") == "dependency"
+        and isinstance(metadata, Mapping)
+        and metadata.get("origin") == "framework"
+    )
 
 
 def review_target_for_decision(action: str | DecisionAction) -> ReviewStatus | None:

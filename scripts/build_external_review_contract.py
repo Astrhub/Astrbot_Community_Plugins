@@ -339,18 +339,23 @@ def dependency_check(target: dict[str, Any]) -> dict[str, Any]:
 
 
 def skipped_check(
-    check_id: str, target: dict[str, Any] | None = None
+    check_id: str,
+    target: dict[str, Any] | None = None,
+    *,
+    reason: str = "source_unverified",
 ) -> dict[str, Any]:
-    """Build a check result that was not executed after package verification failed."""
+    """Build a check result that was skipped without executing its tool."""
 
     check: dict[str, Any] = {
         "id": check_id,
         "status": "skipped",
         "duration_ms": 0,
         "version": "not-executed",
-        "reason": "source_unverified",
+        "reason": reason,
     }
-    if check_id == "static_ast_graph":
+    if check_id == "archive_verify":
+        check["evidence"] = {"scope": "unverified"}
+    elif check_id == "static_ast_graph":
         check["evidence"] = {
             "static": {"ruleset_version": "py-rules-v3"},
             "import_graph": {"tool_version": "import-graph-v2"},
@@ -363,11 +368,16 @@ def skipped_check(
             check["evidence"] = {
                 "install": "skipped",
                 "smoke": "skipped",
-                "network": "unknown",
+                "network": "skipped",
             }
         else:
             check["evidence"] = {}
-    elif check_id in {"yara_offline", "triage_small_llm", "ocr_deep_review"}:
+    elif check_id in {
+        "yara_offline",
+        "triage_small_llm",
+        "ocr_deep_review",
+        "pyright_typecheck",
+    }:
         check["evidence"] = {}
     return check
 
@@ -677,7 +687,208 @@ def example_heartbeat() -> dict[str, Any]:
         tool_versions={"static": "py-rules-v3", "yara": "astrbot-2026.12"},
         ready=True,
         ruleset_updated_at="2026-12-01T00:00:00+00:00",
+        component_data_updated_at={
+            "yara_offline": "2026-12-19T02:50:00+00:00",
+            "osv_dependency": "2026-12-19T02:00:00+00:00",
+        },
     ).model_dump(mode="json")
+
+
+def pyright_check(
+    status: str = "completed", reason: str = ""
+) -> dict[str, Any]:
+    return contract.PyrightTypecheckCheck(
+        id="pyright_typecheck",
+        status=status,
+        duration_ms=2_800 if status == "completed" else 30_000,
+        version="pyright-1.1.410",
+        reason=reason,
+        evidence=contract.PyrightTypecheckEvidence(
+            mode="basic",
+            config_source="default_basic",
+            venv_mode="runtime_venv",
+            checked_file_count=3,
+            error_count=0,
+            warning_count=0,
+            information_count=1,
+            truncated=False,
+            config_warnings=(),
+        ),
+    ).model_dump(mode="json")
+
+
+def pyright_finding() -> dict[str, Any]:
+    return contract.ReportFinding(
+        check_id="pyright_typecheck",
+        rule_id="reportGeneralTypeIssues",
+        severity="info",
+        category="typecheck",
+        message="Optional type side check reported an informational item.",
+        suggestion="Review the type annotation when convenient.",
+        path="main.py",
+        line_start=3,
+        line_end=3,
+        deterministic=True,
+    ).model_dump(mode="json")
+
+
+def queue_timeout_report(samples: dict[str, Any]) -> dict[str, Any]:
+    current = samples["current"]
+    targets = (FIXED_TARGET, MINIMUM_TARGET, SHADOW_TARGET)
+    checks: list[dict[str, Any]] = []
+    for check_id in REQUIRED_CHECKS:
+        if check_id in contract.PER_TARGET_CHECKS:
+            checks.extend(
+                skipped_check(check_id, target, reason="queue_timeout")
+                for target in targets
+            )
+        else:
+            checks.append(skipped_check(check_id, reason="queue_timeout"))
+    report = contract.ReviewReport.model_validate(
+        {
+            **report_shell("failed", 2),
+            "archive_sha256": current["archive_sha256"],
+            "error_code": "queue_timeout",
+            "completed_at": SAMPLE_COMPLETED_AT,
+            "source_verification": {"scope": "unverified"},
+            "checks": checks,
+            "coverage": {
+                "required_checks": REQUIRED_CHECKS,
+                "skipped": REQUIRED_CHECKS,
+                "complete": False,
+                "targets": [
+                    {
+                        "target": target,
+                        "checks": {"runtime": "skipped", "osv_dependency": "skipped"},
+                    }
+                    for target in targets
+                ],
+            },
+            "findings": [],
+            "suggested_category": "utility",
+            "risk_level": "medium",
+            "recommendation": "manual_review",
+            "summary": "Queue deadline elapsed before the request started; source is unverified.",
+            "key_points": ("Never dequeued; started_at is omitted and routing goes to manual review.",),
+        }
+    )
+    return report.model_dump(mode="json")
+
+
+def queue_timeout_with_completed_checks_report(samples: dict[str, Any]) -> dict[str, Any]:
+    report = copy.deepcopy(example_reports(samples)["completed"])
+    report["status"] = "failed"
+    report["error_code"] = "queue_timeout"
+    report.pop("started_at", None)
+    report["source_verification"] = {"scope": "unverified"}
+    report["findings"] = []
+    return report
+
+
+def queue_timeout_with_blocked_check_report(samples: dict[str, Any]) -> dict[str, Any]:
+    report = queue_timeout_report(samples)
+    for check in report["checks"]:
+        if check["id"] == "static_ast_graph":
+            check["status"] = "blocked"
+            check["reason"] = "static_policy_blocked"
+            break
+    report["coverage"]["skipped"] = [
+        item for item in report["coverage"]["skipped"] if item != "static_ast_graph"
+    ]
+    report["coverage"]["blocked"] = ["static_ast_graph"]
+    return report
+
+
+def queue_timeout_with_findings_report(samples: dict[str, Any]) -> dict[str, Any]:
+    report = queue_timeout_report(samples)
+    report["findings"] = [
+        contract.ReportFinding(
+            check_id="static_ast_graph",
+            rule_id="PY001",
+            severity="high",
+            category="dangerous_execution",
+            message="Unstarted queue timeout report must not carry risk findings.",
+            deterministic=True,
+        ).model_dump(mode="json")
+    ]
+    return report
+
+
+def pyright_and_dependency_report(base_report: dict[str, Any]) -> dict[str, Any]:
+    report = copy.deepcopy(base_report)
+    report["checks"].append(pyright_check())
+    report["coverage"]["completed"].append("pyright_typecheck")
+    for check in report["checks"]:
+        if check["id"] != "osv_dependency":
+            continue
+        is_fixed = check.get("target", {}).get("name") == FIXED_TARGET["name"]
+        check["evidence"].update(
+            framework_package_count=180 if is_fixed else 0,
+            plugin_package_count=32 if is_fixed else 0,
+            vulnerability_count=2 if is_fixed else 0,
+            framework_vulnerability_count=1 if is_fixed else 0,
+            plugin_vulnerability_count=1 if is_fixed else 0,
+        )
+    report["findings"].extend(
+        [
+            pyright_finding(),
+            contract.ReportFinding(
+                check_id="osv_dependency",
+                rule_id="GHSA-rr9w-vmjp-9cg9",
+                severity="medium",
+                category="dependency",
+                message="Framework baseline pillow 13.0.0 matches GHSA-rr9w-vmjp-9cg9.",
+                deterministic=True,
+                target=contract.RuntimeTargetRef(**FIXED_TARGET),
+                advisory_id="GHSA-rr9w-vmjp-9cg9",
+                package_name="pillow",
+                package_version="13.0.0",
+                dependency_origin="framework",
+            ).model_dump(mode="json"),
+            contract.ReportFinding(
+                check_id="osv_dependency",
+                rule_id="GHSA-plugin-sample-1",
+                severity="medium",
+                category="dependency",
+                message="Plugin dependency requests 2.31.0 matches an OSV advisory.",
+                deterministic=True,
+                target=contract.RuntimeTargetRef(**FIXED_TARGET),
+                advisory_id="GHSA-plugin-sample-1",
+                package_name="requests",
+                package_version="2.31.0",
+                dependency_origin="plugin",
+            ).model_dump(mode="json"),
+        ]
+    )
+    report["summary"] = (
+        "Pyright side check, one framework baseline advisory and one plugin advisory reported."
+    )
+    report["key_points"] = [
+        "Pyright side check is informational and does not affect routing.",
+        "One framework baseline dependency advisory and one plugin dependency advisory.",
+    ]
+    return contract.ReviewReport.model_validate(report).model_dump(mode="json")
+
+
+def pyright_side_status_report(
+    base_report: dict[str, Any], pyright_status: str
+) -> dict[str, Any]:
+    report = copy.deepcopy(base_report)
+    reason = "pyright_timeout" if pyright_status == "degraded" else "pyright_internal_error"
+    report["checks"].append(pyright_check(status=pyright_status, reason=reason))
+    report["coverage"][pyright_status] = ["pyright_typecheck"]
+    report["coverage"]["complete"] = True
+    report["summary"] = (
+        f"Required checks completed; optional pyright_typecheck ended {pyright_status}."
+    )
+    return contract.ReviewReport.model_validate(report).model_dump(mode="json")
+
+
+def _set_pyright_finding(payload: dict[str, Any], **changes: Any) -> None:
+    finding = next(
+        item for item in payload["findings"] if item["check_id"] == "pyright_typecheck"
+    )
+    finding.update(changes)
 
 
 def examples(samples: dict[str, Any]) -> dict[str, tuple[str, str, dict[str, Any]]]:
@@ -729,6 +940,26 @@ def examples(samples: dict[str, Any]) -> dict[str, tuple[str, str, dict[str, Any
         "review-report-degraded.json": ("ReviewReport", "valid", reports["degraded"]),
         "review-report-failed.json": ("ReviewReport", "valid", reports["failed"]),
         "reviewer-heartbeat.json": ("ReviewerHeartbeat", "valid", example_heartbeat()),
+        "review-report-failed-queue-timeout.json": (
+            "ReviewReport",
+            "valid",
+            queue_timeout_report(samples),
+        ),
+        "review-report-completed-pyright-and-framework-dep.json": (
+            "ReviewReport",
+            "valid",
+            pyright_and_dependency_report(reports["completed"]),
+        ),
+        "review-report-completed-pyright-degraded.json": (
+            "ReviewReport",
+            "valid",
+            pyright_side_status_report(reports["completed"], "degraded"),
+        ),
+        "review-report-completed-pyright-failed.json": (
+            "ReviewReport",
+            "valid",
+            pyright_side_status_report(reports["completed"], "failed"),
+        ),
         "reviewer-heartbeat-result-applied.json": (
             "ReviewerHeartbeatResult",
             "valid",
@@ -858,6 +1089,47 @@ def examples(samples: dict[str, Any]) -> dict[str, tuple[str, str, dict[str, Any
             "invalid",
             changed(
                 "review-report-failed.json", lambda p: p.__setitem__("error_code", "")
+            ),
+        ),
+        "review-report-completed-without-start-time.json": (
+            "ReviewReport",
+            "invalid",
+            changed("review-report-completed.json", lambda p: p.pop("started_at")),
+        ),
+        "review-report-failed-other-error-without-start-time.json": (
+            "ReviewReport",
+            "invalid",
+            changed("review-report-failed.json", lambda p: p.pop("started_at")),
+        ),
+        "review-report-queue-timeout-with-completed-checks.json": (
+            "ReviewReport",
+            "invalid",
+            queue_timeout_with_completed_checks_report(samples),
+        ),
+        "review-report-queue-timeout-with-blocked-check.json": (
+            "ReviewReport",
+            "invalid",
+            queue_timeout_with_blocked_check_report(samples),
+        ),
+        "review-report-queue-timeout-with-findings.json": (
+            "ReviewReport",
+            "invalid",
+            queue_timeout_with_findings_report(samples),
+        ),
+        "review-report-pyright-finding-low-severity.json": (
+            "ReviewReport",
+            "invalid",
+            changed(
+                "review-report-completed-pyright-and-framework-dep.json",
+                lambda p: _set_pyright_finding(p, severity="low"),
+            ),
+        ),
+        "review-report-non-osv-finding-with-dependency-origin.json": (
+            "ReviewReport",
+            "invalid",
+            changed(
+                "review-report-completed-pyright-and-framework-dep.json",
+                lambda p: _set_pyright_finding(p, dependency_origin="framework"),
             ),
         ),
         "review-report-bucket-mismatch.json": (

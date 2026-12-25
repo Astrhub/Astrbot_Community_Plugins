@@ -236,20 +236,20 @@
         "x-review-key-id": "stranger-2026-01",
         "x-review-timestamp": "1760000000",
         "x-review-nonce": "CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg",
-        "x-review-signature": "ed25519=t9-spiYmBV3tH5hp0mkECiM6wJSElQRIK5bSDE7a2kvqNH3OVHpGzW-YwA9Bab6vouUo1vG9NBZXopwT9qBoAQ"
+        "x-review-signature": "ed25519=OI6SG_pje2lpEE8yq1RHI0u1b2y0_P_OoKrHo00k1pRyYJGDINjhCGZK2FCVUzUTDyydGV3qZfO10RycV3BCBA"
       },
       "method": "POST",
       "path": "/v1/internal/artifacts/reviewer-heartbeat",
-      "body": "{\"active_count\":1,\"capacity\":1,\"heartbeat_id\":\"hb_01JCA0Q5V3W8R2M7X4B9T6K1D\",\"instance_id\":\"reviewer-lab-1-a\",\"queue_length\":3,\"ready\":true,\"reason\":\"\",\"reviewer_id\":\"reviewer-lab-1\",\"ruleset_updated_at\":\"2026-12-01T00:00:00Z\",\"sampled_at\":\"2026-12-19T03:05:40Z\",\"schema_version\":\"1.2\",\"tool_versions\":{\"static\":\"py-rules-v3\",\"yara\":\"astrbot-2026.12\"}}",
+      "body": "{\"active_count\":1,\"capacity\":1,\"component_data_updated_at\":{\"osv_dependency\":\"2026-12-19T02:00:00Z\",\"yara_offline\":\"2026-12-19T02:50:00Z\"},\"heartbeat_id\":\"hb_01JCA0Q5V3W8R2M7X4B9T6K1D\",\"instance_id\":\"reviewer-lab-1-a\",\"queue_length\":3,\"ready\":true,\"reason\":\"\",\"reviewer_id\":\"reviewer-lab-1\",\"ruleset_updated_at\":\"2026-12-01T00:00:00Z\",\"sampled_at\":\"2026-12-19T03:05:40Z\",\"schema_version\":\"1.2\",\"tool_versions\":{\"static\":\"py-rules-v3\",\"yara\":\"astrbot-2026.12\"}}",
       "signing_lines": [
         "v1",
         "POST",
         "/v1/internal/artifacts/reviewer-heartbeat",
         "1760000000",
         "CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg",
-        "258a6306f1e56d7866443f9982cc161207797513dc1026019bf4792551ac8960"
+        "6a55d222c43fedc565a81d3c94e8acd39caf2162862e3948a9bbbdd7c4718968"
       ],
-      "signature": "ed25519=t9-spiYmBV3tH5hp0mkECiM6wJSElQRIK5bSDE7a2kvqNH3OVHpGzW-YwA9Bab6vouUo1vG9NBZXopwT9qBoAQ",
+      "signature": "ed25519=OI6SG_pje2lpEE8yq1RHI0u1b2y0_P_OoKrHo00k1pRyYJGDINjhCGZK2FCVUzUTDyydGV3qZfO10RycV3BCBA",
       "expect": "review_key_unknown"
     },
     {

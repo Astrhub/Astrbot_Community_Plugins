@@ -2,7 +2,7 @@
   "files": [
     {
       "path": "README.md",
-      "sha256": "9da5bbcb9c9a577a09586fb9c09d7a0dfed9162fb3c667cec0d58aec3de99cc2"
+      "sha256": "b4d9b254fe080a4733dd9a4de71b9fcd5fd1728ea175cf96fb208d05720a9d0e"
     },
     {
       "path": "examples/callback-result-applied-with-reason.json",
@@ -22,7 +22,7 @@
     },
     {
       "path": "examples/index.json",
-      "sha256": "f692a8c25487ceaf617d351902bc1eb1a95cc4d5776028609da0c46f4e0aec59"
+      "sha256": "4b3f1c858aeb1897e0055c474e0e7d7f3415188222416bbcdbe0178d84f730cf"
     },
     {
       "path": "examples/protocol-error.json",
@@ -45,8 +45,24 @@
       "sha256": "1bedca53e72ba4e4293dbd261ac6a445a9e731fc7ff11caedaa6f4cd71adec18"
     },
     {
+      "path": "examples/review-report-completed-pyright-and-framework-dep.json",
+      "sha256": "4a699343c36372e8ea34b6313a267f9d769becc9759ac68b5aa2b8973cb92b98"
+    },
+    {
+      "path": "examples/review-report-completed-pyright-degraded.json",
+      "sha256": "15da118516685ae919f595fbc2361b87041a88f62b76493fe1560f7414b25933"
+    },
+    {
+      "path": "examples/review-report-completed-pyright-failed.json",
+      "sha256": "7ce01393ae8b67ff337cf4e80d68b85774419d9c53778c90201f16bc8d4478c6"
+    },
+    {
       "path": "examples/review-report-completed-with-failed-check.json",
       "sha256": "6cf9bacfff1773248bda5128350844213477f8e748e8c25ddbe1d609c8127553"
+    },
+    {
+      "path": "examples/review-report-completed-without-start-time.json",
+      "sha256": "a22e3f2a0d981d52bad8b37a269e51114000ee16d529c26d57ddf87642a74d9f"
     },
     {
       "path": "examples/review-report-completed.json",
@@ -57,12 +73,20 @@
       "sha256": "65c6733b9430273810503c9f96c4b5c3a61480cdcb11ac1bf9af8f443c1c2267"
     },
     {
+      "path": "examples/review-report-failed-other-error-without-start-time.json",
+      "sha256": "6a036570ec2e57a594664b912169a4da23f8e0d60ead8950957c0e8736f181c5"
+    },
+    {
+      "path": "examples/review-report-failed-queue-timeout.json",
+      "sha256": "7a217208d2c7ca1aad903e84b9e08f25d858db3f40d73f7a56f2c7fef76cfac5"
+    },
+    {
       "path": "examples/review-report-failed-without-error-code.json",
-      "sha256": "5d59ab5c4f5cc87349f399e1ec78cde7e04f897db7f0269dbeee7cd00a390e3f"
+      "sha256": "d111206d6c495a4677075a9352a494e2ccda995e627c157f96f8b0356db76c6e"
     },
     {
       "path": "examples/review-report-failed.json",
-      "sha256": "cedf81ab297b504d1c2da4ec963f546bd8286e5dc2f80c8c4071c64a40801814"
+      "sha256": "31c4c5d2cdf699641ecd51a5b74654fb682915ec217eb6fb25df75fa5dbb1385"
     },
     {
       "path": "examples/review-report-finding-without-runtime-target.json",
@@ -85,8 +109,28 @@
       "sha256": "3a9e03cae87dd9b08512bb0f04a3a7624f407a40a199023b18baa16530d6a5f3"
     },
     {
+      "path": "examples/review-report-non-osv-finding-with-dependency-origin.json",
+      "sha256": "633fce93879ec59b82f1aac5f221aa879d18eb6e8a569aed99ced788b1460082"
+    },
+    {
       "path": "examples/review-report-progress-with-terminal-fields.json",
       "sha256": "f9f5920751e41690f78ec0c78570fab3afc77d3496d3eff798dace350d8eb4c0"
+    },
+    {
+      "path": "examples/review-report-pyright-finding-low-severity.json",
+      "sha256": "4e747533665a6b4920816347a42a6367e2c2d91574eab6c07a182e5425e544c1"
+    },
+    {
+      "path": "examples/review-report-queue-timeout-with-blocked-check.json",
+      "sha256": "9f98b46de61d86dba9eb74ba846049fc41c3fad09bfc4deb79199460f366b794"
+    },
+    {
+      "path": "examples/review-report-queue-timeout-with-completed-checks.json",
+      "sha256": "8c9a66af476c9f6bfa61b256e6fed2a3fc71bb41c1b630e5f8a0fd73355b396c"
+    },
+    {
+      "path": "examples/review-report-queue-timeout-with-findings.json",
+      "sha256": "4c94ff0d65c8e57a29637f42f883466a460b9c15e5b2c727d6543b823ef3da70"
     },
     {
       "path": "examples/review-report-queued-with-start-time.json",
@@ -130,11 +174,11 @@
     },
     {
       "path": "examples/reviewer-heartbeat-active-over-capacity.json",
-      "sha256": "58714ed5b94ddee75776bf999e3bda490bca0b3c40103f19e1446e73ce2935a4"
+      "sha256": "a682d095f76fc33a434eb5a65fe69b1385623170126a994e16b6e34726aee461"
     },
     {
       "path": "examples/reviewer-heartbeat-not-ready-without-reason.json",
-      "sha256": "bca66b1f60083469eaa330ec94731e9f20f2acdd0adf000faf9492f3163d2d48"
+      "sha256": "89742ea49134ef08b9bc7e835f3c98da777f12e61393ef34d940b6ab6fd8aa3c"
     },
     {
       "path": "examples/reviewer-heartbeat-result-applied.json",
@@ -146,11 +190,11 @@
     },
     {
       "path": "examples/reviewer-heartbeat.json",
-      "sha256": "ba1fdb8b05e96156dcc7d5a2275a99d00d318ae855e78ec783dcc75e4f198f74"
+      "sha256": "3583436d3142877064868a657deb782ffc95b2d3171e0d037f90db2fe3311233"
     },
     {
       "path": "parameters.md",
-      "sha256": "bbce107d8157443522e8a09a43b6080b5f79f69aba9ca8be58afd690fee26dbf"
+      "sha256": "d08fc273984f251f7e8076d1abcab330145a4d4efb3f6729710bc6cc6ea87eed"
     },
     {
       "path": "samples/base.zip",
@@ -178,7 +222,7 @@
     },
     {
       "path": "schema/review-report.json",
-      "sha256": "1348317ce2833a6e95985434bcafc2de815da68154836c2803f1e49d42ee43a4"
+      "sha256": "c1d545cbc0635ae0ee4839abdf1e4f16a3e8f03e17db3b979bf872e1f6fb0abd"
     },
     {
       "path": "schema/review-request-accepted.json",
@@ -186,7 +230,7 @@
     },
     {
       "path": "schema/review-request.json",
-      "sha256": "9b7317e6c8f9cde9793fffc427541a24518bb9f06a521e85b6df26cbc933a2bc"
+      "sha256": "7c59e2a36903ab6ac6e24ab53585a0a77fdc17a27eec6bfb4fa838febe211a3a"
     },
     {
       "path": "schema/reviewer-heartbeat-result.json",
@@ -194,11 +238,11 @@
     },
     {
       "path": "schema/reviewer-heartbeat.json",
-      "sha256": "03ac980068ab25feb9bea869c5ac9569c6d4d21fb544ea2e79f67d84871a4426"
+      "sha256": "eda7db00e9abdb3366905173a8e691b10935948d92c78a98e3b7dc8a469f65a1"
     },
     {
       "path": "vectors/signing.json",
-      "sha256": "15a3ce337fe0f69df0ed3bab0e1d98b90e0beb6337ca061f1e6342f71ea820c6"
+      "sha256": "9ea7e142987f6ceae55472a0861adb4fe742ed2854e01877e250c2fa79a0a0ae"
     }
   ],
   "generated_by": "scripts/build_external_review_contract.py",
