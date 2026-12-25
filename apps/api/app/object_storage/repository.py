@@ -116,6 +116,9 @@ class ObjectStorageRepository(Protocol):
     ) -> list[StorageObjectRecord]:
         """List object records matching the supplied purpose, profile, and status filters."""
 
+    async def get_objects_revision(self) -> int:
+        """Return the monotonic revision of object metadata records."""
+
     async def count_objects(
         self,
         *,
@@ -182,6 +185,7 @@ class LocalObjectStorageRepository:
         bucket.setdefault("profiles", {})
         bucket.setdefault("bindings", {})
         bucket.setdefault("objects", {})
+        bucket.setdefault("objects_revision", 1)
         bucket.setdefault("urlAliases", {})
         bucket.setdefault("migrations", {})
         bucket.setdefault("migrationItems", {})
@@ -308,6 +312,7 @@ class LocalObjectStorageRepository:
             updated_at=record.updated_at or now,
         )
         bucket["objects"][stored.id] = _object_to_raw(stored)
+        bucket["objects_revision"] += 1
         self._persist()
         return stored
 
@@ -316,7 +321,9 @@ class LocalObjectStorageRepository:
         return _raw_to_object(raw) if raw else None
 
     async def delete_object_record(self, object_id: str) -> None:
-        if self._ensure_bucket()["objects"].pop(object_id, None) is not None:
+        bucket = self._ensure_bucket()
+        if bucket["objects"].pop(object_id, None) is not None:
+            bucket["objects_revision"] += 1
             self._persist()
 
     async def find_active_object(
@@ -374,6 +381,10 @@ class LocalObjectStorageRepository:
             results.append(_raw_to_object(raw))
         results.sort(key=lambda item: (item.created_at, item.id))
         return results
+
+    async def get_objects_revision(self) -> int:
+        """Return the monotonic revision of stored object records."""
+        return int(self._ensure_bucket().setdefault("objects_revision", 1))
 
     async def count_objects(
         self,
@@ -831,6 +842,17 @@ class PgObjectStorageRepository:
             *args,
         )
         return [_raw_to_object(dict(row)) for row in rows]
+
+    async def get_objects_revision(self) -> int:
+        """Return the monotonic revision of object metadata records."""
+        row = await self._pool().fetchrow(
+            """
+            SELECT revision
+              FROM market_storage_objects_meta
+             WHERE singleton = TRUE
+            """
+        )
+        return int(row["revision"]) if row is not None else 0
 
     async def count_objects(
         self,

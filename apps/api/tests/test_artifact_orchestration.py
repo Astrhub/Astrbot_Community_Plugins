@@ -9,9 +9,11 @@ from typing import Any, cast
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from app.artifacts import jobs as jobs_module
 from app.artifacts.archive import ArchivePrechecker
 from app.artifacts.diff import DIFF_TOOL_VERSION
 from app.artifacts.jobs import ArtifactJobRunner
+from app.artifacts.notifications import ArtifactNotificationDispatcher
 from app.artifacts.models import JobStatus, JobType
 from app.artifacts.orchestration import (
     ROUTING_STAGE_NAME,
@@ -650,3 +652,296 @@ def _attempt_runner(repository: InMemoryArtifactRepository) -> ArtifactJobRunner
         poll_seconds=1,
         review_stages={stage.job_type: stage},
     )
+
+
+def test_runner_skips_idle_refresh_and_throttles_heartbeats() -> None:
+    async def scenario() -> None:
+        repository = InMemoryArtifactRepository()
+        current_time = datetime.now(UTC) + timedelta(seconds=1)
+        refresh_calls: list[str] = []
+        claim_calls: list[str] = []
+        heartbeat_calls: list[dict[str, Any]] = []
+
+        async def storage_refresh() -> None:
+            refresh_calls.append("refresh")
+
+        original_claim_jobs = repository.claim_jobs
+        original_publish = repository.upsert_review_worker_heartbeat
+
+        async def recorded_claim_jobs(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+            claim_calls.append("claim")
+            return await original_claim_jobs(*args, **kwargs)
+
+        async def recorded_publish(**kwargs: Any) -> dict[str, Any]:
+            heartbeat_calls.append(dict(kwargs))
+            return await original_publish(**kwargs)
+
+        repository.claim_jobs = recorded_claim_jobs  # type: ignore[method-assign]
+        repository.upsert_review_worker_heartbeat = recorded_publish  # type: ignore[method-assign]
+        runner = ArtifactJobRunner(
+            repository=repository,
+            storage=cast(ArtifactStorage, object()),
+            prechecker=cast(ArchivePrechecker, object()),
+            worker_id="idle-worker",
+            lease_seconds=60,
+            poll_seconds=2,
+            storage_refresh=storage_refresh,
+            clock=lambda: current_time,
+        )
+
+        assert await runner.run_once() == 0
+        assert await runner.run_once() == 0
+        assert refresh_calls == []
+        assert claim_calls == []
+        assert len(heartbeat_calls) == 1
+        current_time += timedelta(seconds=15)
+        assert await runner.run_once() == 0
+        assert len(heartbeat_calls) == 2
+
+        events: list[str] = []
+        await repository.enqueue_job(
+            {
+                "type": "contract-job",
+                "payload": {},
+                "available_at": datetime.now(UTC) - timedelta(seconds=1),
+                "idempotency_key": "contract-job-1",
+            }
+        )
+
+        async def successful_handler(_: dict[str, Any]) -> None:
+            events.append("execute")
+
+        runner._handlers["contract-job"] = successful_handler
+        refresh_calls.clear()
+        current_time += timedelta(seconds=1)
+        original_refresh = storage_refresh
+
+        async def ordered_refresh() -> None:
+            events.append("refresh")
+            await original_refresh()
+
+        runner.storage_refresh = ordered_refresh
+        original_claim = repository.claim_jobs
+
+        async def ordered_claim(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+            events.append("claim")
+            claim_calls.append("claim")
+            return await original_claim(*args, **kwargs)
+
+        repository.claim_jobs = ordered_claim  # type: ignore[method-assign]
+        assert await runner.run_once() == 1
+        assert events[:3] == ["refresh", "claim", "execute"]
+        assert [item["active_count"] for item in heartbeat_calls[-3:]] == [0, 1, 0]
+
+        await repository.enqueue_job(
+            {
+                "type": "contract-job",
+                "payload": {},
+                "available_at": datetime.now(UTC) - timedelta(seconds=1),
+                "idempotency_key": "contract-job-2",
+            }
+        )
+
+        async def failing_refresh() -> None:
+            raise RuntimeError("refresh failed")
+
+        runner.storage_refresh = failing_refresh
+        claimed_before = len(claim_calls)
+        assert await runner.run_once() == 0
+        assert len(claim_calls) == claimed_before
+        queued = next(
+            job for job in repository.jobs.values() if job["idempotency_key"] == "contract-job-2"
+        )
+        assert queued["status"] == "queued"
+
+    asyncio.run(scenario())
+
+
+def test_notification_dispatcher_checks_outbox_before_claiming() -> None:
+    async def scenario() -> None:
+        repository = InMemoryArtifactRepository()
+        settings = load_settings({"EMAIL_PROVIDER": "disabled"})
+        dispatcher = ArtifactNotificationDispatcher(
+            repository=repository,
+            store=object(),
+            settings=settings,
+            worker_id="notification-idle-worker",
+            lease_seconds=60,
+        )
+        claim_calls = 0
+        delivered: list[str] = []
+        original_claim = repository.claim_outbox
+
+        async def recorded_claim(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+            nonlocal claim_calls
+            claim_calls += 1
+            return await original_claim(*args, **kwargs)
+
+        async def record_delivery(event: dict[str, Any]) -> None:
+            delivered.append(str(event["id"]))
+
+        repository.claim_outbox = recorded_claim  # type: ignore[method-assign]
+        dispatcher._deliver = record_delivery  # type: ignore[method-assign]
+        assert await dispatcher.run_once() == 0
+        assert claim_calls == 0
+
+        queued = await repository.enqueue_outbox(
+            {
+                "event_type": "artifact_pending_review",
+                "aggregate_type": "artifact",
+                "aggregate_id": "artifact-queued",
+                "payload": {},
+                "dedupe_key": "notification-queued",
+            }
+        )
+        assert await dispatcher.run_once() == 1
+        assert delivered == [queued["id"]]
+        assert claim_calls == 1
+
+        expired = await repository.enqueue_outbox(
+            {
+                "event_type": "artifact_pending_review",
+                "aggregate_type": "artifact",
+                "aggregate_id": "artifact-expired",
+                "payload": {},
+                "dedupe_key": "notification-expired",
+            }
+        )
+        repository.outbox[expired["id"]].update(
+            status="running",
+            attempts=1,
+            lease_expires_at=(datetime.now(UTC) - timedelta(seconds=1)).isoformat(),
+        )
+        assert await dispatcher.run_once() == 1
+        assert delivered == [queued["id"], expired["id"]]
+        assert claim_calls == 2
+
+    asyncio.run(scenario())
+
+
+def test_heartbeat_retention_prunes_only_in_hourly_maintenance() -> None:
+    async def scenario() -> None:
+        repository = InMemoryArtifactRepository()
+        now = datetime.now(UTC)
+        stale_key = ("artifact_worker", "stale-worker")
+        await repository.upsert_review_worker_heartbeat(
+            worker_kind=stale_key[0],
+            worker_id=stale_key[1],
+            components={"artifact_worker": {"ready": True}},
+            ttl_seconds=30,
+            capacity=1,
+            active_count=0,
+        )
+        repository.worker_heartbeats[stale_key]["expires_at"] = (
+            now - timedelta(days=8)
+        ).isoformat()
+        await repository.upsert_review_worker_heartbeat(
+            worker_kind="artifact_worker",
+            worker_id="live-worker",
+            components={"artifact_worker": {"ready": True}},
+            ttl_seconds=30,
+            capacity=1,
+            active_count=0,
+        )
+        assert stale_key in repository.worker_heartbeats
+        assert await repository.prune_expired_review_worker_heartbeats(now - timedelta(days=7)) == 1
+        assert stale_key not in repository.worker_heartbeats
+
+        current_time = now
+        prune_calls: list[datetime] = []
+        original_prune = repository.prune_expired_review_worker_heartbeats
+
+        async def recorded_prune(older_than: datetime) -> int:
+            prune_calls.append(older_than)
+            return await original_prune(older_than)
+
+        repository.prune_expired_review_worker_heartbeats = recorded_prune  # type: ignore[method-assign]
+        runner = ArtifactJobRunner(
+            repository=repository,
+            storage=cast(ArtifactStorage, object()),
+            prechecker=cast(ArchivePrechecker, object()),
+            worker_id="heartbeat-maintenance-worker",
+            lease_seconds=60,
+            poll_seconds=2,
+            clock=lambda: current_time,
+        )
+        await runner.run_once()
+        await runner.run_once()
+        assert len(prune_calls) == 1
+        current_time += timedelta(hours=1)
+        await runner.run_once()
+        assert len(prune_calls) == 2
+
+    asyncio.run(scenario())
+
+
+def test_running_outbox_without_lease_is_not_pending_or_claimable() -> None:
+    async def scenario() -> None:
+        repository = InMemoryArtifactRepository()
+        event = await repository.enqueue_outbox(
+            {
+                "event_type": "artifact_pending_review",
+                "aggregate_type": "artifact",
+                "aggregate_id": "artifact-null-lease",
+                "payload": {},
+                "dedupe_key": "notification-null-lease",
+            }
+        )
+        repository.outbox[event["id"]].update(
+            status="running",
+            attempts=1,
+            lease_expires_at=None,
+        )
+
+        assert await repository.has_pending_outbox() is False
+        assert await repository.claim_outbox("null-lease-worker", 1, 60) == []
+
+    asyncio.run(scenario())
+
+
+def test_run_forever_throttles_idle_external_reconcile_scans() -> None:
+    async def scenario() -> None:
+        repository = InMemoryArtifactRepository()
+        start = datetime.now(UTC)
+        current_time = start
+        scan_times: list[datetime | None] = []
+        wait_calls = 0
+        original_list_due = repository.list_due_external_review_requests
+        original_wait_for = jobs_module.asyncio.wait_for
+
+        async def recorded_list_due(
+            *, now: datetime | None = None, limit: int = 20
+        ) -> list[dict[str, Any]]:
+            scan_times.append(now)
+            return await original_list_due(now=now, limit=limit)
+
+        async def immediate_wait_for(awaitable: Any, timeout: float) -> None:
+            nonlocal current_time, wait_calls
+            del timeout
+            if hasattr(awaitable, "close"):
+                awaitable.close()
+            wait_calls += 1
+            current_time += timedelta(seconds=2)
+            if wait_calls == 6:
+                runner.stop()
+
+        repository.list_due_external_review_requests = recorded_list_due  # type: ignore[method-assign]
+        runner = ArtifactJobRunner(
+            repository=repository,
+            storage=cast(ArtifactStorage, object()),
+            prechecker=cast(ArchivePrechecker, object()),
+            worker_id="reconcile-idle-worker",
+            lease_seconds=60,
+            poll_seconds=2,
+            clock=lambda: current_time,
+        )
+        jobs_module.asyncio.wait_for = immediate_wait_for
+        try:
+            await runner.run_forever()
+        finally:
+            jobs_module.asyncio.wait_for = original_wait_for
+
+        assert wait_calls == 6
+        assert scan_times == [start, start + timedelta(seconds=10)]
+
+    asyncio.run(scenario())

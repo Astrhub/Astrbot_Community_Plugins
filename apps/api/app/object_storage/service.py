@@ -63,6 +63,11 @@ class ObjectStorageService:
         self._bindings: dict[StoragePurpose, StorageBinding] = {}
         self._objects: dict[str, StorageObjectRecord] = {}
         self._object_index: dict[tuple[str, str, str], str] = {}
+        self._objects_dirty: bool = False
+
+    @property
+    def has_dirty_object_cache(self) -> bool:
+        return self._objects_dirty
 
     def unregister_profile(self, profile_id: str) -> None:
         normalized = validate_profile_id(profile_id)
@@ -75,6 +80,7 @@ class ObjectStorageService:
         self._bindings.clear()
         self._objects.clear()
         self._object_index.clear()
+        self._objects_dirty = False
 
     def replace_bindings(self, bindings: Iterable[StorageBinding]) -> None:
         self._bindings = {binding.purpose: binding for binding in bindings}
@@ -103,6 +109,7 @@ class ObjectStorageService:
                 index[locator] = record.id
         self._objects = objects
         self._object_index = index
+        self._objects_dirty = False
 
     def cache_object_record(self, record: StorageObjectRecord) -> None:
         self._objects[record.id] = record
@@ -523,7 +530,11 @@ class ObjectStorageService:
             )
             self._objects[record_id] = updated
             if self.repository is not None:
-                await self.repository.upsert_object(updated)
+                try:
+                    await self.repository.upsert_object(updated)
+                except BaseException:
+                    self._objects_dirty = True
+                    raise
         elif self.repository is not None:
             existing = await self.repository.find_active_object(
                 profile_id=driver.profile_id,
@@ -852,7 +863,11 @@ class ObjectStorageService:
             owner_id=owner_id,
         )
         if self.repository is not None and record_id in self._objects:
-            await self.repository.upsert_object(self._objects[record_id])
+            try:
+                await self.repository.upsert_object(self._objects[record_id])
+            except BaseException:
+                self._objects_dirty = True
+                raise
         return record_id
 
     async def _activate_record_async(self, record_id: str, stored: StoredObject) -> None:
@@ -878,14 +893,22 @@ class ObjectStorageService:
                     updated_at=record.updated_at,
                 )
                 self._objects[record_id] = record
-            await self.repository.upsert_object(record)
+            try:
+                await self.repository.upsert_object(record)
+            except BaseException:
+                self._objects_dirty = True
+                raise
 
     async def _discard_pending_async(self, record_id: str) -> None:
         existing = self._objects.get(record_id)
         was_pending = existing is not None and existing.status == StorageObjectStatus.PENDING
         self._discard_pending(record_id)
         if was_pending and self.repository is not None:
-            await self.repository.delete_object_record(record_id)
+            try:
+                await self.repository.delete_object_record(record_id)
+            except BaseException:
+                self._objects_dirty = True
+                raise
 
     async def _stream_copy_across_profiles(
         self,

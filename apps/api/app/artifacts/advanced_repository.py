@@ -500,10 +500,6 @@ class PgAdvancedReviewRepositoryMixin:
             async with connection.transaction():
                 row = await connection.fetchrow(
                     """
-                    WITH expired AS (
-                        DELETE FROM review_worker_heartbeats
-                         WHERE expires_at < now() - interval '7 days'
-                    )
                     INSERT INTO review_worker_heartbeats (
                         worker_kind, worker_id, components, capacity, active_count,
                         queue_length, sampled_at, heartbeat_id, instance_id, tool_versions,
@@ -571,6 +567,14 @@ class PgAdvancedReviewRepositoryMixin:
                         return {"applied": False, "reason": reason}
                     return {**_record(row), "applied": True, "reason": ""}
                 return _record(row)
+
+    async def prune_expired_review_worker_heartbeats(self, older_than: datetime) -> int:
+        """Delete review worker heartbeats that expired before the retention cutoff."""
+        result = await self._advanced_pool().execute(
+            "DELETE FROM review_worker_heartbeats WHERE expires_at < $1::timestamptz",
+            older_than,
+        )
+        return int(str(result).rsplit(" ", 1)[-1])
 
     async def list_review_worker_heartbeats(self, limit: int = 100) -> list[dict[str, Any]]:
         rows = await self._advanced_pool().fetch(
@@ -4007,10 +4011,6 @@ class InMemoryAdvancedReviewRepositoryMixin:
         )
         async with self._lock:
             now = datetime.now(UTC)
-            retention_cutoff = now - timedelta(days=7)
-            for stale_key, stale in list(self.worker_heartbeats.items()):
-                if (_as_datetime(stale.get("expires_at")) or now) < retention_cutoff:
-                    self.worker_heartbeats.pop(stale_key, None)
             key = (heartbeat["worker_kind"], heartbeat["worker_id"])
             previous = self.worker_heartbeats.get(key)
             if heartbeat["worker_kind"] == "external_reviewer" and previous:
@@ -4041,6 +4041,17 @@ class InMemoryAdvancedReviewRepositoryMixin:
             if heartbeat["worker_kind"] == "external_reviewer":
                 return {**_record(row), "applied": True, "reason": ""}
             return _record(row)
+
+    async def prune_expired_review_worker_heartbeats(self, older_than: datetime) -> int:
+        """Delete review worker heartbeats that expired before the retention cutoff."""
+        async with self._lock:
+            deleted = 0
+            for key, heartbeat in list(self.worker_heartbeats.items()):
+                expires_at = _as_datetime(heartbeat.get("expires_at"))
+                if expires_at is not None and expires_at < older_than:
+                    self.worker_heartbeats.pop(key, None)
+                    deleted += 1
+            return deleted
 
     async def list_review_worker_heartbeats(self, limit: int = 100) -> list[dict[str, Any]]:
         now = datetime.now(UTC)

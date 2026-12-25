@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
@@ -20,6 +21,8 @@ from app.object_storage import (
     ImgBedObjectStorageDriver,
     LocalFilesystemDriver,
     ObjectStorageService,
+    create_object_storage_repository,
+    ObjectStorageError,
     StorageBackend,
     StorageBinding,
     StorageMigration,
@@ -955,3 +958,847 @@ def test_p2_2_profile_update_resets_probe_fields_and_preserves_secret_on_failure
     )
     assert forbidden.status_code == 400, forbidden.text
     assert forbidden.json()["code"] == "local_root_inside_forbidden"
+
+
+def test_storage_manager_skips_unchanged_object_record_scans(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        store = InMemoryMarketStore()
+        settings = load_settings({"OAUTH_CREDENTIAL_KEY": "revision-test-key-123456"})
+        manager = StorageManager(store=store, settings=settings)
+        manager._initialized = True
+        repository = manager.repository
+        original_list_objects = repository.list_objects
+        list_calls = 0
+
+        async def counted_list_objects(*args: Any, **kwargs: Any) -> list[StorageObjectRecord]:
+            nonlocal list_calls
+            list_calls += 1
+            return await original_list_objects(*args, **kwargs)
+
+        repository.list_objects = counted_list_objects  # type: ignore[method-assign]
+        record = StorageObjectRecord(
+            id="revision-object",
+            purpose=StoragePurpose.ARTIFACT_PUBLISHED,
+            profile_id="revision-profile",
+            backend="local",
+            namespace="",
+            key="revision.zip",
+            size_bytes=1,
+            sha256="a" * 64,
+            content_type="application/zip",
+            status=StorageObjectStatus.ACTIVE,
+            created_at="2026-01-01T00:00:00Z",
+            updated_at="2026-01-01T00:00:00Z",
+        )
+
+        await manager.refresh()
+        await manager.refresh()
+        assert list_calls == 1
+
+        await repository.upsert_object(record)
+        await manager.refresh()
+        assert list_calls == 2
+        assert manager.service.get_object_record(record.id) == record
+
+        metadata_update = replace(
+            record,
+            key="revision-updated.zip",
+            sha256="b" * 64,
+            updated_at=record.updated_at,
+        )
+        await repository.upsert_object(metadata_update)
+        await manager.refresh()
+        assert list_calls == 3
+        assert manager.service.get_object_record(record.id) == metadata_update
+
+        await repository.delete_object_record(record.id)
+        await repository.upsert_object(metadata_update)
+        await manager.refresh()
+        assert list_calls == 4
+        assert manager.service.get_object_record(record.id) == metadata_update
+
+        previous_revision = manager._objects_revision
+        failed_update = replace(
+            metadata_update,
+            content_type="application/octet-stream",
+            updated_at=metadata_update.updated_at,
+        )
+        await repository.upsert_object(failed_update)
+
+        async def failing_list_objects(*args: Any, **kwargs: Any) -> list[StorageObjectRecord]:
+            nonlocal list_calls
+            list_calls += 1
+            raise RuntimeError("object scan failed")
+
+        repository.list_objects = failing_list_objects  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="object scan failed"):
+            await manager.refresh()
+        assert manager._objects_revision == previous_revision
+
+        repository.list_objects = counted_list_objects  # type: ignore[method-assign]
+        await manager.refresh()
+        assert list_calls == 6
+        assert manager.service.get_object_record(record.id) == failed_update
+
+        # Persist failure in ObjectStorageService marks cache dirty so refresh recovers even with unchanged revision.
+        from app.object_storage.models import StoredObject
+
+        pending = StorageObjectRecord(
+            id="object-dirty-cache",
+            purpose=StoragePurpose.ARTIFACT_PUBLISHED,
+            profile_id=record.profile_id,
+            backend="local",
+            namespace="",
+            key="dirty.zip",
+            size_bytes=0,
+            sha256="",
+            content_type="application/zip",
+            status=StorageObjectStatus.PENDING,
+        )
+        await repository.upsert_object(pending)
+        await manager.refresh()
+        assert list_calls == 7
+        assert manager.service.has_dirty_object_cache is False
+
+        original_upsert = repository.upsert_object
+
+        async def fail_upsert(*args: Any, **kwargs: Any) -> StorageObjectRecord:
+            raise RuntimeError("db write failed")
+
+        repository.upsert_object = fail_upsert  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="db write failed"):
+            await manager.service._activate_record_async(
+                pending.id,
+                StoredObject(
+                    profile_id=record.profile_id,
+                    backend="local",
+                    namespace="",
+                    key="dirty.zip",
+                    size_bytes=12,
+                    sha256="d" * 64,
+                    content_type="application/zip",
+                ),
+            )
+        assert manager.service.has_dirty_object_cache is True
+        assert manager.service.get_object_record(pending.id).status == StorageObjectStatus.ACTIVE
+
+        repository.upsert_object = original_upsert  # type: ignore[method-assign]
+        await manager.refresh()
+        assert list_calls == 8
+        assert manager.service.has_dirty_object_cache is False
+        assert manager.service.get_object_record(pending.id).status == StorageObjectStatus.PENDING
+
+        # Cancellation (BaseException) during persist must also mark cache dirty for refresh recovery.
+        async def cancel_upsert(*args: Any, **kwargs: Any) -> StorageObjectRecord:
+            raise asyncio.CancelledError()
+
+        repository.upsert_object = cancel_upsert  # type: ignore[method-assign]
+        with pytest.raises(asyncio.CancelledError):
+            await manager.service._activate_record_async(
+                pending.id,
+                StoredObject(
+                    profile_id=record.profile_id,
+                    backend="local",
+                    namespace="",
+                    key="dirty.zip",
+                    size_bytes=12,
+                    sha256="e" * 64,
+                    content_type="application/zip",
+                ),
+            )
+        assert manager.service.has_dirty_object_cache is True
+        assert manager.service.get_object_record(pending.id).status == StorageObjectStatus.ACTIVE
+
+        repository.upsert_object = original_upsert  # type: ignore[method-assign]
+        await manager.refresh()
+        assert list_calls == 9
+        assert manager.service.has_dirty_object_cache is False
+        assert manager.service.get_object_record(pending.id).status == StorageObjectStatus.PENDING
+
+        # An in-flight refresh suspended across rebind_store() must not write the old repo's revision.
+        rebound_store = InMemoryMarketStore()
+        old_repo = manager.repository
+        rebound_repository = create_object_storage_repository(rebound_store)
+        rebound_profile = await rebound_repository.upsert_profile(
+            StorageProfile(
+                id="rebound-profile",
+                name="Rebound profile",
+                backend=StorageBackend.LOCAL,
+                config={"mode": "filesystem", "root": str(tmp_path / "rebound")},
+            )
+        )
+        rebound_binding = await rebound_repository.upsert_binding(
+            StorageBinding(
+                purpose=StoragePurpose.ARTIFACT_PUBLISHED,
+                profile_id=rebound_profile.id,
+            )
+        )
+        rebound_object = await rebound_repository.upsert_object(
+            StorageObjectRecord(
+                id="rebound-object",
+                purpose=StoragePurpose.ARTIFACT_PUBLISHED,
+                profile_id=rebound_profile.id,
+                backend="local",
+                namespace="",
+                key="rebound.zip",
+                size_bytes=2,
+                sha256="b" * 64,
+                content_type="application/zip",
+                status=StorageObjectStatus.ACTIVE,
+            )
+        )
+        old_revision = await old_repo.get_objects_revision()
+        rebound_revision = await rebound_repository.get_objects_revision()
+        assert rebound_revision != old_revision
+        entered_list = asyncio.Event()
+        release_list = asyncio.Event()
+
+        async def blocking_list_objects(*args: Any, **kwargs: Any) -> list[StorageObjectRecord]:
+            entered_list.set()
+            await release_list.wait()
+            return [record]
+
+        old_repo.list_objects = blocking_list_objects  # type: ignore[method-assign]
+        manager._objects_revision = None
+        refresh_task = asyncio.create_task(manager.refresh())
+        await entered_list.wait()
+        manager.rebind_store(rebound_store)
+        release_list.set()
+        await refresh_task
+        assert manager._initialized is True
+        assert manager.service.get_object_record(record.id) is None
+        assert manager.service.get_profile(rebound_profile.id) == rebound_profile
+        assert manager.service.get_binding(StoragePurpose.ARTIFACT_PUBLISHED) == rebound_binding
+        assert manager.service.get_object_record(rebound_object.id) == rebound_object
+        assert manager._objects_revision == await manager.repository.get_objects_revision()
+
+    asyncio.run(scenario())
+
+
+def test_initialize_restarts_after_rebind_during_final_object_sync(tmp_path: Path) -> None:
+    """Rebinding during the final object scan restarts initialization on the new repository."""
+
+    async def scenario() -> None:
+        old_store = InMemoryMarketStore()
+        new_store = InMemoryMarketStore()
+        settings = load_settings(
+            {
+                "ARTIFACTS_ENABLED": "false",
+                "OAUTH_CREDENTIAL_KEY": "initialize-rebind-test-key",
+            }
+        )
+        manager = StorageManager(store=old_store, settings=settings)
+        old_repository = manager.repository
+        new_repository = create_object_storage_repository(new_store)
+
+        old_profile = await old_repository.upsert_profile(
+            StorageProfile(
+                id="old-profile",
+                name="Old profile",
+                backend=StorageBackend.LOCAL,
+                config={"mode": "filesystem", "root": str(tmp_path / "old")},
+            )
+        )
+        await old_repository.upsert_binding(
+            StorageBinding(
+                purpose=StoragePurpose.ARTIFACT_PUBLISHED,
+                profile_id=old_profile.id,
+            )
+        )
+        await old_repository.upsert_object(
+            StorageObjectRecord(
+                id="old-object",
+                purpose=StoragePurpose.ARTIFACT_PUBLISHED,
+                profile_id=old_profile.id,
+                backend="local",
+                namespace="",
+                key="old.zip",
+                size_bytes=1,
+                sha256="a" * 64,
+                content_type="application/zip",
+                status=StorageObjectStatus.ACTIVE,
+            )
+        )
+
+        new_profile = await new_repository.upsert_profile(
+            StorageProfile(
+                id="new-profile",
+                name="New profile",
+                backend=StorageBackend.LOCAL,
+                config={"mode": "filesystem", "root": str(tmp_path / "new")},
+            )
+        )
+        new_binding = await new_repository.upsert_binding(
+            StorageBinding(
+                purpose=StoragePurpose.ARTIFACT_PUBLISHED,
+                profile_id=new_profile.id,
+            )
+        )
+        new_object = await new_repository.upsert_object(
+            StorageObjectRecord(
+                id="new-object",
+                purpose=StoragePurpose.ARTIFACT_PUBLISHED,
+                profile_id=new_profile.id,
+                backend="local",
+                namespace="",
+                key="new.zip",
+                size_bytes=2,
+                sha256="b" * 64,
+                content_type="application/zip",
+                status=StorageObjectStatus.ACTIVE,
+            )
+        )
+
+        original_get_revision = old_repository.get_objects_revision
+        original_list_objects = old_repository.list_objects
+        revision_calls = 0
+        full_object_scans = 0
+        entered_final_scan = asyncio.Event()
+        release_final_scan = asyncio.Event()
+
+        async def changing_revision() -> int:
+            nonlocal revision_calls
+            revision_calls += 1
+            revision = await original_get_revision()
+            return revision if revision_calls < 3 else revision + 1
+
+        async def blocking_final_scan(*args: Any, **kwargs: Any) -> list[StorageObjectRecord]:
+            nonlocal full_object_scans
+            if kwargs.get("status") is None:
+                full_object_scans += 1
+                if full_object_scans == 2:
+                    entered_final_scan.set()
+                    await release_final_scan.wait()
+            return await original_list_objects(*args, **kwargs)
+
+        old_repository.get_objects_revision = changing_revision  # type: ignore[method-assign]
+        old_repository.list_objects = blocking_final_scan  # type: ignore[method-assign]
+
+        initialize_task = asyncio.create_task(manager.initialize())
+        await entered_final_scan.wait()
+        manager.rebind_store(new_store)
+        release_final_scan.set()
+        await initialize_task
+        await manager.initialize()
+
+        assert manager._initialized is True
+        assert manager.service.get_profile(new_profile.id) == new_profile
+        assert manager.service.get_binding(StoragePurpose.ARTIFACT_PUBLISHED) == new_binding
+        assert manager.service.get_object_record(new_object.id) == new_object
+        assert manager.service.get_profile(old_profile.id) is None
+        assert manager.service.get_object_record("old-object") is None
+        assert manager._objects_revision == await new_repository.get_objects_revision()
+
+    asyncio.run(scenario())
+
+
+def test_initialize_rebind_during_pending_recovery_preserves_new_object(tmp_path: Path) -> None:
+    """Rebinding after a pending scan must not delete the new repository's same-ID object."""
+
+    async def scenario() -> None:
+        old_store = InMemoryMarketStore()
+        new_store = InMemoryMarketStore()
+        settings = load_settings(
+            {
+                "ARTIFACTS_ENABLED": "false",
+                "OAUTH_CREDENTIAL_KEY": "pending-rebind-test-key",
+            }
+        )
+        manager = StorageManager(store=old_store, settings=settings)
+        old_repository = manager.repository
+        new_repository = create_object_storage_repository(new_store)
+        old_root = tmp_path / "old-pending"
+        new_root = tmp_path / "new-active"
+        old_root.mkdir()
+        new_root.mkdir()
+        (old_root / "old.zip").write_bytes(b"old-object")
+        (new_root / "new.zip").write_bytes(b"new-object")
+
+        old_profile = await old_repository.upsert_profile(
+            StorageProfile(
+                id="old-profile",
+                name="Old profile",
+                backend=StorageBackend.LOCAL,
+                config={"mode": "filesystem", "root": str(old_root)},
+            )
+        )
+        await old_repository.upsert_binding(
+            StorageBinding(
+                purpose=StoragePurpose.ARTIFACT_PUBLISHED,
+                profile_id=old_profile.id,
+            )
+        )
+        same_object_id = "same-object-id"
+        await old_repository.upsert_object(
+            StorageObjectRecord(
+                id=same_object_id,
+                purpose=StoragePurpose.ARTIFACT_PUBLISHED,
+                profile_id=old_profile.id,
+                backend="local",
+                namespace="",
+                key="old.zip",
+                size_bytes=10,
+                sha256="a" * 64,
+                content_type="application/zip",
+                status=StorageObjectStatus.PENDING,
+                created_at="2020-01-01T00:00:00Z",
+                updated_at="2020-01-01T00:00:00Z",
+            )
+        )
+
+        new_profile = await new_repository.upsert_profile(
+            StorageProfile(
+                id="new-profile",
+                name="New profile",
+                backend=StorageBackend.LOCAL,
+                config={"mode": "filesystem", "root": str(new_root)},
+            )
+        )
+        await new_repository.upsert_binding(
+            StorageBinding(
+                purpose=StoragePurpose.ARTIFACT_PUBLISHED,
+                profile_id=new_profile.id,
+            )
+        )
+        new_object = await new_repository.upsert_object(
+            StorageObjectRecord(
+                id=same_object_id,
+                purpose=StoragePurpose.ARTIFACT_PUBLISHED,
+                profile_id=new_profile.id,
+                backend="local",
+                namespace="",
+                key="new.zip",
+                size_bytes=10,
+                sha256="b" * 64,
+                content_type="application/zip",
+                status=StorageObjectStatus.ACTIVE,
+            )
+        )
+
+        original_list_objects = old_repository.list_objects
+        entered_pending_scan = asyncio.Event()
+        release_pending_scan = asyncio.Event()
+
+        async def blocking_pending_scan(
+            *args: Any,
+            **kwargs: Any,
+        ) -> list[StorageObjectRecord]:
+            if kwargs.get("status") is StorageObjectStatus.PENDING:
+                entered_pending_scan.set()
+                await release_pending_scan.wait()
+            return await original_list_objects(*args, **kwargs)
+
+        old_repository.list_objects = blocking_pending_scan  # type: ignore[method-assign]
+        initialize_task = asyncio.create_task(manager.initialize())
+        await entered_pending_scan.wait()
+        manager.rebind_store(new_store)
+        release_pending_scan.set()
+        await initialize_task
+
+        stored_new_object = await new_repository.get_object(same_object_id)
+        assert stored_new_object == new_object
+        assert stored_new_object is not None
+        assert stored_new_object.status == StorageObjectStatus.ACTIVE
+        assert stored_new_object.key == "new.zip"
+        assert manager._initialized is True
+        assert manager.service.get_object_record(same_object_id) == new_object
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("failure_mode", ["profile_error", "profile_rebind", "binding_rebind"])
+def test_legacy_bootstrap_closes_created_driver_on_failure_or_rebind(
+    tmp_path: Path,
+    failure_mode: str,
+) -> None:
+    """Legacy bootstrap closes a newly built driver on errors and store rebinding."""
+
+    class ObservableDriver:
+        def __init__(self, profile: StorageProfile) -> None:
+            self.profile_id = profile.id
+            self.backend = profile.backend
+            self.close_calls = 0
+
+        async def close(self) -> None:
+            self.close_calls += 1
+
+    async def scenario() -> None:
+        store = InMemoryMarketStore()
+        settings = load_settings(
+            {
+                "ARTIFACTS_ENABLED": "true",
+                "ARTIFACT_STORAGE_BACKEND": "local",
+                "ARTIFACT_LOCAL_ROOT": str(tmp_path / "legacy-artifacts"),
+                "OAUTH_CREDENTIAL_KEY": "legacy-driver-cleanup-key",
+            }
+        )
+        manager = StorageManager(store=store, settings=settings)
+        repository = manager.repository
+        drivers: list[ObservableDriver] = []
+
+        async def build_driver(profile: StorageProfile) -> ObservableDriver:
+            driver = ObservableDriver(profile)
+            drivers.append(driver)
+            return driver
+
+        manager._build_driver = build_driver  # type: ignore[method-assign]
+
+        if failure_mode == "profile_error":
+
+            async def fail_upsert_profile(profile: StorageProfile) -> StorageProfile:
+                raise RuntimeError("profile bootstrap failed")
+
+            repository.upsert_profile = fail_upsert_profile  # type: ignore[method-assign]
+            assert await manager._ensure_legacy_artifact_profiles(repository) is True
+        elif failure_mode == "profile_rebind":
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            original_upsert_profile = repository.upsert_profile
+
+            async def block_upsert_profile(profile: StorageProfile) -> StorageProfile:
+                entered.set()
+                await release.wait()
+                return await original_upsert_profile(profile)
+
+            repository.upsert_profile = block_upsert_profile  # type: ignore[method-assign]
+            bootstrap_task = asyncio.create_task(
+                manager._ensure_legacy_artifact_profiles(repository)
+            )
+            await entered.wait()
+            manager.rebind_store(store)
+            release.set()
+            assert await bootstrap_task is False
+        else:
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            original_upsert_binding = repository.upsert_binding
+
+            async def block_upsert_binding(binding: StorageBinding) -> StorageBinding:
+                entered.set()
+                await release.wait()
+                return await original_upsert_binding(binding)
+
+            repository.upsert_binding = block_upsert_binding  # type: ignore[method-assign]
+            bootstrap_task = asyncio.create_task(
+                manager._ensure_legacy_artifact_profiles(repository)
+            )
+            await entered.wait()
+            manager.rebind_store(store)
+            release.set()
+            assert await bootstrap_task is False
+
+        assert drivers
+        assert all(driver.close_calls == 1 for driver in drivers)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("failure_stage", ["profile", "binding"])
+def test_legacy_bootstrap_propagates_cancellation_after_closing_driver(
+    tmp_path: Path,
+    failure_stage: str,
+) -> None:
+    """Legacy bootstrap closes and unregisters a driver before propagating cancellation."""
+
+    class ObservableDriver:
+        def __init__(self, profile: StorageProfile) -> None:
+            self.profile_id = profile.id
+            self.backend = profile.backend
+            self.close_calls = 0
+
+        async def close(self) -> None:
+            self.close_calls += 1
+
+    async def scenario() -> None:
+        settings = load_settings(
+            {
+                "ARTIFACTS_ENABLED": "true",
+                "ARTIFACT_STORAGE_BACKEND": "local",
+                "ARTIFACT_LOCAL_ROOT": str(tmp_path / "legacy-artifacts"),
+                "OAUTH_CREDENTIAL_KEY": "legacy-cancel-cleanup-key",
+            }
+        )
+        manager = StorageManager(store=InMemoryMarketStore(), settings=settings)
+        repository = manager.repository
+        drivers: list[ObservableDriver] = []
+
+        async def build_driver(profile: StorageProfile) -> ObservableDriver:
+            driver = ObservableDriver(profile)
+            drivers.append(driver)
+            return driver
+
+        manager._build_driver = build_driver  # type: ignore[method-assign]
+
+        if failure_stage == "profile":
+
+            async def cancel_upsert_profile(profile: StorageProfile) -> StorageProfile:
+                raise asyncio.CancelledError()
+
+            repository.upsert_profile = cancel_upsert_profile  # type: ignore[method-assign]
+        else:
+
+            async def cancel_upsert_binding(binding: StorageBinding) -> StorageBinding:
+                raise asyncio.CancelledError()
+
+            repository.upsert_binding = cancel_upsert_binding  # type: ignore[method-assign]
+
+        with pytest.raises(asyncio.CancelledError):
+            await manager._ensure_legacy_artifact_profiles(repository)
+
+        assert len(drivers) == 1
+        assert drivers[0].close_calls == 1
+        assert manager.service.list_profiles() == []
+
+    asyncio.run(scenario())
+
+
+def test_legacy_binding_exception_finishes_initialize_without_registered_profile(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A legacy binding error is logged and cleaned up without failing initialization."""
+
+    class ObservableDriver:
+        def __init__(self, profile: StorageProfile) -> None:
+            self.profile_id = profile.id
+            self.backend = profile.backend
+            self.close_calls = 0
+
+        async def close(self) -> None:
+            self.close_calls += 1
+
+    async def scenario() -> list[ObservableDriver]:
+        settings = load_settings(
+            {
+                "ARTIFACTS_ENABLED": "true",
+                "ARTIFACT_STORAGE_BACKEND": "local",
+                "ARTIFACT_LOCAL_ROOT": str(tmp_path / "legacy-artifacts"),
+                "OAUTH_CREDENTIAL_KEY": "legacy-binding-error-key",
+            }
+        )
+        manager = StorageManager(store=InMemoryMarketStore(), settings=settings)
+        repository = manager.repository
+        drivers: list[ObservableDriver] = []
+
+        async def build_driver(profile: StorageProfile) -> ObservableDriver:
+            driver = ObservableDriver(profile)
+            drivers.append(driver)
+            return driver
+
+        async def fail_upsert_binding(binding: StorageBinding) -> StorageBinding:
+            raise RuntimeError("binding bootstrap failed")
+
+        async def skip_service_sync(expected_repository: Any | None = None) -> bool:
+            return True
+
+        manager._build_driver = build_driver  # type: ignore[method-assign]
+        repository.upsert_binding = fail_upsert_binding  # type: ignore[method-assign]
+        manager._sync_service_from_repository = skip_service_sync  # type: ignore[method-assign]
+
+        await manager.initialize()
+
+        assert manager._initialized is True
+        assert manager.service.list_profiles() == []
+        return drivers
+
+    with caplog.at_level("WARNING"):
+        drivers = asyncio.run(scenario())
+
+    assert len(drivers) == 2
+    assert all(driver.close_calls == 1 for driver in drivers)
+    assert (
+        caplog.messages.count("Skipping legacy quarantine bootstrap: binding bootstrap failed") == 1
+    )
+    assert (
+        caplog.messages.count("Skipping legacy published bootstrap: binding bootstrap failed") == 1
+    )
+
+
+def test_initialize_registers_and_binds_existing_active_legacy_profiles(
+    tmp_path: Path,
+) -> None:
+    """Initialization rebuilds missing drivers for active legacy profiles before binding them."""
+
+    class ObservableDriver:
+        def __init__(self, profile: StorageProfile) -> None:
+            self.profile_id = profile.id
+            self.backend = profile.backend
+
+    async def scenario() -> None:
+        settings = load_settings(
+            {
+                "ARTIFACTS_ENABLED": "true",
+                "ARTIFACT_STORAGE_BACKEND": "local",
+                "ARTIFACT_LOCAL_ROOT": str(tmp_path / "legacy-artifacts"),
+                "OAUTH_CREDENTIAL_KEY": "legacy-active-driver-key",
+            }
+        )
+        manager = StorageManager(store=InMemoryMarketStore(), settings=settings)
+        for profile_id, name, root in (
+            (
+                "legacy-market-quarantine",
+                "Legacy Quarantine",
+                tmp_path / "quarantine",
+            ),
+            (
+                "legacy-market-published",
+                "Legacy Published",
+                tmp_path / "published",
+            ),
+        ):
+            await manager.repository.upsert_profile(
+                StorageProfile(
+                    id=profile_id,
+                    name=name,
+                    backend=StorageBackend.LOCAL,
+                    status=StorageProfileStatus.ACTIVE,
+                    config={"mode": "filesystem", "root": str(root)},
+                    legacy=True,
+                )
+            )
+
+        built: list[ObservableDriver] = []
+
+        async def build_driver(profile: StorageProfile) -> ObservableDriver:
+            driver = ObservableDriver(profile)
+            built.append(driver)
+            return driver
+
+        manager._build_driver = build_driver  # type: ignore[method-assign]
+
+        async def skip_service_sync(expected_repository: Any | None = None) -> bool:
+            return True
+
+        manager._sync_service_from_repository = skip_service_sync  # type: ignore[method-assign]
+        await manager.initialize()
+
+        assert manager._initialized is True
+        assert {driver.profile_id for driver in built} == {
+            "legacy-market-quarantine",
+            "legacy-market-published",
+        }
+        for purpose, profile_id in (
+            (StoragePurpose.ARTIFACT_QUARANTINE, "legacy-market-quarantine"),
+            (StoragePurpose.ARTIFACT_PUBLISHED, "legacy-market-published"),
+        ):
+            binding = await manager.repository.get_binding(purpose)
+            assert binding is not None
+            assert binding.profile_id == profile_id
+            assert manager.service.driver_for_profile(profile_id).profile_id == profile_id
+            assert manager.service.driver_for_purpose(purpose).profile_id == profile_id
+
+    asyncio.run(scenario())
+
+
+def test_initialize_retries_legacy_bindings_after_rebind_during_profile_bootstrap(
+    tmp_path: Path,
+) -> None:
+    """Rebinding after a legacy profile write retries and creates both purpose bindings."""
+
+    async def scenario() -> None:
+        store = InMemoryMarketStore()
+        settings = load_settings(
+            {
+                "ARTIFACTS_ENABLED": "true",
+                "ARTIFACT_STORAGE_BACKEND": "local",
+                "ARTIFACT_LOCAL_ROOT": str(tmp_path / "legacy-artifacts"),
+                "OAUTH_CREDENTIAL_KEY": "legacy-rebind-bootstrap-key",
+            }
+        )
+        manager = StorageManager(store=store, settings=settings)
+        repository = manager.repository
+        original_upsert_profile = repository.upsert_profile
+        rebound = False
+
+        async def upsert_profile_then_rebind(profile: StorageProfile) -> StorageProfile:
+            nonlocal rebound
+            saved_profile = await original_upsert_profile(profile)
+            if not rebound:
+                rebound = True
+                manager.rebind_store(store)
+            return saved_profile
+
+        repository.upsert_profile = upsert_profile_then_rebind  # type: ignore[method-assign]
+
+        await manager.initialize()
+
+        assert rebound is True
+        for purpose, profile_id in (
+            (StoragePurpose.ARTIFACT_QUARANTINE, "legacy-market-quarantine"),
+            (StoragePurpose.ARTIFACT_PUBLISHED, "legacy-market-published"),
+        ):
+            binding = await manager.repository.get_binding(purpose)
+            assert binding is not None
+            assert binding.profile_id == profile_id
+            assert manager.service.driver_for_purpose(purpose).profile_id == profile_id
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "status",
+    [StorageProfileStatus.RETIRED, StorageProfileStatus.REMOVED],
+)
+def test_legacy_retired_or_removed_profiles_are_not_rebound(
+    tmp_path: Path,
+    status: StorageProfileStatus,
+) -> None:
+    """Legacy profiles that are no longer active stay unbound during bootstrap."""
+
+    async def scenario() -> None:
+        settings = load_settings(
+            {
+                "ARTIFACTS_ENABLED": "true",
+                "ARTIFACT_STORAGE_BACKEND": "local",
+                "ARTIFACT_LOCAL_ROOT": str(tmp_path / "legacy-artifacts"),
+                "OAUTH_CREDENTIAL_KEY": "legacy-retired-bootstrap-key",
+            }
+        )
+        manager = StorageManager(store=InMemoryMarketStore(), settings=settings)
+        for profile_id, name in (
+            ("legacy-market-quarantine", "Legacy Quarantine"),
+            ("legacy-market-published", "Legacy Published"),
+        ):
+            await manager.repository.upsert_profile(
+                StorageProfile(
+                    id=profile_id,
+                    name=name,
+                    backend=StorageBackend.LOCAL,
+                    status=status,
+                    config={"mode": "filesystem", "root": str(tmp_path / profile_id)},
+                    legacy=True,
+                )
+            )
+
+        assert await manager._ensure_legacy_artifact_profiles(manager.repository) is True
+        for purpose in (
+            StoragePurpose.ARTIFACT_QUARANTINE,
+            StoragePurpose.ARTIFACT_PUBLISHED,
+        ):
+            assert await manager.repository.get_binding(purpose) is None
+            with pytest.raises(ObjectStorageError, match="No storage profile bound"):
+                manager.service.driver_for_purpose(purpose)
+
+    asyncio.run(scenario())
+
+
+def test_initialize_fast_path_does_not_wait_for_refresh_lock() -> None:
+    """An initialized manager returns before acquiring a held refresh lock."""
+
+    async def scenario() -> None:
+        manager = StorageManager(
+            store=InMemoryMarketStore(),
+            settings=load_settings({"OAUTH_CREDENTIAL_KEY": "initialize-fast-path-key"}),
+        )
+        manager._initialized = True
+        await manager._refresh_lock.acquire()
+        initialize_task = asyncio.create_task(manager.initialize())
+        try:
+            await asyncio.sleep(0)
+            assert initialize_task.done()
+        finally:
+            manager._refresh_lock.release()
+            if not initialize_task.done():
+                await initialize_task
+
+    asyncio.run(scenario())
