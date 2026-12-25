@@ -532,7 +532,7 @@ class ObjectStorageService:
             if self.repository is not None:
                 try:
                     await self.repository.upsert_object(updated)
-                except Exception:
+                except BaseException:
                     self._objects_dirty = True
                     raise
         elif self.repository is not None:
@@ -865,7 +865,7 @@ class ObjectStorageService:
         if self.repository is not None and record_id in self._objects:
             try:
                 await self.repository.upsert_object(self._objects[record_id])
-            except Exception:
+            except BaseException:
                 self._objects_dirty = True
                 raise
         return record_id
@@ -895,7 +895,7 @@ class ObjectStorageService:
                 self._objects[record_id] = record
             try:
                 await self.repository.upsert_object(record)
-            except Exception:
+            except BaseException:
                 self._objects_dirty = True
                 raise
 
@@ -906,7 +906,7 @@ class ObjectStorageService:
         if was_pending and self.repository is not None:
             try:
                 await self.repository.delete_object_record(record_id)
-            except Exception:
+            except BaseException:
                 self._objects_dirty = True
                 raise
 

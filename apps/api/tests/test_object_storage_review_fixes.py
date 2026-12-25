@@ -1086,4 +1086,31 @@ def test_storage_manager_skips_unchanged_object_record_scans() -> None:
         assert manager.service.has_dirty_object_cache is False
         assert manager.service.get_object_record(pending.id).status == StorageObjectStatus.PENDING
 
+        # Cancellation (BaseException) during persist must also mark cache dirty for refresh recovery.
+        async def cancel_upsert(*args: Any, **kwargs: Any) -> StorageObjectRecord:
+            raise asyncio.CancelledError()
+
+        repository.upsert_object = cancel_upsert  # type: ignore[method-assign]
+        with pytest.raises(asyncio.CancelledError):
+            await manager.service._activate_record_async(
+                pending.id,
+                StoredObject(
+                    profile_id=record.profile_id,
+                    backend="local",
+                    namespace="",
+                    key="dirty.zip",
+                    size_bytes=12,
+                    sha256="e" * 64,
+                    content_type="application/zip",
+                ),
+            )
+        assert manager.service.has_dirty_object_cache is True
+        assert manager.service.get_object_record(pending.id).status == StorageObjectStatus.ACTIVE
+
+        repository.upsert_object = original_upsert  # type: ignore[method-assign]
+        await manager.refresh()
+        assert list_calls == 9
+        assert manager.service.has_dirty_object_cache is False
+        assert manager.service.get_object_record(pending.id).status == StorageObjectStatus.PENDING
+
     asyncio.run(scenario())
