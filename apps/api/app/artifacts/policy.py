@@ -414,7 +414,20 @@ class CategoryPolicy(FrozenPolicyModel):
 
 class OcrPolicyConfig(FrozenPolicyModel):
     mode: Literal["disabled", "optional", "required"] = "disabled"
+    max_tokens_budget: int | None = Field(
+        default=None,
+        ge=10_000,
+        le=200_000,
+        exclude_if=lambda value: value is None,
+    )
     min_skip_confidence: float = Field(default=0.95, ge=0.0, le=1.0, allow_inf_nan=False)
+
+    @field_validator("max_tokens_budget", mode="before")
+    @classmethod
+    def reject_boolean_budget(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("max_tokens_budget must be an integer")
+        return value
 
 
 class EgressObservationPolicyConfig(FrozenPolicyModel):

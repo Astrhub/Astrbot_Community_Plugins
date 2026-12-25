@@ -102,7 +102,7 @@ uv run --project apps/api python scripts/build_external_review_contract.py --che
 | `required_checks` | 必需的检查：`archive_verify`、`static_ast_graph`、`yara_offline`、`runtime`、`osv_dependency`、`egress_observation`、`triage_small_llm`、`ocr_deep_review`。`runtime` 与 `osv_dependency` 必须成对出现 |
 | `full_review_required` | 无可用基准或主站 Diff 要求全量时为 `true`。即使提供了 `base_source`，也必须遵守全量要求。 |
 | `allowed_categories` | 策略现行的分类 ID |
-| `ocr_policy` | Open Code Review 深审采用 `disabled`、`optional` 或 `required`。`max_tokens_budget` 固定为 30000，增量 `review_effort` 固定为 `low`。`min_skip_confidence` 是允许跳过可选深审的最低置信度，默认为 0.95 |
+| `ocr_policy` | Open Code Review 深审采用 `disabled`、`optional` 或 `required`。`max_tokens_budget` 取值范围为 10000..200000，默认为 100000。增量 `review_effort` 固定为 `low`。`min_skip_confidence` 是允许跳过可选深审的最低置信度，默认为 0.95 |
 | `egress_observation` | 网络观测策略：是否启用、安装网络配置名、冒烟网络固定为 `none`、未验证时的处理 |
 | `declared_egress_domains` | 插件声明的出口域名；声明不直接授予访问权 |
 | `time_limits` | 排队、执行、心跳间隔、心跳失联的秒数，以及主站首次登记时固定的 `deadline_at` |

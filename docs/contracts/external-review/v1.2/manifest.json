@@ -2,7 +2,7 @@
   "files": [
     {
       "path": "README.md",
-      "sha256": "b4d9b254fe080a4733dd9a4de71b9fcd5fd1728ea175cf96fb208d05720a9d0e"
+      "sha256": "1e46bf6ae99dc51943ca21e76e01e4e48eadfc3919177488d3cf8894ff14e56c"
     },
     {
       "path": "examples/callback-result-applied-with-reason.json",
@@ -146,15 +146,15 @@
     },
     {
       "path": "examples/review-request-base-equals-current.json",
-      "sha256": "cc382e40a306fe392b67dcf8e57d87ff6fdb98e7c39a305db866fbcc9a2d4b3e"
+      "sha256": "6b67a26ec38d5d0c001c3f23fe79c430567eaa169a3a0d08d4603fbaee22f834"
     },
     {
       "path": "examples/review-request-callback-with-query.json",
-      "sha256": "11274c6c46d65cc945764a31adad3ee72aeb7d5a8ee879f611cfaa7218685a19"
+      "sha256": "f61ee8e6fd1a5c6f35ea89b1f7a7c0abfc77b8b8286b506018b1869c2c33b5db"
     },
     {
       "path": "examples/review-request-metadata-identity-mismatch.json",
-      "sha256": "81c0b6918316c9dc216db8ac843e2b7b705664c5e77e46d53e046f1c14eac5cc"
+      "sha256": "d6ded5f8addf27184f83a5edfc0cc404083e85b9631daf9041fc4171019b7df2"
     },
     {
       "path": "examples/review-request-runtime-without-osv.json",
@@ -162,7 +162,7 @@
     },
     {
       "path": "examples/review-request-unknown-field.json",
-      "sha256": "a9fe9136c95d1f86bee6a3529553c80da81ab50bab130091802d19f4abdd3b96"
+      "sha256": "eb4441763627b4a4f9a2ed2bcfee6743572f5b6f67c9d41bfae6a90b7240221b"
     },
     {
       "path": "examples/review-request-upload.json",
@@ -170,7 +170,7 @@
     },
     {
       "path": "examples/review-request.json",
-      "sha256": "1bfc465044db04f11388ef298b68c5b83a0066b5cd65d6e4e8e7268238717a4e"
+      "sha256": "93c7fe1486fdfcf86a496e08a1c1b7a15c45571a3e774f0b2f54d28053ffc651"
     },
     {
       "path": "examples/reviewer-heartbeat-active-over-capacity.json",
@@ -230,7 +230,7 @@
     },
     {
       "path": "schema/review-request.json",
-      "sha256": "7c59e2a36903ab6ac6e24ab53585a0a77fdc17a27eec6bfb4fa838febe211a3a"
+      "sha256": "5ce0f52766fae7f27f48e85244369cbc3e51580c6063a9a22d7c8ff9f30a3138"
     },
     {
       "path": "schema/reviewer-heartbeat-result.json",
@@ -242,7 +242,7 @@
     },
     {
       "path": "vectors/signing.json",
-      "sha256": "9ea7e142987f6ceae55472a0861adb4fe742ed2854e01877e250c2fa79a0a0ae"
+      "sha256": "abf9b5eea070b38cc46f100c735be7ca9b3f103406bdacf1357e686067bee42a"
     }
   ],
   "generated_by": "scripts/build_external_review_contract.py",

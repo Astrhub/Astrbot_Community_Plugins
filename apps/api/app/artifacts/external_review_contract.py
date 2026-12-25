@@ -69,6 +69,9 @@ DEFAULT_EXECUTION_TIMEOUT_SECONDS = 300
 DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 15
 DEFAULT_HEARTBEAT_STALE_SECONDS = 60
 DEFAULT_TOTAL_DEADLINE_SECONDS = 2100
+DEFAULT_OCR_MAX_TOKENS_BUDGET = 100_000
+MIN_OCR_MAX_TOKENS_BUDGET = 10_000
+MAX_OCR_MAX_TOKENS_BUDGET = 200_000
 
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _SHA256 = re.compile(r"^[a-f0-9]{64}$")
@@ -356,9 +359,20 @@ class RuntimeSelection(ContractModel):
 
 class OcrPolicy(ContractModel):
     mode: Literal["disabled", "optional", "required"]
-    max_tokens_budget: Literal[30000] = 30000
+    max_tokens_budget: int = Field(
+        default=DEFAULT_OCR_MAX_TOKENS_BUDGET,
+        ge=MIN_OCR_MAX_TOKENS_BUDGET,
+        le=MAX_OCR_MAX_TOKENS_BUDGET,
+    )
     review_effort: Literal["low"] = "low"
     min_skip_confidence: float = Field(default=0.95, ge=0, le=1, allow_inf_nan=False)
+
+    @field_validator("max_tokens_budget", mode="before")
+    @classmethod
+    def reject_boolean_budget(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("max_tokens_budget must be an integer")
+        return value
 
 
 class EgressObservationPolicy(ContractModel):

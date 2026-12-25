@@ -3,12 +3,14 @@ from __future__ import annotations
 import hashlib
 import copy
 import json
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
 
 from app.artifacts.policy import (
     POLICY_SCHEMA_VERSION,
+    OcrPolicyConfig,
     ReviewPolicyStage,
     ReviewPolicyV1,
     canonical_policy_json,
@@ -79,6 +81,69 @@ def test_review_policy_matches_versioned_design_and_is_immutable() -> None:
 
     with pytest.raises(ValidationError):
         policy.routing.auto_approve = True
+
+
+def test_ocr_policy_config_budget_defaults_and_accepts_valid_values() -> None:
+    assert OcrPolicyConfig().max_tokens_budget is None
+    assert "max_tokens_budget" not in OcrPolicyConfig(mode="optional").model_dump(mode="json")
+    for value in (10_000, 30_000, 100_000, 200_000, "100000", 100_000.0):
+        assert OcrPolicyConfig(max_tokens_budget=value).max_tokens_budget == int(value)
+
+
+def test_stored_ocr_policy_without_budget_preserves_pre_pr_hash() -> None:
+    stored = policy_payload()
+    stored["ocr"] = {"mode": "optional", "min_skip_confidence": 0.95}
+    expected_canonical = (
+        '{"category":{"allowed_categories":["utility","ai_context","entertainment",'
+        '"game","media","productivity","integration","platform_adapter",'
+        '"provider_adapter","other"],"default_category":"other","enabled":true,'
+        '"max_input_chars":32000,"max_output_tokens":512,"minimum_confidence":0.8,'
+        '"model":"configured-category-model","prompt_version":"category-prompt-v1",'
+        '"provider_config_ref":"config:llm-default"},"dependency":{"advisory_config_ref":'
+        '"config:dependency-default","allow_direct_urls":false,"allow_vcs":false,'
+        '"denied_licenses":[],"enabled":true,"max_data_age_hours":24,"max_severity":"high",'
+        '"on_unavailable":"manual_review","private_package_prefixes":[]},"limits":{"cpu":1.0,'
+        '"disk_mb":2048,"max_log_bytes":1048576,"memory_mb":768,"pids":128,"timeout_seconds":120,'
+        '"tmpfs_mb":512},"llm":{"enabled":true,"input_cost_microusd_per_million_tokens":1000000,'
+        '"max_cost_microusd":100000,"max_file_bytes":262144,"max_files":20,"max_retries":2,'
+        '"max_tokens":24000,"model":"configured-model","output_cost_microusd_per_million_tokens":'
+        '4000000,"prompt_version":"v1","provider_config_ref":"config:llm-default",'
+        '"required_files":[],"timeout_seconds":90},"malware":{"clamav":true,"clamav_config_ref":'
+        '"config:clamav-default","max_database_age_hours":24,"max_file_bytes":8388608,"max_files":2000,'
+        '"max_matches":200,"max_offsets_per_match":16,"max_output_bytes":262144,"max_total_bytes":'
+        '134217728,"on_unknown":"fail_closed","per_file_timeout_seconds":10,"subprocess_memory_mb":512,'
+        '"timeout_seconds":60,"yara_ruleset":"market-v1"},"network_profiles":{"install":"pypi-only-v1",'
+        '"on_unverified":"fail_closed","smoke":"none"},"ocr":{"min_skip_confidence":0.95,'
+        '"mode":"optional"},"required_stages":["static","runtime","dependency"],"routing":{'
+        '"auto_approve":false,"degraded_action":"manual_review","deterministic_reject_at":"critical",'
+        '"manual_review_at":"low","require_complete_coverage":true},"runtime_targets":[{"astrbot":'
+        '"4.26.5","python":"3.12"},{"astrbot":"4.27.0","python":"3.12"}],"schema_version":"1"}'
+    )
+    expected_sha = "4c173068592ca70d6ddf1f555af84638a66addc1b6eb5cab108b9dcd554f62d6"
+
+    assert canonical_policy_json(stored) == expected_canonical
+    assert review_policy_sha256(stored) == expected_sha
+    assert policy_matches_sha256(stored, expected_sha)
+
+    explicit_hashes = []
+    for budget in (100_000, 30_000):
+        explicit = copy.deepcopy(stored)
+        explicit["ocr"]["max_tokens_budget"] = budget
+        explicit_canonical = canonical_policy_json(explicit)
+        explicit_hash = review_policy_sha256(explicit)
+        assert f'"max_tokens_budget":{budget}' in explicit_canonical
+        assert explicit_hash == hashlib.sha256(explicit_canonical.encode()).hexdigest()
+        assert explicit_hash != expected_sha
+        assert policy_matches_sha256(explicit, explicit_hash)
+        explicit_hashes.append(explicit_hash)
+
+    assert explicit_hashes[0] != explicit_hashes[1]
+
+
+@pytest.mark.parametrize("value", [9_999, 200_001, 100_000.5, True, False])
+def test_ocr_policy_config_budget_rejects_invalid_values(value: Any) -> None:
+    with pytest.raises(ValidationError):
+        OcrPolicyConfig(max_tokens_budget=value)
 
 
 def test_review_policy_json_schema_is_strict_and_versioned() -> None:

@@ -125,6 +125,34 @@ def _request_row(policy_payload: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def test_external_review_request_propagates_ocr_token_budget() -> None:
+    default_wire = ReviewRequest.model_validate_json(
+        bytes(_request_row(_policy_payload())["request_body"])
+    )
+    assert default_wire.technical_context.ocr_policy.max_tokens_budget == 100_000
+
+    legacy_omitted = _policy_payload()
+    legacy_omitted["ocr"] = {"mode": "optional"}
+    legacy_omitted_wire = ReviewRequest.model_validate_json(
+        bytes(_request_row(legacy_omitted)["request_body"])
+    )
+    assert legacy_omitted_wire.technical_context.ocr_policy.max_tokens_budget == 100_000
+
+    legacy_30k = _policy_payload()
+    legacy_30k["ocr"] = {"mode": "optional", "max_tokens_budget": 30_000}
+    legacy_30k_wire = ReviewRequest.model_validate_json(
+        bytes(_request_row(legacy_30k)["request_body"])
+    )
+    assert legacy_30k_wire.technical_context.ocr_policy.max_tokens_budget == 30_000
+
+    configured = _policy_payload()
+    configured["ocr"] = {"mode": "optional", "max_tokens_budget": 120_000}
+    configured_wire = ReviewRequest.model_validate_json(
+        bytes(_request_row(configured)["request_body"])
+    )
+    assert configured_wire.technical_context.ocr_policy.max_tokens_budget == 120_000
+
+
 def _materialize(
     row: Mapping[str, Any],
     report: ReviewReport,
