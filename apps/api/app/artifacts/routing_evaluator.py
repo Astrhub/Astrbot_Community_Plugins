@@ -15,7 +15,7 @@ from .metadata_runtime import (
     precheck_selection,
     runtime_units,
 )
-from .models import FindingSeverity, ReviewStatus, risk_rank
+from .models import FindingSeverity, ReviewStatus, is_framework_baseline_dependency_finding, risk_rank
 from .policy import ReviewPolicyStage, ReviewPolicyV1, ToolFailureAction
 from .publication import reviewed_package_version
 
@@ -106,7 +106,9 @@ class RoutingEvaluator:
         current_runs = [
             item
             for item in runs
-            if str(item.get("policy_version_id") or "") == policy_id and not _is_shadow_run(item)
+            if str(item.get("policy_version_id") or "") == policy_id
+            and not _is_shadow_run(item)
+            and not _is_pyright_side_run(item)
         ]
         current_run_ids = {str(item.get("id") or "") for item in current_runs}
         selection = precheck_selection(current_runs, policy_id)
@@ -208,13 +210,15 @@ class RoutingEvaluator:
             item
             for item in open_findings
             if bool(item.get("deterministic"))
+            and not is_framework_baseline_dependency_finding(item)
             and risk_rank(str(item.get("severity") or "info"))
             >= risk_rank(policy.routing.deterministic_reject_at.value)
         ]
         manual_findings = [
             item
             for item in open_findings
-            if risk_rank(str(item.get("severity") or "info"))
+            if not is_framework_baseline_dependency_finding(item)
+            and risk_rank(str(item.get("severity") or "info"))
             >= risk_rank(policy.routing.manual_review_at.value)
         ]
         risk_level = _highest_finding_risk(open_findings)
@@ -289,6 +293,11 @@ class RoutingEvaluator:
                 "open_count": len(open_findings),
                 "manual_count": len(manual_findings),
                 "deterministic_blocker_count": len(deterministic_blockers),
+                "framework_baseline_count": sum(
+                    1
+                    for item in open_findings
+                    if is_framework_baseline_dependency_finding(item)
+                ),
                 "advisory_degraded_count": len(advisory_degraded),
                 "advisory_blocked_count": len(advisory_blocked),
             },
@@ -317,6 +326,10 @@ class RoutingEvaluator:
             coverage_sha256=coverage_sha256,
             coverage=coverage,
         )
+
+
+def _is_pyright_side_run(run: Mapping[str, Any]) -> bool:
+    return str(run.get("type") or "") == "pyright_typecheck"
 
 
 def _is_shadow_run(run: Mapping[str, Any]) -> bool:
@@ -676,8 +689,11 @@ def _evaluate_optional_ocr(
         )
 
     has_blocking_or_risk_findings = any(
-        str(item.get("run_id") or "") != triage_run_id
-        or str(item.get("severity") or FindingSeverity.INFO.value) != FindingSeverity.INFO.value
+        not is_framework_baseline_dependency_finding(item)
+        and (
+            str(item.get("run_id") or "") != triage_run_id
+            or str(item.get("severity") or FindingSeverity.INFO.value) != FindingSeverity.INFO.value
+        )
         for item in open_findings
     )
 
@@ -727,7 +743,11 @@ def _version_match(artifact: Mapping[str, Any]) -> bool:
 
 def _highest_finding_risk(findings: Sequence[Mapping[str, Any]]) -> str:
     severity = max(
-        (str(item.get("severity") or FindingSeverity.INFO.value) for item in findings),
+        (
+            str(item.get("severity") or FindingSeverity.INFO.value)
+            for item in findings
+            if not is_framework_baseline_dependency_finding(item)
+        ),
         key=risk_rank,
         default=FindingSeverity.INFO.value,
     )
@@ -752,4 +772,5 @@ __all__ = [
     "RoutingEvaluation",
     "RoutingEvaluator",
     "RoutingUnitResult",
+    "is_framework_baseline_dependency_finding",
 ]

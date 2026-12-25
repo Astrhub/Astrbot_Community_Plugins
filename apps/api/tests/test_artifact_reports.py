@@ -177,7 +177,8 @@ def test_public_report_models_reject_unprojected_extra_fields() -> None:
 
     for model, payload in (
         (PublicReviewRun, {**base_run, "raw_result": {}}),
-        (PublicReviewFinding, {**base_finding, "metadata": {}}),
+        (PublicReviewFinding, {**base_finding, "correlation": {}}),
+        (PublicReviewFinding, {**base_finding, "metadata": {"dependency": {}}}),
         (PublicReviewDecision, {**base_decision, "idempotency_key": "private"}),
     ):
         try:

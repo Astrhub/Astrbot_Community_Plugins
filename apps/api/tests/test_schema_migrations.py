@@ -173,6 +173,7 @@ def test_artifact_foundation_migration_declares_required_schema() -> None:
         "20261213_026_user_profile_bio",
         "20261219_027_external_review_requests",
         "20261219_028_author_rereview_modes",
+        "20261225_029_pyright_and_review_extensions",
     ]
     sql = migrations[0].sql
     for table in (
@@ -345,6 +346,7 @@ async def run_artifact_migrations(database_url: str) -> None:
             "20261213_026_user_profile_bio",
             "20261219_027_external_review_requests",
             "20261219_028_author_rereview_modes",
+            "20261225_029_pyright_and_review_extensions",
         ]
         assert second == []
         table_names = await connection.fetch(
@@ -476,6 +478,16 @@ async def run_artifact_migrations(database_url: str) -> None:
             "idx_plugin_management_grants_grantee",
             "idx_plugin_management_grant_plugins_plugin",
         } <= indexes
+        constraint_row = await connection.fetchrow(
+            """
+            SELECT pg_get_constraintdef(oid) AS definition
+              FROM pg_constraint
+             WHERE conname = 'review_runs_type_check'
+               AND conrelid = 'review_runs'::regclass
+            """
+        )
+        assert constraint_row is not None
+        assert "'pyright_typecheck'" in str(constraint_row["definition"])
     finally:
         await transaction.rollback()
         await connection.close()
@@ -628,3 +640,36 @@ def test_author_rereview_modes_migration_declares_mode_and_hash_checks() -> None
     assert "ADD COLUMN IF NOT EXISTS request_sha256 text NOT NULL DEFAULT ''" in sql
     assert "author_rereview_requests_request_sha256_check" in sql
     assert "CHECK (request_sha256 = '' OR request_sha256 ~ '^[a-f0-9]{64}$')" in sql
+
+
+def test_pyright_review_extensions_migration_029_widens_only_run_types() -> None:
+    migrations = discover_schema_migrations()
+    last = migrations[-1]
+    assert last.version == "20261225_029_pyright_and_review_extensions"
+    sql = last.sql
+    assert "DROP CONSTRAINT IF EXISTS review_runs_type_check" in sql
+    assert "ADD CONSTRAINT review_runs_type_check" in sql
+    assert "'pyright_typecheck'" in sql
+    for run_type in (
+        "precheck",
+        "static",
+        "diff",
+        "import_graph",
+        "runtime",
+        "category",
+        "clamav",
+        "yara",
+        "dependency",
+        "llm_package",
+        "llm_file",
+        "llm_summary",
+        "routing",
+        "archive_verify",
+        "egress_observation",
+        "triage_small_llm",
+        "ocr_deep_review",
+    ):
+        assert f"'{run_type}'" in sql
+    assert "ADD COLUMN" not in sql
+    assert "DROP TABLE" not in sql
+    assert "artifact_jobs" not in sql

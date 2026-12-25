@@ -254,7 +254,7 @@ def test_policy_activation_fails_visible_without_required_external_reviewer_or_r
         assert summary["valid"] is False
         assert {(item["path"], item["code"]) for item in summary["issues"]} == {
             ("tools.runtime", "runtime_container_missing"),
-            ("tools.osv_dependency", "osv_dependency_data_unknown"),
+            ("tools.osv_dependency", "osv_dependency_missing"),
         }
 
         rejected = client.post(
@@ -305,6 +305,7 @@ def test_core_health_and_metrics_are_typed_bounded_and_redacted() -> None:
         "egress_observation",
         "triage_small_llm",
         "ocr_deep_review",
+        "pyright_typecheck",
     }
     assert payload["metrics"]["available"] is True
     disabled_tools = [item for item in payload["health"]["tools"] if not item["enabled"]]

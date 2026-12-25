@@ -1076,14 +1076,33 @@ def public_review_run(run: Mapping[str, Any]) -> dict[str, Any]:
     ):
         result["advisory"] = True
         result["label"] = "影子检查（不参与审核）"
+    if str(run.get("type") or "") == "pyright_typecheck":
+        result["advisory"] = True
+        result["label"] = "静态类型侧照（不参与审核）"
     return result
 
 
 def public_review_finding(finding: Mapping[str, Any]) -> dict[str, Any]:
     result = _pick_fields(finding, _PUBLIC_FINDING_FIELDS)
+    metadata = finding.get("metadata")
     advisory = (
-        not bool(finding.get("deterministic", True)) or str(finding.get("source") or "") == "llm"
+        not bool(finding.get("deterministic", True))
+        or str(finding.get("source") or "") == "llm"
+        or (isinstance(metadata, Mapping) and metadata.get("advisory_side_check") is True)
     )
+    public_metadata: dict[str, Any] = {}
+    if isinstance(metadata, Mapping):
+        check_id = metadata.get("check_id")
+        if isinstance(check_id, str) and check_id:
+            public_metadata["check_id"] = check_id
+        origin = metadata.get("origin")
+        if origin in {"framework", "plugin"}:
+            public_metadata["origin"] = origin
+        if metadata.get("framework_baseline") is True:
+            public_metadata["framework_baseline"] = True
+        if metadata.get("advisory_side_check") is True:
+            public_metadata["advisory_side_check"] = True
+    result["metadata"] = public_metadata
     result["advisory"] = advisory
     result["label"] = "自动审查建议" if advisory else "确定性检查"
     return result

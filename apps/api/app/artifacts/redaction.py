@@ -28,6 +28,42 @@ _SECRET_PATTERNS = (
         re.IGNORECASE,
     ),
     re.compile(
+        r"(['\"]?\b(?:accountkey|api[_-]?key|access[_-]?token|client[_-]?secret|password|"
+        r"private[_-]?token|secret|token)['\"]?\s*[:=]\s*\")"
+        r"(?:\\.|[^\"\\\r\n])*"
+        r"(?=\")",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(['\"]?\b(?:accountkey|api[_-]?key|access[_-]?token|client[_-]?secret|password|"
+        r"private[_-]?token|secret|token)['\"]?\s*[:=]\s*')"
+        r"(?:\\.|[^'\\\r\n])*"
+        r"(?=')",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r'"(?:file://[^\r\n"]*'
+        r"|(?:/(?:tmp|srv|workspace|etc|root|opt|var|home|usr|proc|run|app)/|[A-Za-z]:[\\/])"
+        r'[^\r\n"]*)"',
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"'(?:file://[^\r\n']*"
+        r"|(?:/(?:tmp|srv|workspace|etc|root|opt|var|home|usr|proc|run|app)/|[A-Za-z]:[\\/])"
+        r"[^\r\n']*)'",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<![A-Za-z0-9_])file://[^\s\"'`<>]*[^\s,;\"'`<>]",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<![A-Za-z0-9_./])(?:"
+        r"/(?:tmp|srv|workspace|etc|root|opt|var|home|usr|proc|run|app)/[^\s,;\"'`]+"
+        r"|[A-Za-z]:[\\/][^\s,;\"'`]+)",
+        re.IGNORECASE,
+    ),
+    re.compile(
         r"\b(accountkey|api[_-]?key|access[_-]?token|client[_-]?secret|password|"
         r"private[_-]?token|secret|token)"
         r"(\s*[:=]\s*)[^\s,;\"'}]+",

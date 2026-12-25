@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from ..models import JobType, ReviewStatus, TERMINAL_REVIEW_STATUSES
@@ -12,6 +12,9 @@ from .base import StageContext, StageOutcome
 
 ROUTING_STAGE_NAME = "routing"
 _TERMINAL_STATUS_VALUES = frozenset(status.value for status in TERMINAL_REVIEW_STATUSES)
+_EXTERNAL_REVIEW_FAILURE_TERMINAL_CODES = frozenset(
+    {"failed", "queue_timeout", "execution_timeout", "external_review_timeout"}
+)
 
 
 class RoutingStage:
@@ -72,14 +75,19 @@ class RoutingStage:
         policy = parse_review_policy(context.policy.get("policy") or {})
         runs = await context.repository.list_review_runs(artifact_id)
         findings = await context.repository.list_findings(artifact_id)
-        evaluation = self.evaluator.evaluate(
-            artifact=context.artifact,
-            policy=policy,
-            runs=runs,
-            findings=findings,
-            auto_approve_enabled=self.auto_approve_enabled,
+        evaluation = await _evaluate_final_route(
+            context.repository,
+            self.evaluator.evaluate(
+                artifact=context.artifact,
+                policy=policy,
+                runs=runs,
+                findings=findings,
+                auto_approve_enabled=self.auto_approve_enabled,
+            ),
+            policy,
+            artifact_id=artifact_id,
+            policy_id=str(context.artifact.get("policy_version_id") or ""),
         )
-        evaluation = _enforce_policy_compatibility(evaluation, policy)
 
         run = await context.repository.create_review_run(
             {
@@ -228,6 +236,31 @@ class RoutingStage:
         return routed, False
 
 
+async def _evaluate_final_route(
+    repository: Any,
+    evaluation: RoutingEvaluation,
+    policy: Any,
+    *,
+    artifact_id: str,
+    policy_id: str,
+) -> RoutingEvaluation:
+    evaluation = _enforce_policy_compatibility(evaluation, policy)
+    needs_external_guard = evaluation.kind is RouteKind.AUTO_APPROVE or (
+        evaluation.kind is RouteKind.AUTO_REJECT
+        and "policy_fail_closed" in evaluation.reason_codes
+    )
+    if needs_external_guard:
+        requests = await repository.list_external_review_requests(artifact_id)
+        runs = await repository.list_review_runs(artifact_id, include_shadow=True)
+        evaluation = _enforce_external_terminal_guard(
+            evaluation,
+            requests,
+            policy_id=policy_id,
+            runs=runs,
+        )
+    return evaluation
+
+
 def _enforce_policy_compatibility(
     evaluation: RoutingEvaluation,
     policy: Any,
@@ -249,6 +282,132 @@ def _enforce_policy_compatibility(
             )
         )
     )
+    return _to_manual_review(
+        evaluation,
+        reason_codes=reason_codes,
+        summary=f"候选版本策略包含已退役执行器，转为人工复核：{', '.join(incompatible)}",
+        extra_audit={
+            "policy_compatible": False,
+            "incompatible_stages": list(incompatible),
+        },
+    )
+
+
+def _enforce_external_terminal_guard(
+    evaluation: RoutingEvaluation,
+    requests: Sequence[Mapping[str, Any]],
+    *,
+    policy_id: str,
+    runs: Sequence[Mapping[str, Any]] = (),
+) -> RoutingEvaluation:
+    is_auto_approve = evaluation.kind is RouteKind.AUTO_APPROVE
+    is_fail_closed_degraded = (
+        evaluation.kind is RouteKind.AUTO_REJECT
+        and "policy_fail_closed" in evaluation.reason_codes
+        and not (
+            {"deterministic_finding_reject", "required_stage_blocked"}
+            & set(evaluation.reason_codes)
+        )
+    )
+    if not is_auto_approve and not is_fail_closed_degraded:
+        return evaluation
+    latest = _latest_terminal_external_request(requests, policy_id=policy_id)
+    if latest is None:
+        return evaluation
+    terminal_status = str(latest.get("terminal_status") or "")
+    terminal_reason = str(latest.get("terminal_reason") or "")
+    if is_fail_closed_degraded:
+        unstarted_queue_timeout = (
+            latest.get("started_at") is None
+            and (
+                terminal_status == "queue_timeout"
+                or (terminal_status == "failed" and terminal_reason == "queue_timeout")
+            )
+            and _external_checks_all_unexecuted(runs, latest)
+        )
+        if not unstarted_queue_timeout:
+            return evaluation
+    else:
+        statuses = {
+            terminal_status,
+            terminal_reason,
+            str(latest.get("phase") or ""),
+        }
+        if not (statuses & _EXTERNAL_REVIEW_FAILURE_TERMINAL_CODES):
+            return evaluation
+    reason_codes = tuple(
+        dict.fromkeys(
+            (
+                *(
+                    code
+                    for code in evaluation.reason_codes
+                    if code not in {"all_auto_approve_gates_passed", "policy_fail_closed"}
+                ),
+                "external_review_terminal_failed",
+            )
+        )
+    )
+    terminal_reason = str(
+        latest.get("terminal_reason") or latest.get("terminal_status") or "failed"
+    )
+    return _to_manual_review(
+        evaluation,
+        reason_codes=reason_codes,
+        summary=(
+            f"外部审查请求以失败或超时终结（{terminal_reason}），"
+            f"候选版本转为人工复核：{latest.get('request_id')}"
+        ),
+    )
+
+
+def _external_checks_all_unexecuted(
+    runs: Sequence[Mapping[str, Any]], request_row: Mapping[str, Any]
+) -> bool:
+    request_id = str(request_row.get("request_id") or "")
+    if not request_id:
+        return False
+    prefix = f"ext:{request_id}:"
+    for run in runs:
+        if not str(run.get("idempotency_key") or "").startswith(prefix):
+            continue
+        coverage = run.get("coverage") if isinstance(run.get("coverage"), Mapping) else {}
+        outcome = str(coverage.get("outcome") or "")
+        if (
+            str(run.get("status") or "") not in {"skipped", "cancelled"}
+            or outcome not in {"", "skipped"}
+        ):
+            return False
+    return True
+
+
+def _latest_terminal_external_request(
+    requests: Sequence[Mapping[str, Any]], *, policy_id: str
+) -> Mapping[str, Any] | None:
+    candidates = [
+        item
+        for item in requests
+        if str(item.get("request_state") or "") == "terminal"
+        and str(item.get("policy_version_id") or "") in {"", policy_id}
+    ]
+    if not candidates:
+        return None
+    return max(
+        candidates,
+        key=lambda item: (
+            int(item.get("attempt") or 0),
+            str(item.get("finished_at") or ""),
+            str(item.get("created_at") or ""),
+        ),
+    )
+
+
+def _to_manual_review(
+    evaluation: RoutingEvaluation,
+    *,
+    reason_codes: tuple[str, ...],
+    summary: str,
+    extra_audit: Mapping[str, Any] | None = None,
+) -> RoutingEvaluation:
     audit = {k: v for k, v in evaluation.coverage.items() if k != "coverage_sha256"}
     audit.update(
         {
@@ -256,8 +415,7 @@ def _enforce_policy_compatibility(
             "target_status": ReviewStatus.PENDING_REVIEW.value,
             "reason_codes": list(reason_codes),
             "complete": False,
-            "policy_compatible": False,
-            "incompatible_stages": list(incompatible),
+            **dict(extra_audit or {}),
         }
     )
     canonical = json.dumps(
@@ -273,7 +431,7 @@ def _enforce_policy_compatibility(
         kind=RouteKind.MANUAL_REVIEW,
         target_status=ReviewStatus.PENDING_REVIEW.value,
         reason_codes=reason_codes,
-        summary=f"候选版本策略包含已退役执行器，转为人工复核：{', '.join(incompatible)}",
+        summary=summary,
         risk_level=evaluation.risk_level,
         complete=False,
         version_match=evaluation.version_match,
@@ -339,7 +497,8 @@ async def _recovered_outcome(
         ),
         auto_approve_enabled,
     )
-    evaluation = _enforce_policy_compatibility(
+    evaluation = await _evaluate_final_route(
+        context.repository,
         evaluator.evaluate(
             artifact=context.artifact,
             policy=policy,
@@ -348,6 +507,8 @@ async def _recovered_outcome(
             auto_approve_enabled=original_gate,
         ),
         policy,
+        artifact_id=str(context.artifact["id"]),
+        policy_id=policy_id,
     )
     interrupted_run = next(
         (

@@ -73,6 +73,23 @@ _VALID_FINDING_SOURCES = frozenset(
     }
 )
 
+_REVIEWER_CORRELATION_EVIDENCE_KEYS = frozenset({"verification", "egress", "dependency"})
+
+
+def _merge_finding_correlation(
+    previous: Any, incoming: Any
+) -> dict[str, Any]:
+    merged = {
+        key: deepcopy(value)
+        for key, value in dict(previous or {}).items()
+        if key not in _REVIEWER_CORRELATION_EVIDENCE_KEYS
+    }
+    incoming_map = dict(incoming or {})
+    for key in ("verification", "egress", "dependency"):
+        if key in incoming_map:
+            merged[key] = deepcopy(incoming_map[key])
+    return merged
+
 
 def _external_finding_source_for_run(run_type: str) -> str:
     if run_type in {"precheck", "archive_verify"}:
@@ -579,7 +596,7 @@ class PgAdvancedReviewRepositoryMixin:
              WHERE type IN ('runtime', 'llm_package', 'llm_file', 'llm_summary',
                             'clamav', 'yara', 'dependency',
                             'archive_verify', 'egress_observation',
-                            'triage_small_llm', 'ocr_deep_review')
+                            'triage_small_llm', 'ocr_deep_review', 'pyright_typecheck')
           ORDER BY type, COALESCE(completed_at, created_at) DESC, id DESC
             """
         )
@@ -3216,6 +3233,10 @@ class PgAdvancedReviewRepositoryMixin:
                 terminal_reason = str(
                     report.get("error_code") or _evidence_attr(evidence, "retry_reason", "") or ""
                 )
+                report_started_at = _as_datetime(report.get("started_at"))
+                queued_at = _as_datetime(request_row.get("queued_at"))
+                if report_started_at is not None and queued_at is not None:
+                    report_started_at = max(queued_at, report_started_at)
                 if next_attempt_payload is not None:
                     new_req, new_job_payload, new_job_key = _next_attempt_fields(
                         request_row, next_attempt_payload, now_dt=now_dt
@@ -3243,6 +3264,7 @@ class PgAdvancedReviewRepositoryMixin:
                                superseded_by_request_id = NULL,
                                superseded_reason = $7,
                                next_reconcile_at = NULL,
+                               started_at = COALESCE(started_at, $8::timestamptz),
                                updated_at = $6::timestamptz
                          WHERE request_id = $1
                         """,
@@ -3253,6 +3275,7 @@ class PgAdvancedReviewRepositoryMixin:
                         int(sequence),
                         now_dt,
                         retry_reason,
+                        report_started_at,
                     )
                     await connection.execute(
                         """
@@ -3326,6 +3349,7 @@ class PgAdvancedReviewRepositoryMixin:
                            last_sequence = $5,
                            finished_at = $6::timestamptz,
                            next_reconcile_at = NULL,
+                           started_at = COALESCE(started_at, $7::timestamptz),
                            updated_at = $6::timestamptz
                      WHERE request_id = $1
                     """,
@@ -3335,6 +3359,7 @@ class PgAdvancedReviewRepositoryMixin:
                     external_job_id,
                     int(sequence),
                     now_dt,
+                    report_started_at,
                 )
                 await self._pg_cancel_external_review_jobs(
                     connection, artifact_id=artifact_id, now_dt=now_dt
@@ -3725,7 +3750,28 @@ class PgAdvancedReviewRepositoryMixin:
                        source = EXCLUDED.source,
                        deterministic = EXCLUDED.deterministic,
                        file_id = EXCLUDED.file_id,
-                       file_sha256 = EXCLUDED.file_sha256
+                       file_sha256 = EXCLUDED.file_sha256,
+                       correlation = (
+                           (
+                               COALESCE(review_findings.correlation, '{}'::jsonb)
+                               - 'verification' - 'egress' - 'dependency'
+                           )
+                           || CASE WHEN EXCLUDED.correlation ? 'verification'
+                                   THEN jsonb_build_object(
+                                       'verification', EXCLUDED.correlation->'verification'
+                                   )
+                                   ELSE '{}'::jsonb END
+                           || CASE WHEN EXCLUDED.correlation ? 'egress'
+                                   THEN jsonb_build_object(
+                                       'egress', EXCLUDED.correlation->'egress'
+                                   )
+                                   ELSE '{}'::jsonb END
+                           || CASE WHEN EXCLUDED.correlation ? 'dependency'
+                                   THEN jsonb_build_object(
+                                       'dependency', EXCLUDED.correlation->'dependency'
+                                   )
+                                   ELSE '{}'::jsonb END
+                       )
                 """,
                 finding.get("id") or new_domain_id("finding"),
                 artifact_id,
@@ -4435,6 +4481,13 @@ class InMemoryAdvancedReviewRepositoryMixin:
             terminal_reason = str(
                 report.get("error_code") or _evidence_attr(evidence, "retry_reason", "") or ""
             )
+            report_started_at = _as_datetime(report.get("started_at"))
+            queued_at = _as_datetime(request_row.get("queued_at"))
+            if report_started_at is not None and queued_at is not None:
+                report_started_at = max(queued_at, report_started_at)
+            resolved_started_at = (
+                _as_datetime(request_row.get("started_at")) or report_started_at
+            )
             if next_attempt_payload is not None:
                 new_req, new_job_payload, new_job_key = _next_attempt_fields(
                     request_row, next_attempt_payload, now_dt=now_dt
@@ -4454,6 +4507,7 @@ class InMemoryAdvancedReviewRepositoryMixin:
                         "terminal_reason": terminal_reason,
                         "external_job_id": external_job_id,
                         "last_sequence": int(sequence),
+                        "started_at": resolved_started_at,
                         "finished_at": now_dt,
                         "superseded_at": now_dt,
                         "superseded_by_request_id": None,
@@ -4526,6 +4580,7 @@ class InMemoryAdvancedReviewRepositoryMixin:
                     "terminal_reason": terminal_reason,
                     "external_job_id": external_job_id,
                     "last_sequence": int(sequence),
+                    "started_at": resolved_started_at,
                     "finished_at": now_dt,
                     "next_reconcile_at": None,
                     "updated_at": now_dt,
@@ -4883,8 +4938,12 @@ class InMemoryAdvancedReviewRepositoryMixin:
                         finding.get("affects_current_release", False),
                     )
                 ),
-                "correlation": deepcopy(
-                    dict((previous or {}).get("correlation") or finding.get("correlation") or {})
+                "correlation": (
+                    _merge_finding_correlation(
+                        (previous or {}).get("correlation"), finding.get("correlation")
+                    )
+                    if previous is not None
+                    else deepcopy(dict(finding.get("correlation") or {}))
                 ),
                 "status_actor_user_id": (previous or {}).get("status_actor_user_id"),
                 "status_actor_nickname": str((previous or {}).get("status_actor_nickname") or ""),
@@ -4916,6 +4975,7 @@ class InMemoryAdvancedReviewRepositoryMixin:
             "egress_observation",
             "triage_small_llm",
             "ocr_deep_review",
+            "pyright_typecheck",
         }
         for run in self.runs.values():
             run_type = str(run.get("type") or "")

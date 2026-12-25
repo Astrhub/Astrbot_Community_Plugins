@@ -18,6 +18,7 @@ EXTERNAL_REVIEW_COMPONENTS = frozenset(
         "egress_observation",
         "triage_small_llm",
         "ocr_deep_review",
+        "pyright_typecheck",
     }
 )
 WORKER_COMPONENTS = {
@@ -25,7 +26,10 @@ WORKER_COMPONENTS = {
     "external_reviewer": EXTERNAL_REVIEW_COMPONENTS,
     "runtime_runner": frozenset({"runtime"}),
 }
-COMPONENT_FIELDS = frozenset({"ready", "reason", "version", "data_updated_at"})
+COMPONENT_FIELDS = frozenset(
+    {"ready", "reason", "version", "data_updated_at", "data_updated_at_independent"}
+)
+
 METRIC_JOB_STATUSES = frozenset({"queued", "running"})
 METRIC_RUN_STATUSES = frozenset(
     {"queued", "running", "succeeded", "failed", "timed_out", "cancelled"}
@@ -86,12 +90,18 @@ def normalize_worker_heartbeat(
         version = str(raw_component.get("version") or "").strip()
         if not _REASON.fullmatch(reason) or not _VERSION.fullmatch(version):
             raise ValueError("review_worker_heartbeat_invalid")
-        normalized_components[name] = {
+        normalized_component = {
             "ready": ready,
             "reason": reason,
             "version": version,
             "data_updated_at": _optional_timestamp(raw_component.get("data_updated_at")),
         }
+        if "data_updated_at_independent" in raw_component:
+            independent = raw_component["data_updated_at_independent"]
+            if not isinstance(independent, bool):
+                raise ValueError("review_worker_heartbeat_invalid")
+            normalized_component["data_updated_at_independent"] = independent
+        normalized_components[name] = normalized_component
     normalized_tools: dict[str, str] = {}
     if tool_versions is not None:
         if not isinstance(tool_versions, Mapping) or len(tool_versions) > _MAX_TOOL_VERSIONS:

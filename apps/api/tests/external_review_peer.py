@@ -1009,6 +1009,7 @@ class LocalExternalReviewPeer:
         capacity: int | None = None,
         tool_versions: Mapping[str, str] | None = None,
         ruleset_updated_at: datetime | str | None = None,
+        component_data_updated_at: Mapping[str, datetime | str] | None = None,
         heartbeat_id: str | None = None,
         sampled_at: datetime | str | None = None,
         instance_id: str | None = None,
@@ -1045,12 +1046,27 @@ class LocalExternalReviewPeer:
                     "yara": "astrbot-2026.12",
                     "runtime": "probe-1.4.0",
                     "osv": "osv-audit-0.9.2",
+                    "triage_small_llm": "triage-v2",
+                    "egress_observation": "egress-obs-1.0",
+                    "pyright": "1.1.410",
                 }
             ),
             "ready": bool(ready),
             "reason": str(reason),
             "ruleset_updated_at": ruleset_ts,
         }
+        effective_component_timestamps = component_data_updated_at
+        if effective_component_timestamps is None and ruleset_updated_at is not None:
+            effective_component_timestamps = {
+                "yara_offline": ruleset_updated_at,
+                "osv_dependency": ruleset_updated_at,
+                "pyright_typecheck": ruleset_updated_at,
+            }
+        if effective_component_timestamps is not None:
+            payload["component_data_updated_at"] = {
+                str(name): _format_iso_ts(value)
+                for name, value in effective_component_timestamps.items()
+            }
         if (ready and not reason) or (not ready and reason):
             ReviewerHeartbeat.model_validate(payload)
         raw_body = canonical_json_bytes(payload)
