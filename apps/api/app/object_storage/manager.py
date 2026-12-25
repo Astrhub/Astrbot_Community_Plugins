@@ -125,30 +125,58 @@ class StorageManager:
         if self._initialized:
             return
         async with self._refresh_lock:
-            if self._initialized:
-                return
-            await self._sync_service_from_repository()
-            await self._ensure_legacy_artifact_profiles()
-            await self._sync_service_from_repository()
-            await self.recover_stale_pending_objects()
-            await self._recover_running_migrations()
-            await self._sync_service_from_repository()
+            await self._initialize_locked()
+
+    async def _initialize_locked(self) -> None:
+        while not self._initialized:
+            repository = self.repository
+
+            synced = await self._sync_service_from_repository(repository)
+            if not synced or self.repository is not repository:
+                continue
+            if not await self._ensure_legacy_artifact_profiles(repository):
+                continue
+            if self.repository is not repository:
+                continue
+
+            synced = await self._sync_service_from_repository(repository)
+            if not synced or self.repository is not repository:
+                continue
+            recovered = await self.recover_stale_pending_objects(repository)
+            if recovered is False or self.repository is not repository:
+                continue
+            if not await self._recover_running_migrations(repository):
+                continue
+            if self.repository is not repository:
+                continue
+
+            synced = await self._sync_service_from_repository(repository)
+            if not synced or self.repository is not repository:
+                continue
             self._initialized = True
 
     async def refresh(self) -> None:
-        if not self._initialized:
-            await self.initialize()
-            return
         async with self._refresh_lock:
-            await self._sync_service_from_repository()
+            if not self._initialized:
+                await self._initialize_locked()
+            else:
+                await self._sync_service_from_repository()
 
-    async def _sync_service_from_repository(self) -> None:
-        profiles = await self.repository.list_profiles(include_removed=True)
+    async def _sync_service_from_repository(self, expected_repository: Any | None = None) -> bool:
+        repository = expected_repository or self.repository
+        profiles = await repository.list_profiles(include_removed=True)
+        if self.repository is not repository:
+            return False
         active_profile_ids: set[str] = set()
         for profile in profiles:
             if profile.status in {StorageProfileStatus.RETIRED, StorageProfileStatus.REMOVED}:
                 if self.service.get_profile(profile.id) is not None:
-                    await self._close_and_unregister_driver(profile.id)
+                    driver = self._driver_for_profile_or_none(profile.id)
+                    if driver is not None:
+                        await self._close_driver(driver)
+                    if self.repository is not repository:
+                        return False
+                    self.service.unregister_profile(profile.id)
                 continue
             active_profile_ids.add(profile.id)
             existing = self.service.get_profile(profile.id)
@@ -159,27 +187,37 @@ class StorageManager:
             if existing == profile and current_driver is not None:
                 continue
             if current_driver is not None:
-                await self._close_and_unregister_driver(profile.id)
+                await self._close_driver(current_driver)
+                if self.repository is not repository:
+                    return False
+                self.service.unregister_profile(profile.id)
             try:
                 driver = await self._build_driver(profile)
             except Exception as exc:
                 LOGGER.warning("Skipping driver activation for profile %s: %s", profile.id, exc)
                 continue
+            if self.repository is not repository:
+                await self._close_driver(driver)
+                return False
             self.service.register_profile(profile, driver)
 
         for profile in list(self.service.list_profiles()):
             if profile.id not in active_profile_ids:
-                await self._close_and_unregister_driver(profile.id)
+                driver = self._driver_for_profile_or_none(profile.id)
+                if driver is not None:
+                    await self._close_driver(driver)
+                if self.repository is not repository:
+                    return False
+                self.service.unregister_profile(profile.id)
 
-        repository = self.repository
         bindings = await repository.list_bindings()
         if self.repository is not repository:
-            return
+            return False
         self.service.replace_bindings(bindings)
         get_revision = getattr(repository, "get_objects_revision", None)
         revision = await get_revision() if callable(get_revision) else None
         if self.repository is not repository:
-            return
+            return False
         if (
             get_revision is None
             or revision != self._objects_revision
@@ -187,26 +225,41 @@ class StorageManager:
         ):
             records = await repository.list_objects()
             if self.repository is not repository:
-                return
+                return False
             self.service.replace_object_records(records)
             self._objects_revision = revision
+        return self.repository is repository
 
-    async def _recover_running_migrations(self) -> None:
-        migrations = await self.repository.list_migrations(
+    async def _recover_running_migrations(
+        self,
+        expected_repository: Any | None = None,
+    ) -> bool:
+        repository = expected_repository or self.repository
+        migrations = await repository.list_migrations(
             status=StorageMigrationStatus.RUNNING,
             limit=500,
         )
+        if self.repository is not repository:
+            return False
         for migration in migrations:
             now = utc_now_iso()
-            running_items = await self.repository.list_migration_items(
+            running_items = await repository.list_migration_items(
                 migration.id,
                 status=StorageMigrationItemStatus.RUNNING,
             )
+            if self.repository is not repository:
+                return False
             for item in running_items:
-                await self.repository.update_migration_item(
+                if self.repository is not repository:
+                    return False
+                await repository.update_migration_item(
                     replace(item, status=StorageMigrationItemStatus.PENDING, updated_at=now)
                 )
-            await self.repository.update_migration(
+                if self.repository is not repository:
+                    return False
+            if self.repository is not repository:
+                return False
+            await repository.update_migration(
                 replace(
                     migration,
                     status=StorageMigrationStatus.QUEUED,
@@ -215,6 +268,9 @@ class StorageManager:
                     completed_at="",
                 )
             )
+            if self.repository is not repository:
+                return False
+        return True
 
     async def _reconcile_unknown_objects(
         self,
@@ -1321,11 +1377,15 @@ class StorageManager:
 
     async def recover_stale_pending_objects(
         self,
+        expected_repository: Any | None = None,
         *,
         max_age_seconds: int = PENDING_OBJECT_TTL_SECONDS,
-    ) -> dict[str, int]:
+    ) -> dict[str, int] | bool:
         """Recover or prune orphaned pending object records left behind by a mid-write crash."""
-        pending_records = await self.repository.list_objects(status=StorageObjectStatus.PENDING)
+        repository = expected_repository or self.repository
+        pending_records = await repository.list_objects(status=StorageObjectStatus.PENDING)
+        if self.repository is not repository:
+            return False
         now_dt = datetime.now(UTC)
         activated = 0
         deleted = 0
@@ -1341,20 +1401,34 @@ class StorageManager:
             try:
                 driver = self.service.driver_for_profile(record.profile_id)
             except ObjectStorageError:
+                if self.repository is not repository:
+                    return False
                 self._objects_revision = None
-                await self.repository.delete_object_record(record.id)
+                if self.repository is not repository:
+                    return False
+                await repository.delete_object_record(record.id)
+                if self.repository is not repository:
+                    return False
                 deleted += 1
                 continue
             try:
                 stat = await driver.stat_object(record.key, namespace=record.namespace)
             except Exception as exc:
+                if self.repository is not repository:
+                    return False
                 LOGGER.warning(
                     "Pending recovery stat failed for %s (%s): %s", record.id, record.key, exc
                 )
                 continue
+            if self.repository is not repository:
+                return False
             if stat is None:
                 self._objects_revision = None
-                await self.repository.delete_object_record(record.id)
+                if self.repository is not repository:
+                    return False
+                await repository.delete_object_record(record.id)
+                if self.repository is not repository:
+                    return False
                 deleted += 1
                 continue
             size_bytes, sha256, content_type, public_url = await self._inspect_object_metadata(
@@ -1364,10 +1438,14 @@ class StorageManager:
                 key=record.key,
                 precomputed_stat=stat,
             )
+            if self.repository is not repository:
+                return False
             if not public_url and record.purpose in PUBLIC_PURPOSES:
                 public_url = f"/v1/storage/public/{record.id}"
             self._objects_revision = None
-            await self.repository.upsert_object(
+            if self.repository is not repository:
+                return False
+            await repository.upsert_object(
                 StorageObjectRecord(
                     id=record.id,
                     purpose=record.purpose,
@@ -1386,6 +1464,8 @@ class StorageManager:
                     updated_at=utc_now_iso(),
                 )
             )
+            if self.repository is not repository:
+                return False
             activated += 1
         return {"activated": activated, "deleted": deleted}
 
@@ -1621,17 +1701,26 @@ class StorageManager:
                     "Storage profile still has unreconciled unknown objects in migration reports",
                 )
 
+    def _driver_for_profile_or_none(self, profile_id: str) -> Any | None:
+        try:
+            return self.service.driver_for_profile(profile_id)
+        except ObjectStorageError:
+            return None
+
+    async def _close_driver(self, driver: Any) -> None:
+        close_fn = getattr(driver, "close", None)
+        if callable(close_fn):
+            result = close_fn()
+            if asyncio.iscoroutine(result):
+                await result
+
     async def _close_and_unregister_driver(self, profile_id: str) -> None:
         try:
             driver = self.service.driver_for_profile(profile_id)
         except ObjectStorageError:
             driver = None
         if driver is not None:
-            close_fn = getattr(driver, "close", None)
-            if callable(close_fn):
-                result = close_fn()
-                if asyncio.iscoroutine(result):
-                    await result
+            await self._close_driver(driver)
         self.service.unregister_profile(profile_id)
 
     async def _is_migration_binding_current(self, migration: StorageMigration) -> bool:
@@ -2061,14 +2150,22 @@ class StorageManager:
             )
             return err_msg
 
-    async def _ensure_legacy_artifact_profiles(self) -> None:
+    async def _ensure_legacy_artifact_profiles(
+        self,
+        expected_repository: Any | None = None,
+    ) -> bool:
+        repository = expected_repository or self.repository
         artifact_cfg = self.settings.artifacts
         if not artifact_cfg.enabled:
-            return
+            return True
         if artifact_cfg.storage_backend not in {"local", "s3"}:
-            return
-        q_binding = await self.repository.get_binding(StoragePurpose.ARTIFACT_QUARANTINE)
-        p_binding = await self.repository.get_binding(StoragePurpose.ARTIFACT_PUBLISHED)
+            return True
+        q_binding = await repository.get_binding(StoragePurpose.ARTIFACT_QUARANTINE)
+        if self.repository is not repository:
+            return False
+        p_binding = await repository.get_binding(StoragePurpose.ARTIFACT_PUBLISHED)
+        if self.repository is not repository:
+            return False
         if q_binding is None or p_binding is None:
             now = utc_now_iso()
             q_profile: StorageProfile | None = None
@@ -2149,71 +2246,115 @@ class StorageManager:
                     updated_at=now,
                 )
 
-            if (
-                q_profile is not None
-                and q_binding is None
-                and await self.repository.get_profile(q_profile.id) is None
-            ):
-                try:
-                    driver_q = await self._build_driver(q_profile)
-                    saved_q = await self.repository.upsert_profile(q_profile)
-                    self.service.register_profile(saved_q, driver_q)
-                    saved_qb = await self.repository.upsert_binding(
-                        StorageBinding(
-                            purpose=StoragePurpose.ARTIFACT_QUARANTINE,
-                            profile_id=saved_q.id,
-                            generation=1,
-                            updated_by="system",
-                            updated_at=now,
+            if q_profile is not None and q_binding is None:
+                existing_q = await repository.get_profile(q_profile.id)
+                if self.repository is not repository:
+                    return False
+                if existing_q is None:
+                    try:
+                        driver_q = await self._build_driver(q_profile)
+                        if self.repository is not repository:
+                            await self._close_driver(driver_q)
+                            if self.repository is not repository:
+                                return False
+                            return False
+                        if self.repository is not repository:
+                            return False
+                        saved_q = await repository.upsert_profile(q_profile)
+                        if self.repository is not repository:
+                            return False
+                        self.service.register_profile(saved_q, driver_q)
+                        if self.repository is not repository:
+                            return False
+                        saved_qb = await repository.upsert_binding(
+                            StorageBinding(
+                                purpose=StoragePurpose.ARTIFACT_QUARANTINE,
+                                profile_id=saved_q.id,
+                                generation=1,
+                                updated_by="system",
+                                updated_at=now,
+                            )
                         )
-                    )
-                    self.service.set_binding(saved_qb)
-                    q_binding = saved_qb
-                except Exception as exc:
-                    LOGGER.warning("Skipping legacy quarantine profile bootstrap: %s", exc)
-            if (
-                p_profile is not None
-                and p_binding is None
-                and await self.repository.get_profile(p_profile.id) is None
-            ):
-                try:
-                    driver_p = await self._build_driver(p_profile)
-                    saved_p = await self.repository.upsert_profile(p_profile)
-                    self.service.register_profile(saved_p, driver_p)
-                    saved_pb = await self.repository.upsert_binding(
-                        StorageBinding(
-                            purpose=StoragePurpose.ARTIFACT_PUBLISHED,
-                            profile_id=saved_p.id,
-                            generation=1,
-                            updated_by="system",
-                            updated_at=now,
+                        if self.repository is not repository:
+                            return False
+                        self.service.set_binding(saved_qb)
+                        q_binding = saved_qb
+                    except Exception as exc:
+                        if self.repository is not repository:
+                            return False
+                        LOGGER.warning("Skipping legacy quarantine profile bootstrap: %s", exc)
+
+            if p_profile is not None and p_binding is None:
+                existing_p = await repository.get_profile(p_profile.id)
+                if self.repository is not repository:
+                    return False
+                if existing_p is None:
+                    try:
+                        driver_p = await self._build_driver(p_profile)
+                        if self.repository is not repository:
+                            await self._close_driver(driver_p)
+                            if self.repository is not repository:
+                                return False
+                            return False
+                        if self.repository is not repository:
+                            return False
+                        saved_p = await repository.upsert_profile(p_profile)
+                        if self.repository is not repository:
+                            return False
+                        self.service.register_profile(saved_p, driver_p)
+                        if self.repository is not repository:
+                            return False
+                        saved_pb = await repository.upsert_binding(
+                            StorageBinding(
+                                purpose=StoragePurpose.ARTIFACT_PUBLISHED,
+                                profile_id=saved_p.id,
+                                generation=1,
+                                updated_by="system",
+                                updated_at=now,
+                            )
                         )
-                    )
-                    self.service.set_binding(saved_pb)
-                    p_binding = saved_pb
-                except Exception as exc:
-                    LOGGER.warning("Skipping legacy published profile bootstrap: %s", exc)
+                        if self.repository is not repository:
+                            return False
+                        self.service.set_binding(saved_pb)
+                        p_binding = saved_pb
+                    except Exception as exc:
+                        if self.repository is not repository:
+                            return False
+                        LOGGER.warning("Skipping legacy published profile bootstrap: %s", exc)
 
         # Idempotently backfill pre-existing files on legacy profiles into market_storage_objects.
         if q_binding is not None and q_binding.profile_id == LEGACY_QUARANTINE_PROFILE_ID:
-            legacy_q = await self.repository.get_profile(LEGACY_QUARANTINE_PROFILE_ID)
+            legacy_q = await repository.get_profile(LEGACY_QUARANTINE_PROFILE_ID)
+            if self.repository is not repository:
+                return False
             if legacy_q is not None and legacy_q.status == StorageProfileStatus.ACTIVE:
                 q_namespaces = (
                     ("quarantine", "content") if legacy_q.backend == StorageBackend.LOCAL else ("",)
                 )
-                await self._backfill_legacy_profile_objects(
+                if not await self._backfill_legacy_profile_objects(
                     profile=legacy_q,
                     purpose=StoragePurpose.ARTIFACT_QUARANTINE,
                     namespaces=q_namespaces,
-                )
+                    expected_repository=repository,
+                ):
+                    return False
+                if self.repository is not repository:
+                    return False
         if p_binding is not None and p_binding.profile_id == LEGACY_PUBLISHED_PROFILE_ID:
-            legacy_p = await self.repository.get_profile(LEGACY_PUBLISHED_PROFILE_ID)
+            legacy_p = await repository.get_profile(LEGACY_PUBLISHED_PROFILE_ID)
+            if self.repository is not repository:
+                return False
             if legacy_p is not None and legacy_p.status == StorageProfileStatus.ACTIVE:
-                await self._backfill_legacy_profile_objects(
+                if not await self._backfill_legacy_profile_objects(
                     profile=legacy_p,
                     purpose=StoragePurpose.ARTIFACT_PUBLISHED,
                     namespaces=("",),
-                )
+                    expected_repository=repository,
+                ):
+                    return False
+                if self.repository is not repository:
+                    return False
+        return True
 
     async def _backfill_legacy_profile_objects(
         self,
@@ -2221,23 +2362,28 @@ class StorageManager:
         profile: StorageProfile,
         purpose: StoragePurpose,
         namespaces: tuple[str, ...],
-    ) -> int:
+        expected_repository: Any | None = None,
+    ) -> bool:
+        repository = expected_repository or self.repository
         try:
             driver = self.service.driver_for_profile(profile.id)
         except ObjectStorageError:
-            return 0
-        existing_objs = await self.repository.list_objects(profile_id=profile.id)
+            return True
+        existing_objs = await repository.list_objects(profile_id=profile.id)
+        if self.repository is not repository:
+            return False
         existing_locators = {
             (obj.namespace, obj.key)
             for obj in existing_objs
             if obj.status != StorageObjectStatus.DELETED
         }
         now = utc_now_iso()
-        added = 0
         for ns in namespaces:
             try:
                 listed = await driver.list_objects(namespace=ns)
             except Exception as exc:
+                if self.repository is not repository:
+                    return False
                 LOGGER.warning(
                     "Legacy backfill listing failed for profile %s namespace %r: %s",
                     profile.id,
@@ -2245,6 +2391,8 @@ class StorageManager:
                     exc,
                 )
                 continue
+            if self.repository is not repository:
+                return False
             for entry in listed:
                 if entry.key.startswith(HEALTHCHECK_PREFIX):
                     continue
@@ -2263,6 +2411,8 @@ class StorageManager:
                         key=entry.key,
                     )
                 except Exception as exc:
+                    if self.repository is not repository:
+                        return False
                     LOGGER.warning(
                         "Legacy backfill inspection failed for %s (%s/%s): %s",
                         profile.id,
@@ -2271,11 +2421,15 @@ class StorageManager:
                         exc,
                     )
                     continue
+                if self.repository is not repository:
+                    return False
                 object_id = f"stobj_{secrets.token_hex(12)}"
                 if not public_url and purpose in PUBLIC_PURPOSES:
                     public_url = f"/v1/storage/public/{object_id}"
                 self._objects_revision = None
-                await self.repository.upsert_object(
+                if self.repository is not repository:
+                    return False
+                await repository.upsert_object(
                     StorageObjectRecord(
                         id=object_id,
                         purpose=purpose,
@@ -2293,14 +2447,23 @@ class StorageManager:
                         updated_at=now,
                     )
                 )
+                if self.repository is not repository:
+                    return False
                 if purpose == StoragePurpose.ARTIFACT_PUBLISHED:
                     for alias_path in _extract_public_alias_paths(
                         purpose=purpose,
                         source_public_url=public_url,
                         source_key=entry.key,
                     ):
-                        if await self.repository.get_url_alias(alias_path) is None:
-                            await self.repository.upsert_url_alias(
+                        if self.repository is not repository:
+                            return False
+                        alias = await repository.get_url_alias(alias_path)
+                        if self.repository is not repository:
+                            return False
+                        if alias is None:
+                            if self.repository is not repository:
+                                return False
+                            await repository.upsert_url_alias(
                                 StorageUrlAlias(
                                     id=f"stalias_{secrets.token_hex(12)}",
                                     alias_path=alias_path,
@@ -2309,9 +2472,10 @@ class StorageManager:
                                     created_at=now,
                                 )
                             )
+                            if self.repository is not repository:
+                                return False
                 existing_locators.add((entry.namespace, entry.key))
-                added += 1
-        return added
+        return True
 
     async def _inspect_object_metadata(
         self,

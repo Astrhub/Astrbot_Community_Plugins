@@ -21,6 +21,7 @@ from app.object_storage import (
     ImgBedObjectStorageDriver,
     LocalFilesystemDriver,
     ObjectStorageService,
+    create_object_storage_repository,
     StorageBackend,
     StorageBinding,
     StorageMigration,
@@ -1133,5 +1134,258 @@ def test_storage_manager_skips_unchanged_object_record_scans() -> None:
         await refresh_task
         assert manager._objects_revision is None
         assert manager.service.get_object_record(record.id) is None
+
+    asyncio.run(scenario())
+
+
+def test_initialize_restarts_after_rebind_during_final_object_sync(tmp_path: Path) -> None:
+    """Rebinding during the final object scan restarts initialization on the new repository."""
+
+    async def scenario() -> None:
+        old_store = InMemoryMarketStore()
+        new_store = InMemoryMarketStore()
+        settings = load_settings(
+            {
+                "ARTIFACTS_ENABLED": "false",
+                "OAUTH_CREDENTIAL_KEY": "initialize-rebind-test-key",
+            }
+        )
+        manager = StorageManager(store=old_store, settings=settings)
+        old_repository = manager.repository
+        new_repository = create_object_storage_repository(new_store)
+
+        old_profile = await old_repository.upsert_profile(
+            StorageProfile(
+                id="old-profile",
+                name="Old profile",
+                backend=StorageBackend.LOCAL,
+                config={"mode": "filesystem", "root": str(tmp_path / "old")},
+            )
+        )
+        await old_repository.upsert_binding(
+            StorageBinding(
+                purpose=StoragePurpose.ARTIFACT_PUBLISHED,
+                profile_id=old_profile.id,
+            )
+        )
+        await old_repository.upsert_object(
+            StorageObjectRecord(
+                id="old-object",
+                purpose=StoragePurpose.ARTIFACT_PUBLISHED,
+                profile_id=old_profile.id,
+                backend="local",
+                namespace="",
+                key="old.zip",
+                size_bytes=1,
+                sha256="a" * 64,
+                content_type="application/zip",
+                status=StorageObjectStatus.ACTIVE,
+            )
+        )
+
+        new_profile = await new_repository.upsert_profile(
+            StorageProfile(
+                id="new-profile",
+                name="New profile",
+                backend=StorageBackend.LOCAL,
+                config={"mode": "filesystem", "root": str(tmp_path / "new")},
+            )
+        )
+        new_binding = await new_repository.upsert_binding(
+            StorageBinding(
+                purpose=StoragePurpose.ARTIFACT_PUBLISHED,
+                profile_id=new_profile.id,
+            )
+        )
+        new_object = await new_repository.upsert_object(
+            StorageObjectRecord(
+                id="new-object",
+                purpose=StoragePurpose.ARTIFACT_PUBLISHED,
+                profile_id=new_profile.id,
+                backend="local",
+                namespace="",
+                key="new.zip",
+                size_bytes=2,
+                sha256="b" * 64,
+                content_type="application/zip",
+                status=StorageObjectStatus.ACTIVE,
+            )
+        )
+
+        original_get_revision = old_repository.get_objects_revision
+        original_list_objects = old_repository.list_objects
+        revision_calls = 0
+        full_object_scans = 0
+        entered_final_scan = asyncio.Event()
+        release_final_scan = asyncio.Event()
+
+        async def changing_revision() -> int:
+            nonlocal revision_calls
+            revision_calls += 1
+            revision = await original_get_revision()
+            return revision if revision_calls < 3 else revision + 1
+
+        async def blocking_final_scan(*args: Any, **kwargs: Any) -> list[StorageObjectRecord]:
+            nonlocal full_object_scans
+            if kwargs.get("status") is None:
+                full_object_scans += 1
+                if full_object_scans == 2:
+                    entered_final_scan.set()
+                    await release_final_scan.wait()
+            return await original_list_objects(*args, **kwargs)
+
+        old_repository.get_objects_revision = changing_revision  # type: ignore[method-assign]
+        old_repository.list_objects = blocking_final_scan  # type: ignore[method-assign]
+
+        initialize_task = asyncio.create_task(manager.initialize())
+        await entered_final_scan.wait()
+        manager.rebind_store(new_store)
+        release_final_scan.set()
+        await initialize_task
+        await manager.initialize()
+
+        assert manager._initialized is True
+        assert manager.service.get_profile(new_profile.id) == new_profile
+        assert manager.service.get_binding(StoragePurpose.ARTIFACT_PUBLISHED) == new_binding
+        assert manager.service.get_object_record(new_object.id) == new_object
+        assert manager.service.get_profile(old_profile.id) is None
+        assert manager.service.get_object_record("old-object") is None
+        assert manager._objects_revision == await new_repository.get_objects_revision()
+
+    asyncio.run(scenario())
+
+
+def test_initialize_rebind_during_pending_recovery_preserves_new_object(tmp_path: Path) -> None:
+    """Rebinding after a pending scan must not delete the new repository's same-ID object."""
+
+    async def scenario() -> None:
+        old_store = InMemoryMarketStore()
+        new_store = InMemoryMarketStore()
+        settings = load_settings(
+            {
+                "ARTIFACTS_ENABLED": "false",
+                "OAUTH_CREDENTIAL_KEY": "pending-rebind-test-key",
+            }
+        )
+        manager = StorageManager(store=old_store, settings=settings)
+        old_repository = manager.repository
+        new_repository = create_object_storage_repository(new_store)
+        old_root = tmp_path / "old-pending"
+        new_root = tmp_path / "new-active"
+        old_root.mkdir()
+        new_root.mkdir()
+        (old_root / "old.zip").write_bytes(b"old-object")
+        (new_root / "new.zip").write_bytes(b"new-object")
+
+        old_profile = await old_repository.upsert_profile(
+            StorageProfile(
+                id="old-profile",
+                name="Old profile",
+                backend=StorageBackend.LOCAL,
+                config={"mode": "filesystem", "root": str(old_root)},
+            )
+        )
+        await old_repository.upsert_binding(
+            StorageBinding(
+                purpose=StoragePurpose.ARTIFACT_PUBLISHED,
+                profile_id=old_profile.id,
+            )
+        )
+        same_object_id = "same-object-id"
+        await old_repository.upsert_object(
+            StorageObjectRecord(
+                id=same_object_id,
+                purpose=StoragePurpose.ARTIFACT_PUBLISHED,
+                profile_id=old_profile.id,
+                backend="local",
+                namespace="",
+                key="old.zip",
+                size_bytes=10,
+                sha256="a" * 64,
+                content_type="application/zip",
+                status=StorageObjectStatus.PENDING,
+                created_at="2020-01-01T00:00:00Z",
+                updated_at="2020-01-01T00:00:00Z",
+            )
+        )
+
+        new_profile = await new_repository.upsert_profile(
+            StorageProfile(
+                id="new-profile",
+                name="New profile",
+                backend=StorageBackend.LOCAL,
+                config={"mode": "filesystem", "root": str(new_root)},
+            )
+        )
+        await new_repository.upsert_binding(
+            StorageBinding(
+                purpose=StoragePurpose.ARTIFACT_PUBLISHED,
+                profile_id=new_profile.id,
+            )
+        )
+        new_object = await new_repository.upsert_object(
+            StorageObjectRecord(
+                id=same_object_id,
+                purpose=StoragePurpose.ARTIFACT_PUBLISHED,
+                profile_id=new_profile.id,
+                backend="local",
+                namespace="",
+                key="new.zip",
+                size_bytes=10,
+                sha256="b" * 64,
+                content_type="application/zip",
+                status=StorageObjectStatus.ACTIVE,
+            )
+        )
+
+        original_list_objects = old_repository.list_objects
+        entered_pending_scan = asyncio.Event()
+        release_pending_scan = asyncio.Event()
+
+        async def blocking_pending_scan(
+            *args: Any,
+            **kwargs: Any,
+        ) -> list[StorageObjectRecord]:
+            if kwargs.get("status") is StorageObjectStatus.PENDING:
+                entered_pending_scan.set()
+                await release_pending_scan.wait()
+            return await original_list_objects(*args, **kwargs)
+
+        old_repository.list_objects = blocking_pending_scan  # type: ignore[method-assign]
+        initialize_task = asyncio.create_task(manager.initialize())
+        await entered_pending_scan.wait()
+        manager.rebind_store(new_store)
+        release_pending_scan.set()
+        await initialize_task
+
+        stored_new_object = await new_repository.get_object(same_object_id)
+        assert stored_new_object == new_object
+        assert stored_new_object is not None
+        assert stored_new_object.status == StorageObjectStatus.ACTIVE
+        assert stored_new_object.key == "new.zip"
+        assert manager._initialized is True
+        assert manager.service.get_object_record(same_object_id) == new_object
+
+    asyncio.run(scenario())
+
+
+def test_initialize_fast_path_does_not_wait_for_refresh_lock() -> None:
+    """An initialized manager returns before acquiring a held refresh lock."""
+
+    async def scenario() -> None:
+        manager = StorageManager(
+            store=InMemoryMarketStore(),
+            settings=load_settings({"OAUTH_CREDENTIAL_KEY": "initialize-fast-path-key"}),
+        )
+        manager._initialized = True
+        await manager._refresh_lock.acquire()
+        initialize_task = asyncio.create_task(manager.initialize())
+        try:
+            await asyncio.sleep(0)
+            assert initialize_task.done()
+        finally:
+            manager._refresh_lock.release()
+            if not initialize_task.done():
+                await initialize_task
 
     asyncio.run(scenario())
