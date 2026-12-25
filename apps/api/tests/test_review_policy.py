@@ -3,12 +3,14 @@ from __future__ import annotations
 import hashlib
 import copy
 import json
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
 
 from app.artifacts.policy import (
     POLICY_SCHEMA_VERSION,
+    OcrPolicyConfig,
     ReviewPolicyStage,
     ReviewPolicyV1,
     canonical_policy_json,
@@ -79,6 +81,18 @@ def test_review_policy_matches_versioned_design_and_is_immutable() -> None:
 
     with pytest.raises(ValidationError):
         policy.routing.auto_approve = True
+
+
+def test_ocr_policy_config_budget_defaults_and_accepts_valid_values() -> None:
+    assert OcrPolicyConfig().max_tokens_budget == 100_000
+    for value in (10_000, 30_000, 100_000, 200_000, "100000", 100_000.0):
+        assert OcrPolicyConfig(max_tokens_budget=value).max_tokens_budget == int(value)
+
+
+@pytest.mark.parametrize("value", [9_999, 200_001, 100_000.5, True, False])
+def test_ocr_policy_config_budget_rejects_invalid_values(value: Any) -> None:
+    with pytest.raises(ValidationError):
+        OcrPolicyConfig(max_tokens_budget=value)
 
 
 def test_review_policy_json_schema_is_strict_and_versioned() -> None:

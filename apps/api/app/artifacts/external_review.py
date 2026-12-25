@@ -17,6 +17,7 @@ from pydantic import ValidationError
 from ..config import ExternalReviewSettings
 from .external_review_contract import (
     CheckId,
+    DEFAULT_OCR_MAX_TOKENS_BUDGET,
     DISPATCH_PATH,
     HEADER_IDEMPOTENCY_KEY,
     MARKET_SENDER,
@@ -339,7 +340,15 @@ def build_external_review_request_record(
         required_checks=required_checks,
         full_review_required=full_review_required or base_source is None,
         allowed_categories=tuple(cat.value for cat in policy.category.allowed_categories),
-        ocr_policy=OcrPolicy(mode=ocr_mode, min_skip_confidence=ocr_min_skip),
+        ocr_policy=OcrPolicy(
+            mode=ocr_mode,
+            max_tokens_budget=(
+                policy.ocr.max_tokens_budget
+                if policy.ocr is not None
+                else DEFAULT_OCR_MAX_TOKENS_BUDGET
+            ),
+            min_skip_confidence=ocr_min_skip,
+        ),
         egress_observation=EgressObservationPolicy(
             enabled=egress_enabled,
             install_profile=policy.network_profiles.install if egress_enabled else "",

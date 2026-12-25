@@ -75,7 +75,7 @@
     ],
     "ocr_policy": {
       "mode": "optional",
-      "max_tokens_budget": 30000,
+      "max_tokens_budget": 100000,
       "review_effort": "low",
       "min_skip_confidence": 0.95
     },

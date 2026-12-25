@@ -207,6 +207,34 @@ def test_protocol_limits_match_the_frozen_values() -> None:
     assert contract.DEFAULT_HEARTBEAT_STALE_SECONDS == 60
 
 
+def test_ocr_policy_budget_defaults_and_schema_bounds() -> None:
+    policy = contract.OcrPolicy(mode="optional")
+
+    assert policy.max_tokens_budget == 100_000
+    schema = contract.OcrPolicy.model_json_schema()["properties"]["max_tokens_budget"]
+    assert schema == {
+        "default": 100_000,
+        "maximum": 200_000,
+        "minimum": 10_000,
+        "title": "Max Tokens Budget",
+        "type": "integer",
+    }
+
+
+@pytest.mark.parametrize("value", [10_000, 30_000, 100_000, 200_000, "100000", 100_000.0])
+def test_ocr_policy_budget_accepts_valid_values(value: Any) -> None:
+    expected = int(value)
+    assert (
+        contract.OcrPolicy(mode="optional", max_tokens_budget=value).max_tokens_budget == expected
+    )
+
+
+@pytest.mark.parametrize("value", [9_999, 200_001, 0, -1, 100_000.5, True, False])
+def test_ocr_policy_budget_rejects_invalid_values(value: Any) -> None:
+    with pytest.raises(ValidationError):
+        contract.OcrPolicy(mode="optional", max_tokens_budget=value)
+
+
 def _completed_report() -> dict[str, Any]:
     return _read_json("examples/review-report-completed.json")
 
