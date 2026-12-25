@@ -959,7 +959,7 @@ def test_p2_2_profile_update_resets_probe_fields_and_preserves_secret_on_failure
     assert forbidden.json()["code"] == "local_root_inside_forbidden"
 
 
-def test_storage_manager_skips_unchanged_object_record_scans() -> None:
+def test_storage_manager_skips_unchanged_object_record_scans(tmp_path: Path) -> None:
     async def scenario() -> None:
         store = InMemoryMarketStore()
         settings = load_settings({"OAUTH_CREDENTIAL_KEY": "revision-test-key-123456"})
@@ -1117,6 +1117,38 @@ def test_storage_manager_skips_unchanged_object_record_scans() -> None:
         # An in-flight refresh suspended across rebind_store() must not write the old repo's revision.
         rebound_store = InMemoryMarketStore()
         old_repo = manager.repository
+        rebound_repository = create_object_storage_repository(rebound_store)
+        rebound_profile = await rebound_repository.upsert_profile(
+            StorageProfile(
+                id="rebound-profile",
+                name="Rebound profile",
+                backend=StorageBackend.LOCAL,
+                config={"mode": "filesystem", "root": str(tmp_path / "rebound")},
+            )
+        )
+        rebound_binding = await rebound_repository.upsert_binding(
+            StorageBinding(
+                purpose=StoragePurpose.ARTIFACT_PUBLISHED,
+                profile_id=rebound_profile.id,
+            )
+        )
+        rebound_object = await rebound_repository.upsert_object(
+            StorageObjectRecord(
+                id="rebound-object",
+                purpose=StoragePurpose.ARTIFACT_PUBLISHED,
+                profile_id=rebound_profile.id,
+                backend="local",
+                namespace="",
+                key="rebound.zip",
+                size_bytes=2,
+                sha256="b" * 64,
+                content_type="application/zip",
+                status=StorageObjectStatus.ACTIVE,
+            )
+        )
+        old_revision = await old_repo.get_objects_revision()
+        rebound_revision = await rebound_repository.get_objects_revision()
+        assert rebound_revision != old_revision
         entered_list = asyncio.Event()
         release_list = asyncio.Event()
 
@@ -1132,8 +1164,12 @@ def test_storage_manager_skips_unchanged_object_record_scans() -> None:
         manager.rebind_store(rebound_store)
         release_list.set()
         await refresh_task
-        assert manager._objects_revision is None
+        assert manager._initialized is True
         assert manager.service.get_object_record(record.id) is None
+        assert manager.service.get_profile(rebound_profile.id) == rebound_profile
+        assert manager.service.get_binding(StoragePurpose.ARTIFACT_PUBLISHED) == rebound_binding
+        assert manager.service.get_object_record(rebound_object.id) == rebound_object
+        assert manager._objects_revision == await manager.repository.get_objects_revision()
 
     asyncio.run(scenario())
 

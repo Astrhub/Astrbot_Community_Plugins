@@ -159,8 +159,10 @@ class StorageManager:
         async with self._refresh_lock:
             if not self._initialized:
                 await self._initialize_locked()
-            else:
-                await self._sync_service_from_repository()
+                return
+            synced = await self._sync_service_from_repository()
+            if not synced or not self._initialized:
+                await self._initialize_locked()
 
     async def _sync_service_from_repository(self, expected_repository: Any | None = None) -> bool:
         repository = expected_repository or self.repository
