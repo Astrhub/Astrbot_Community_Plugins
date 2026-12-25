@@ -207,9 +207,7 @@ class PublicReviewFinding(PublicResponseModel):
     version: int = Field(default=1, ge=1)
     created_at: datetime
     status_updated_at: datetime | None = None
-    metadata: PublicReviewFindingMetadata = Field(
-        default_factory=PublicReviewFindingMetadata
-    )
+    metadata: PublicReviewFindingMetadata = Field(default_factory=PublicReviewFindingMetadata)
 
 
 class PublicReviewDecision(PublicResponseModel):

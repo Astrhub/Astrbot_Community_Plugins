@@ -1525,9 +1525,7 @@ def test_routing_stage_recovers_external_terminal_manual_review_crash(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async def scenario() -> tuple[Any, dict[str, Any], list[dict[str, Any]], str, list[Any]]:
-        repository, artifact, policy, base_eval = await _repository_fixture(
-            auto_approve=True
-        )
+        repository, artifact, policy, base_eval = await _repository_fixture(auto_approve=True)
         assert base_eval.kind is RouteKind.AUTO_APPROVE
         row = await repository.create_external_review_request(
             {
@@ -1564,9 +1562,7 @@ def test_routing_stage_recovers_external_terminal_manual_review_crash(
                 raise RuntimeError("simulated crash after manual review transition")
             return await real_complete(run_id, payload)
 
-        monkeypatch.setattr(
-            repository, "complete_review_run", crash_before_run_completion
-        )
+        monkeypatch.setattr(repository, "complete_review_run", crash_before_run_completion)
         with pytest.raises(RuntimeError, match="simulated crash"):
             await RoutingStage(auto_approve_enabled=True).execute(
                 _stage_context(repository, storage, artifact, policy)
@@ -1576,9 +1572,7 @@ def test_routing_stage_recovers_external_terminal_manual_review_crash(
         assert mid_artifact is not None
         assert mid_artifact["review_status"] == "pending_review"
         mid_routing = [
-            r
-            for r in await repository.list_review_runs(artifact["id"])
-            if r["type"] == "routing"
+            r for r in await repository.list_review_runs(artifact["id"]) if r["type"] == "routing"
         ]
         assert len(mid_routing) == 1
         assert mid_routing[0]["status"] == "running"
@@ -1587,16 +1581,12 @@ def test_routing_stage_recovers_external_terminal_manual_review_crash(
 
         monkeypatch.setattr(repository, "complete_review_run", real_complete)
         recovered = await RoutingStage(auto_approve_enabled=True).execute(
-            _stage_context(
-                repository, storage, mid_artifact, policy, attempts=2
-            )
+            _stage_context(repository, storage, mid_artifact, policy, attempts=2)
         )
         refreshed = await repository.get_artifact(artifact["id"])
         assert refreshed is not None
         routing_runs = [
-            r
-            for r in await repository.list_review_runs(artifact["id"])
-            if r["type"] == "routing"
+            r for r in await repository.list_review_runs(artifact["id"]) if r["type"] == "routing"
         ]
         events = [
             item
@@ -1605,9 +1595,7 @@ def test_routing_stage_recovers_external_terminal_manual_review_crash(
         ]
         return recovered, refreshed, routing_runs, saved_input_sha, events
 
-    recovered, artifact, routing_runs, saved_input_sha, events = asyncio.run(
-        scenario()
-    )
+    recovered, artifact, routing_runs, saved_input_sha, events = asyncio.run(scenario())
     assert recovered.kind is StageOutcomeKind.COMPLETED
     assert recovered.coverage["recovered"] is True
     assert recovered.coverage["route"] == "manual_review"
@@ -1801,9 +1789,7 @@ def test_fail_closed_terminal_guard_narrowed_to_unstarted_queue_timeout(
         assert after is not None
         routing_runs = [
             run
-            for run in await repository.list_review_runs(
-                artifact["id"], include_shadow=True
-            )
+            for run in await repository.list_review_runs(artifact["id"], include_shadow=True)
             if run["type"] == "routing"
         ]
         assert len(routing_runs) == 1 and routing_runs[0]["status"] == "succeeded"

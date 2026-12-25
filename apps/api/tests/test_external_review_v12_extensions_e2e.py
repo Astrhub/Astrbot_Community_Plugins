@@ -52,8 +52,6 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-
-
 def _policy_payload(
     *,
     manual_review_at: str = "medium",
@@ -165,9 +163,7 @@ def _report_with_pyright_and_osv(
 
     cov = data["coverage"]
     for bucket in ("completed", "blocked", "skipped", "degraded", "failed"):
-        cov[bucket] = list(
-            dict.fromkeys(c["id"] for c in data["checks"] if c["status"] == bucket)
-        )
+        cov[bucket] = list(dict.fromkeys(c["id"] for c in data["checks"] if c["status"] == bucket))
     cov["complete"] = all(r in cov["completed"] for r in cov["required_checks"])
     return ReviewReport.model_validate(data)
 
@@ -235,9 +231,9 @@ def _queue_timeout_report(
     data["summary"] = "Reviewer queue deadline elapsed before the request dequeued."
     adapter = TypeAdapter(CheckResult)
     parsed_checks = [adapter.validate_python(item) for item in checks]
-    data["coverage"] = _build_coverage(
-        base.coverage.required_checks, parsed_checks
-    ).model_dump(mode="json")
+    data["coverage"] = _build_coverage(base.coverage.required_checks, parsed_checks).model_dump(
+        mode="json"
+    )
     return ReviewReport.model_validate(data)
 
 
@@ -287,9 +283,7 @@ def test_e2e_queue_timeout_report_preserves_started_at_without_retry(
             assert db_before_a is not None and db_before_a["started_at"] is None
             state_a = h.peer.get_request_state(req_a_id)
             assert state_a is not None
-            qt_a = _queue_timeout_report(
-                state_a.request, sequence=2, now=h.clock.now()
-            )
+            qt_a = _queue_timeout_report(state_a.request, sequence=2, now=h.clock.now())
             wire_dump_a = qt_a.model_dump(mode="json")
             assert "started_at" not in wire_dump_a
 
@@ -358,9 +352,7 @@ def test_e2e_queue_timeout_report_preserves_started_at_without_retry(
             prior_started = started_row["started_at"]
             state_b = h.peer.get_request_state(req_b_id)
             assert state_b is not None
-            qt_b = _queue_timeout_report(
-                state_b.request, sequence=2, now=h.clock.now()
-            )
+            qt_b = _queue_timeout_report(state_b.request, sequence=2, now=h.clock.now())
             cb_b = await h.peer.send_callback(
                 qt_b,
                 request_id=req_b_id,
@@ -378,9 +370,7 @@ def test_e2e_queue_timeout_report_preserves_started_at_without_retry(
             )
             assert db_after_b is not None
             assert db_after_b["started_at"] is not None
-            assert abs(
-                (db_after_b["started_at"] - prior_started).total_seconds()
-            ) < 0.001
+            assert abs((db_after_b["started_at"] - prior_started).total_seconds()) < 0.001
             assert db_after_b["terminal_reason"] == "queue_timeout"
             assert len(await h.worker_repo.list_external_review_requests(art_b["id"])) == 1
             art_b_done = await h.worker_repo.get_artifact(art_b["id"])
@@ -396,9 +386,7 @@ def test_e2e_queue_timeout_report_preserves_started_at_without_retry(
             req_c_id = req_c["request_id"]
             state_c = h.peer.get_request_state(req_c_id)
             assert state_c is not None
-            qt_c = _queue_timeout_report(
-                state_c.request, sequence=2, now=h.clock.now()
-            )
+            qt_c = _queue_timeout_report(state_c.request, sequence=2, now=h.clock.now())
             h.peer.reconcile_overrides[req_c_id] = lambda rid: qt_c
             # 让请求按数据库墙钟也满足心跳失联与补查到期的条件，同时远离 queue_timeout 期限。
             await h.admin_conn.execute(
@@ -436,7 +424,6 @@ def test_e2e_queue_timeout_report_preserves_started_at_without_retry(
                 for r in runs_c
                 if r["type"] not in {"precheck", "diff", "routing"}
             )
-
 
     asyncio.run(scenario())
 
@@ -531,9 +518,9 @@ def test_e2e_pyright_and_dependency_origin_routing_on_postgres(
                 "framework_vulnerability_count": sum(
                     1 for item in osv_findings if item.get("dependency_origin") == "framework"
                 ),
-                    "plugin_vulnerability_count": sum(
-                        1 for item in osv_findings if item.get("dependency_origin") != "framework"
-                    ),
+                "plugin_vulnerability_count": sum(
+                    1 for item in osv_findings if item.get("dependency_origin") != "framework"
+                ),
             }
             report = _report_with_pyright_and_osv(
                 state.request,
@@ -596,8 +583,7 @@ def test_e2e_pyright_and_dependency_origin_routing_on_postgres(
             route_cov = latest_route_run["coverage"]
             assert route_cov["route"] == expected_route
             assert all(
-                unit["run_type"] != "pyright_typecheck"
-                for unit in route_cov["required_units"]
+                unit["run_type"] != "pyright_typecheck" for unit in route_cov["required_units"]
             )
             assert str(py_run["id"]) not in route_cov["input_run_ids"]
             assert "pyright_typecheck" not in route_cov["missing_units"]
@@ -622,9 +608,7 @@ def test_e2e_pyright_and_dependency_origin_routing_on_postgres(
             assert findings_resp.status_code == 200, findings_resp.text
             detail_model = ArtifactDetailResponse.model_validate(detail_resp.json())
             runs_model = ReviewRunListResponse.model_validate(runs_resp.json())
-            findings_model = ReviewFindingListResponse.model_validate(
-                findings_resp.json()
-            )
+            findings_model = ReviewFindingListResponse.model_validate(findings_resp.json())
 
             allowed_meta_keys = {
                 "check_id",
@@ -651,9 +635,7 @@ def test_e2e_pyright_and_dependency_origin_routing_on_postgres(
             assert len(pub_py_runs) == 1
             assert pub_py_runs[0].label == "静态类型侧照（不参与审核）"
             assert pub_py_runs[0].advisory is True
-            detail_py_runs = [
-                r for r in detail_model.runs if r.type == "pyright_typecheck"
-            ]
+            detail_py_runs = [r for r in detail_model.runs if r.type == "pyright_typecheck"]
             assert len(detail_py_runs) == 1
             assert detail_py_runs[0].label == "静态类型侧照（不参与审核）"
             if expected_route == "auto_approve":
@@ -664,17 +646,13 @@ def test_e2e_pyright_and_dependency_origin_routing_on_postgres(
                 )
 
             pub_py_findings = [
-                f
-                for f in findings_model.items
-                if f.rule_id == "reportGeneralTypeIssues"
+                f for f in findings_model.items if f.rule_id == "reportGeneralTypeIssues"
             ]
             assert len(pub_py_findings) == 1
             assert pub_py_findings[0].severity == "info"
 
             stored_findings = await h.worker_repo.list_findings(artifact_id)
-            py_stored = [
-                f for f in stored_findings if f["rule_id"] == "reportGeneralTypeIssues"
-            ]
+            py_stored = [f for f in stored_findings if f["rule_id"] == "reportGeneralTypeIssues"]
             assert len(py_stored) == 1 and py_stored[0]["severity"] == "info"
             assert py_stored[0]["metadata"]["advisory_side_check"] is True
 
@@ -701,13 +679,9 @@ def test_e2e_pyright_and_dependency_origin_routing_on_postgres(
                     and f["metadata"].get("framework_baseline") is True
                     for f in detail_fw
                 )
-                stored_fw = [
-                    f for f in stored_findings if f["rule_id"] in fw_rules
-                ]
+                stored_fw = [f for f in stored_findings if f["rule_id"] in fw_rules]
                 assert len(stored_fw) == 2
-                assert all(
-                    f["metadata"]["origin"] == "framework" for f in stored_fw
-                )
+                assert all(f["metadata"]["origin"] == "framework" for f in stored_fw)
                 dep_runs = [r for r in runs if r["type"] == "dependency"]
                 assert any(
                     r["coverage"].get("framework_package_count") == 11
@@ -716,7 +690,6 @@ def test_e2e_pyright_and_dependency_origin_routing_on_postgres(
                 )
             elif origin_mode in {"plugin", "unlabeled", "plugin_high"}:
                 assert route_cov["finding_summary"]["framework_baseline_count"] == 0
-
 
     asyncio.run(scenario())
 
@@ -833,28 +806,23 @@ def test_e2e_signed_heartbeats_single_instance_readiness_in_postgres(
             assert hb_b_full.status_code == 200 and hb_b_full.json()["applied"] is True, (
                 hb_b_full.text
             )
-            assert await check_external_reviewer_readiness(
-                h.worker_repo, policy, reviewer_id=rev_b_id
-            ) == []
+            assert (
+                await check_external_reviewer_readiness(h.worker_repo, policy, reviewer_id=rev_b_id)
+                == []
+            )
             # 目标 A 仍缺 osv，即使 B 完整也不能借 B 的能力激活目标 A 的策略。
             target_a_issues = await check_external_reviewer_readiness(
                 h.worker_repo, policy, reviewer_id=h.reviewer_id
             )
-            assert [item["code"] for item in target_a_issues] == [
-                "osv_dependency_missing"
-            ]
+            assert [item["code"] for item in target_a_issues] == ["osv_dependency_missing"]
             assert (
                 h.worker_app.state.artifact_runtime.config.external_review.reviewer_id
                 == h.reviewer_id
             )
             runtime_target_issues = (
-                await h.worker_app.state.artifact_runtime.review_policy_readiness_issues(
-                    policy
-                )
+                await h.worker_app.state.artifact_runtime.review_policy_readiness_issues(policy)
             )
-            assert "osv_dependency_missing" in {
-                item["code"] for item in runtime_target_issues
-            }
+            assert "osv_dependency_missing" in {item["code"] for item in runtime_target_issues}
 
             # 核对 pyright_typecheck 组件也写进了 PG，并带 pyright 时间戳。
             row_b = await h.admin_conn.fetchrow(
@@ -883,9 +851,7 @@ def test_e2e_signed_heartbeats_single_instance_readiness_in_postgres(
             issues_partial = await check_external_reviewer_readiness(
                 h.worker_repo, policy, reviewer_id=rev_b_id
             )
-            assert [item["code"] for item in issues_partial] == [
-                "osv_dependency_data_unknown"
-            ]
+            assert [item["code"] for item in issues_partial] == ["osv_dependency_data_unknown"]
             # 目标 A 自身补齐组件与新鲜时间戳后，目标 A 的就绪校验才通过。
             fresh_now = datetime.now(UTC)
             hb_a_full = await h.peer.send_heartbeat(
@@ -923,9 +889,7 @@ def test_e2e_signed_heartbeats_single_instance_readiness_in_postgres(
                     "tool_versions": tools_full,
                     "ready": True,
                     "ruleset_updated_at": datetime.now(UTC),
-                    "component_data_updated_at": {
-                        "pyright": datetime.now(UTC)
-                    },
+                    "component_data_updated_at": {"pyright": datetime.now(UTC)},
                 }
             )
             assert hb_model.component_data_updated_at["pyright"] is not None
@@ -946,7 +910,6 @@ def test_e2e_signed_heartbeats_single_instance_readiness_in_postgres(
             assert py_tools[0].enabled is True
             assert py_tools[0].ready is True
             assert py_tools[0].version == "1.1.410"
-
 
     asyncio.run(scenario())
 
@@ -980,9 +943,7 @@ def test_e2e_fail_closed_unstarted_queue_timeout_routes_manual_review(
             req_id = req["request_id"]
             state = h.peer.get_request_state(req_id)
             assert state is not None
-            qt = _queue_timeout_report(
-                state.request, sequence=2, now=h.clock.now()
-            )
+            qt = _queue_timeout_report(state.request, sequence=2, now=h.clock.now())
             cb = await h.peer.send_callback(
                 qt,
                 request_id=req_id,
@@ -1243,7 +1204,7 @@ def test_e2e_pyright_config_warnings_redacted_on_http(
                 '{"api_key": "httpQuotedKey77aa88bb99"}',
                 'password = "示例\'剩余内容"',
                 'password = "abc\'def"',
-                '\'token\': \'x"httpMixedQuoteXy9z\'',
+                "'token': 'x\"httpMixedQuoteXy9z'",
                 "/tmp/reviewer/work/config.json",
                 "/srv/reviewer/config.yaml",
                 "/workspace/plugin/pyproject.toml",
@@ -1446,9 +1407,7 @@ def test_e2e_worker_health_target_filter_and_optional_ocr(
             assert ext_on.active_count == 0
             assert on_model.health.review.ready is True
             assert on_model.health.review.auto_approve_effective is True
-            ocr_tools = [
-                t for t in on_model.health.tools if t.name == "ocr_deep_review"
-            ]
+            ocr_tools = [t for t in on_model.health.tools if t.name == "ocr_deep_review"]
             assert len(ocr_tools) == 1
             assert ocr_tools[0].enabled is True
             assert ocr_tools[0].ready is False
@@ -1483,9 +1442,7 @@ def test_e2e_p0_fixed_shadow_findings_persist_in_postgres_and_route(
             main_path, main_sha = await _first_py_file(h, artifact_id)
 
             fixed_ref = next(
-                t
-                for t in state.request.technical_context.runtime_targets
-                if t.role != "shadow"
+                t for t in state.request.technical_context.runtime_targets if t.role != "shadow"
             )
             shadow_ref = RuntimeTargetRef(
                 name=SHADOW_STAGE,
@@ -1603,9 +1560,7 @@ def test_e2e_p0_fixed_shadow_findings_persist_in_postgres_and_route(
             assert {r["severity"] for r in db_findings} == {"high", "critical"}
             assert len({r["fingerprint"] for r in db_findings}) == 2
 
-            db_runs = await h.worker_repo.list_review_runs(
-                artifact_id, include_shadow=True
-            )
+            db_runs = await h.worker_repo.list_review_runs(artifact_id, include_shadow=True)
             runs_by_id = {str(r["id"]): r for r in db_runs}
             high_row = next(r for r in db_findings if r["severity"] == "high")
             crit_row = next(r for r in db_findings if r["severity"] == "critical")
@@ -1731,9 +1686,7 @@ def test_e2e_p2_legacy_osv_attribution_omitted_on_http_and_postgres(
             assert cb.json()["applied"] is True, cb.text
             await h.run_jobs_until_idle(max_steps=40)
 
-            db_runs = await h.worker_repo.list_review_runs(
-                artifact_id, include_shadow=True
-            )
+            db_runs = await h.worker_repo.list_review_runs(artifact_id, include_shadow=True)
             dep_db = [r for r in db_runs if r["type"] == "dependency"]
             assert len(dep_db) == 1
             dep_row = dep_db[0]

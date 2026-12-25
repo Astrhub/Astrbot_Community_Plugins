@@ -465,7 +465,8 @@ def project_external_review_status(
             if (
                 isinstance(check, Mapping)
                 and check.get("id") not in advisory_optional_ids
-                and check.get("status") in {
+                and check.get("status")
+                in {
                     "degraded",
                     "failed",
                     "blocked",
@@ -1556,9 +1557,7 @@ def _is_side_or_baseline_finding(finding: Mapping[str, Any]) -> bool:
     return is_framework_baseline_dependency_finding(finding)
 
 
-def _should_replace_finding(
-    previous: Mapping[str, Any], candidate: Mapping[str, Any]
-) -> bool:
+def _should_replace_finding(previous: Mapping[str, Any], candidate: Mapping[str, Any]) -> bool:
     previous_side = _is_side_or_baseline_finding(previous)
     candidate_side = _is_side_or_baseline_finding(candidate)
     if previous_side != candidate_side:
@@ -1604,9 +1603,7 @@ def _base_run_dict(
         if report.started_at is not None
         else _format_utc(report.completed_at or datetime.now(UTC))
     )
-    started_at = (
-        _format_utc(report.started_at) if report.started_at is not None else None
-    )
+    started_at = _format_utc(report.started_at) if report.started_at is not None else None
     completed_at = (
         _format_utc(report.completed_at) if report.completed_at is not None else started_at
     )
@@ -1680,7 +1677,6 @@ def _check_summary(stage_name: str, outcome: str, error_code: str) -> str:
     return f"外部审查阶段 {stage_name} 失败：{error_code or 'failed'}"
 
 
-
 def _verify_osv_attribution_counts(
     *,
     report: ReviewReport,
@@ -1696,9 +1692,7 @@ def _verify_osv_attribution_counts(
             continue
         ev = check.evidence
         run_findings = [
-            item
-            for item in findings
-            if str(item.get("run_id") or "") == str(run.get("id") or "")
+            item for item in findings if str(item.get("run_id") or "") == str(run.get("id") or "")
         ]
         plugin_ids: set[tuple[str, str, str]] = set()
         framework_ids: set[tuple[str, str, str]] = set()
@@ -1711,9 +1705,7 @@ def _verify_osv_attribution_counts(
             package_version = str(
                 item.get("package_version") or dep_info.get("version") or ""
             ).strip()
-            advisory_id = str(
-                item.get("advisory_id") or dep_info.get("advisory_id") or ""
-            ).strip()
+            advisory_id = str(item.get("advisory_id") or dep_info.get("advisory_id") or "").strip()
             if not (package_name and package_version and advisory_id):
                 continue
             identity = (canonicalize_name(package_name), package_version, advisory_id)

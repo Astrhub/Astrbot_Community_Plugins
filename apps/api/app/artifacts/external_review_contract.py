@@ -865,9 +865,9 @@ class OcrDeepReviewEvidence(EvidenceBase):
 
 class PyrightTypecheckEvidence(EvidenceBase):
     mode: Literal["basic", "standard", "strict"] = "basic"
-    config_source: Literal[
-        "default_basic", "repo_sanitized", "repo_upgraded_to_basic"
-    ] = "default_basic"
+    config_source: Literal["default_basic", "repo_sanitized", "repo_upgraded_to_basic"] = (
+        "default_basic"
+    )
     venv_mode: Literal["runtime_venv", "no_venv_fallback"] = "no_venv_fallback"
     checked_file_count: int = Field(default=0, ge=0, le=5000)
     error_count: int = Field(default=0, ge=0, le=100_000)
@@ -1220,8 +1220,7 @@ class ReviewReport(ContractModel):
             assert coverage is not None
             if (
                 any(
-                    check.status is not CheckStatus.SKIPPED
-                    or check.reason != "queue_timeout"
+                    check.status is not CheckStatus.SKIPPED or check.reason != "queue_timeout"
                     for check in checks
                 )
                 or coverage.complete
@@ -1348,9 +1347,7 @@ class ReviewReport(ContractModel):
                     and ev.truncated is False
                 )
             if check.duration_ms != 0 or not unexecuted:
-                raise ValueError(
-                    "unstarted queue_timeout checks must carry unexecuted evidence"
-                )
+                raise ValueError("unstarted queue_timeout checks must carry unexecuted evidence")
 
     @staticmethod
     def _validate_check_uniqueness(checks: tuple[BaseModel, ...]) -> None:
@@ -1436,9 +1433,7 @@ class ReviewerHeartbeat(ContractModel):
     ready: bool
     reason: ErrorCode = ""
     ruleset_updated_at: Timestamp | None = None
-    component_data_updated_at: dict[str, Timestamp] = Field(
-        default_factory=dict, max_length=16
-    )
+    component_data_updated_at: dict[str, Timestamp] = Field(default_factory=dict, max_length=16)
 
     @field_validator("tool_versions")
     @classmethod

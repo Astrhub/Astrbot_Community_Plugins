@@ -246,8 +246,7 @@ async def _evaluate_final_route(
 ) -> RoutingEvaluation:
     evaluation = _enforce_policy_compatibility(evaluation, policy)
     needs_external_guard = evaluation.kind is RouteKind.AUTO_APPROVE or (
-        evaluation.kind is RouteKind.AUTO_REJECT
-        and "policy_fail_closed" in evaluation.reason_codes
+        evaluation.kind is RouteKind.AUTO_REJECT and "policy_fail_closed" in evaluation.reason_codes
     )
     if needs_external_guard:
         requests = await repository.list_external_review_requests(artifact_id)
@@ -372,10 +371,10 @@ def _external_checks_all_unexecuted(
             continue
         coverage = run.get("coverage") if isinstance(run.get("coverage"), Mapping) else {}
         outcome = str(coverage.get("outcome") or "")
-        if (
-            str(run.get("status") or "") not in {"skipped", "cancelled"}
-            or outcome not in {"", "skipped"}
-        ):
+        if str(run.get("status") or "") not in {"skipped", "cancelled"} or outcome not in {
+            "",
+            "skipped",
+        }:
             return False
     return True
 

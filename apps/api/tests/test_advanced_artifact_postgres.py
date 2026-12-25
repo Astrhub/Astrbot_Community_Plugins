@@ -2396,7 +2396,7 @@ async def _run_correlation_parity_scenario(url: str) -> None:
             "run-corr-pg-1",
             {
                 "admin_note": "initial",
-                    "origin_trace": "first-insert",
+                "origin_trace": "first-insert",
                 "verification": {"round": 1},
                 "egress": {"round": 1},
                 "dependency": {"origin": "plugin", "round": 1},

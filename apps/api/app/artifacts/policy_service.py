@@ -571,9 +571,7 @@ def _external_instance_issues(
     for component_name, max_age_hours in freshness_targets:
         if component_name in missing:
             continue
-        updated_at = _instance_component_data_timestamp(
-            row, components.get(component_name)
-        )
+        updated_at = _instance_component_data_timestamp(row, components.get(component_name))
         if updated_at is None:
             issues.append(
                 {
@@ -595,9 +593,7 @@ def _external_instance_issues(
     return issues
 
 
-def _instance_component_data_timestamp(
-    row: Mapping[str, Any], component: Any
-) -> datetime | None:
+def _instance_component_data_timestamp(row: Mapping[str, Any], component: Any) -> datetime | None:
     if not isinstance(component, Mapping):
         return None
     raw = str(component.get("data_updated_at") or "").strip()

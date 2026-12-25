@@ -246,8 +246,6 @@ def _osv_finding_dict(
     return finding
 
 
-
-
 def _clean_report_with_extensions(
     row: Mapping[str, Any],
     *,
@@ -393,9 +391,9 @@ def test_heartbeat_legacy_fallback_vs_partial_component_map() -> None:
     ruleset_ts = NOW - timedelta(minutes=30)
     yara_ts = NOW - timedelta(minutes=3)
 
-    legacy = heartbeat_to_worker_payload(
-        _heartbeat(ruleset_updated_at=ruleset_ts), ttl_seconds=60
-    )["components"]
+    legacy = heartbeat_to_worker_payload(_heartbeat(ruleset_updated_at=ruleset_ts), ttl_seconds=60)[
+        "components"
+    ]
     for name in ("yara_offline", "osv_dependency"):
         assert legacy[name]["data_updated_at"] == _iso(ruleset_ts)
         assert "data_updated_at_independent" not in legacy[name]
@@ -415,9 +413,7 @@ def test_heartbeat_legacy_fallback_vs_partial_component_map() -> None:
 
     # 工具别名映射（osv / yara / pyright_typecheck）。
     alias_map = heartbeat_to_worker_payload(
-        _heartbeat(
-            component_data_updated_at={"yara": yara_ts, "osv": osv_ts_from(yara_ts)}
-        ),
+        _heartbeat(component_data_updated_at={"yara": yara_ts, "osv": osv_ts_from(yara_ts)}),
         ttl_seconds=60,
     )["components"]
     assert alias_map["yara_offline"]["data_updated_at"] == _iso(yara_ts)
@@ -704,13 +700,13 @@ def test_pyright_materializes_side_run_fields_and_info_findings() -> None:
     assert repo.runs[py_run["id"]]["tool_name"] == "pyright"
 
 
-@pytest.mark.parametrize("pyright_status", ["completed", "degraded", "failed", "skipped", "blocked"])
+@pytest.mark.parametrize(
+    "pyright_status", ["completed", "degraded", "failed", "skipped", "blocked"]
+)
 def test_pyright_side_check_never_blocks_auto_approve_or_enters_required_units(
     pyright_status: str,
 ) -> None:
-    policy_payload = _policy_payload(
-        manual_review_at="medium", deterministic_reject_at="high"
-    )
+    policy_payload = _policy_payload(manual_review_at="medium", deterministic_reject_at="high")
     row = _request_row(policy_payload)
     report = _clean_report_with_extensions(row, pyright_status=pyright_status)
     evidence = _materialize(row, report, policy_payload)
@@ -735,8 +731,7 @@ def test_pyright_side_check_never_blocks_auto_approve_or_enters_required_units(
     assert result.risk_level == "none"
     assert py_run_id not in result.input_run_ids
     assert all(
-        unit["run_type"] != "pyright_typecheck"
-        for unit in result.coverage["required_units"]
+        unit["run_type"] != "pyright_typecheck" for unit in result.coverage["required_units"]
     )
     assert "pyright_typecheck" not in result.coverage["missing_units"]
 
@@ -798,9 +793,7 @@ def test_osv_counts_preserved_in_run_coverage_and_raw_result() -> None:
 
 
 def test_framework_baseline_findings_preserved_but_excluded_from_route_and_risk() -> None:
-    policy_payload = _policy_payload(
-        manual_review_at="medium", deterministic_reject_at="high"
-    )
+    policy_payload = _policy_payload(manual_review_at="medium", deterministic_reject_at="high")
     row = _request_row(policy_payload)
     fw_target_findings = [
         {
@@ -817,9 +810,7 @@ def test_framework_baseline_findings_preserved_but_excluded_from_route_and_risk(
     report = _clean_report_with_extensions(row, osv_findings=fw_target_findings)
     repo, runs, findings = asyncio.run(_persist_report(row, report, policy_payload))
 
-    fw_findings = [
-        f for f in findings if f["rule_id"].startswith("GHSA-framework-")
-    ]
+    fw_findings = [f for f in findings if f["rule_id"].startswith("GHSA-framework-")]
     assert len(fw_findings) == 2
     for finding in fw_findings:
         assert finding["metadata"]["origin"] == "framework"
@@ -855,9 +846,7 @@ def test_framework_baseline_findings_preserved_but_excluded_from_route_and_risk(
 def test_plugin_and_unlabeled_origin_vulnerabilities_still_gate_route(
     origin: str | None,
 ) -> None:
-    policy_payload = _policy_payload(
-        manual_review_at="medium", deterministic_reject_at="high"
-    )
+    policy_payload = _policy_payload(manual_review_at="medium", deterministic_reject_at="high")
     row = _request_row(policy_payload)
 
     medium_report = _clean_report_with_extensions(
@@ -871,9 +860,7 @@ def test_plugin_and_unlabeled_origin_vulnerabilities_still_gate_route(
         ],
     )
     _, runs, findings = asyncio.run(_persist_report(row, medium_report, policy_payload))
-    medium_finding = next(
-        f for f in findings if f["rule_id"] == f"GHSA-medium-{origin}"
-    )
+    medium_finding = next(f for f in findings if f["rule_id"] == f"GHSA-medium-{origin}")
     if origin is not None:
         assert medium_finding["metadata"]["origin"] == origin
         assert medium_finding["correlation"]["dependency"]["origin"] == origin
@@ -904,9 +891,7 @@ def test_plugin_and_unlabeled_origin_vulnerabilities_still_gate_route(
             }
         ],
     )
-    _, high_runs, high_findings = asyncio.run(
-        _persist_report(row, high_report, policy_payload)
-    )
+    _, high_runs, high_findings = asyncio.run(_persist_report(row, high_report, policy_payload))
     high_result = RoutingEvaluator().evaluate(
         artifact=_artifact(),
         policy=policy,
@@ -920,9 +905,7 @@ def test_plugin_and_unlabeled_origin_vulnerabilities_still_gate_route(
 
 
 def test_mixed_framework_and_plugin_medium_findings_still_manual_review() -> None:
-    policy_payload = _policy_payload(
-        manual_review_at="medium", deterministic_reject_at="high"
-    )
+    policy_payload = _policy_payload(manual_review_at="medium", deterministic_reject_at="high")
     row = _request_row(policy_payload)
     report = _clean_report_with_extensions(
         row,
@@ -998,7 +981,10 @@ def test_p0_01_osv_fingerprint_inputs_and_unlabeled_origin_identity() -> None:
     assert fp(dependency_origin=None) != fp(dependency_origin="framework")
     assert fp(dependency_origin="framework") != baseline
 
-    assert fp(target=target.model_copy(update={"name": "runtime:target-2"}).model_dump(mode="json")) != baseline
+    assert (
+        fp(target=target.model_copy(update={"name": "runtime:target-2"}).model_dump(mode="json"))
+        != baseline
+    )
     assert fp(package_name="urllib3") != baseline
     assert fp(package_version="2.32.0") != baseline
     assert fp(advisory_id="GHSA-other-0001") != baseline
@@ -1032,9 +1018,7 @@ def test_p0_01_same_fingerprint_merge_keeps_non_framework_in_both_orders(
         "rule_id": "GHSA-shared-merge",
         "dependency_origin": "plugin",
     }
-    for items in (
-        [fw_item, pg_item] if order == "fw_first" else [pg_item, fw_item],
-    ):
+    for items in ([fw_item, pg_item] if order == "fw_first" else [pg_item, fw_item],):
         report = _clean_report_with_extensions(row, include_pyright=False, osv_findings=items)
         evidence = _materialize(row, report, policy_payload)
         merged = [f for f in evidence.findings if f["rule_id"] == "GHSA-shared-merge"]
@@ -1083,9 +1067,9 @@ def _failed_report_with_osv(
     from app.artifacts.external_review_contract import CheckResult
 
     parsed_checks = [TypeAdapter(CheckResult).validate_python(item) for item in data["checks"]]
-    data["coverage"] = _build_coverage(
-        base.coverage.required_checks, parsed_checks
-    ).model_dump(mode="json")
+    data["coverage"] = _build_coverage(base.coverage.required_checks, parsed_checks).model_dump(
+        mode="json"
+    )
     return ReviewReport.model_validate(data)
 
 
@@ -1271,7 +1255,9 @@ def test_p1_02_readiness_and_runtime_bind_to_target_reviewer_only() -> None:
     stale_codes = [
         item["code"]
         for item in asyncio.run(
-            check_external_reviewer_readiness(stale_repo, policy, reviewer_id="rev-target-a", now=now)
+            check_external_reviewer_readiness(
+                stale_repo, policy, reviewer_id="rev-target-a", now=now
+            )
         )
     ]
     assert stale_codes == ["osv_dependency_data_stale"]
@@ -1330,7 +1316,9 @@ def test_p1_03_materialized_osv_count_mismatch_degrades_run_and_blocks_auto_appr
         omit_osv_attribution="plugin_vulnerability_count" not in osv_counts,
     )
     evidence = _materialize(row, report, policy_payload)
-    assert any("osv_vulnerability_count_mismatch" in issue for issue in evidence.verification_issues)
+    assert any(
+        "osv_vulnerability_count_mismatch" in issue for issue in evidence.verification_issues
+    )
 
     dep_runs = [r for r in evidence.runs if r["type"] == "dependency"]
     mismatched = [r for r in dep_runs if r["error_code"] == "osv_vulnerability_count_mismatch"]
@@ -1386,6 +1374,7 @@ def test_p1_03_osv_evidence_cross_field_count_rules() -> None:
 
 def test_p1_04_peer_default_heartbeat_satisfies_e2e_auto_approve_policy() -> None:
     from test_external_review_e2e_queue_routing import _auto_approve_policy_payload
+
     key_pair = generate_test_keypair("rev-k1")
     peer = LocalExternalReviewPeer(
         market_public_keys={},
@@ -1586,7 +1575,12 @@ def test_p2_03_review_operations_pyright_projection_is_non_gating() -> None:
 
     def _row_with_components(pyright_ready: bool | None) -> dict[str, Any]:
         comps: dict[str, Any] = {
-            "reviewer": {"ready": True, "reason": "", "version": "1.2", "data_updated_at": _iso(fresh)},
+            "reviewer": {
+                "ready": True,
+                "reason": "",
+                "version": "1.2",
+                "data_updated_at": _iso(fresh),
+            },
         }
         for name in (
             "runtime",
@@ -1680,9 +1674,9 @@ def test_p2_04_and_p2_05_pyright_degradation_scope_and_config_warning_redaction(
     parsed_checks = [TypeAdapter(CheckResult).validate_python(item) for item in raw["checks"]]
     raw["status"] = "degraded"
     raw["error_code"] = "osv_data_stale"
-    raw["coverage"] = _build_coverage(
-        report.coverage.required_checks, parsed_checks
-    ).model_dump(mode="json")
+    raw["coverage"] = _build_coverage(report.coverage.required_checks, parsed_checks).model_dump(
+        mode="json"
+    )
     degraded_report = ReviewReport.model_validate(raw)
 
     status = project_external_review_status(
@@ -1729,7 +1723,12 @@ def test_p2_04_and_p2_05_pyright_degradation_scope_and_config_warning_redaction(
     assert py_runs[0]["coverage"]["config_warnings"] == expected_warnings
     assert py_runs[0]["raw_result"]["config_warnings"] == expected_warnings
     joined = " ".join(py_runs[0]["coverage"]["config_warnings"])
-    for secret in ("supersecretvalue1234567890", "ghp_1234567890123456789012345678", "passw0rd", "topsecretvalue"):
+    for secret in (
+        "supersecretvalue1234567890",
+        "ghp_1234567890123456789012345678",
+        "passw0rd",
+        "topsecretvalue",
+    ):
         assert secret not in joined
     # pyright 自身的 run 保留降级原因，只是不进入整轮 degradation_reasons。
     assert py_runs[0]["coverage"]["error_code"] == "pyright_degraded"
@@ -1818,6 +1817,8 @@ def test_p2_06_memory_correlation_preserves_admin_keys_replaces_evidence() -> No
         "verification": {"round": 2},
         "dependency": {"origin": "framework", "round": 2},
     }
+
+
 def test_p2_r06_config_warnings_redacts_quoted_keys_and_internal_paths() -> None:
     warnings = [
         '{"api_key": "quotedJsonKey9f8e7d6c5b"}',
@@ -1890,9 +1891,7 @@ def test_p2_r06_config_warnings_redacts_quoted_keys_and_internal_paths() -> None
         "file:///workspace/plugin;backup/pyproject.toml",
     ):
         assert redact_llm_text(exact_sample, maximum=256) == "[REDACTED]"
-    assert redact_llm_text("config:/etc/reviewer/config.yaml", maximum=256) == (
-        "config:[REDACTED]"
-    )
+    assert redact_llm_text("config:/etc/reviewer/config.yaml", maximum=256) == ("config:[REDACTED]")
     cleaned_comma = redact_llm_text(
         "open file:///tmp/reviewer,backup/config.json, next", maximum=256
     )
@@ -1949,13 +1948,9 @@ def test_p2_r06_config_warnings_redacts_quoted_keys_and_internal_paths() -> None
     assert all(not any(bad in item for bad in forbidden) for item in public_items)
 
 
-
-
 @pytest.mark.parametrize("order", ["pyright_first", "static_first"])
 def test_p0_r01_pyright_fingerprint_namespace_and_full_route(order: str) -> None:
-    policy_payload = _policy_payload(
-        manual_review_at="medium", deterministic_reject_at="high"
-    )
+    policy_payload = _policy_payload(manual_review_at="medium", deterministic_reject_at="high")
     row = _request_row(policy_payload)
     base = _clean_report_with_extensions(row, pyright_status="completed")
     data = base.model_dump(mode="json")
@@ -1997,9 +1992,7 @@ def test_p0_r01_pyright_fingerprint_namespace_and_full_route(order: str) -> None
     repeated = _materialize(row, report, policy_payload)
     assert evidence.findings == repeated.findings
 
-    repo, stored_runs, stored_findings = asyncio.run(
-        _persist_report(row, report, policy_payload)
-    )
+    repo, stored_runs, stored_findings = asyncio.run(_persist_report(row, report, policy_payload))
     assert repo.runs
     critical = [
         item
@@ -2009,8 +2002,7 @@ def test_p0_r01_pyright_fingerprint_namespace_and_full_route(order: str) -> None
     side_items = [
         item
         for item in stored_findings
-        if item["rule_id"] == shared_rule
-        and item["metadata"].get("advisory_side_check") is True
+        if item["rule_id"] == shared_rule and item["metadata"].get("advisory_side_check") is True
     ]
     assert len(critical) == 1
     assert len(side_items) == 1
@@ -2051,14 +2043,10 @@ def test_p0_r01_same_formal_collision_keeps_higher_risk(order: str) -> None:
     }
     high_item = {**common, "severity": "high"}
     low_item = {**common, "severity": "low"}
-    data["findings"] = [
-        *([low_item, high_item] if order == "low_first" else [high_item, low_item])
-    ]
+    data["findings"] = [*([low_item, high_item] if order == "low_first" else [high_item, low_item])]
     report = ReviewReport.model_validate(data)
     evidence = _materialize(row, report, policy_payload)
-    matched = [
-        item for item in evidence.findings if item["rule_id"] == "PY901_DUPLICATE_RULE"
-    ]
+    matched = [item for item in evidence.findings if item["rule_id"] == "PY901_DUPLICATE_RULE"]
     assert len(matched) == 1
     assert matched[0]["severity"] == "high"
 
@@ -2188,9 +2176,7 @@ def _run_routing_stage(
 def test_p0_n01_runtime_fixed_high_survives_shadow_critical_pipeline(
     tmp_path: Path, order: str
 ) -> None:
-    policy_payload = _policy_payload(
-        manual_review_at="medium", deterministic_reject_at="high"
-    )
+    policy_payload = _policy_payload(manual_review_at="medium", deterministic_reject_at="high")
     policy_payload["metadata_runtime"] = {
         "mode": "shadow",
         "astrbot": "4.27.0",
@@ -2258,9 +2244,7 @@ def test_p0_n01_runtime_fixed_high_survives_shadow_critical_pipeline(
     formal_item = {**common, "severity": "high", "target": fixed_target}
     shadow_item = {**common, "severity": "critical", "target": shadow_target}
     data["findings"] = (
-        [formal_item, shadow_item]
-        if order == "formal_first"
-        else [shadow_item, formal_item]
+        [formal_item, shadow_item] if order == "formal_first" else [shadow_item, formal_item]
     )
     report = ReviewReport.model_validate(data)
 
@@ -2275,12 +2259,8 @@ def test_p0_n01_runtime_fixed_high_survives_shadow_critical_pipeline(
     assert runs_by_id[formal_fp_item["run_id"]]["coverage"]["target_role"] == "fixed"
     assert runs_by_id[shadow_fp_item["run_id"]]["coverage"]["target_role"] == "shadow"
 
-    repo, _, _ = asyncio.run(
-        _persist_report(row, report, policy_payload, selection)
-    )
-    reloaded_runs = asyncio.run(
-        repo.list_review_runs(ARTIFACT_ID, include_shadow=True)
-    )
+    repo, _, _ = asyncio.run(_persist_report(row, report, policy_payload, selection))
+    reloaded_runs = asyncio.run(repo.list_review_runs(ARTIFACT_ID, include_shadow=True))
     reloaded_findings = asyncio.run(repo.list_findings(ARTIFACT_ID))
     shadow_run_ids = {
         r["id"]
@@ -2324,9 +2304,7 @@ def test_p0_n01_triage_high_not_overwritten_by_static_low_pipeline(
 ) -> None:
     from app.artifacts.external_review_evidence import _should_replace_finding
 
-    policy_payload = _policy_payload(
-        manual_review_at="medium", deterministic_reject_at="high"
-    )
+    policy_payload = _policy_payload(manual_review_at="medium", deterministic_reject_at="high")
     row = _request_row(policy_payload)
     base = _clean_report_with_extensions(row, include_pyright=False)
     data = base.model_dump(mode="json")
@@ -2356,9 +2334,7 @@ def test_p0_n01_triage_high_not_overwritten_by_static_low_pipeline(
         "confidence": None,
     }
     data["findings"] = (
-        [triage_item, static_item]
-        if order == "triage_first"
-        else [static_item, triage_item]
+        [triage_item, static_item] if order == "triage_first" else [static_item, triage_item]
     )
     report = ReviewReport.model_validate(data)
 
@@ -2374,9 +2350,7 @@ def test_p0_n01_triage_high_not_overwritten_by_static_low_pipeline(
     assert _should_replace_finding(triage_f, static_f) is False
 
     repo, _, _ = asyncio.run(_persist_report(row, report, policy_payload))
-    reloaded_runs = asyncio.run(
-        repo.list_review_runs(ARTIFACT_ID, include_shadow=True)
-    )
+    reloaded_runs = asyncio.run(repo.list_review_runs(ARTIFACT_ID, include_shadow=True))
     reloaded_findings = asyncio.run(repo.list_findings(ARTIFACT_ID))
     stored_triage = [
         f for f in reloaded_findings if f["rule_id"] == "PY902_CROSS_CHECK" and f["source"] == "llm"
@@ -2412,9 +2386,7 @@ def test_p0_n01_triage_high_not_overwritten_by_static_low_pipeline(
 def test_p1_n01_started_runtime_failure_fail_closed_keeps_auto_reject(
     tmp_path: Path, error_code: str
 ) -> None:
-    policy_payload = _policy_payload(
-        manual_review_at="medium", deterministic_reject_at="high"
-    )
+    policy_payload = _policy_payload(manual_review_at="medium", deterministic_reject_at="high")
     policy_payload["routing"]["degraded_action"] = "fail_closed"
     row = _request_row(policy_payload)
     base = _clean_report_with_extensions(row, include_pyright=False)
@@ -2435,9 +2407,9 @@ def test_p1_n01_started_runtime_failure_fail_closed_keeps_auto_reject(
         {
             "status": "failed",
             "error_code": error_code,
-            "coverage": _build_coverage(
-                base.coverage.required_checks, parsed_checks
-            ).model_dump(mode="json"),
+            "coverage": _build_coverage(base.coverage.required_checks, parsed_checks).model_dump(
+                mode="json"
+            ),
             "findings": [],
             "recommendation": "manual_review",
             "summary": "Started runtime failed before sandbox timeout.",
@@ -2469,9 +2441,7 @@ def test_p1_n01_started_runtime_failure_fail_closed_keeps_auto_reject(
 
 
 def test_p1_r01_partial_osv_omission_blocks_auto_approve() -> None:
-    policy_payload = _policy_payload(
-        manual_review_at="medium", deterministic_reject_at="high"
-    )
+    policy_payload = _policy_payload(manual_review_at="medium", deterministic_reject_at="high")
     row = _request_row(policy_payload)
     report = _clean_report_with_extensions(
         row,
@@ -2577,9 +2547,7 @@ def test_p1_r01_framework_partial_and_total_count_omission_detected() -> None:
                 check["evidence"].pop(key, None)
     legacy_report = ReviewReport.model_validate(legacy_dict)
     legacy_ev = _materialize(row, legacy_report, policy_payload)
-    assert not any(
-        "osv_vulnerability_count_mismatch" in i for i in legacy_ev.verification_issues
-    )
+    assert not any("osv_vulnerability_count_mismatch" in i for i in legacy_ev.verification_issues)
 
 
 _OSV_ATTRIBUTION_KEYS = (
@@ -2635,9 +2603,7 @@ def _custom_osv_report(
 def test_p1_r01_duplicate_osv_identity_with_different_messages_degrades(
     tmp_path: Path,
 ) -> None:
-    policy_payload = _policy_payload(
-        manual_review_at="medium", deterministic_reject_at="high"
-    )
+    policy_payload = _policy_payload(manual_review_at="medium", deterministic_reject_at="high")
     row = _request_row(policy_payload)
     report = _custom_osv_report(
         row,
@@ -2661,9 +2627,7 @@ def test_p1_r01_duplicate_osv_identity_with_different_messages_degrades(
     )
     evidence = _materialize(row, report, policy_payload)
     assert any("osv_vulnerability_count_mismatch" in i for i in evidence.verification_issues)
-    osv_findings = [
-        f for f in evidence.findings if f["rule_id"] == "GHSA-custom-osv-1"
-    ]
+    osv_findings = [f for f in evidence.findings if f["rule_id"] == "GHSA-custom-osv-1"]
     assert len(osv_findings) == 2
     mismatched = [
         r
@@ -2688,17 +2652,13 @@ def test_p1_r01_duplicate_osv_identity_with_different_messages_degrades(
     assert evaluation.kind is RouteKind.MANUAL_REVIEW
 
     repo, _, _ = asyncio.run(_persist_report(row, report, policy_payload))
-    _, after, routing_runs = _run_routing_stage(
-        repo, policy_payload, tmp_path, suffix="p1-dup-osv"
-    )
+    _, after, routing_runs = _run_routing_stage(repo, policy_payload, tmp_path, suffix="p1-dup-osv")
     assert after["review_status"] == "pending_review"
     assert routing_runs[-1]["coverage"]["route"] == "manual_review"
 
 
 def test_p1_r01_distinct_osv_identities_keep_completed_and_auto_approve() -> None:
-    policy_payload = _policy_payload(
-        manual_review_at="medium", deterministic_reject_at="high"
-    )
+    policy_payload = _policy_payload(manual_review_at="medium", deterministic_reject_at="high")
     row = _request_row(policy_payload)
     report = _custom_osv_report(
         row,
@@ -2714,9 +2674,7 @@ def test_p1_r01_distinct_osv_identities_keep_completed_and_auto_approve() -> Non
     )
     evidence = _materialize(row, report, policy_payload)
     assert evidence.verification_issues == []
-    osv_findings = [
-        f for f in evidence.findings if f["rule_id"] == "GHSA-custom-osv-1"
-    ]
+    osv_findings = [f for f in evidence.findings if f["rule_id"] == "GHSA-custom-osv-1"]
     assert len(osv_findings) == 2
     for run in [r for r in evidence.runs if r["type"] == "dependency"]:
         assert run["status"] == "succeeded"
@@ -2743,9 +2701,7 @@ def test_p1_r01_distinct_osv_identities_keep_completed_and_auto_approve() -> Non
 def test_p1_r01_equivalent_osv_package_names_share_fingerprint(
     name_a: str, name_b: str, version: str
 ) -> None:
-    policy_payload = _policy_payload(
-        manual_review_at="medium", deterministic_reject_at="high"
-    )
+    policy_payload = _policy_payload(manual_review_at="medium", deterministic_reject_at="high")
     row = _request_row(policy_payload)
     report = _custom_osv_report(
         row,
@@ -2793,9 +2749,7 @@ def test_p1_r01_equivalent_osv_package_names_share_fingerprint(
 def test_p1_r01_equivalent_osv_package_names_cannot_inflate_vulnerability_count(
     tmp_path: Path, name_a: str, name_b: str, version: str
 ) -> None:
-    policy_payload = _policy_payload(
-        manual_review_at="medium", deterministic_reject_at="high"
-    )
+    policy_payload = _policy_payload(manual_review_at="medium", deterministic_reject_at="high")
     row = _request_row(policy_payload)
     report = _custom_osv_report(
         row,
@@ -2864,9 +2818,7 @@ def test_p1_r01_equivalent_osv_package_names_cannot_inflate_vulnerability_count(
 def test_p1_r01_nonzero_counts_with_missing_osv_identity_trigger_integrity_issue(
     missing_field: str, legacy_omit: bool
 ) -> None:
-    policy_payload = _policy_payload(
-        manual_review_at="medium", deterministic_reject_at="high"
-    )
+    policy_payload = _policy_payload(manual_review_at="medium", deterministic_reject_at="high")
     row = _request_row(policy_payload)
     spec = (
         {"advisory_id": None, "package_name": None, "package_version": None}
@@ -2882,9 +2834,7 @@ def test_p1_r01_nonzero_counts_with_missing_osv_identity_trigger_integrity_issue
             "plugin_vulnerability_count": 1,
         }
     )
-    report = _custom_osv_report(
-        row, [spec], counts, omit_attribution=legacy_omit
-    )
+    report = _custom_osv_report(row, [spec], counts, omit_attribution=legacy_omit)
     evidence = _materialize(row, report, policy_payload)
     assert any("osv_vulnerability_count_mismatch" in i for i in evidence.verification_issues)
     mismatched = [
@@ -2906,9 +2856,7 @@ def test_p1_r01_nonzero_counts_with_missing_osv_identity_trigger_integrity_issue
 
 
 def test_p2_n01_legacy_osv_attribution_omission_roundtrip_and_coverage() -> None:
-    policy_payload = _policy_payload(
-        manual_review_at="medium", deterministic_reject_at="high"
-    )
+    policy_payload = _policy_payload(manual_review_at="medium", deterministic_reject_at="high")
     row = _request_row(policy_payload)
     legacy_report = _custom_osv_report(
         row,
@@ -2972,9 +2920,7 @@ def test_p2_n01_legacy_osv_attribution_omission_roundtrip_and_coverage() -> None
 def test_p1_r02_blocked_osv_count_mismatch_keeps_block_and_no_retry(
     with_reviewer_error: bool,
 ) -> None:
-    policy_payload = _policy_payload(
-        manual_review_at="medium", deterministic_reject_at="high"
-    )
+    policy_payload = _policy_payload(manual_review_at="medium", deterministic_reject_at="high")
     row = _request_row(policy_payload)
     report = _clean_report_with_extensions(
         row,
@@ -3012,9 +2958,9 @@ def test_p1_r02_blocked_osv_count_mismatch_keeps_block_and_no_retry(
     raw["recommendation"] = "manual_review"
     adapter = TypeAdapter(CheckResult)
     adapter_checks = [adapter.validate_python(item) for item in raw["checks"]]
-    raw["coverage"] = _build_coverage(
-        report.coverage.required_checks, adapter_checks
-    ).model_dump(mode="json")
+    raw["coverage"] = _build_coverage(report.coverage.required_checks, adapter_checks).model_dump(
+        mode="json"
+    )
     blocked_report = ReviewReport.model_validate(raw)
 
     evidence = _materialize(row, blocked_report, policy_payload)
@@ -3023,9 +2969,7 @@ def test_p1_r02_blocked_osv_count_mismatch_keeps_block_and_no_retry(
     assert any("osv_vulnerability_count_mismatch" in i for i in evidence.verification_issues)
 
     retry_row = {**dict(row), "request_state": "active"}
-    assert (
-        build_retry_request(retry_row, evidence, NOW + timedelta(minutes=10)) is None
-    )
+    assert build_retry_request(retry_row, evidence, NOW + timedelta(minutes=10)) is None
 
     blocked_runs = [
         r
@@ -3035,9 +2979,7 @@ def test_p1_r02_blocked_osv_count_mismatch_keeps_block_and_no_retry(
     assert len(blocked_runs) == 1
     blocked_run = blocked_runs[0]
     assert blocked_run["coverage"]["complete"] is False
-    assert blocked_run["coverage"]["integrity_error"] == (
-        "osv_vulnerability_count_mismatch"
-    )
+    assert blocked_run["coverage"]["integrity_error"] == ("osv_vulnerability_count_mismatch")
     assert blocked_run["error_code"] == block_reason
 
     async def scenario() -> tuple[
@@ -3155,9 +3097,9 @@ def _unstarted_queue_timeout_report(row: Mapping[str, Any]) -> ReviewReport:
             "completed_at": _iso(NOW + timedelta(minutes=5)),
             "source_verification": {"scope": "unverified"},
             "checks": checks,
-            "coverage": _build_coverage(
-                base.coverage.required_checks, parsed_checks
-            ).model_dump(mode="json"),
+            "coverage": _build_coverage(base.coverage.required_checks, parsed_checks).model_dump(
+                mode="json"
+            ),
             "findings": [],
             "recommendation": "manual_review",
             "summary": "Queue deadline elapsed before the request started.",
@@ -3180,11 +3122,7 @@ def _started_queue_timeout_failed_runtime_report(row: Mapping[str, Any]) -> Revi
     failed_runtime = False
     for check in data["checks"]:
         target = check.get("target") or {}
-        if (
-            check["id"] == "runtime"
-            and target.get("role") == "fixed"
-            and not failed_runtime
-        ):
+        if check["id"] == "runtime" and target.get("role") == "fixed" and not failed_runtime:
             check["status"] = "failed"
             check["reason"] = "sandbox_timeout"
             check["evidence"] = {
@@ -3195,16 +3133,14 @@ def _started_queue_timeout_failed_runtime_report(row: Mapping[str, Any]) -> Revi
             failed_runtime = True
     assert failed_runtime
     parsed_checks = [TypeAdapter(CheckResult).validate_python(c) for c in data["checks"]]
-    data["coverage"] = _build_coverage(
-        base.coverage.required_checks, parsed_checks
-    ).model_dump(mode="json")
+    data["coverage"] = _build_coverage(base.coverage.required_checks, parsed_checks).model_dump(
+        mode="json"
+    )
     return ReviewReport.model_validate(data)
 
 
 def test_p1_n01_terminal_report_persists_started_at_without_overwrite() -> None:
-    policy_payload = _policy_payload(
-        manual_review_at="medium", deterministic_reject_at="high"
-    )
+    policy_payload = _policy_payload(manual_review_at="medium", deterministic_reject_at="high")
     row = _request_row(policy_payload)
     report = _started_queue_timeout_failed_runtime_report(row)
 
@@ -3260,9 +3196,7 @@ def test_p1_n01_terminal_report_persists_started_at_without_overwrite() -> None:
 def test_p1_n01_started_queue_timeout_runtime_failure_keeps_fail_closed_auto_reject(
     tmp_path: Path,
 ) -> None:
-    policy_payload = _policy_payload(
-        manual_review_at="medium", deterministic_reject_at="high"
-    )
+    policy_payload = _policy_payload(manual_review_at="medium", deterministic_reject_at="high")
     policy_payload["routing"]["degraded_action"] = "fail_closed"
     row = _request_row(policy_payload)
     report = _started_queue_timeout_failed_runtime_report(row)
@@ -3302,9 +3236,7 @@ def test_p1_r03_fail_closed_unstarted_queue_timeout_routes_manual_unless_blocked
     from app.artifacts.stages import RoutingStage, StageContext, StageOutcomeKind
     from app.artifacts.storage import LocalArtifactStorage
 
-    policy_payload = _policy_payload(
-        manual_review_at="medium", deterministic_reject_at="high"
-    )
+    policy_payload = _policy_payload(manual_review_at="medium", deterministic_reject_at="high")
     policy_payload["routing"]["degraded_action"] = "fail_closed"
     row = _request_row(policy_payload)
     report = _unstarted_queue_timeout_report(row)
@@ -3473,9 +3405,7 @@ def _make_health_runtime(
         settings=None,
         database_url="",
         store=None,
-        repository=_HealthOpsRepo(
-            heartbeats, latest_runs=latest_runs, active_policy=active
-        ),
+        repository=_HealthOpsRepo(heartbeats, latest_runs=latest_runs, active_policy=active),
         clock=lambda: NOW,
     )
 
@@ -3533,15 +3463,12 @@ def test_p2_r03_worker_projection_only_counts_target_reviewer() -> None:
     assert projected["artifact_worker"]["capacity"] == 4
 
     global_ext = {
-        item["kind"]: item
-        for item in _worker_health_projection(rows, heartbeat_error=False)
+        item["kind"]: item for item in _worker_health_projection(rows, heartbeat_error=False)
     }["external_reviewer"]
     assert global_ext["capacity"] == 8  # 仅作对照：不过滤时会借到 B 的容量
 
     policy_payload = _policy_payload()
-    runtime = _make_health_runtime(
-        policy_payload, rows, reviewer_id="rev-target-a"
-    )
+    runtime = _make_health_runtime(policy_payload, rows, reviewer_id="rev-target-a")
     status = asyncio.run(runtime.review_operations_status())
     ReviewOperationsResponse.model_validate(status)
     workers = {w["kind"]: w for w in status["health"]["workers"]}
@@ -3586,9 +3513,7 @@ def test_p2_r04_stale_legacy_heartbeat_and_missing_component_not_refreshed_by_ru
         assert health[tool]["ready"] is False
         assert health[tool]["data_updated_at"] == _iso(NOW - timedelta(hours=72))
 
-    runtime = _make_health_runtime(
-        policy_payload, [stale_hb_row], latest_runs=latest_runs
-    )
+    runtime = _make_health_runtime(policy_payload, [stale_hb_row], latest_runs=latest_runs)
     ops = asyncio.run(runtime.review_operations_status())
     ReviewOperationsResponse.model_validate(ops)
     tools = {item["name"]: item for item in ops["health"]["tools"]}

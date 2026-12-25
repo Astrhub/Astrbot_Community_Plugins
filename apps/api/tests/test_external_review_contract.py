@@ -321,9 +321,7 @@ def _rebuild_coverage_buckets(report: dict[str, Any]) -> None:
     }
     for key in buckets:
         coverage[key] = list(
-            dict.fromkeys(
-                item["id"] for item in report["checks"] if item["status"] == key
-            )
+            dict.fromkeys(item["id"] for item in report["checks"] if item["status"] == key)
         )
     coverage["complete"] = all(
         item in coverage["completed"] for item in coverage["required_checks"]
@@ -331,9 +329,7 @@ def _rebuild_coverage_buckets(report: dict[str, Any]) -> None:
 
 
 def test_pyright_typecheck_evidence_bounds() -> None:
-    evidence = contract.PyrightTypecheckEvidence.model_validate(
-        _pyright_check()["evidence"]
-    )
+    evidence = contract.PyrightTypecheckEvidence.model_validate(_pyright_check()["evidence"])
     assert evidence.mode == "basic"
     assert evidence.config_source == "default_basic"
     assert evidence.venv_mode == "runtime_venv"
@@ -366,9 +362,7 @@ def test_pyright_is_advisory_optional_and_not_default_required() -> None:
     assert required_schema["maxItems"] == 8
 
 
-@pytest.mark.parametrize(
-    "status", ["completed", "skipped", "degraded", "failed", "blocked"]
-)
+@pytest.mark.parametrize("status", ["completed", "skipped", "degraded", "failed", "blocked"])
 def test_optional_pyright_allows_any_status_without_breaking_completed_report(
     status: str,
 ) -> None:
@@ -439,8 +433,7 @@ def test_report_coverage_bucket_max_length_nine() -> None:
                 }
             )
         assert any(
-            err["type"] == "too_long" and err["loc"] == (field,)
-            for err in excinfo.value.errors()
+            err["type"] == "too_long" and err["loc"] == (field,) for err in excinfo.value.errors()
         )
 
 
@@ -449,9 +442,7 @@ def test_pyright_finding_requires_info_and_deterministic() -> None:
     contract.ReviewReport.model_validate(base)
 
     def _pyright_finding(report: dict[str, Any]) -> dict[str, Any]:
-        return next(
-            item for item in report["findings"] if item["check_id"] == "pyright_typecheck"
-        )
+        return next(item for item in report["findings"] if item["check_id"] == "pyright_typecheck")
 
     for severity in ("low", "warning", "medium", "high", "critical"):
         report = _read_json("examples/review-report-completed-pyright-and-framework-dep.json")
@@ -521,9 +512,7 @@ def test_osv_counts_defaults_bounds_and_dependency_origin() -> None:
         assert contract.OsvDependencyEvidence.model_validate(positive)
         for bad in (-1, 5001):
             with pytest.raises(ValidationError):
-                contract.OsvDependencyEvidence.model_validate(
-                    {**osv_evidence, key: bad}
-                )
+                contract.OsvDependencyEvidence.model_validate({**osv_evidence, key: bad})
 
     for bad_counts in (
         {"package_count": 10, "framework_package_count": 8, "plugin_package_count": 5},
@@ -539,15 +528,9 @@ def test_osv_counts_defaults_bounds_and_dependency_origin() -> None:
         },
     ):
         with pytest.raises(ValidationError):
-            contract.OsvDependencyEvidence.model_validate(
-                {**osv_evidence, **bad_counts}
-            )
-    dep_base = _read_json(
-        "examples/review-report-completed-pyright-and-framework-dep.json"
-    )
-    finding = next(
-        item for item in dep_base["findings"] if item["check_id"] == "osv_dependency"
-    )
+            contract.OsvDependencyEvidence.model_validate({**osv_evidence, **bad_counts})
+    dep_base = _read_json("examples/review-report-completed-pyright-and-framework-dep.json")
+    finding = next(item for item in dep_base["findings"] if item["check_id"] == "osv_dependency")
     for origin in ("framework", "plugin"):
         variant = {**finding, "dependency_origin": origin}
         model = contract.ReportFinding.model_validate(variant)
@@ -561,9 +544,7 @@ def test_osv_counts_defaults_bounds_and_dependency_origin() -> None:
     assert "dependency_origin" not in model.model_dump()
 
     with pytest.raises(ValidationError):
-        contract.ReportFinding.model_validate(
-            {**finding, "dependency_origin": "runtime"}
-        )
+        contract.ReportFinding.model_validate({**finding, "dependency_origin": "runtime"})
 
     no_target = dict(finding)
     no_target.pop("target", None)
@@ -635,12 +616,8 @@ def test_queue_timeout_unstarted_cross_field_constraints() -> None:
 
 def test_heartbeat_component_data_updated_at_contract() -> None:
     hb = _read_json("examples/reviewer-heartbeat.json")
-    stamps = {
-        f"tool_{i}": "2026-12-25T10:00:00Z" for i in range(16)
-    }
-    model = contract.ReviewerHeartbeat.model_validate(
-        {**hb, "component_data_updated_at": stamps}
-    )
+    stamps = {f"tool_{i}": "2026-12-25T10:00:00Z" for i in range(16)}
+    model = contract.ReviewerHeartbeat.model_validate({**hb, "component_data_updated_at": stamps})
     assert len(model.component_data_updated_at) == 16
 
     with pytest.raises(ValidationError):

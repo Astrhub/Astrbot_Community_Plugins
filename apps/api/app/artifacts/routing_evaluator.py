@@ -15,7 +15,12 @@ from .metadata_runtime import (
     precheck_selection,
     runtime_units,
 )
-from .models import FindingSeverity, ReviewStatus, is_framework_baseline_dependency_finding, risk_rank
+from .models import (
+    FindingSeverity,
+    ReviewStatus,
+    is_framework_baseline_dependency_finding,
+    risk_rank,
+)
 from .policy import ReviewPolicyStage, ReviewPolicyV1, ToolFailureAction
 from .publication import reviewed_package_version
 
@@ -294,9 +299,7 @@ class RoutingEvaluator:
                 "manual_count": len(manual_findings),
                 "deterministic_blocker_count": len(deterministic_blockers),
                 "framework_baseline_count": sum(
-                    1
-                    for item in open_findings
-                    if is_framework_baseline_dependency_finding(item)
+                    1 for item in open_findings if is_framework_baseline_dependency_finding(item)
                 ),
                 "advisory_degraded_count": len(advisory_degraded),
                 "advisory_blocked_count": len(advisory_blocked),

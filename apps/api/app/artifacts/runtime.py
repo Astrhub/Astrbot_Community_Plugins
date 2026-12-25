@@ -572,9 +572,8 @@ def _finalize_review_status(
                 reference_errors=[],
                 health=tool_health.get(name),
             )
-        ocr_required = (
-            ReviewPolicyStage.OCR_DEEP_REVIEW in required
-            or (policy_model.ocr is not None and policy_model.ocr.mode == "required")
+        ocr_required = ReviewPolicyStage.OCR_DEEP_REVIEW in required or (
+            policy_model.ocr is not None and policy_model.ocr.mode == "required"
         )
         for remote_name in _REMOTE_TOOL_NAMES:
             if remote_name == "pyright_typecheck":

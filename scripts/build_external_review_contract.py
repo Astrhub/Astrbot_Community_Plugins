@@ -694,9 +694,7 @@ def example_heartbeat() -> dict[str, Any]:
     ).model_dump(mode="json")
 
 
-def pyright_check(
-    status: str = "completed", reason: str = ""
-) -> dict[str, Any]:
+def pyright_check(status: str = "completed", reason: str = "") -> dict[str, Any]:
     return contract.PyrightTypecheckCheck(
         id="pyright_typecheck",
         status=status,
@@ -769,13 +767,17 @@ def queue_timeout_report(samples: dict[str, Any]) -> dict[str, Any]:
             "risk_level": "medium",
             "recommendation": "manual_review",
             "summary": "Queue deadline elapsed before the request started; source is unverified.",
-            "key_points": ("Never dequeued; started_at is omitted and routing goes to manual review.",),
+            "key_points": (
+                "Never dequeued; started_at is omitted and routing goes to manual review.",
+            ),
         }
     )
     return report.model_dump(mode="json")
 
 
-def queue_timeout_with_completed_checks_report(samples: dict[str, Any]) -> dict[str, Any]:
+def queue_timeout_with_completed_checks_report(
+    samples: dict[str, Any],
+) -> dict[str, Any]:
     report = copy.deepcopy(example_reports(samples)["completed"])
     report["status"] = "failed"
     report["error_code"] = "queue_timeout"
@@ -874,7 +876,9 @@ def pyright_side_status_report(
     base_report: dict[str, Any], pyright_status: str
 ) -> dict[str, Any]:
     report = copy.deepcopy(base_report)
-    reason = "pyright_timeout" if pyright_status == "degraded" else "pyright_internal_error"
+    reason = (
+        "pyright_timeout" if pyright_status == "degraded" else "pyright_internal_error"
+    )
     report["checks"].append(pyright_check(status=pyright_status, reason=reason))
     report["coverage"][pyright_status] = ["pyright_typecheck"]
     report["coverage"]["complete"] = True

@@ -76,9 +76,7 @@ _VALID_FINDING_SOURCES = frozenset(
 _REVIEWER_CORRELATION_EVIDENCE_KEYS = frozenset({"verification", "egress", "dependency"})
 
 
-def _merge_finding_correlation(
-    previous: Any, incoming: Any
-) -> dict[str, Any]:
+def _merge_finding_correlation(previous: Any, incoming: Any) -> dict[str, Any]:
     merged = {
         key: deepcopy(value)
         for key, value in dict(previous or {}).items()
@@ -4485,9 +4483,7 @@ class InMemoryAdvancedReviewRepositoryMixin:
             queued_at = _as_datetime(request_row.get("queued_at"))
             if report_started_at is not None and queued_at is not None:
                 report_started_at = max(queued_at, report_started_at)
-            resolved_started_at = (
-                _as_datetime(request_row.get("started_at")) or report_started_at
-            )
+            resolved_started_at = _as_datetime(request_row.get("started_at")) or report_started_at
             if next_attempt_payload is not None:
                 new_req, new_job_payload, new_job_key = _next_attempt_fields(
                     request_row, next_attempt_payload, now_dt=now_dt
