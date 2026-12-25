@@ -171,15 +171,23 @@ class StorageManager:
             if profile.id not in active_profile_ids:
                 await self._close_and_unregister_driver(profile.id)
 
-        self.service.replace_bindings(await self.repository.list_bindings())
-        get_revision = getattr(self.repository, "get_objects_revision", None)
+        repository = self.repository
+        bindings = await repository.list_bindings()
+        if self.repository is not repository:
+            return
+        self.service.replace_bindings(bindings)
+        get_revision = getattr(repository, "get_objects_revision", None)
         revision = await get_revision() if callable(get_revision) else None
+        if self.repository is not repository:
+            return
         if (
             get_revision is None
             or revision != self._objects_revision
             or getattr(self.service, "has_dirty_object_cache", False)
         ):
-            records = await self.repository.list_objects()
+            records = await repository.list_objects()
+            if self.repository is not repository:
+                return
             self.service.replace_object_records(records)
             self._objects_revision = revision
 

@@ -1113,4 +1113,25 @@ def test_storage_manager_skips_unchanged_object_record_scans() -> None:
         assert manager.service.has_dirty_object_cache is False
         assert manager.service.get_object_record(pending.id).status == StorageObjectStatus.PENDING
 
+        # An in-flight refresh suspended across rebind_store() must not write the old repo's revision.
+        rebound_store = InMemoryMarketStore()
+        old_repo = manager.repository
+        entered_list = asyncio.Event()
+        release_list = asyncio.Event()
+
+        async def blocking_list_objects(*args: Any, **kwargs: Any) -> list[StorageObjectRecord]:
+            entered_list.set()
+            await release_list.wait()
+            return [record]
+
+        old_repo.list_objects = blocking_list_objects  # type: ignore[method-assign]
+        manager._objects_revision = None
+        refresh_task = asyncio.create_task(manager.refresh())
+        await entered_list.wait()
+        manager.rebind_store(rebound_store)
+        release_list.set()
+        await refresh_task
+        assert manager._objects_revision is None
+        assert manager.service.get_object_record(record.id) is None
+
     asyncio.run(scenario())
