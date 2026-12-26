@@ -1212,14 +1212,12 @@ def test_cdn_admin_whitelist_bypass_and_fail_closed_checks(tmp_path: Path, monke
         wrapped = _make_plugin_zip(
             name=plugin["name"], repo=plugin["repo"], author="admin_dev", version="v1.0.1"
         )
+        before_wrapped_count = len(repo.artifacts)
         response = client.post(upload_url, files={"file": ("wrapped.zip", wrapped)})
-        assert response.status_code == 202
-        assert asyncio.run(runner.run_once()) == 1
-        blocked = asyncio.run(repo.get_artifact(response.json()["artifact"]["id"]))
-        assert (
-            blocked["review_status"] == "rejected"
-            and blocked["rejection_code"] == "metadata_missing"
-        )
+        assert response.status_code == 400
+        issue_codes = {issue["code"] for issue in response.json().get("issues", [])}
+        assert "metadata_missing" in issue_codes
+        assert len(repo.artifacts) == before_wrapped_count
         v2_zip = _make_plugin_zip(
             wrapped=False,
             name=plugin["name"],

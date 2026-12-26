@@ -700,11 +700,12 @@ def test_update_mode_checks_access_identity_and_git_repo(tmp_path):
         store.state["plugins"][0]["hosting_mode"] = "zip"
         assert post(client, plugin_id=plugin_id).json()["valid"]
         author_changed = flat(META.replace("Alice", "Bob"))
-        assert post(client, author_changed, plugin_id=plugin_id).json()["valid"]
+        assert not post(client, author_changed, plugin_id=plugin_id).json()["valid"]
         mismatch = flat(META.replace("Alice", "Bob").replace("demo", "another"))
         issues = post(client, mismatch, plugin_id=plugin_id).json()["issues"]
         assert {i["field"] for i in issues if i["code"] == "plugin_identity_mismatch"} == {
             "name",
+            "author",
         }
         other = login(client, "bob")
         denied = post(client, plugin_id=plugin_id)
@@ -791,7 +792,7 @@ def test_stage_records_diagnostics_and_only_enqueues_diff_for_valid_archives(
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("source_type", ["upload", "git"])
+@pytest.mark.parametrize("source_type", ["upload", "git", "zip"])
 @pytest.mark.parametrize("dynamic", [False, True])
 def test_runtime_precheck_checks_identity_and_tag_limit(tmp_path, source_type, dynamic):
     async def scenario():
@@ -811,7 +812,10 @@ def test_runtime_precheck_checks_identity_and_tag_limit(tmp_path, source_type, d
             if dynamic:
                 store.state["options"]["MAX_PLUGIN_TAGS"] = "1"
             owner = store.upsert_github_user({"id": "10", "login": "alice"})
-            plugin = store.register_plugin(owner, PLUGIN)
+            zip_hosted = source_type == "zip"
+            plugin = store.register_plugin(
+                owner, {**PLUGIN, "hosting_mode": "zip" if zip_hosted else "git"}
+            )
             repository = runtime.repository
             policy = await _activate_compatible_policy(repository)
             metadata = META.replace("demo", "other").replace("Alice", "Bob")
@@ -822,8 +826,8 @@ def test_runtime_precheck_checks_identity_and_tag_limit(tmp_path, source_type, d
             artifact = await repository.create_artifact(
                 {
                     "plugin_id": plugin["id"],
-                    "source_type": source_type,
-                    "source_repo": REPO,
+                    "source_type": "upload" if zip_hosted else source_type,
+                    "source_repo": "" if zip_hosted else REPO,
                     "quarantine_key": saved.key,
                     "archive_sha256": saved.sha256,
                     "size_bytes": len(data),
@@ -839,7 +843,11 @@ def test_runtime_precheck_checks_identity_and_tag_limit(tmp_path, source_type, d
             assert {issue["field"]: issue["code"] for issue in run["raw_result"]["issues"]} == {
                 "name": "plugin_identity_mismatch",
                 "tags": "metadata_tags_invalid",
-                "repo": "metadata_required_field_missing",
+                **(
+                    {"author": "plugin_identity_mismatch"}
+                    if zip_hosted
+                    else {"repo": "metadata_required_field_missing"}
+                ),
             }
         finally:
             await runtime.close()

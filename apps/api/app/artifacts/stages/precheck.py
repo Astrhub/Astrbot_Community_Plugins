@@ -19,6 +19,7 @@ from ..metadata_runtime import ReleaseDirectory, precheck_selection, select_runt
 from ..models import JobStatus, JobType, ReviewStatus
 from ..policy import parse_review_policy, policy_is_external_compatible
 from ..storage import build_content_key
+from ..zip_precheck import _enforce_zip_author_limit, build_upload_precheck_options
 from .base import StageContext, StageOutcome
 from .diff_graph import diff_job_input_sha256
 
@@ -95,20 +96,16 @@ class PrecheckStage:
                     "Quarantine artifact digest changed",
                 )
             source_type = str(context.artifact.get("source_type") or "")
-            source_repo = str(context.artifact.get("source_repo") or "").strip()
-            upload = source_type == "upload"
-            mode = plugin.get("hosting_mode") or ("zip" if upload and not source_repo else "git")
             max_tags = await self.max_plugin_tags_loader() if self.max_plugin_tags_loader else 8
             precheck = await asyncio.to_thread(
                 prechecker.inspect_report,
                 archive_path,
-                expected_repo=source_repo,
                 expected_release_tag=artifact_release_tag(context.artifact),
-                strict_root=upload,
-                hosting_mode=mode,
-                max_plugin_tags=max_tags,
-                expected_name=str(plugin.get("plugin_name") or ""),
+                **build_upload_precheck_options(
+                    plugin, source_type=source_type, max_plugin_tags=max_tags
+                ),
             )
+            precheck = _enforce_zip_author_limit(precheck)
             diagnostics = {
                 "issues": [issue.to_dict() for issue in precheck.issues],
                 "structure": precheck.structure.to_dict(),

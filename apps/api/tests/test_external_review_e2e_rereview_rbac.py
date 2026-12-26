@@ -357,16 +357,13 @@ def test_e2e_author_rereview_modes_precheck_suffixes_idempotency_and_quota(
             await h.activate_compatible_policy()
 
             # 1. Precheck suffix rules: .wasm is rejected, .pth and .cfg are indexed as text.
-            plugin, wasm_art, _ = await h.register_and_upload(
+            plugin, rejected_wasm, _ = await h.register_and_upload(
                 plugin_name=PLUGIN_NAME,
                 version="v1.0.0",
                 extra_files={"native.wasm": b"\x00asm\x01\x00\x00\x00"},
+                expected_upload_status=400,
             )
-            await h.run_jobs_until_idle()
-            rejected_wasm = await h.worker_repo.get_artifact(wasm_art["id"])
-            assert rejected_wasm is not None
-            assert rejected_wasm["review_status"] == "rejected"
-            assert rejected_wasm["rejection_code"] == "native_binary_not_supported"
+            assert rejected_wasm["code"] == "native_binary_not_supported"
 
             _, zip_art, zip_bytes = await h.register_and_upload(
                 plugin_name=PLUGIN_NAME,

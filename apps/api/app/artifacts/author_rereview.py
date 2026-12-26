@@ -16,11 +16,19 @@ import asyncpg
 from fastapi import HTTPException, Request
 
 from ..auth import PluginManagementAccess, resolve_plugin_management_access
-from ..cdn import CdnSubscriptions, _same_cdn_repo, cdn_error, store_call, verify_subscription
+from ..cdn import (
+    CdnSubscriptions,
+    _same_cdn_repo,
+    cdn_error,
+    cdn_generation,
+    store_call,
+    verify_subscription,
+)
 from ..github_app_recheck import runtime_github_app_settings, uses_installation
 from ..github_authorization import _adapter_for_app, require_repository_access
 from ..oauth_identities import is_developer_tier, list_active_oauth_identities, resolve_account_tier
 from ..plugin_grant_store import require_active_delegated_grant
+from ..git_sources.models import RepositoryRef
 from ..plugin_name import plugin_name_key
 from .archive import ArchivePrechecker, PrecheckError
 from .author_rereview_store import (
@@ -31,11 +39,24 @@ from .author_rereview_store import (
 )
 from .models import new_domain_id
 from .quarantine_cleanup import cleanup_failed_quarantine_object
+from .zip_precheck import build_upload_precheck_options, inspect_zip_upload
 from .repository import PgArtifactRepository
 from .service import ArtifactService, public_artifact
 from .storage import build_quarantine_key
 
 _ZIP_FILENAME_PATTERN = re.compile(r"\.zip$", re.IGNORECASE)
+
+
+def _zip_consent(plugin: Mapping[str, Any], user_id: str, grant_id: str = "") -> Consent:
+    return Consent(
+        plugin_id=str(plugin["id"]),
+        actor_id=str(user_id),
+        ref=RepositoryRef("zip", "", "", "", "", "", ""),
+        generation=cdn_generation(plugin),
+        authorization={},
+        owner_user_id=str(plugin.get("owner_user_id") or ""),
+        grant_id=grant_id,
+    )
 
 
 async def _authorize(
@@ -116,6 +137,8 @@ def _static_authorization_snapshot(
         "plugin_owner_user_id": str(plugin["owner_user_id"]),
         "acting_user_id": str(user["id"]),
     }
+    if plugin.get("hosting_mode") == "zip":
+        snapshot.update(mode="zip", user_id=str(user["id"]))
     if access.role == "collaborator" and access.grant:
         snapshot["management_grant_id"] = str(access.grant["id"])
     return snapshot
@@ -217,6 +240,7 @@ async def request_author_rereview(
     key: UUID,
     *,
     mode: Literal["git_refresh", "reuse_existing"] | None = None,
+    max_plugin_tags: int = 8,
 ) -> dict[str, Any]:
     store = request.app.state.store
     target = await service.repository.get_artifact(target_id)
@@ -230,16 +254,23 @@ async def request_author_rereview(
         raise cdn_error("plugin_owner_required", "只能重新审查自己名下或协管的插件", 403)
     if access.role == "owner" and not is_developer_tier(await resolve_account_tier(store, user)):
         raise cdn_error("developer_required", "仅开发者及以上身份可重新拉取源码", 403)
+    if plugin.get("hosting_mode") == "zip" and mode == "git_refresh":
+        raise cdn_error("zip_plugin_git_unsupported", "纯 ZIP 插件不支持 Git 重审", 400)
     resolved_mode = _resolve_rereview_mode(target, mode)
-    subscription = await CdnSubscriptions(store).get(plugin["id"])
-    consent = Consent.from_plugin(
-        plugin,
-        user["id"],
-        subscription,
-        owner_user_id=str(plugin["owner_user_id"]),
-        grant_id=str(access.grant["id"]) if access.role == "collaborator" and access.grant else "",
-    )
-    await require_active_delegated_grant(store, plugin, subscription["authorization"])
+    grant_id = str(access.grant["id"]) if access.role == "collaborator" and access.grant else ""
+    subscription: Mapping[str, Any] = {}
+    if plugin.get("hosting_mode") == "zip":
+        consent = _zip_consent(plugin, str(user["id"]), grant_id)
+    else:
+        subscription = await CdnSubscriptions(store).get(plugin["id"])
+        consent = Consent.from_plugin(
+            plugin,
+            user["id"],
+            subscription,
+            owner_user_id=str(plugin["owner_user_id"]),
+            grant_id=grant_id,
+        )
+        await require_active_delegated_grant(store, plugin, subscription["authorization"])
     if not isinstance(service.repository, PgArtifactRepository):
         raise cdn_error("rereview_store_required", "作者重审需要 PostgreSQL 审查存储", 503)
     ledger = AuthorRereviewStore(service.repository)
@@ -256,6 +287,7 @@ async def request_author_rereview(
             key=key,
             consent=consent,
             access=access,
+            max_plugin_tags=max_plugin_tags,
         )
     else:
         result = await _git_refresh_rereview(
@@ -269,6 +301,7 @@ async def request_author_rereview(
             key=key,
             consent=consent,
             access=access,
+            max_plugin_tags=max_plugin_tags,
         )
 
     from ..main import invalidate_plugin_document_caches
@@ -291,6 +324,7 @@ async def _git_refresh_rereview(
     key: UUID,
     consent: Consent,
     access: PluginManagementAccess,
+    max_plugin_tags: int,
 ) -> dict[str, Any]:
     proof, adapter = await _authorize(request, user, plugin, subscription, consent, access)
     request_sha256 = rereview_request_digest(
@@ -320,9 +354,12 @@ async def _git_refresh_rereview(
             with tempfile.TemporaryDirectory(prefix="author-rereview-") as tmp:
                 path = Path(tmp) / "head.zip"
                 digest, size = await _download(stream, path, service.max_upload_bytes)
-                checked = await asyncio.to_thread(
-                    checker.inspect, path, expected_repo=consent.ref.repo_url
+                options = build_upload_precheck_options(
+                    plugin, source_type="git", max_plugin_tags=max_plugin_tags
                 )
+                # Git refresh reports name changes through its own error contract.
+                options.pop("expected_name")
+                checked = await asyncio.to_thread(checker.inspect, path, **options)
                 if plugin_name_key(checked.metadata["name"]) != plugin_name_key(plugin["name"]):
                     raise PrecheckError("plugin_name_changed", "源码中的插件名与登记名称不符")
                 artifact_id = new_domain_id("artifact")
@@ -434,6 +471,7 @@ async def _reuse_existing_rereview(
     key: UUID,
     consent: Consent,
     access: PluginManagementAccess,
+    max_plugin_tags: int,
 ) -> dict[str, Any]:
     proof = _static_authorization_snapshot(user, plugin, consent, access)
     target_sha = str(target.get("archive_sha256") or "")
@@ -459,16 +497,18 @@ async def _reuse_existing_rereview(
 
     try:
         async with asyncio.timeout(FETCH_SECONDS):
-            checker = ArchivePrechecker(request.app.state.artifact_runtime.config)
             with tempfile.TemporaryDirectory(prefix="author-reuse-rereview-") as tmp:
                 stored_path = Path(tmp) / "quarantine.zip"
                 await service.storage.download_quarantine(target_quarantine_key, stored_path)
                 await asyncio.to_thread(_verify_quarantine, stored_path, target_sha, target_size)
-                checked = await asyncio.to_thread(
-                    checker.inspect, stored_path, expected_repo=consent.ref.repo_url
+                report = await inspect_zip_upload(
+                    stored_path,
+                    request.app.state.artifact_runtime.config,
+                    plugin=plugin,
+                    max_plugin_tags=max_plugin_tags,
                 )
-                if plugin_name_key(checked.metadata["name"]) != plugin_name_key(plugin["name"]):
-                    raise PrecheckError("plugin_name_changed", "源码中的插件名与登记名称不符")
+                checked = report.result
+                assert checked is not None
                 reuse = await ledger.find_source(
                     plugin["id"],
                     target_sha,
@@ -482,7 +522,9 @@ async def _reuse_existing_rereview(
                     "version": checked.version,
                     "normalized_version": checked.normalized_version,
                     "source_type": "upload",
-                    "source_repo": consent.ref.normalized_repo,
+                    "source_repo": ""
+                    if plugin.get("hosting_mode") == "zip"
+                    else consent.ref.normalized_repo,
                     "source_ref": "",
                     "source_commit_sha": "",
                     "archive_sha256": target_sha,
@@ -497,7 +539,9 @@ async def _reuse_existing_rereview(
                             "observed_version": None,
                             "package_version": checked.version,
                             "normalized_package_version": checked.normalized_version,
-                            "source_repo": consent.ref.normalized_repo,
+                            "source_repo": ""
+                            if plugin.get("hosting_mode") == "zip"
+                            else consent.ref.normalized_repo,
                             "source_ref": "",
                             "source_commit_sha": "",
                             "source_target": None,
@@ -543,6 +587,7 @@ async def request_author_upload_rereview(
     *,
     stream: AsyncIterable[bytes],
     filename: str,
+    max_plugin_tags: int = 8,
 ) -> dict[str, Any]:
     store = request.app.state.store
     plugin = await store_call(store, "get_plugin", plugin_id)
@@ -565,27 +610,35 @@ async def request_author_upload_rereview(
     ):
         raise cdn_error("invalid_rereview_mode", "Git 来源版本不支持上传 ZIP 重审模式", 400)
 
-    subscription = await CdnSubscriptions(store).get(plugin["id"])
-    consent = Consent.from_plugin(
-        plugin,
-        user["id"],
-        subscription,
-        owner_user_id=str(plugin["owner_user_id"]),
-        grant_id=str(access.grant["id"]) if access.role == "collaborator" and access.grant else "",
-    )
-    await require_active_delegated_grant(store, plugin, subscription["authorization"])
+    grant_id = str(access.grant["id"]) if access.role == "collaborator" and access.grant else ""
+    if plugin.get("hosting_mode") == "zip":
+        consent = _zip_consent(plugin, str(user["id"]), grant_id)
+    else:
+        subscription = await CdnSubscriptions(store).get(plugin["id"])
+        consent = Consent.from_plugin(
+            plugin,
+            user["id"],
+            subscription,
+            owner_user_id=str(plugin["owner_user_id"]),
+            grant_id=grant_id,
+        )
+        await require_active_delegated_grant(store, plugin, subscription["authorization"])
     if not isinstance(service.repository, PgArtifactRepository):
         raise cdn_error("rereview_store_required", "作者重审需要 PostgreSQL 审查存储", 503)
     proof = _static_authorization_snapshot(user, plugin, consent, access)
     ledger = AuthorRereviewStore(service.repository)
 
-    checker = ArchivePrechecker(request.app.state.artifact_runtime.config)
     with tempfile.TemporaryDirectory(prefix="author-upload-rereview-") as tmp:
         path = Path(tmp) / "upload.zip"
         digest, size = await _download(stream, path, service.max_upload_bytes)
-        checked = await asyncio.to_thread(checker.inspect, path, expected_repo=consent.ref.repo_url)
-        if plugin_name_key(checked.metadata["name"]) != plugin_name_key(plugin["name"]):
-            raise PrecheckError("plugin_name_changed", "源码中的插件名与登记名称不符")
+        report = await inspect_zip_upload(
+            path,
+            request.app.state.artifact_runtime.config,
+            plugin=plugin,
+            max_plugin_tags=max_plugin_tags,
+        )
+        checked = report.result
+        assert checked is not None
         request_sha256 = rereview_request_digest(
             mode="upload_new",
             target_id=target_id,
@@ -638,7 +691,9 @@ async def request_author_upload_rereview(
                     "version": checked.version,
                     "normalized_version": checked.normalized_version,
                     "source_type": "upload",
-                    "source_repo": consent.ref.normalized_repo,
+                    "source_repo": ""
+                    if plugin.get("hosting_mode") == "zip"
+                    else consent.ref.normalized_repo,
                     "source_ref": "",
                     "source_commit_sha": "",
                     "archive_sha256": digest,
@@ -652,7 +707,9 @@ async def request_author_upload_rereview(
                             "observed_version": None,
                             "package_version": checked.version,
                             "normalized_package_version": checked.normalized_version,
-                            "source_repo": consent.ref.normalized_repo,
+                            "source_repo": ""
+                            if plugin.get("hosting_mode") == "zip"
+                            else consent.ref.normalized_repo,
                             "source_ref": "",
                             "source_commit_sha": "",
                             "source_target": None,

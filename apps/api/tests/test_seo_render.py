@@ -10,6 +10,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+
 import app.main as main_module
 from app.auth import hash_password
 from app.config import load_settings
@@ -19,6 +20,8 @@ from app.seo_render import (
     SiteSeoContext,
     TemplateMarkerError,
     build_plugin_detail_page,
+    build_sitemap_xml,
+    render_head_html,
     build_site_seo_context,
     clear_template_cache,
     get_cached_sitemap_xml,
@@ -1238,3 +1241,38 @@ def test_author_ssr_page_renders_escaped_bio_in_body_meta_and_json_ld(
     ld_data = json.loads(ld_match.group(1))
     assert ld_data["mainEntity"]["@type"] == "Person"
     assert ld_data["mainEntity"]["description"] == expected_plain
+
+
+def test_zip_plugin_seo_detail_and_sitemap_do_not_require_repository() -> None:
+    context = SiteSeoContext(
+        origin="https://market.example.test",
+        brand_name="Astrhub Community",
+        site_subtitle="Community plugins",
+        site_description="AstrBot plugins",
+        default_og_image="https://market.example.test/og-cover.png",
+    )
+    plugin = {
+        "id": "astrbot_plugin_zip",
+        "name": "astrbot_plugin_zip",
+        "display_name": "ZIP Plugin",
+        "desc": "A ZIP hosted plugin.",
+        "author": "Alice",
+        "owner_username": "Alice",
+        "repo": "",
+        "hosting_mode": "zip",
+        "status": "listed",
+        "version": "1.0.0",
+        "version_updated_at": "2026-12-26T00:00:00Z",
+    }
+
+    page = build_plugin_detail_page(context, plugin)
+    head = render_head_html(context, page)
+    sitemap = build_sitemap_xml(context.origin, [plugin])
+
+    assert page.body_html.count("<h1>") == 1
+    assert (
+        'rel="canonical" href="https://market.example.test/plugin/Alice/astrbot_plugin_zip"' in head
+    )
+    assert 'property="og:image" content="https://market.example.test/og-cover.png"' in head
+    assert "codeRepository" not in (page.json_ld or {})
+    assert "https://market.example.test/plugin/Alice/astrbot_plugin_zip" in sitemap

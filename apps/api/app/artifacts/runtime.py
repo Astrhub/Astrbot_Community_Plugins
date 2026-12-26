@@ -117,6 +117,7 @@ class ArtifactRuntime:
                     ),
                     max_upload_bytes=self.config.max_upload_bytes,
                     max_files=self.config.max_files,
+                    lease_seconds=self.config.job_lease_seconds,
                 )
                 identity = worker_id()
                 notifications = ArtifactNotificationDispatcher(

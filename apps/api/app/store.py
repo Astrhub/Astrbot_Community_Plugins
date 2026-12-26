@@ -9,9 +9,10 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from functools import wraps
@@ -70,6 +71,63 @@ class UserIdentityConflict(ValueError):
         self.code = code
 
 
+class ZipSubmissionConflict(ValueError):
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        super().__init__(message)
+
+
+@dataclass(frozen=True, slots=True)
+class ZipSubmissionReservation:
+    id: str
+    reservation_token: str
+
+
+def _zip_cleanup_entry(key: str, purpose: str = "quarantine") -> dict[str, Any]:
+    return {
+        "quarantine_key": key,
+        "purpose": purpose,
+        "claimed_at": None,
+        "claim_expires_at": None,
+        "grace_until": (datetime.now(UTC) + timedelta(minutes=15)).isoformat(),
+    }
+
+
+def _reservation_lost() -> ZipSubmissionConflict:
+    return ZipSubmissionConflict("zip_submission_reservation_lost", "提交预留已失效，请重试")
+
+
+def _zip_replay(digest: str, existing: str, result: Any) -> dict[str, Any]:
+    if existing != digest:
+        raise ZipSubmissionConflict("idempotency_key_conflict", "幂等键已经用于其他提交")
+    if not isinstance(result, dict) or not all(
+        isinstance(result.get(key), dict) for key in ("plugin", "artifact", "precheck")
+    ):
+        raise ZipSubmissionConflict("idempotency_key_in_progress", "该提交仍在处理中")
+    return deepcopy(result)
+
+
+def _check_zip_limit(count: int, limit: int) -> None:
+    if count >= limit:
+        raise ZipSubmissionConflict("zip_pending_limit_reached", "待审纯 ZIP 插件数量已达到上限")
+
+
+def _hosting_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    mode = str(payload.get("hosting_mode") or "git").strip().lower()
+    if mode == "zip":
+        return {
+            **payload,
+            "hosting_mode": mode,
+            "repo": "",
+            "repo_provider": "zip",
+            "normalized_repo": "",
+            "repo_external_id": "",
+        }
+    if mode != "git":
+        raise ValueError("invalid hosting_mode")
+    return payload
+
+
 def _canonical_repo_fields(
     repo: str,
     provider: str = "",
@@ -99,6 +157,7 @@ def plugin_identity_write(method: Any) -> Any:
                 "market_plugins_namespace_key",
                 "market_plugins_owner_username_name_key",
                 "market_plugins_repo_key",
+                "market_plugins_git_repo_key",
                 "market_plugins_normalized_repo_key",
                 "market_git_repository_bindings_active_repo_idx",
             }:
@@ -189,12 +248,14 @@ class InMemoryMarketStore(app_grants.MemoryGithubAppStore, plugin_grants.MemoryP
     ) -> None:
         self.session_ttl_seconds = max(1, int(session_ttl_seconds))
         self._lock = threading.RLock()
+        self._zip_reservations: dict[tuple[str, str], str] = {}
         state = deepcopy(seed or {})
         self.state: dict[str, Any] = {
             "users": state.get("users", []),
             "plugins": state.get("plugins", []),
             "pluginReports": state.get("pluginReports", []),
             "submissions": state.get("submissions", []),
+            "zipQuarantineCleanup": list(state.get("zipQuarantineCleanup", [])),
             "comments": state.get("comments", []),
             "pluginLikes": state.get("pluginLikes", []),
             "pluginDailyViews": deepcopy(state.get("pluginDailyViews", {})),
@@ -1215,6 +1276,7 @@ class InMemoryMarketStore(app_grants.MemoryGithubAppStore, plugin_grants.MemoryP
                     in {"queued", "submitted"}
                 )
             )
+            and plugin.get("hosting_mode", "git") == "git"
             and str(plugin.get("github_next_sync_at") or "") <= now
             and (include_cdn or plugin.get("cdn_enabled") is not True)
         ]
@@ -1282,8 +1344,246 @@ class InMemoryMarketStore(app_grants.MemoryGithubAppStore, plugin_grants.MemoryP
             "announcements": len(self.state["announcements"]),
         }
 
+    def apply_artifact_publication(
+        self, plugin_id: str, artifact_id: str, now: str, zip_patch: dict[str, Any] | None
+    ) -> None:
+        with self._lock:
+            plugin = self.get_plugin(plugin_id)
+            if not plugin:
+                raise ValueError("repository_authorization_changed")
+            original = plugin.copy()
+            pending: list[dict[str, Any]] = []
+            try:
+                with self._plugin_write():
+                    plugin.update(current_artifact_id=artifact_id, updated_at=now)
+                    if zip_patch is None:
+                        plugin["status"] = "listed"
+                    else:
+                        plugin.update(zip_patch, version_updated_at=now)
+                        if plugin["status"] == "pending":
+                            plugin.update(status="listed", listed_at=now)
+                            pending = self._complete_pending_submissions(plugin_id, "listed")
+            except BaseException:
+                plugin.clear()
+                plugin.update(original)
+                for row in pending:
+                    row["status"] = "pending"
+                raise
+
     def get_plugin(self, plugin_id: str) -> dict[str, Any] | None:
         return self._find("plugins", "id", plugin_id)
+
+    def reserve_zip_submission(
+        self,
+        user_id: str,
+        key: str,
+        digest: str,
+        *,
+        quarantine_key: str = "",
+        lease_seconds: int = 300,
+    ) -> dict[str, Any] | ZipSubmissionReservation:
+        with self._plugin_write():
+            now = datetime.now(UTC)
+            for row in self.state["submissions"]:
+                if row.get("user_id") != user_id or row.get("idempotency_key") != key:
+                    continue
+                expires = _parse_utc_timestamp(row.get("lease_expires_at"))
+                if (
+                    row["request_digest"] != digest
+                    or row["status"] != "processing"
+                    or row.get("plugin_id") is not None
+                    or expires is None
+                    or expires > now
+                ):
+                    return _zip_replay(digest, row["request_digest"], row.get("result_json"))
+                old_key = row["payload"].get("quarantine_key")
+                if old_key and old_key != quarantine_key:
+                    self._queue_zip_cleanup(old_key)
+                break
+            else:
+                row = {
+                    "id": self._next_id("submission"),
+                    "plugin_id": None,
+                    "user_id": user_id,
+                    "idempotency_key": key,
+                    "created_at": utc_now(),
+                }
+                self.state["submissions"].append(row)
+            token = uuid.uuid4().hex
+            row.update(
+                request_digest=digest,
+                reservation_token=token,
+                payload={"quarantine_key": quarantine_key},
+                result_json=None,
+                status="processing",
+                lease_expires_at=_format_utc(now + timedelta(seconds=max(1, lease_seconds))),
+                updated_at=utc_now(),
+            )
+            return ZipSubmissionReservation(row["id"], token)
+
+    def _zip_reservation(self, reservation: ZipSubmissionReservation) -> dict[str, Any] | None:
+        return next(
+            (
+                row
+                for row in self.state["submissions"]
+                if row["id"] == reservation.id
+                and row["status"] == "processing"
+                and row.get("reservation_token") == reservation.reservation_token
+            ),
+            None,
+        )
+
+    def record_zip_submission_quarantine(
+        self, reservation: ZipSubmissionReservation, quarantine_key: str
+    ) -> None:
+        with self._plugin_write():
+            row = self._zip_reservation(reservation)
+            if row is None:
+                raise _reservation_lost()
+            row["payload"]["quarantine_key"] = quarantine_key
+
+    def release_zip_submission(self, reservation: ZipSubmissionReservation) -> None:
+        with self._plugin_write():
+            row = self._zip_reservation(reservation)
+            if row is not None:
+                self.state["submissions"].remove(row)
+                if key := row["payload"].get("quarantine_key"):
+                    self._queue_zip_cleanup(key)
+
+    def _queue_zip_cleanup(self, key: str, purpose: str = "quarantine") -> None:
+        queue = self.state["zipQuarantineCleanup"]
+        if key not in self.pending_zip_cleanup():
+            queue.append(_zip_cleanup_entry(key, purpose))
+
+    def enqueue_zip_cleanup(self, key: str, purpose: str = "quarantine") -> None:
+        with self._plugin_write():
+            self._queue_zip_cleanup(key, purpose)
+
+    def pending_zip_cleanup(self) -> list[str]:
+        with self._lock:
+            return [
+                row if isinstance(row, str) else row["quarantine_key"]
+                for row in self.state["zipQuarantineCleanup"]
+            ]
+
+    def claim_zip_cleanup(self, key: str = "") -> dict[str, Any] | None:
+        with self._plugin_write():
+            now = datetime.now(UTC)
+            queue = self.state["zipQuarantineCleanup"]
+            for index, row in enumerate(queue):
+                if isinstance(row, str):
+                    row = queue[index] = _zip_cleanup_entry(row)
+                if key and row["quarantine_key"] != key:
+                    continue
+                expires = _parse_utc_timestamp(row["claim_expires_at"])
+                if expires and expires > now:
+                    continue
+                row.update(
+                    claimed_at=now.isoformat(),
+                    claim_expires_at=(now + timedelta(minutes=5)).isoformat(),
+                )
+                queue.append(queue.pop(index))
+                return {**row, "in_grace": now < datetime.fromisoformat(row["grace_until"])}
+            return None
+
+    def finish_zip_cleanup(self, key: str, claimed_at: str, *, missing: bool = False) -> None:
+        with self._plugin_write():
+            queue = self.state["zipQuarantineCleanup"]
+            for row in queue:
+                if isinstance(row, str) or row["quarantine_key"] != key:
+                    continue
+                if row["claimed_at"] == claimed_at:
+                    if missing:
+                        row.update(claimed_at=None, claim_expires_at=None)
+                    else:
+                        queue.remove(row)
+                return
+
+    @contextmanager
+    def _plugin_write(self) -> Iterator[None]:
+        with self._lock:
+            yield
+
+    @asynccontextmanager
+    async def zip_submission(
+        self,
+        user: dict[str, Any],
+        payload: dict[str, Any],
+        limit: int,
+        reservation: ZipSubmissionReservation | None,
+    ) -> AsyncIterator[tuple[dict[str, Any], None]]:
+        with self._lock:
+            plugins = self.state["plugins"]
+            submissions = self.state["submissions"]
+            reserved = None
+            if reservation:
+                reserved = self._zip_reservation(reservation)
+                if reserved is None or reserved["user_id"] != user["id"]:
+                    raise _reservation_lost()
+            plugin = None
+            created = None
+            try:
+                with self._plugin_write():
+                    _check_zip_limit(
+                        sum(
+                            p["owner_user_id"] == user["id"]
+                            and p.get("hosting_mode") == "zip"
+                            and p["status"] == "pending"
+                            for p in plugins
+                        ),
+                        limit,
+                    )
+                    if self.get_owned_plugin_by_name(user["id"], payload["name"]):
+                        raise PluginIdentityConflict("该用户名下已存在同名插件")
+                    plugin = self.submit_plugin(user, payload)
+                    created = submissions[-1]
+                    if reserved is not None:
+                        submissions.pop()
+                    yield plugin, None
+                    if reserved is not None and not reserved.get("result_json"):
+                        raise RuntimeError("zip_submission_result_missing")
+            except BaseException:
+                if plugin is not None:
+                    plugins[:] = [p for p in plugins if p["id"] != plugin["id"]]
+                    if created in submissions:
+                        submissions.remove(created)
+                    if (
+                        reserved is not None
+                        and reserved.get("plugin_id") == plugin["id"]
+                        and reserved["reservation_token"] == reservation.reservation_token
+                    ):
+                        reserved.update(plugin_id=None, result_json=None, status="processing")
+                raise
+
+    def set_submission_result(
+        self,
+        connection: None,
+        reservation: ZipSubmissionReservation,
+        payload: dict[str, Any],
+        result: dict[str, Any],
+    ) -> None:
+        with self._lock:
+            row = self._zip_reservation(reservation)
+            if row is None:
+                raise _reservation_lost()
+            row.update(
+                plugin_id=result["plugin"]["id"],
+                payload={**payload, **row["payload"]},
+                result_json=deepcopy(result),
+                status="pending",
+                lease_expires_at=None,
+                updated_at=utc_now(),
+            )
+
+    def delete_plugin(self, plugin_id: str) -> bool:
+        before = len(self.state["plugins"])
+        self.state["plugins"] = [
+            item for item in self.state["plugins"] if item.get("id") != plugin_id
+        ]
+        self.state["submissions"] = [
+            item for item in self.state["submissions"] if item.get("plugin_id") != plugin_id
+        ]
+        return len(self.state["plugins"]) != before
 
     def _set_plugin_reports(self, reports: list[dict[str, Any]]) -> None:
         self.state["pluginReports"] = reports
@@ -1388,6 +1688,8 @@ class InMemoryMarketStore(app_grants.MemoryGithubAppStore, plugin_grants.MemoryP
         if existing and existing.get("owner_user_id") != user["id"]:
             raise PermissionError("plugin_owner_mismatch")
         if existing:
+            if existing.get("hosting_mode", "git") != (payload.get("hosting_mode") or "git"):
+                raise PluginIdentityConflict("插件托管方式不一致")
             _, _, existing_repo_key = _canonical_repo_fields(
                 str(existing.get("normalized_repo") or existing.get("repo") or "")
             )
@@ -1445,7 +1747,12 @@ class InMemoryMarketStore(app_grants.MemoryGithubAppStore, plugin_grants.MemoryP
             _, _, candidate_repo_key = _canonical_repo_fields(
                 str(candidate.get("normalized_repo") or candidate.get("repo") or "")
             )
-            if other_repo_key and other_repo_key == candidate_repo_key:
+            if (
+                candidate.get("hosting_mode", "git") == "git"
+                and other.get("hosting_mode", "git") == "git"
+                and candidate_repo_key
+                and other_repo_key == candidate_repo_key
+            ):
                 raise PluginIdentityConflict("该仓库已登记为其他插件")
 
     def get_comment(self, comment_id: str) -> dict[str, Any] | None:
@@ -1454,6 +1761,7 @@ class InMemoryMarketStore(app_grants.MemoryGithubAppStore, plugin_grants.MemoryP
     def submit_plugin(
         self, user: dict[str, Any], payload: dict[str, Any], *, submitted_by: str = ""
     ) -> dict[str, Any]:
+        payload = _hosting_payload(payload)
         plugin_id, existing = self._plugin_registration_identity(user, payload)
         incoming_version = str(payload.get("repo_version") or payload.get("version") or "")
         explicit_version_updated_at = normalize_commit_timestamp(payload.get("version_updated_at"))
@@ -1482,6 +1790,7 @@ class InMemoryMarketStore(app_grants.MemoryGithubAppStore, plugin_grants.MemoryP
                 "desc": payload["desc"],
                 "author": payload["author"],
                 "repo": payload["repo"],
+                "hosting_mode": payload.get("hosting_mode") or "git",
                 "tags": payload.get("tags", []),
                 "social_link": payload.get("social_link", ""),
                 "category": (
@@ -1531,6 +1840,7 @@ class InMemoryMarketStore(app_grants.MemoryGithubAppStore, plugin_grants.MemoryP
         return deepcopy(plugin)
 
     def register_plugin(self, user: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+        payload = _hosting_payload(payload)
         plugin_id, existing = self._plugin_registration_identity(user, payload)
         if existing:
             if existing.get("owner_user_id") != user.get("id"):
@@ -1550,6 +1860,7 @@ class InMemoryMarketStore(app_grants.MemoryGithubAppStore, plugin_grants.MemoryP
                 "desc": payload["desc"],
                 "author": payload["author"],
                 "repo": payload["repo"],
+                "hosting_mode": payload.get("hosting_mode") or "git",
                 "repo_provider": repo_provider,
                 "repo_external_id": repo_external_id,
                 "normalized_repo": normalized_repo,
@@ -1665,6 +1976,11 @@ class InMemoryMarketStore(app_grants.MemoryGithubAppStore, plugin_grants.MemoryP
         if cdn_observation and not cdn_observation.matches(plugin):
             return deepcopy(plugin)
         changes = {key: value for key, value in patch.items() if value is not None}
+        if plugin.get("hosting_mode") == "zip":
+            for field in ("name", "author"):
+                value = changes.get(field)
+                if value and str(value) != str(plugin.get(field) or ""):
+                    raise PluginIdentityConflict("纯 ZIP 插件的登记身份不能修改")
         if is_stale_observation(plugin, changes, "github_sync_fetched_at"):
             return deepcopy(plugin)
         explicit_version_updated_at = normalize_commit_timestamp(
@@ -1702,12 +2018,15 @@ class InMemoryMarketStore(app_grants.MemoryGithubAppStore, plugin_grants.MemoryP
             )
         return deepcopy(plugin)
 
-    def _complete_pending_submissions(self, plugin_id: str, status: str) -> None:
+    def _complete_pending_submissions(self, plugin_id: str, status: str) -> list[dict[str, Any]]:
+        changed = []
         if status == "pending":
-            return
+            return changed
         for submission in self.state["submissions"]:
             if submission.get("plugin_id") == plugin_id and submission.get("status") == "pending":
                 submission["status"] = status
+                changed.append(submission)
+        return changed
 
     def add_comment(
         self,
@@ -2076,9 +2395,30 @@ class InMemoryMarketStore(app_grants.MemoryGithubAppStore, plugin_grants.MemoryP
                 plugin["owner_user_id"] = to_user_id
             if plugin.get("moderated_by") == from_user_id:
                 plugin["moderated_by"] = to_user_id
+        target_submission_keys = {
+            str(row.get("idempotency_key") or "")
+            for row in self.state["submissions"]
+            if row.get("user_id") == to_user_id and str(row.get("idempotency_key") or "").strip()
+        }
+        kept_submissions: list[dict[str, Any]] = []
         for submission in self.state["submissions"]:
+            if (
+                submission.get("user_id") == from_user_id
+                and str(submission.get("idempotency_key") or "") in target_submission_keys
+            ):
+                if submission.get("status") == "processing" and not submission.get("plugin_id"):
+                    # Drop stale colliding processing reservations instead of violating the
+                    # processing/idempotency_key invariant, preserving quarantine cleanup.
+                    if key := str(
+                        (submission.get("payload") or {}).get("quarantine_key") or ""
+                    ).strip():
+                        self._queue_zip_cleanup(key)
+                    continue
+                submission["idempotency_key"] = ""
             if submission.get("user_id") == from_user_id:
                 submission["user_id"] = to_user_id
+            kept_submissions.append(submission)
+        self.state["submissions"] = kept_submissions
         for comment in self.state["comments"]:
             if comment.get("user_id") == from_user_id:
                 comment["user_id"] = to_user_id
@@ -2819,17 +3159,29 @@ class InMemoryMarketStore(app_grants.MemoryGithubAppStore, plugin_grants.MemoryP
         }
 
     def _normalize_plugin(self, plugin: dict[str, Any]) -> dict[str, Any]:
+        hosting_mode = str(plugin.get("hosting_mode") or "git").strip().lower()
+        if hosting_mode not in {"git", "zip"}:
+            hosting_mode = "git"
+        raw_repo = "" if hosting_mode == "zip" else str(plugin.get("repo") or "")
+        raw_provider = "zip" if hosting_mode == "zip" else str(plugin.get("repo_provider") or "")
+        raw_external_id = "" if hosting_mode == "zip" else str(plugin.get("repo_external_id") or "")
         repo_provider, repo_external_id, normalized_repo = _canonical_repo_fields(
-            str(plugin.get("repo") or ""),
-            str(plugin.get("repo_provider") or ""),
-            str(plugin.get("repo_external_id") or ""),
+            raw_repo, raw_provider, raw_external_id
         )
         return {
             **plugin,
+            "hosting_mode": hosting_mode,
+            "repo": raw_repo,
             "download_count": int(plugin.get("download_count") or 0),
-            "repo_provider": str(plugin.get("repo_provider") or repo_provider),
-            "repo_external_id": str(plugin.get("repo_external_id") or repo_external_id),
-            "normalized_repo": str(plugin.get("normalized_repo") or normalized_repo).lower(),
+            "repo_provider": "zip"
+            if hosting_mode == "zip"
+            else str(plugin.get("repo_provider") or repo_provider),
+            "repo_external_id": ""
+            if hosting_mode == "zip"
+            else str(plugin.get("repo_external_id") or repo_external_id),
+            "normalized_repo": ""
+            if hosting_mode == "zip"
+            else str(plugin.get("normalized_repo") or normalized_repo).lower(),
             "owner_username": str(plugin.get("owner_username") or ""),
             "tags": plugin.get("tags") if isinstance(plugin.get("tags"), list) else [],
             "stars": int(plugin.get("stars") or 0),
@@ -2969,6 +3321,7 @@ class LocalFileMarketStore(InMemoryMarketStore):
             "plugins": [self._normalize_plugin(plugin) for plugin in data.get("plugins", [])],
             "pluginReports": list(data.get("pluginReports", [])),
             "submissions": list(data.get("submissions", [])),
+            "zipQuarantineCleanup": list(data.get("zipQuarantineCleanup", [])),
             "comments": list(data.get("comments", [])),
             "pluginLikes": list(data.get("pluginLikes", [])),
             "pluginDailyViews": deepcopy(data.get("pluginDailyViews", {})),
@@ -3374,6 +3727,15 @@ class LocalFileMarketStore(InMemoryMarketStore):
         with self._persist():
             return super().upsert_options(values)
 
+    def delete_plugin(self, plugin_id: str) -> bool:
+        with self._persist():
+            return super().delete_plugin(plugin_id)
+
+    @contextmanager
+    def _plugin_write(self) -> Iterator[None]:
+        with self._persist():
+            yield
+
     def submit_plugin(
         self, user: dict[str, Any], payload: dict[str, Any], *, submitted_by: str = ""
     ) -> dict[str, Any]:
@@ -3747,6 +4109,7 @@ PLUGIN_COLUMN_KEYS = {
     "desc",
     "author",
     "repo",
+    "hosting_mode",
     "repo_provider",
     "repo_external_id",
     "normalized_repo",
@@ -3802,6 +4165,14 @@ def submission_payload_from_plugin(plugin: dict[str, Any]) -> dict[str, Any]:
 SCHEMA_COMPATIBILITY_SQL = """
 ALTER TABLE IF EXISTS market_notifications
     ADD COLUMN IF NOT EXISTS dedupe_key text;
+ALTER TABLE IF EXISTS market_plugins
+    ADD COLUMN IF NOT EXISTS hosting_mode text NOT NULL DEFAULT 'git' CHECK (hosting_mode IN ('git', 'zip'));
+ALTER TABLE IF EXISTS market_submissions
+    ADD COLUMN IF NOT EXISTS idempotency_key text NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS request_digest text NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS reservation_token text NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS lease_expires_at timestamptz,
+    ADD COLUMN IF NOT EXISTS result_json jsonb;
 """
 
 
@@ -3854,7 +4225,8 @@ CREATE TABLE IF NOT EXISTS market_plugins (
     display_name text NOT NULL,
     desc_text text NOT NULL,
     author text NOT NULL,
-    repo text NOT NULL UNIQUE,
+    repo text NOT NULL,
+    hosting_mode text NOT NULL DEFAULT 'git' CHECK (hosting_mode IN ('git', 'zip')),
     tags jsonb NOT NULL DEFAULT '[]'::jsonb,
     social_link text NOT NULL DEFAULT '',
     owner_user_id text NOT NULL REFERENCES market_users(id) ON DELETE RESTRICT,
@@ -3872,10 +4244,20 @@ CREATE TABLE IF NOT EXISTS market_plugins (
 );
 CREATE INDEX IF NOT EXISTS market_plugins_status_idx ON market_plugins(status, updated_at DESC);
 CREATE INDEX IF NOT EXISTS market_plugins_tags_gin_idx ON market_plugins USING GIN (tags);
+CREATE UNIQUE INDEX IF NOT EXISTS market_plugins_git_repo_key
+    ON market_plugins (repo) WHERE hosting_mode = 'git' AND btrim(repo) <> '';
+CREATE INDEX IF NOT EXISTS idx_market_plugins_hosting_mode ON market_plugins (hosting_mode);
 
 CREATE TABLE IF NOT EXISTS market_submissions (
     id text PRIMARY KEY,
-    plugin_id text NOT NULL REFERENCES market_plugins(id) ON DELETE CASCADE,
+    plugin_id text REFERENCES market_plugins(id) ON DELETE CASCADE,
+    idempotency_key text NOT NULL DEFAULT '',
+    request_digest text NOT NULL DEFAULT '',
+    reservation_token text NOT NULL DEFAULT '',
+    lease_expires_at timestamptz,
+    result_json jsonb,
+    CONSTRAINT market_submissions_plugin_required
+        CHECK (plugin_id IS NOT NULL OR (status = 'processing' AND btrim(idempotency_key) <> '')),
     user_id text NOT NULL REFERENCES market_users(id) ON DELETE CASCADE,
     payload jsonb NOT NULL,
     status text NOT NULL DEFAULT 'pending',
@@ -3883,6 +4265,17 @@ CREATE TABLE IF NOT EXISTS market_submissions (
 );
 CREATE INDEX IF NOT EXISTS market_submissions_status_idx
     ON market_submissions(status, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS market_submissions_user_idempotency_key
+    ON market_submissions (user_id, idempotency_key) WHERE btrim(idempotency_key) <> '';
+
+CREATE TABLE IF NOT EXISTS zip_quarantine_cleanup (
+    quarantine_key text PRIMARY KEY,
+    purpose text NOT NULL DEFAULT 'quarantine' CHECK (purpose IN ('quarantine', 'published')),
+    claimed_at timestamptz,
+    claim_expires_at timestamptz,
+    grace_until timestamptz NOT NULL DEFAULT now() + interval '15 minutes',
+    queued_at timestamptz NOT NULL DEFAULT now()
+);
 
 CREATE TABLE IF NOT EXISTS market_comments (
     id text PRIMARY KEY,
@@ -5279,7 +5672,8 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
             """
             SELECT *
               FROM market_plugins
-             WHERE (status = 'listed' OR (status='pending' AND metadata->>'cdn_enabled'='true'
+             WHERE hosting_mode = 'git'
+               AND (status = 'listed' OR (status='pending' AND metadata->>'cdn_enabled'='true'
                     AND EXISTS (
                       SELECT 1 FROM plugin_cdn_subscriptions s WHERE s.plugin_id=market_plugins.id
                       AND s.generation=COALESCE((metadata->>'cdn_generation')::int,0)
@@ -5433,6 +5827,204 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
         row = await self._pool().fetchrow("SELECT * FROM market_plugins WHERE id = $1", plugin_id)
         return self._plugin_from_record(row) if row else None
 
+    async def reserve_zip_submission(
+        self,
+        user_id: str,
+        key: str,
+        digest: str,
+        *,
+        quarantine_key: str = "",
+        lease_seconds: int = 300,
+    ) -> dict[str, Any] | ZipSubmissionReservation:
+        async with self._pool().acquire() as db, db.transaction():
+            # The advisory lock also serializes first inserts when there is no row to lock.
+            await db.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"zip:{user_id}:{key}"
+            )
+            row = await db.fetchrow(
+                """SELECT id, request_digest, result_json, status, lease_expires_at, payload, plugin_id
+                   FROM market_submissions
+                   WHERE user_id = $1 AND idempotency_key = $2 FOR UPDATE""",
+                user_id,
+                key,
+            )
+            now = await db.fetchval("SELECT now()")
+            expires = now + timedelta(seconds=max(1, lease_seconds))
+            token = uuid.uuid4().hex
+            if row:
+                if (
+                    row["request_digest"] != digest
+                    or row["status"] != "processing"
+                    or row["plugin_id"] is not None
+                    or row["lease_expires_at"] is None
+                    or row["lease_expires_at"] > now
+                ):
+                    return _zip_replay(digest, row["request_digest"], row["result_json"])
+                old_key = row["payload"].get("quarantine_key")
+                if old_key and old_key != quarantine_key:
+                    await db.execute(
+                        """INSERT INTO zip_quarantine_cleanup (quarantine_key)
+                           SELECT $1
+                           WHERE NOT EXISTS (
+                               SELECT 1 FROM plugin_artifacts WHERE quarantine_key = $1
+                           )
+                           ON CONFLICT DO NOTHING""",
+                        old_key,
+                    )
+                submission_id = await db.fetchval(
+                    """UPDATE market_submissions
+                       SET reservation_token=$2, request_digest=$3, payload=$4, lease_expires_at=$5,
+                           result_json=NULL
+                       WHERE id=$1 AND status='processing' AND plugin_id IS NULL
+                         AND lease_expires_at <= now() RETURNING id""",
+                    row["id"],
+                    token,
+                    digest,
+                    {"quarantine_key": quarantine_key},
+                    expires,
+                )
+                if not submission_id:
+                    raise _reservation_lost()
+            else:
+                submission_id = new_id("submission")
+                await db.execute(
+                    """INSERT INTO market_submissions
+                       (id, user_id, idempotency_key, request_digest, status, payload,
+                        lease_expires_at, reservation_token)
+                       VALUES ($1,$2,$3,$4,'processing',$5,$6,$7)""",
+                    submission_id,
+                    user_id,
+                    key,
+                    digest,
+                    {"quarantine_key": quarantine_key},
+                    expires,
+                    token,
+                )
+            return ZipSubmissionReservation(submission_id, token)
+
+    async def record_zip_submission_quarantine(
+        self, reservation: ZipSubmissionReservation, quarantine_key: str
+    ) -> None:
+        saved = await self._pool().fetchval(
+            """UPDATE market_submissions SET payload=$3
+               WHERE id=$1 AND status='processing' AND reservation_token=$2 RETURNING id""",
+            reservation.id,
+            reservation.reservation_token,
+            {"quarantine_key": quarantine_key},
+        )
+        if not saved:
+            raise _reservation_lost()
+
+    async def release_zip_submission(self, reservation: ZipSubmissionReservation) -> None:
+        key = None
+        async with self._pool().acquire() as db, db.transaction():
+            key = await db.fetchval(
+                """DELETE FROM market_submissions
+                   WHERE id=$1 AND status='processing' AND reservation_token=$2
+                   RETURNING payload->>'quarantine_key'""",
+                reservation.id,
+                reservation.reservation_token,
+            )
+        if key:
+            await self.enqueue_zip_cleanup(key)
+
+    async def enqueue_zip_cleanup(self, key: str, purpose: str = "quarantine") -> None:
+        await self._pool().execute(
+            """INSERT INTO zip_quarantine_cleanup (quarantine_key, purpose)
+               VALUES ($1, $2) ON CONFLICT DO NOTHING""",
+            key,
+            purpose,
+        )
+
+    async def pending_zip_cleanup(self) -> list[str]:
+        rows = await self._pool().fetch(
+            "SELECT quarantine_key FROM zip_quarantine_cleanup ORDER BY queued_at LIMIT 8"
+        )
+        return [row["quarantine_key"] for row in rows]
+
+    async def claim_zip_cleanup(self, key: str = "") -> dict[str, Any] | None:
+        row = await self._pool().fetchrow(
+            """WITH candidate AS (
+                   SELECT quarantine_key FROM zip_quarantine_cleanup
+                   WHERE ($1 = '' OR quarantine_key = $1)
+                     AND (claim_expires_at IS NULL OR claim_expires_at <= now())
+                   ORDER BY queued_at LIMIT 1 FOR UPDATE SKIP LOCKED
+               )
+               UPDATE zip_quarantine_cleanup q
+               SET claimed_at=now(), claim_expires_at=now() + interval '5 minutes', queued_at=now()
+               FROM candidate c WHERE q.quarantine_key=c.quarantine_key
+               RETURNING q.*, now() < q.grace_until AS in_grace""",
+            key,
+        )
+        return dict(row) if row else None
+
+    async def finish_zip_cleanup(
+        self, key: str, claimed_at: datetime, *, missing: bool = False
+    ) -> None:
+        action = (
+            "UPDATE zip_quarantine_cleanup SET claimed_at=NULL, claim_expires_at=NULL"
+            if missing
+            else "DELETE FROM zip_quarantine_cleanup"
+        )
+        await self._pool().execute(
+            f"{action} WHERE quarantine_key=$1 AND claimed_at=$2", key, claimed_at
+        )
+
+    @asynccontextmanager
+    async def zip_submission(
+        self,
+        user: dict[str, Any],
+        payload: dict[str, Any],
+        limit: int,
+        reservation: ZipSubmissionReservation | None,
+    ) -> AsyncIterator[tuple[dict[str, Any], asyncpg.Connection]]:
+        async with self._pool().acquire() as db, db.transaction():
+            await db.fetchval("SELECT id FROM market_users WHERE id=$1 FOR UPDATE", user["id"])
+            if reservation and not await db.fetchval(
+                """SELECT id FROM market_submissions
+                   WHERE id=$1 AND status='processing' AND reservation_token=$2 AND user_id=$3
+                   FOR UPDATE""",
+                reservation.id,
+                reservation.reservation_token,
+                user["id"],
+            ):
+                raise _reservation_lost()
+            count = await db.fetchval(
+                """SELECT count(*) FROM market_plugins WHERE owner_user_id=$1
+                   AND hosting_mode='zip' AND status='pending'""",
+                user["id"],
+            )
+            _check_zip_limit(count, limit)
+            plugin = await self._submit_plugin(
+                db, user, payload, first_zip=True, reserved=reservation is not None
+            )
+            yield plugin, db
+
+    async def set_submission_result(
+        self,
+        connection: asyncpg.Connection,
+        reservation: ZipSubmissionReservation,
+        payload: dict[str, Any],
+        result: dict[str, Any],
+    ) -> None:
+        saved = await connection.fetchval(
+            """UPDATE market_submissions
+               SET plugin_id=$3, payload=$4::jsonb || payload, result_json=$5,
+                   status='pending', lease_expires_at=NULL
+               WHERE id=$1 AND status='processing' AND reservation_token=$2 RETURNING id""",
+            reservation.id,
+            reservation.reservation_token,
+            result["plugin"]["id"],
+            payload,
+            result,
+        )
+        if not saved:
+            raise _reservation_lost()
+
+    async def delete_plugin(self, plugin_id: str) -> bool:
+        result = await self._pool().execute("DELETE FROM market_plugins WHERE id=$1", plugin_id)
+        return result.endswith(" 1")
+
     async def get_plugin_by_author(self, username: str, name: str) -> dict[str, Any] | None:
         row = await self._pool().fetchrow(
             """
@@ -5472,6 +6064,8 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
                 payload["name"],
             )
         if existing:
+            if existing["hosting_mode"] != (payload.get("hosting_mode") or "git"):
+                raise PluginIdentityConflict("插件托管方式不一致")
             if existing["owner_user_id"] != user["id"]:
                 raise PermissionError("plugin_owner_mismatch")
             _, _, existing_repo_key = _canonical_repo_fields(
@@ -5480,7 +6074,11 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
             _, _, payload_repo_key = _canonical_repo_fields(
                 str(payload.get("normalized_repo") or payload.get("repo") or "")
             )
-            if existing_repo_key != payload_repo_key:
+            if (
+                existing.get("hosting_mode", "git") == "git"
+                and str(payload.get("hosting_mode") or "git") == "git"
+                and existing_repo_key != payload_repo_key
+            ):
                 raise PluginIdentityConflict("该用户名下的插件名已关联其他仓库")
             return existing["id"]
         plugin_id = payload.get("id") or payload["name"]
@@ -5492,10 +6090,24 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
         row = await self._pool().fetchrow("SELECT * FROM market_comments WHERE id = $1", comment_id)
         return self._comment_from_record(row) if row else None
 
-    @plugin_identity_write
     async def submit_plugin(
         self, user: dict[str, Any], payload: dict[str, Any], *, submitted_by: str = ""
     ) -> dict[str, Any]:
+        async with self._pool().acquire() as db, db.transaction():
+            return await self._submit_plugin(db, user, payload, submitted_by=submitted_by)
+
+    @plugin_identity_write
+    async def _submit_plugin(
+        self,
+        connection: asyncpg.Connection,
+        user: dict[str, Any],
+        payload: dict[str, Any],
+        *,
+        submitted_by: str = "",
+        first_zip: bool = False,
+        reserved: bool = False,
+    ) -> dict[str, Any]:
+        payload = _hosting_payload(payload)
         metadata = plugin_metadata_from_payload(payload)
         explicit_version_updated_at = _parse_utc_timestamp(payload.get("version_updated_at"))
         repo_provider, repo_external_id, normalized_repo = _canonical_repo_fields(
@@ -5509,98 +6121,105 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
             or user.get("internal_username")
             or ""
         )
-        async with self._pool().acquire() as connection:
-            async with connection.transaction():
-                plugin_id = await self._plugin_registration_id(connection, user, payload)
-                submitted_category = str(payload.get("category") or "").strip()
-                submitted_category_source = str(payload.get("category_source") or "user")
-                row = await connection.fetchrow(
-                    """
-                    INSERT INTO market_plugins (
-                        id, name, display_name, desc_text, author, repo,
-                        repo_provider, repo_external_id, normalized_repo,
-                        tags, social_link,
-                        owner_user_id, owner_github_login, owner_username, status, stars, likes,
-                        comments_count, metadata, category, category_source, repo_version,
-                        version_updated_at
-                    )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14,
-                            'pending', 0, 0, 0, $15::jsonb, $16, $17, $18,
-                            COALESCE($19::timestamptz, now()))
-                    ON CONFLICT (id) DO UPDATE
-                       SET name = EXCLUDED.name,
-                           display_name = EXCLUDED.display_name,
-                           desc_text = EXCLUDED.desc_text,
-                           author = EXCLUDED.author,
-                           repo = EXCLUDED.repo,
-                           repo_provider = COALESCE(NULLIF(EXCLUDED.repo_provider, ''), market_plugins.repo_provider),
-                           repo_external_id = COALESCE(NULLIF(EXCLUDED.repo_external_id, ''), market_plugins.repo_external_id),
-                           normalized_repo = COALESCE(NULLIF(EXCLUDED.normalized_repo, ''), market_plugins.normalized_repo),
-                           tags = EXCLUDED.tags,
-                           social_link = EXCLUDED.social_link,
-                           category = COALESCE(NULLIF($20, ''), market_plugins.category),
-                           category_source = CASE
-                               WHEN NULLIF($20, '') IS NOT NULL THEN $17
-                               ELSE market_plugins.category_source
-                           END,
-                           repo_version = COALESCE(NULLIF(EXCLUDED.repo_version, ''), market_plugins.repo_version),
-                           version_updated_at = CASE
-                               WHEN $19::timestamptz IS NOT NULL THEN $19::timestamptz
-                               WHEN NULLIF(EXCLUDED.repo_version, '') IS NOT NULL
-                                    AND market_plugins.repo_version IS DISTINCT FROM EXCLUDED.repo_version
-                               THEN now()
-                               ELSE market_plugins.version_updated_at
-                           END,
-                           metadata = EXCLUDED.metadata ||
-                               CASE WHEN market_plugins.metadata ? 'cdn_enabled'
-                                    THEN jsonb_build_object(
-                                        'cdn_enabled', market_plugins.metadata->'cdn_enabled',
-                                        'cdn_generation', COALESCE(market_plugins.metadata->'cdn_generation', '0'::jsonb),
-                                        'cdn_whitelist', COALESCE(market_plugins.metadata->'cdn_whitelist', 'false'::jsonb))
-                                    ELSE '{}'::jsonb END,
-                           updated_at = now()
-                     WHERE market_plugins.owner_user_id = EXCLUDED.owner_user_id
-                    RETURNING *
-                    """,
-                    plugin_id,
-                    payload["name"],
-                    payload.get("display_name") or "",
-                    payload["desc"],
-                    payload["author"],
-                    payload["repo"],
-                    repo_provider,
-                    repo_external_id,
-                    normalized_repo,
-                    payload.get("tags", []),
-                    payload.get("social_link", ""),
-                    user["id"],
-                    user.get("github_login", ""),
-                    owner_username,
-                    metadata,
-                    submitted_category or "other",
-                    submitted_category_source,
-                    payload.get("repo_version") or payload.get("version") or "",
-                    explicit_version_updated_at,
-                    submitted_category,
-                )
-                if not row:
-                    raise PermissionError("plugin_owner_mismatch")
-                await connection.execute(
-                    """
-                    INSERT INTO market_submissions (id, plugin_id, user_id, payload, status)
-                    VALUES ($1, $2, $3, $4::jsonb, 'pending')
-                    """,
-                    new_id("submission"),
-                    plugin_id,
-                    submitted_by or user["id"],
-                    payload,
-                )
-                return self._plugin_from_record(row)
+        plugin_id = await self._plugin_registration_id(connection, user, payload)
+        if first_zip and await connection.fetchval(
+            "SELECT 1 FROM market_plugins WHERE id=$1", plugin_id
+        ):
+            raise PluginIdentityConflict("该用户名下已存在同名插件")
+        submitted_category = str(payload.get("category") or "").strip()
+        submitted_category_source = str(payload.get("category_source") or "user")
+        row = await connection.fetchrow(
+            """
+            INSERT INTO market_plugins (
+                id, name, display_name, desc_text, author, repo,
+                repo_provider, repo_external_id, normalized_repo,
+                tags, social_link,
+                owner_user_id, owner_github_login, owner_username, status, stars, likes,
+                comments_count, metadata, category, category_source, repo_version,
+                version_updated_at, hosting_mode
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14,
+                    'pending', 0, 0, 0, $15::jsonb, $16, $17, $18,
+                    COALESCE($19::timestamptz, now()), $21)
+            ON CONFLICT (id) DO UPDATE
+               SET name = EXCLUDED.name,
+                   display_name = EXCLUDED.display_name,
+                   desc_text = EXCLUDED.desc_text,
+                   author = EXCLUDED.author,
+                   repo = EXCLUDED.repo,
+                   hosting_mode = EXCLUDED.hosting_mode,
+                   repo_provider = COALESCE(NULLIF(EXCLUDED.repo_provider, ''), market_plugins.repo_provider),
+                   repo_external_id = CASE WHEN EXCLUDED.hosting_mode='zip' THEN '' ELSE COALESCE(NULLIF(EXCLUDED.repo_external_id, ''), market_plugins.repo_external_id) END,
+                   normalized_repo = CASE WHEN EXCLUDED.hosting_mode='zip' THEN '' ELSE COALESCE(NULLIF(EXCLUDED.normalized_repo, ''), market_plugins.normalized_repo) END,
+                   tags = EXCLUDED.tags,
+                   social_link = EXCLUDED.social_link,
+                   category = COALESCE(NULLIF($20, ''), market_plugins.category),
+                   category_source = CASE
+                       WHEN NULLIF($20, '') IS NOT NULL THEN $17
+                       ELSE market_plugins.category_source
+                   END,
+                   repo_version = COALESCE(NULLIF(EXCLUDED.repo_version, ''), market_plugins.repo_version),
+                   version_updated_at = CASE
+                       WHEN $19::timestamptz IS NOT NULL THEN $19::timestamptz
+                       WHEN NULLIF(EXCLUDED.repo_version, '') IS NOT NULL
+                            AND market_plugins.repo_version IS DISTINCT FROM EXCLUDED.repo_version
+                       THEN now()
+                       ELSE market_plugins.version_updated_at
+                   END,
+                   metadata = EXCLUDED.metadata ||
+                       CASE WHEN market_plugins.metadata ? 'cdn_enabled'
+                            THEN jsonb_build_object(
+                                'cdn_enabled', market_plugins.metadata->'cdn_enabled',
+                                'cdn_generation', COALESCE(market_plugins.metadata->'cdn_generation', '0'::jsonb),
+                                'cdn_whitelist', COALESCE(market_plugins.metadata->'cdn_whitelist', 'false'::jsonb))
+                            ELSE '{}'::jsonb END,
+                   updated_at = now()
+             WHERE market_plugins.owner_user_id = EXCLUDED.owner_user_id
+            RETURNING *
+            """,
+            plugin_id,
+            payload["name"],
+            payload.get("display_name") or "",
+            payload["desc"],
+            payload["author"],
+            payload["repo"],
+            repo_provider,
+            repo_external_id,
+            normalized_repo,
+            payload.get("tags", []),
+            payload.get("social_link", ""),
+            user["id"],
+            user.get("github_login", ""),
+            owner_username,
+            metadata,
+            submitted_category or "other",
+            submitted_category_source,
+            payload.get("repo_version") or payload.get("version") or "",
+            explicit_version_updated_at,
+            submitted_category,
+            payload.get("hosting_mode") or "git",
+        )
+        if not row:
+            raise PermissionError("plugin_owner_mismatch")
+        if reserved:
+            return self._plugin_from_record(row)
+        await connection.execute(
+            """
+            INSERT INTO market_submissions (id, plugin_id, user_id, payload, status)
+            VALUES ($1, $2, $3, $4::jsonb, 'pending')
+            """,
+            new_id("submission"),
+            plugin_id,
+            submitted_by or user["id"],
+            payload,
+        )
+        return self._plugin_from_record(row)
 
     @plugin_identity_write
     async def register_plugin(
         self, user: dict[str, Any], payload: dict[str, Any]
     ) -> dict[str, Any]:
+        payload = _hosting_payload(payload)
         metadata = plugin_metadata_from_payload(payload)
         explicit_version_updated_at = _parse_utc_timestamp(payload.get("version_updated_at"))
         repo_provider, repo_external_id, normalized_repo = _canonical_repo_fields(
@@ -5625,13 +6244,18 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
                         tags, social_link,
                         owner_user_id, owner_github_login, owner_username, status, stars, likes,
                         comments_count, metadata, category, category_source, repo_version,
-                        version_updated_at
+                        version_updated_at, hosting_mode
                     )
                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14,
                             'pending', 0, 0, 0, $15::jsonb, $16, $17, $18,
-                            COALESCE($19::timestamptz, now()))
-                    ON CONFLICT (id) DO UPDATE SET id = market_plugins.id
+                            COALESCE($19::timestamptz, now()), $20)
+                    ON CONFLICT (id) DO UPDATE SET
+                        repo = CASE WHEN EXCLUDED.hosting_mode='zip' THEN '' ELSE market_plugins.repo END,
+                        repo_provider = CASE WHEN EXCLUDED.hosting_mode='zip' THEN 'zip' ELSE market_plugins.repo_provider END,
+                        normalized_repo = CASE WHEN EXCLUDED.hosting_mode='zip' THEN '' ELSE market_plugins.normalized_repo END,
+                        repo_external_id = CASE WHEN EXCLUDED.hosting_mode='zip' THEN '' ELSE market_plugins.repo_external_id END
                       WHERE market_plugins.owner_user_id = EXCLUDED.owner_user_id
+                        AND market_plugins.hosting_mode = EXCLUDED.hosting_mode
                     RETURNING *
                     """,
                     plugin_id,
@@ -5653,6 +6277,7 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
                     payload.get("category_source") or "user",
                     payload.get("version", ""),
                     explicit_version_updated_at,
+                    payload.get("hosting_mode") or "git",
                 )
                 if not row:
                     raise PermissionError("plugin_owner_mismatch")
@@ -5821,6 +6446,11 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
                 if not row:
                     return None
                 current = self._plugin_from_record(row)
+                if current.get("hosting_mode") == "zip":
+                    for field in ("name", "author"):
+                        value = clean_patch.get(field)
+                        if value and str(value) != str(current.get(field) or ""):
+                            raise PluginIdentityConflict("纯 ZIP 插件的登记身份不能修改")
                 if cdn_observation and not cdn_observation.matches(current):
                     return current
                 if is_stale_observation(current, clean_patch, "github_sync_fetched_at"):
@@ -6385,6 +7015,42 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
                 )
                 await connection.execute(
                     "UPDATE market_plugins SET moderated_by = $2 WHERE moderated_by = $1",
+                    from_user_id,
+                    to_user_id,
+                )
+                await connection.execute(
+                    """WITH deleted AS (
+                           DELETE FROM market_submissions source
+                           WHERE source.user_id = $1
+                             AND source.status = 'processing'
+                             AND source.plugin_id IS NULL
+                             AND btrim(source.idempotency_key) <> ''
+                             AND EXISTS (
+                                 SELECT 1 FROM market_submissions target
+                                 WHERE target.user_id = $2
+                                   AND target.idempotency_key = source.idempotency_key
+                             )
+                           RETURNING payload->>'quarantine_key' AS quarantine_key
+                       )
+                       INSERT INTO zip_quarantine_cleanup (quarantine_key, purpose)
+                       SELECT quarantine_key, 'quarantine'
+                       FROM deleted
+                       WHERE COALESCE(btrim(quarantine_key), '') <> ''
+                       ON CONFLICT DO NOTHING""",
+                    from_user_id,
+                    to_user_id,
+                )
+                await connection.execute(
+                    """UPDATE market_submissions source
+                       SET idempotency_key = ''
+                       WHERE source.user_id = $1
+                         AND source.plugin_id IS NOT NULL
+                         AND btrim(source.idempotency_key) <> ''
+                         AND EXISTS (
+                             SELECT 1 FROM market_submissions target
+                             WHERE target.user_id = $2
+                               AND target.idempotency_key = source.idempotency_key
+                         )""",
                     from_user_id,
                     to_user_id,
                 )

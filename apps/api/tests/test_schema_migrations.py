@@ -175,6 +175,7 @@ def test_artifact_foundation_migration_declares_required_schema() -> None:
         "20261219_028_author_rereview_modes",
         "20261225_029_pyright_and_review_extensions",
         "20261226_030_worker_idle_perf_and_storage_revision",
+        "20261226_031_zip_plugin_hosting",
     ]
     sql = migrations[0].sql
     for table in (
@@ -191,6 +192,22 @@ def test_artifact_foundation_migration_declares_required_schema() -> None:
         assert f"ADD COLUMN IF NOT EXISTS {column}" in sql
     assert "plugin_artifacts_published_version_idx" in sql
     assert "market_plugins_current_artifact_fk" in sql
+
+
+def test_zip_plugin_hosting_migration_declares_conditional_git_identity() -> None:
+    migration = discover_schema_migrations()[-1]
+    assert migration.version == "20261226_031_zip_plugin_hosting"
+    sql = migration.sql
+    assert "ADD COLUMN IF NOT EXISTS hosting_mode" in sql
+    assert "DROP CONSTRAINT IF EXISTS market_plugins_repo_key" in sql
+    for schema in (SCHEMA_SQL, sql):
+        assert "CHECK (hosting_mode IN ('git', 'zip'))" in schema
+        assert "market_plugins_git_repo_key" in schema
+        assert "hosting_mode = 'git' AND btrim(repo) <> ''" in schema
+        assert "idx_market_plugins_hosting_mode" in schema
+        assert "market_submissions_user_idempotency_key" in schema
+        assert "(user_id, idempotency_key) WHERE btrim(idempotency_key) <> ''" in schema
+    assert "idx_market_plugins_hosting_mode" in sql
 
 
 def test_artifact_advanced_review_migration_declares_required_schema() -> None:
@@ -349,6 +366,7 @@ async def run_artifact_migrations(database_url: str) -> None:
             "20261219_028_author_rereview_modes",
             "20261225_029_pyright_and_review_extensions",
             "20261226_030_worker_idle_perf_and_storage_revision",
+            "20261226_031_zip_plugin_hosting",
         ]
         assert second == []
         table_names = await connection.fetch(
@@ -681,7 +699,7 @@ def test_pyright_review_extensions_migration_029_widens_only_run_types() -> None
 
 def test_worker_idle_perf_migration_030_declares_revision_trigger_and_indexes() -> None:
     migrations = discover_schema_migrations()
-    migration = migrations[-1]
+    migration = migrations[-2]
 
     assert migration.version == "20261226_030_worker_idle_perf_and_storage_revision"
     sql = migration.sql

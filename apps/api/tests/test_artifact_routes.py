@@ -575,11 +575,11 @@ def test_admin_can_idempotently_request_artifact_changes(tmp_path: Path) -> None
             "/v1/plugins/registrations",
             headers=owner_headers,
             json={
-                "name": "astrbot_plugin_changes",
+                "name": "astrbot_plugin_demo",
                 "display_name": "Changes",
                 "desc": "Request changes fixture",
                 "author": "Alice",
-                "repo": "https://github.com/alice/astrbot_plugin_changes",
+                "repo": "https://github.com/alice/astrbot_plugin_demo",
             },
         ).json()["plugin"]
         submitted = client.post(

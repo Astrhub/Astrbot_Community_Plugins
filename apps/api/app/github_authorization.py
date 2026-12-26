@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Awaitable, Callable
+import tempfile
+from pathlib import Path
 from datetime import UTC, datetime
 from typing import Any, Mapping
 from urllib.parse import quote, urlsplit
@@ -1073,12 +1075,70 @@ async def verify_publication_access(
     if not artifact:
         raise auth_error(404, "artifact_not_found", "插件版本不存在")
     proof = (artifact.get("submitted_by_snapshot") or {}).get("repository_authorization")
-    if not proof:
+    if not proof and artifact.get("hosting_mode") != "zip":
         raise auth_error(403, "github_authorization_required", "该版本缺少仓库权限凭据")
+
     store = request.app.state.store
     settings = await runtime_github_app_settings(request.app)
     user = await store_call(store, "get_user_by_id", artifact.get("submitted_by"))
     plugin = await store_call(store, "get_plugin", artifact["plugin_id"])
+    if plugin and plugin.get("hosting_mode") == "zip":
+        if not user:
+            raise auth_error(403, "plugin_owner_changed", "提交账号已不存在")
+        if plugin.get("status") in {"deleted", "banned", "blocked", "rejected"} and not is_admin(
+            user
+        ):
+            raise auth_error(403, "plugin_unavailable", "插件当前不可发布")
+        if not cdn_enabled(plugin):
+            raise auth_error(409, "cdn_disabled_or_changed", "纯 ZIP 插件必须保持 CDN 开启")
+        if artifact.get("review_status") != "approved":
+            raise auth_error(403, "cdn_authorization_required", "缺少有效的插件包批准记录")
+        if str(artifact.get("submitted_by") or "") != str(user.get("id") or ""):
+            raise auth_error(403, "plugin_owner_changed", "提交身份已变化")
+        zip_proof = proof or {}
+        actor_id = str(user["id"])
+        if (
+            zip_proof.get("mode") != "zip"
+            or zip_proof.get("user_id") != actor_id
+            or zip_proof.get("acting_user_id") != actor_id
+        ):
+            raise auth_error(403, "plugin_owner_changed", "提交身份已变化")
+        if (actor_id != plugin["owner_user_id"]) != bool(zip_proof.get("management_grant_id")):
+            raise auth_error(403, "plugin_management_grant_revoked", "协管授权已失效")
+        if str(zip_proof.get("plugin_owner_user_id") or "") != str(
+            plugin.get("owner_user_id") or ""
+        ):
+            raise auth_error(403, "plugin_owner_changed", "插件维护者已变化，需要重新提交")
+        await require_active_delegated_grant(store, plugin, zip_proof)
+        review_snapshot = (artifact.get("submitted_by_snapshot") or {}).get("review_snapshot") or {}
+        if review_snapshot.get("tree_sha256") not in {
+            None,
+            "",
+            artifact.get("tree_sha256"),
+        } or review_snapshot.get("cdn_generation") not in {None, "", cdn_generation(plugin)}:
+            raise auth_error(409, "artifact_identity_changed", "送审快照摘要或 CDN 代次已变化")
+        if review_snapshot.get("archive_sha256") not in {None, "", artifact.get("archive_sha256")}:
+            raise auth_error(409, "artifact_identity_changed", "送审快照与当前插件包不一致")
+        if not artifact.get("archive_sha256") or int(artifact.get("size_bytes") or 0) <= 0:
+            raise auth_error(409, "artifact_identity_changed", "隔离包摘要或大小无效")
+        storage = getattr(request.app.state.artifact_runtime, "storage", None)
+        if storage is None:
+            raise auth_error(503, "artifact_storage_unavailable", "插件包存储尚未配置")
+        with tempfile.TemporaryDirectory(prefix="zip-publication-auth-") as directory:
+            stored = await storage.download_quarantine(
+                str(artifact.get("quarantine_key") or ""),
+                Path(directory) / "source.zip",
+            )
+        if stored.sha256 != artifact.get("archive_sha256") or stored.size_bytes != int(
+            artifact.get("size_bytes") or 0
+        ):
+            raise auth_error(409, "artifact_identity_changed", "隔离包摘要或大小已变化")
+        return {
+            "artifact_id": artifact_id,
+            "archive_sha256": artifact["archive_sha256"],
+            "repo": "",
+            "owner_user_id": str(plugin["owner_user_id"]),
+        }
     if (
         not user
         or not plugin

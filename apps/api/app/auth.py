@@ -95,7 +95,18 @@ async def resolve_plugin_management_access(
     if not user or not plugin or not user.get("id"):
         return PluginManagementAccess("none")
     if allow_admin and is_admin(user):
-        return PluginManagementAccess("admin")
+        owner_id = str(plugin.get("owner_user_id") or "")
+        plugin_id = str(plugin.get("id") or "")
+        grant = None
+        if owner_id and plugin_id:
+            grant = await _call_store(
+                store,
+                "find_active_plugin_management_grant",
+                str(user["id"]),
+                owner_user_id=owner_id,
+                plugin_id=plugin_id,
+            )
+        return PluginManagementAccess("admin", grant)
     if plugin.get("owner_user_id") == user.get("id"):
         return PluginManagementAccess("owner")
     owner_id = str(plugin.get("owner_user_id") or "")

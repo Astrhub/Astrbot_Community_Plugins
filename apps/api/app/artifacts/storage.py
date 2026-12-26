@@ -103,12 +103,21 @@ class ArtifactStorage(Protocol):
         """Copy a quarantine archive to its published key if absent, checking its SHA-256 and size."""
 
     async def publish_verified_file(
-        self, path: Path, published_key: str, expected_sha256: str, size_bytes: int
+        self,
+        path: Path,
+        published_key: str,
+        expected_sha256: str,
+        size_bytes: int,
+        *,
+        content_type: str = "application/zip",
     ) -> StoredObject:
-        """Publish a local file without overwriting the key and verify its size and SHA-256."""
+        """Publish a bounded local file without overwriting the key."""
 
     async def stat_published(self, key: str) -> StoredObject | None:
         """Return the published object's size and SHA-256, or None if it is absent."""
+
+    async def read_published(self, key: str, max_bytes: int, expected_sha256: str = "") -> bytes:
+        """Read a bounded published object after verifying its optional digest."""
 
     async def delete_quarantine(self, key: str) -> None:
         """Delete the quarantine archive at the given key."""
@@ -404,7 +413,13 @@ class ObjectArtifactStorage:
         return StoredObject(key=stored.key, size_bytes=stored.size_bytes, sha256=stored.sha256)
 
     async def publish_verified_file(
-        self, path: Path, published_key: str, expected_sha256: str, size_bytes: int
+        self,
+        path: Path,
+        published_key: str,
+        expected_sha256: str,
+        size_bytes: int,
+        *,
+        content_type: str = "application/zip",
     ) -> StoredObject:
         if not isinstance(size_bytes, int) or isinstance(size_bytes, bool) or size_bytes < 0:
             raise ArtifactStorageError(
@@ -428,7 +443,7 @@ class ObjectArtifactStorage:
                 namespace=self._published_namespace,
                 key=published_key,
                 data=chunks(),
-                content_type="application/zip",
+                content_type=content_type,
                 max_bytes=size_bytes,
                 expected_sha256=expected_sha256,
                 if_absent=True,
@@ -452,6 +467,22 @@ class ObjectArtifactStorage:
         if stored is None:
             return None
         return StoredObject(key=stored.key, size_bytes=stored.size_bytes, sha256=stored.sha256)
+
+    async def read_published(self, key: str, max_bytes: int, expected_sha256: str = "") -> bytes:
+        if not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes < 0:
+            raise ArtifactStorageError(
+                "invalid_read_limit", "Published object read limit is invalid"
+            )
+        try:
+            return await self.object_storage.read_object(
+                purpose=StoragePurpose.ARTIFACT_PUBLISHED,
+                namespace=self._published_namespace,
+                key=key,
+                max_bytes=max_bytes,
+                expected_sha256=expected_sha256,
+            )
+        except ObjectStorageError as exc:
+            raise ArtifactStorageError(exc.code, str(exc), retryable=exc.retryable) from exc
 
     async def delete_quarantine(self, key: str) -> None:
         try:

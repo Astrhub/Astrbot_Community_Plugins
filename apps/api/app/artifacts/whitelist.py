@@ -18,6 +18,7 @@ from .archive import (
     normalize_supported_git_repo,
     normalize_version,
 )
+from .zip_precheck import build_upload_precheck_options
 
 
 class WhitelistPublicationError(ValueError):
@@ -196,11 +197,12 @@ def inspect_whitelist_archive(
             raise PrecheckError("sha256_mismatch", "隔离包 SHA-256 与提交记录不一致")
     result = prechecker.inspect(
         path,
-        expected_repo=artifact["source_repo"],
         expected_release_tag=artifact_release_tag(artifact),
-        strict_root=artifact.get("source_type") == "upload",
-        expected_name=str(artifact.get("plugin_name") or ""),
-        max_plugin_tags=max_plugin_tags,
+        **build_upload_precheck_options(
+            artifact,
+            source_type=str(artifact.get("source_type") or ""),
+            max_plugin_tags=max_plugin_tags,
+        ),
     )
     if normalize_version(repo_version) != result.normalized_version:
         raise PrecheckError("repo_version_changed", "包内版本与仓库版本不一致")

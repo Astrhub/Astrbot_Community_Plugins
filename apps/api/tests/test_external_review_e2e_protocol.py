@@ -450,6 +450,7 @@ class E2EHarness:
         main_source: str = "print('safe')\n",
         existing_plugin_id: str | None = None,
         extra_files: dict[str, bytes | str] | None = None,
+        expected_upload_status: int = 202,
     ) -> tuple[dict[str, Any], dict[str, Any], bytes]:
         repo_url = f"https://github.com/{OWNER_LOGIN}/{plugin_name}"
         zip_bytes = _build_plugin_zip(
@@ -487,7 +488,9 @@ class E2EHarness:
                 f"/v1/plugins/{plugin['id']}/artifacts/upload",
                 files={"file": ("plugin.zip", zip_bytes, "application/zip")},
             )
-            assert up.status_code == 202, up.text
+            assert up.status_code == expected_upload_status, up.text
+            if expected_upload_status != 202:
+                return plugin, up.json(), zip_bytes
             return plugin, up.json()["artifact"], zip_bytes
 
     async def run_jobs_until_idle(
@@ -972,6 +975,7 @@ def test_e2e_migrations_idempotent_and_legacy_read_only_compatibility(
                 "20261219_028_author_rereview_modes",
                 "20261225_029_pyright_and_review_extensions",
                 "20261226_030_worker_idle_perf_and_storage_revision",
+                "20261226_031_zip_plugin_hosting",
             ]
             # First upgrade schema up to 026 and seed legacy records.
             applied_pre = await apply_schema_migrations(
@@ -1099,12 +1103,13 @@ def test_e2e_migrations_idempotent_and_legacy_read_only_compatibility(
                 """
             )
 
-            # Incremental upgrade to 027 through 030, then verify full repeat idempotency.
+            # Upgrade through 031, then verify full repeat idempotency.
             assert await apply_schema_migrations(admin_conn, migrations) == [
                 "20261219_027_external_review_requests",
                 "20261219_028_author_rereview_modes",
                 "20261225_029_pyright_and_review_extensions",
                 "20261226_030_worker_idle_perf_and_storage_revision",
+                "20261226_031_zip_plugin_hosting",
             ]
             assert await apply_schema_migrations(admin_conn, migrations) == []
             assert await apply_schema_migrations(admin_conn) == []

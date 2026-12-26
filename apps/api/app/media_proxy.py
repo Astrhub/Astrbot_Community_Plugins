@@ -7,6 +7,7 @@ import hashlib
 import inspect
 import json
 import logging
+import re
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -15,6 +16,7 @@ from urllib.parse import unquote, urlsplit
 import httpx
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 
+from .artifacts.storage import ArtifactStorageError
 from .auth import resolve_plugin_management_access
 from .git_sources.models import GitSourceError, parse_repository_ref
 from .git_sources.registry import get_provider_adapter
@@ -236,7 +238,13 @@ def build_media_proxy_router(
             user = await current_user_fn(request)
             access = await resolve_plugin_management_access(store, user, plugin)
             if access.role == "none":
-                raise HTTPException(404, {"error": "Plugin not found"})
+                raise HTTPException(
+                    404,
+                    {"error": "Plugin not found"},
+                    headers={"Cache-Control": "private, no-store"},
+                )
+        if plugin.get("hosting_mode") == "zip":
+            return plugin, None
         try:
             ref = parse_repository_ref(str(plugin.get("repo") or ""))
         except GitSourceError as exc:
@@ -262,6 +270,52 @@ def build_media_proxy_router(
         cache_control = (
             "public, max-age=3600" if plugin.get("status") == "listed" else "private, no-store"
         )
+        if plugin.get("hosting_mode") == "zip":
+            key = str(plugin.get("logo_object_key") or "")
+            match = re.fullmatch(
+                rf"plugin-assets/{re.escape(plugin_id)}/logo/(?:[A-Za-z0-9_-]+/)?([0-9a-f]{{24}})\.(png|jpg|webp)",
+                key,
+            )
+            expected_sha256 = str(plugin.get("logo_sha256") or "")
+            storage = getattr(request.app.state.artifact_runtime, "storage", None)
+            if (
+                not match
+                or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256)
+                or expected_sha256[:24] != (match[1] if match else "")
+                or storage is None
+            ):
+                raise HTTPException(
+                    404,
+                    {"error": "Plugin logo not found"},
+                    headers={"Cache-Control": "private, no-store"},
+                )
+            try:
+                raw = await storage.read_published(
+                    key,
+                    MAX_LOGO_BYTES,
+                    expected_sha256,
+                )
+            except ArtifactStorageError as exc:
+                raise HTTPException(
+                    404,
+                    {"error": "Plugin logo not found"},
+                    headers={"Cache-Control": "private, no-store"},
+                ) from exc
+            mime = detect_safe_image_mime(raw)
+            digest = hashlib.sha256(raw).hexdigest()
+            if (
+                digest[:24] != match[1]
+                or digest != expected_sha256
+                or mime != {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}[match[2]]
+            ):
+                raise HTTPException(
+                    404,
+                    {"error": "Plugin logo not found"},
+                    headers={"Cache-Control": "private, no-store"},
+                )
+            etag = f'W/"{digest[:24]}"'
+            return _image_response(request, raw, mime, etag, cache_control=cache_control)
+
         key = _cache_key(
             "logo", str(plugin["id"]), ref.normalized_repo, str(plugin.get("logo") or "")
         )
@@ -306,6 +360,12 @@ def build_media_proxy_router(
         path: str = Query(..., min_length=1, max_length=512),
     ) -> Response:
         plugin, ref = await _visible_overseas_plugin(request, plugin_id)
+        if plugin.get("hosting_mode") == "zip":
+            raise HTTPException(
+                404,
+                {"error": "Plugin README asset not found"},
+                headers={"Cache-Control": "private, no-store"},
+            )
         normalized_path = normalize_asset_path(path)
         cache_control = (
             "public, max-age=3600" if plugin.get("status") == "listed" else "private, no-store"

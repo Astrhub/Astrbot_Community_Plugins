@@ -365,15 +365,22 @@ def build_external_review_request_record(
         ),
     )
 
+    is_zip_upload = plugin.get("hosting_mode") == "zip" or (
+        artifact.get("source_type") == "upload" and not str(artifact.get("source_repo") or "")
+    )
     metadata = PluginMetadata(
         name=plugin_id,
         display_name=str(raw_meta.get("display_name") or plugin.get("display_name") or "")[:120],
         desc=str(raw_meta.get("desc") or plugin.get("desc") or "")[:500],
         version=version,
         author=str(raw_meta.get("author") or plugin.get("author") or "")[:120],
-        repo=str(raw_meta.get("repo") or plugin.get("repo") or artifact.get("source_repo") or "")[
-            :500
-        ],
+        repo=(
+            ""
+            if is_zip_upload
+            else str(
+                raw_meta.get("repo") or plugin.get("repo") or artifact.get("source_repo") or ""
+            )[:500]
+        ),
         astrbot_version=(
             str(raw_meta.get("astrbot_version") or "")[:128]
             if isinstance(raw_meta.get("astrbot_version"), str)

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
+import unicodedata
 import re
 import tempfile
 import uuid
@@ -10,7 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, NoReturn
 
-from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Response, UploadFile
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import ValidationError
 from python_multipart.exceptions import MultipartParseError
 from starlette.datastructures import UploadFile as StarletteUploadFile
@@ -22,9 +24,16 @@ from ..auth import PluginManagementAccess, is_admin, is_core_admin, resolve_plug
 from ..config import Settings
 from ..github_authorization import require_plugin_repository_access, require_repository_access
 from ..github_app_recheck import store_call
-from ..oauth_identities import has_submission_authorization, is_developer_tier, resolve_account_tier
+from ..oauth_identities import (
+    can_submit_zip_plugin,
+    has_submission_authorization,
+    is_developer_tier,
+    resolve_account_tier,
+)
+from ..plugin_identity import PluginIdentityConflict
+from ..store import ZipSubmissionConflict
 from ..plugin_name import PLUGIN_NAME_INVALID_MESSAGE, is_valid_plugin_name
-from .archive import ArchivePrechecker, PrecheckError, normalize_supported_git_repo
+from .archive import PrecheckError, normalize_supported_git_repo
 from .author_rereview import request_author_rereview, request_author_upload_rereview
 from .comments import ReviewCommentError
 from .content import ArtifactContentError
@@ -96,6 +105,7 @@ from .service import (
     public_review_decision,
 )
 from .storage import ArtifactStorageError
+from .zip_precheck import ZipPrecheckFailure, inspect_zip_upload
 
 ZIP_FILENAME_PATTERN = re.compile(r"\.zip$", re.IGNORECASE)
 PRIVATE_READ_HEADERS = {
@@ -151,6 +161,7 @@ def build_artifact_router(
                 artifact_id,
                 payload.idempotency_key,
                 mode=payload.mode,
+                max_plugin_tags=(await runtime_settings_for_app(request.app)).max_plugin_tags,
             )
         except Exception as exc:
             _raise_artifact_error(exc)
@@ -328,90 +339,174 @@ def build_artifact_router(
             plugin: dict[str, Any] = {}
             if plugin_id:
                 plugin, _ = await _managed_plugin(request, plugin_id, user)
-            zip_hosted = not plugin or plugin.get("hosting_mode") == "zip"
             settings = await runtime_settings_for_app(request.app)
-            report = await asyncio.to_thread(
-                ArchivePrechecker(config).inspect_report,
-                archive_path,
-                strict_root=True,
-                hosting_mode="zip" if zip_hosted else "git",
-                max_plugin_tags=settings.max_plugin_tags,
-                expected_name=str(plugin.get("name") or ""),
-                expected_repo="" if zip_hosted else str(plugin.get("repo") or ""),
-            )
+            try:
+                report = await inspect_zip_upload(
+                    archive_path,
+                    config,
+                    plugin=plugin or {"hosting_mode": "zip"},
+                    max_plugin_tags=settings.max_plugin_tags,
+                    raise_on_invalid=False,
+                )
+            except Exception as exc:
+                _raise_artifact_error(exc)
         return report.to_dict()
+
+    @router.post(
+        "/v1/plugins/zip/submissions",
+        tags=["user"],
+        status_code=202,
+        summary="提交纯 ZIP 插件",
+        openapi_extra={
+            "requestBody": {
+                "required": True,
+                "content": {
+                    "multipart/form-data": {
+                        "schema": {
+                            "type": "object",
+                            "required": ["file"],
+                            "properties": {
+                                "file": {"type": "string", "format": "binary"},
+                                "category": {"type": "string"},
+                                "idempotency_key": {
+                                    "type": "string",
+                                    "maxLength": 128,
+                                    "pattern": r"^[^\x00-\x1f\x7f\x80-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]*$",
+                                },
+                            },
+                        }
+                    }
+                },
+            }
+        },
+    )
+    async def submit_zip_plugin(request: Request, response: Response) -> dict[str, Any]:
+        service = _require_service(request)
+        user = await _require_user(request, read_only=True)
+        _private_read_headers(response)
+        _ensure_submission_allowed(user)
+        settings = await runtime_settings_for_app(request.app)
+        if not settings.market_submissions_enabled:
+            raise HTTPException(status_code=403, detail="Plugin submissions are closed")
+        store = request.app.state.store
+        tier = await resolve_account_tier(store, user)
+        if not can_submit_zip_plugin(user, tier):
+            raise _http_error(403, "email_verification_required", "请先完成邮箱验证")
+        require_review_intake(request.app.state.artifact_runtime)
+        config = request.app.state.artifact_runtime.config
+        await _enforce_rate_limit(request, user, "zip_submission", config.zip_submission_rpm)
+        with tempfile.TemporaryDirectory(prefix="zip-submission-") as directory:
+            archive_path = Path(directory) / "source.zip"
+            fields = await _save_upload_form(request, archive_path, config.max_upload_bytes)
+            key = _validate_idempotency_key(fields["idempotency_key"])
+            with archive_path.open("rb") as source:
+                digest = await asyncio.to_thread(hashlib.file_digest, source, "sha256")
+            try:
+                return await service.submit_zip_plugin(
+                    user=user,
+                    archive_path=archive_path,
+                    config=config,
+                    max_plugin_tags=settings.max_plugin_tags,
+                    category=fields["category"],
+                    archive_sha256=digest.hexdigest(),
+                    key=key.strip(),
+                )
+            except ZipSubmissionConflict as exc:
+                raise _http_error(409, exc.code, str(exc)) from exc
+            except PluginIdentityConflict as exc:
+                raise _http_error(409, "plugin_name_taken", str(exc)) from exc
+            except Exception as exc:
+                _raise_artifact_error(exc)
 
     @router.post(
         "/v1/plugins/{plugin_id}/artifacts/upload",
         tags=["artifacts"],
         summary="上传插件 ZIP",
         status_code=202,
+        openapi_extra={
+            "requestBody": {
+                "required": True,
+                "content": {
+                    "multipart/form-data": {
+                        "schema": {
+                            "type": "object",
+                            "required": ["file"],
+                            "properties": {
+                                "file": {"type": "string", "format": "binary"},
+                                "supersedes_artifact_id": {"type": "string"},
+                                "mode": {"type": "string"},
+                                "target_artifact_id": {"type": "string"},
+                                "idempotency_key": {"type": "string", "maxLength": 128},
+                            },
+                        }
+                    }
+                },
+            }
+        },
     )
     async def upload_artifact(
         request: Request,
         plugin_id: str,
-        file: UploadFile = File(...),
-        supersedes_artifact_id: str = Form(default=""),
-        mode: str = Form(default=""),
-        target_artifact_id: str = Form(default=""),
-        idempotency_key: str = Form(default=""),
     ) -> dict[str, Any]:
         service = _require_service(request)
         user = await _require_user(request)
         _ensure_submission_allowed(user)
         require_review_intake(request.app.state.artifact_runtime)
-        cleaned_mode = mode.strip()
-        cleaned_target = target_artifact_id.strip()
-        cleaned_key = idempotency_key.strip()
-        cleaned_supersedes = supersedes_artifact_id.strip()
-
-        try:
-            if cleaned_mode or cleaned_target or cleaned_key:
-                if (
-                    cleaned_mode != "upload_new"
-                    or cleaned_supersedes
-                    or not cleaned_target
-                    or not cleaned_key
-                ):
-                    raise _http_error(
-                        400,
-                        "invalid_rereview_mode",
-                        "上传重审仅支持 mode=upload_new 并提供 target_artifact_id 与 idempotency_key",
+        await _enforce_submission_rate_limit(request, user)
+        plugin = await _owned_plugin(request, plugin_id, user)
+        config = request.app.state.artifact_runtime.config
+        settings = await runtime_settings_for_app(request.app)
+        with tempfile.TemporaryDirectory(prefix="artifact-upload-route-") as directory:
+            archive_path = Path(directory) / "source.zip"
+            fields = await _save_upload_form(request, archive_path, config.max_upload_bytes)
+            _validate_idempotency_key(fields["idempotency_key"])
+            cleaned_mode = fields["mode"]
+            cleaned_target = fields["target_artifact_id"]
+            cleaned_key = fields["idempotency_key"].strip()
+            cleaned_supersedes = fields["supersedes_artifact_id"]
+            try:
+                if cleaned_mode or cleaned_target or cleaned_key:
+                    if (
+                        cleaned_mode != "upload_new"
+                        or cleaned_supersedes
+                        or not cleaned_target
+                        or not cleaned_key
+                    ):
+                        raise _http_error(
+                            400,
+                            "invalid_rereview_mode",
+                            "上传重审仅支持 mode=upload_new 并提供 target_artifact_id 与 idempotency_key",
+                        )
+                    try:
+                        parsed_key = uuid.UUID(cleaned_key)
+                    except ValueError as exc:
+                        raise _http_error(
+                            400,
+                            "invalid_rereview_mode",
+                            "上传重审的 idempotency_key 必须为合法 UUID",
+                        ) from exc
+                    return await request_author_upload_rereview(
+                        request,
+                        service,
+                        user,
+                        plugin_id,
+                        cleaned_target,
+                        parsed_key,
+                        stream=_path_stream(archive_path),
+                        filename=fields["filename"],
+                        max_plugin_tags=settings.max_plugin_tags,
                     )
-                try:
-                    parsed_key = uuid.UUID(cleaned_key)
-                except ValueError as exc:
-                    raise _http_error(
-                        400,
-                        "invalid_rereview_mode",
-                        "上传重审的 idempotency_key 必须为合法 UUID",
-                    ) from exc
-                return await request_author_upload_rereview(
-                    request,
-                    service,
-                    user,
-                    plugin_id,
-                    cleaned_target,
-                    parsed_key,
-                    stream=_upload_stream(file),
-                    filename=file.filename or "",
+                artifact = await service.submit_upload(
+                    plugin=plugin,
+                    user=user,
+                    stream=_path_stream(archive_path),
+                    supersedes_artifact_id=cleaned_supersedes,
+                    precheck_config=config,
+                    max_plugin_tags=settings.max_plugin_tags,
                 )
-
-            await _enforce_submission_rate_limit(request, user)
-            plugin = await _owned_plugin(request, plugin_id, user)
-            if not file.filename or not ZIP_FILENAME_PATTERN.search(file.filename):
-                raise _http_error(400, "invalid_zip_filename", "仅接受 .zip 插件包")
-            artifact = await service.submit_upload(
-                plugin=plugin,
-                user=user,
-                stream=_upload_stream(file),
-                supersedes_artifact_id=cleaned_supersedes,
-            )
-            return {"artifact": artifact}
-        except Exception as exc:
-            _raise_artifact_error(exc)
-        finally:
-            await file.close()
+                return {"artifact": artifact}
+            except Exception as exc:
+                _raise_artifact_error(exc)
 
     @router.post(
         "/v1/plugins/{plugin_id}/artifacts/github",
@@ -430,6 +525,8 @@ def build_artifact_router(
         require_review_intake(request.app.state.artifact_runtime)
         await _enforce_submission_rate_limit(request, user)
         plugin = await _owned_plugin(request, plugin_id, user)
+        if plugin.get("hosting_mode") == "zip":
+            raise _http_error(400, "zip_plugin_git_unsupported", "纯 ZIP 插件不支持 Git 拉包")
         try:
             artifact = await service.submit_github(
                 plugin=plugin,
@@ -1347,7 +1444,17 @@ def build_artifact_router(
     return router
 
 
-async def _save_precheck_upload(request: Request, path: Path, max_bytes: int) -> str:
+def _validate_idempotency_key(value: str) -> str:
+    if len(value) > 128 or any(unicodedata.category(char) in {"Cc", "Cf"} for char in value):
+        raise _http_error(
+            400,
+            "invalid_idempotency_key",
+            "幂等键最多 128 个字符且不能含控制或格式字符",
+        )
+    return value.strip()
+
+
+async def _save_upload_form(request: Request, path: Path, max_bytes: int) -> dict[str, str]:
     body_limit = max_bytes + 256 * 1024
     declared = request.headers.get("content-length", "").strip()
     if declared.isdecimal() and (len(declared) > 20 or int(declared) > body_limit):
@@ -1359,7 +1466,6 @@ async def _save_precheck_upload(request: Request, path: Path, max_bytes: int) ->
         message = await request.receive()
         received += len(message.get("body", b""))
         if received > body_limit:
-            # Starlette closes partially spooled files on MultiPartException.
             raise MultiPartException("archive_too_large")
         return message
 
@@ -1378,13 +1484,37 @@ async def _save_precheck_upload(request: Request, path: Path, max_bytes: int) ->
                     if size > max_bytes:
                         raise _http_error(413, "archive_too_large", "插件包超过上传大小限制")
                     await asyncio.to_thread(output.write, chunk)
-            return str(form.get("plugin_id", "")).strip()
+            return {
+                "filename": file.filename or "",
+                "idempotency_key": str(form.get("idempotency_key", "") or ""),
+                **{
+                    key: str(form.get(key, "") or "").strip()
+                    for key in (
+                        "plugin_id",
+                        "supersedes_artifact_id",
+                        "mode",
+                        "target_artifact_id",
+                        "category",
+                    )
+                },
+            }
     except HTTPException:
         raise
     except (MultiPartException, MultipartParseError, StarletteHTTPException) as exc:
         if received > body_limit:
             raise _http_error(413, "archive_too_large", "插件包超过上传大小限制") from exc
         raise _http_error(400, "invalid_multipart", "ZIP 上传表单格式无效") from exc
+
+
+async def _save_precheck_upload(request: Request, path: Path, max_bytes: int) -> str:
+    fields = await _save_upload_form(request, path, max_bytes)
+    return fields["plugin_id"]
+
+
+async def _path_stream(path: Path) -> AsyncIterator[bytes]:
+    with path.open("rb") as source:
+        while chunk := await asyncio.to_thread(source.read, 1024 * 1024):
+            yield chunk
 
 
 async def _upload_stream(file: StarletteUploadFile) -> AsyncIterator[bytes]:
@@ -1485,6 +1615,11 @@ async def _owned_plugin(
     request: Request, plugin_id: str, user: Mapping[str, Any]
 ) -> dict[str, Any]:
     plugin, access = await _managed_plugin(request, plugin_id, user)
+    if plugin.get("hosting_mode") == "zip":
+        return {
+            **plugin,
+            "_management_grant_id": (str(access.grant.get("id") or "") if access.grant else ""),
+        }
     await require_plugin_repository_access(request, user, plugin, access, admin_override=True)
     return plugin
 
@@ -1511,6 +1646,8 @@ async def _visible_artifact(
 
 
 def _raise_artifact_error(exc: Exception) -> NoReturn:
+    if isinstance(exc, ZipPrecheckFailure):
+        raise HTTPException(status_code=400, detail=exc.detail()) from exc
     if isinstance(exc, HTTPException):
         raise exc
     if isinstance(exc, ArtifactServiceError):

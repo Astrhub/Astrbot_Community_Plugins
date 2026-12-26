@@ -25,6 +25,7 @@
 - **`views` 与 `pages` 别名**：AstrBot 4.29.0 起使用 `views` 声明插件视图，`pages` 作为兼容别名仅在 `views` 键缺失时生效（与 `desc`/`description` 相同的键存在性规则）。
 - **YAML 解析**：完整支持多行文本、引号与注释，且只提取顶层键，避免将嵌套结构中的同名字段误判为插件顶层元数据。单个 `metadata.yaml` 上限 1 MiB，与 AstrBot 一致。
 - **预检必填项**：`name`、`desc`、`version`、`author` 必须是非空字符串。`author` 不能包含 `/` 或 ASCII 控制字符，`version` 必须符合 PEP 440 且只含英文字母、数字、点、下划线和短横线。Git 模式还要求 `repo` 是受支持平台的公开 HTTPS 仓库地址，并与登记仓库一致。纯 ZIP 预检不绑定仓库，`repo` 可省略，格式错误只告警。
+- **纯 ZIP 更新**：首次提交按作者与插件名组合判重。更新、重审和发布均忽略首尾空白和大小写核对两项身份，保留登记写法。发布时从包内同步展示资料和 `.astrbot-plugin/i18n/<locale>.json`，缺失的可选资料会清空，审核员指定的分类保留。
 - **预检可选项**：`display_name`、`short_desc`、`astrbot_version` 必须是字符串；`tags` 必须是由非空字符串组成的非空列表，数量不能超过站点上限；`social_link` 必须是合法的 HTTPS 地址。这些字段可以省略，不能填 `null`。历史分类别名只告警，并提示对应的官方 ID。
 - **视图声明只告警**：`views`/`pages` 中不符合 AstrBot `ViewSpec` 的声明（非列表、非对象、未知字段、`name` 不匹配 `^[a-zA-Z0-9_-]+$`、`target` 不在允许集合、`title` 超过 200 字符、`description` 超过 500 字符、`version` 不是 ≥1 的整数、`actions` 非字符串列表、`plugin_page` 声明 `actions`、视图名重复）只写入预检记录的 `metadata_warnings` 并记录告警日志，不阻断上架。
 - **插件名**：提交、登记、ZIP 预检与审查使用同一规则：`astrbot_plugin_` 后接 1 至 96 个英文字母、数字或下划线，首位不能是下划线。校验和比较均不区分大小写，保存时保留原始大小写。插件名用于 Python 模块导入，不能包含短横线。

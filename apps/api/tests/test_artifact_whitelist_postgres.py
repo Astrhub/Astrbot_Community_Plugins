@@ -284,10 +284,16 @@ def test_whitelist_publish_and_redelivery_against_postgres(tmp_path):
             }
             archive = plugin_zip()
             artifact = await service.submit_upload(
-                plugin=plugin, user=user, stream=byte_stream(archive)
+                precheck_config=worker.prechecker.settings,
+                plugin=plugin,
+                user=user,
+                stream=byte_stream(archive),
             )
             duplicate = await service.submit_upload(
-                plugin=plugin, user=user, stream=byte_stream(archive)
+                precheck_config=worker.prechecker.settings,
+                plugin=plugin,
+                user=user,
+                stream=byte_stream(archive),
             )
             assert duplicate["id"] == artifact["id"]
             assert not await repo.list_pending_outbox(10)
