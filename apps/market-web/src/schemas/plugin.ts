@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { Plugin, PluginCategory, PluginSubmissionMetadataPreview } from "@/types";
 
 // 4.30 之前入库的分类 ID 仍可能出现在接口响应里，展示与筛选都按新分类处理。
-const LEGACY_PLUGIN_CATEGORIES: Record<string, PluginCategory> = {
+export const LEGACY_PLUGIN_CATEGORIES: Record<string, PluginCategory> = {
   ai_tools: "ai_context",
   integrations: "integration",
   utilities: "utility",
@@ -112,6 +112,7 @@ const pluginItemSchema = z
   .object({
     id: z.unknown().optional(),
     name: pluginTextSchema,
+    hosting_mode: z.enum(["git", "zip"]).optional(),
     display_name: pluginTextSchema,
     version: pluginTextSchema.transform((value) => value || "1.0.0"),
     logo: pluginTextSchema,
@@ -149,13 +150,13 @@ const pluginItemSchema = z
   .loose();
 
 /** 解析单条插件记录；缺少有效标识或不是对象时返回 `null`。 */
-export function parsePluginItem(raw: unknown, index: number): Plugin | null {
+export function parsePluginItem(raw: unknown, index: number, requireId = false): Plugin | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const record = raw as Record<string, unknown>;
   const normalizedId = normalizePluginId(record.id);
   const rawName = record.name;
   const hasName = typeof rawName === "string" && rawName.trim() !== "";
-  if (normalizedId === null && !hasName) return null;
+  if (normalizedId === null && (requireId || !hasName)) return null;
 
   const parsed = pluginItemSchema.safeParse(raw);
   if (!parsed.success) return null;

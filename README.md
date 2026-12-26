@@ -275,6 +275,8 @@ docker compose build
 | `ARTIFACT_S3_*` / `ARTIFACT_*_BUCKET` | 空 | S3/R2 兼容对象存储的 endpoint、区域、凭证、隔离桶与发布桶 |
 | `ARTIFACT_MAX_UPLOAD_BYTES` / `...UNPACKED...` / `...MAX_FILES` | `32 MiB` / `128 MiB` / `2000` | 插件包流式上传与解压预检硬限制 |
 | `ARTIFACT_SUBMISSION_RPM` | `6` | Artifact 提交按用户和 IP 的每分钟限流，`0` 表示关闭 |
+| `ZIP_PRECHECK_RPM` | `12` | 同步 ZIP 预检按用户和 IP 分别限流，`0` 表示关闭 |
+| `ZIP_SUBMISSION_RPM` / `ZIP_MAX_PENDING_PLUGINS_PER_USER` | `6` / `5` | 纯 ZIP 提交频率与每人待审插件数的预留配置，不影响预检或现有 Git 提交 |
 | `EMAIL_PROVIDER` | `disabled` | 邮件通道：`disabled`、`smtp` 或 `cloudflare` |
 | `EMAIL_REGISTRATION_ENABLED` | `false` | 是否开放普通用户邮箱注册 |
 | `EMAIL_VERIFICATION_REQUIRED` | `true` | 邮箱注册与换绑是否需要邮件验证码校验 |

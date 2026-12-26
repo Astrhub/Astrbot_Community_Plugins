@@ -1,4 +1,7 @@
 // @vitest-environment jsdom
+import { chooseZip, clickUpload, diagnostics, zipFile } from "../zip/zipUploadFixtures";
+import ZipPackageUploadCard from "../zip/ZipPackageUploadCard.vue";
+import { parsePluginItem } from "@/schemas/plugin";
 import { flushPromises, mount } from "@vue/test-utils";
 import { createPinia } from "pinia";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
@@ -22,10 +25,16 @@ const artifact: PluginArtifact = {
   updated_at: "2026-12-09T00:00:00Z",
 };
 
+const plugin = parsePluginItem(
+  { id: "plugin-1", name: "astrbot_plugin_demo", author: "Alice", hosting_mode: "git" },
+  0,
+)!;
 function panel(userId: string, row = artifact, managedPluginIds: string[] = []) {
   return mount(AuthorRereviewPanel, {
-    props: { artifact: row, userId, managedPluginIds, busy: false },
-    global: { plugins: [createPinia()] },
+    props: { artifact: row, userId, managedPluginIds, plugin, maxPluginTags: 1, busy: false },
+    global: {
+      plugins: [createPinia()],
+    },
   });
 }
 
@@ -79,7 +88,12 @@ describe("owner source review", () => {
   });
 
   it("offers reuse_existing and upload_new ZIP rereview modes without implicitly pulling Git", async () => {
-    const uploadArtifact: PluginArtifact = { ...artifact, id: "zip-old", source_type: "upload" };
+    const uploadArtifact: PluginArtifact = {
+      ...artifact,
+      id: "zip-old",
+      source_type: "upload",
+      source_repo: "",
+    };
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(
@@ -118,10 +132,10 @@ describe("owner source review", () => {
     const reuseBtn = wrapper
       .findAll("button")
       .find((node) => node.text().includes("复用当前原包重审"))!;
-    const uploadBtn = wrapper
-      .findAll("button")
-      .find((node) => node.text().includes("上传新 ZIP 重审"))!;
-    expect(uploadBtn.attributes("disabled")).toBeDefined();
+    expect(wrapper.getComponent(ZipPackageUploadCard).props("hostingMode")).toBe("zip");
+    expect(wrapper.findAll("button").some((node) => node.text().includes("上传新 ZIP 重审"))).toBe(
+      false,
+    );
 
     await reuseBtn.trigger("click");
     await flushPromises();
@@ -135,14 +149,8 @@ describe("owner source review", () => {
     );
     expect(wrapper.text()).toContain("已复用当前原包");
 
-    const fileInput = wrapper.get('input[type="file"]');
-    const nextFile = new File(["zip"], "updated.zip", { type: "application/zip" });
-    Object.defineProperty(fileInput.element, "files", { value: [nextFile], configurable: true });
-    await fileInput.trigger("change");
-    await flushPromises();
-    expect(uploadBtn.attributes("disabled")).toBeUndefined();
-
-    await uploadBtn.trigger("click");
+    const nextFile = await chooseZip(wrapper);
+    await clickUpload(wrapper, "上传新 ZIP 重审");
     await vi.waitFor(() => expect(wrapper.emitted("completed")).toHaveLength(2));
     expect(fetchMock).toHaveBeenNthCalledWith(
       2,
@@ -153,9 +161,40 @@ describe("owner source review", () => {
     expect(form.get("mode")).toBe("upload_new");
     expect(form.get("target_artifact_id")).toBe("zip-old");
     expect(form.get("file")).toBe(nextFile);
+    await wrapper.setProps({ artifact: null });
+    await wrapper.setProps({ artifact: { ...uploadArtifact, id: "zip-next-2" } });
+    expect(wrapper.text()).toContain("已上传新 ZIP");
     wrapper.unmount();
   });
 
+  it("requires matching metadata and rotates the key only on definite upload failures", async () => {
+    const fetcher = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError("连接中断"))
+      .mockResolvedValueOnce(Response.json({ detail: "业务失败" }, { status: 409 }))
+      .mockResolvedValueOnce(
+        Response.json({ detail: { message: "校验失败", ...diagnostics } }, { status: 400 }),
+      );
+    vi.stubGlobal("fetch", fetcher);
+    const wrapper = panel("publisher", { ...artifact, source_type: "upload" });
+    await wrapper.setProps({ plugin: null });
+    expect(wrapper.get<HTMLInputElement>('input[type="file"]').element.disabled).toBe(true);
+    await wrapper.setProps({ plugin: { ...plugin, hosting_mode: "zip" } });
+    await chooseZip(wrapper, zipFile("tags: [a, b]"));
+    expect(wrapper.text()).toContain("插件标签不能超过 1 个");
+    await chooseZip(wrapper);
+    for (const [i, reason] of ["连接中断", "业务失败", "服务端作者不匹配"].entries()) {
+      await clickUpload(wrapper, "上传新 ZIP 重审");
+      await vi.waitFor(() => expect(wrapper.text()).toContain(reason));
+      expect(fetcher).toHaveBeenCalledTimes(i + 1);
+    }
+    const keys = fetcher.mock.calls.map(([, init]) => init.body.get("idempotency_key"));
+    expect(keys[0]).toMatch(/^[a-f\d-]{36}$/);
+    expect(keys[1]).toBe(keys[0]);
+    expect(keys[2]).not.toBe(keys[1]);
+    expect(wrapper.get(".zip-upload-card__issues").text()).toContain("请核对登记作者");
+    wrapper.unmount();
+  });
   it("displays the server's retry delay", async () => {
     vi.stubGlobal(
       "fetch",

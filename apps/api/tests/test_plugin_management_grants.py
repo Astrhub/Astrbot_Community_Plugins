@@ -756,6 +756,7 @@ def test_pure_email_collaborator_all_future_submit_and_cdn_sources(tmp_path, pri
     metadata = AsyncMock(
         return_value={
             "version": "v1.0.0",
+            "_has_root_main_py": True,
             "_review_source": ReviewSource(
                 "https://github.com/my-org/astrbot_plugin_next",
                 "default_branch",

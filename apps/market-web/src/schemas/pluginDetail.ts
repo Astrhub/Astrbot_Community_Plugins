@@ -128,6 +128,7 @@ const pluginReceiptSchema = z
     short_desc: optionalText,
     author: optionalText,
     repo: optionalText,
+    hosting_mode: z.enum(["git", "zip"]).optional(),
     repo_provider: optionalText,
     repo_external_id: optionalText,
     normalized_repo: optionalText,

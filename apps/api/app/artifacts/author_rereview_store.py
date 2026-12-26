@@ -119,7 +119,7 @@ async def _locked_target(
     row = await db.fetchrow(
         """SELECT a.*, p.name AS plugin_name, p.owner_user_id, p.repo, p.repo_external_id,
                   p.repo_provider, p.normalized_repo,
-                  p.current_artifact_id, p.metadata AS cdn, p.repo_version, p.version_updated_at
+                  p.current_artifact_id, p.metadata AS cdn, p.hosting_mode, p.repo_version, p.version_updated_at
              FROM plugin_artifacts a JOIN market_plugins p ON p.id=a.plugin_id
             WHERE a.id=$1 FOR NO KEY UPDATE OF a,p""",
         target_id,
@@ -127,12 +127,38 @@ async def _locked_target(
     owner_id = consent.owner_user_id or consent.actor_id
     if not row or row["plugin_id"] != consent.plugin_id or row["owner_user_id"] != owner_id:
         raise cdn_error("plugin_owner_required", "插件所有者已变化", 403)
+    plugin = {**row["cdn"], **dict(row), "id": row["plugin_id"]}
+    if plugin.get("hosting_mode") == "zip":
+        if not cdn_enabled(plugin) or cdn_generation(plugin) != consent.generation:
+            raise cdn_error("cdn_disabled_or_changed", "纯 ZIP 插件 CDN 状态已变化")
+        if str(row["source_repo"] or ""):
+            raise cdn_error("repository_changed", "纯 ZIP 审查记录不能包含 Git 仓库")
+        if consent.grant_id:
+            active_grant = await db.fetchval(
+                """SELECT true FROM plugin_management_grants g
+                   WHERE g.id=$1 AND g.grantee_user_id=$2 AND g.owner_user_id=$3
+                     AND g.status='active' AND (g.scope='all_future' OR EXISTS (
+                       SELECT 1 FROM plugin_management_grant_plugins gp
+                        WHERE gp.grant_id=$1 AND gp.plugin_id=$4)) FOR SHARE OF g""",
+                consent.grant_id,
+                consent.actor_id,
+                owner_id,
+                consent.plugin_id,
+            )
+            if not active_grant:
+                raise cdn_error("plugin_management_grant_revoked", "协管授权已失效", 403)
+        user_id = await db.fetchval(
+            "SELECT id FROM market_users WHERE id=$1 AND (muted_until IS NULL OR muted_until<=now()) FOR SHARE",
+            consent.actor_id,
+        )
+        if not user_id:
+            raise cdn_error("user_muted", "账号不可提交插件版本", 403)
+        return row
     sub = await db.fetchrow(
         'SELECT generation, state, "authorization" '
         "FROM plugin_cdn_subscriptions WHERE plugin_id=$1 FOR UPDATE",
         consent.plugin_id,
     )
-    plugin = {**row["cdn"], **dict(row), "id": row["plugin_id"]}
     if (
         Consent.from_plugin(
             plugin,

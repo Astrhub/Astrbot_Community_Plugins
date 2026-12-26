@@ -198,7 +198,13 @@ def test_github_submission_calibration_feed_stability_and_version_bump(monkeypat
                 )
                 return FakeResponse(200, {"content": _b64(yaml_text)})
             if url.endswith("/contents"):
-                return FakeResponse(200, [{"name": "metadata.yaml", "type": "file"}])
+                return FakeResponse(
+                    200,
+                    [
+                        {"name": "metadata.yaml", "type": "file"},
+                        {"name": "main.py", "type": "file"},
+                    ],
+                )
             if "/commits?" in url and "path=metadata.yaml" in url:
                 state["commits_calls"] += 1
                 if state["commits_status"] != 200:

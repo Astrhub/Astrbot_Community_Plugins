@@ -7,6 +7,7 @@ import { NConfigProvider, NDialogProvider, NMessageProvider } from "naive-ui";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import AppHeader from "./AppHeader.vue";
 import { useAuthStore } from "@/stores/auth";
+import { useSiteStore } from "@/stores/site";
 import type { User } from "@/types";
 
 const messageSuccess = vi.fn();
@@ -77,11 +78,15 @@ vi.mock("naive-ui", async (importOriginal) => {
 
 async function createTestApp(
   userOverride?: User,
-  configureStore?: (store: ReturnType<typeof useAuthStore>) => void,
+  configureStore?: (
+    store: ReturnType<typeof useAuthStore>,
+    siteStore: ReturnType<typeof useSiteStore>,
+  ) => void,
 ) {
   const pinia = createPinia();
   setActivePinia(pinia);
   const store = useAuthStore();
+  const siteStore = useSiteStore();
   store.currentUser = userOverride || {
     id: "u1",
     public_username: "AlicePublic",
@@ -89,13 +94,14 @@ async function createTestApp(
     role: "user",
     is_developer: true,
   };
-  configureStore?.(store);
+  configureStore?.(store, siteStore);
 
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [
       { path: "/", name: "Home", component: { template: "<div />" } },
       { path: "/docs/rest", name: "RestDocs", component: { template: "<div />" } },
+      { path: "/submit", name: "SubmitPlugin", component: { template: "<div />" } },
       { path: "/notifications", name: "Notifications", component: { template: "<div />" } },
       { path: "/author/:username", name: "AuthorPage", component: { template: "<div />" } },
       { path: "/settings/personal", name: "PersonalSettings", component: { template: "<div />" } },
@@ -260,4 +266,50 @@ describe("AppHeader user dropdown", () => {
       }
     },
   );
+
+  it("hides submit entry when submissions are disabled or user is muted, and routes ZIP vs Git accurately", async () => {
+    const devFallback = await createTestApp({
+      id: "u-dev",
+      public_username: "DevUser",
+      role: "user",
+      is_developer: true,
+      email_verified: true,
+    });
+    expect(devFallback.wrapper.get('a[href="/submit?mode=git"]').text()).toBe("提交插件");
+
+    const zipOnly = await createTestApp({
+      id: "u-zip",
+      public_username: "ZipUser",
+      role: "user",
+      is_developer: false,
+      email_verified: true,
+      can_submit_plugin: false,
+      can_submit_zip_plugin: true,
+    });
+    expect(zipOnly.wrapper.get('a[href="/submit?mode=zip"]').text()).toBe("提交插件");
+
+    const closed = await createTestApp(
+      {
+        id: "u-zip-closed",
+        public_username: "ZipClosed",
+        role: "user",
+        email_verified: true,
+        can_submit_zip_plugin: true,
+      },
+      (_store, siteStore) => {
+        siteStore.siteConfig.market.submissions_enabled = false;
+      },
+    );
+    expect(closed.wrapper.find('a[href^="/submit"]').exists()).toBe(false);
+
+    const muted = await createTestApp({
+      id: "u-muted",
+      public_username: "MutedUser",
+      role: "user",
+      email_verified: true,
+      can_submit_zip_plugin: true,
+      muted_until: "2099-01-01T00:00:00Z",
+    });
+    expect(muted.wrapper.find('a[href^="/submit"]').exists()).toBe(false);
+  });
 });

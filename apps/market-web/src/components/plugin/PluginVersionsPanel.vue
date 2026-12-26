@@ -39,6 +39,7 @@ const message = useMessage();
 const { confirmExternalOpen } = useExternalOpenConfirm();
 const expandedNotes = ref<Record<string, boolean>>({});
 
+const isZipHosted = computed(() => props.plugin.hosting_mode === "zip");
 const repoProviderLabel = computed(() =>
   getGitProviderLabel(props.plugin.repo_provider || "github"),
 );
@@ -238,7 +239,7 @@ function handleExternalLinkClick(url: string | undefined, event: MouseEvent): vo
               <div class="version-card__meta">
                 <time v-if="item.published_at">{{ formatShortDate(item.published_at) }}</time>
                 <span v-if="item.cdn?.size_bytes">{{ formatBytes(item.cdn.size_bytes) }}</span>
-                <span v-if="item.commit_sha" class="version-card__sha">
+                <span v-if="!isZipHosted && item.commit_sha" class="version-card__sha">
                   <n-icon :size="13"><git-commit-outline /></n-icon>
                   <code>{{ item.commit_sha.slice(0, 7) }}</code>
                 </span>
@@ -270,7 +271,7 @@ function handleExternalLinkClick(url: string | undefined, event: MouseEvent): vo
                 下载 ZIP
               </n-button>
               <n-button
-                v-if="item.release_url"
+                v-if="!isZipHosted && item.release_url"
                 size="small"
                 tertiary
                 tag="a"

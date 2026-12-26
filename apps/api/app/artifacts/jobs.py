@@ -1,23 +1,38 @@
 from __future__ import annotations
-
 import asyncio
+import hashlib
 import json
 import logging
 import secrets
 import tempfile
+import zipfile
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ..cdn import CdnPublicationError, check_publication_cdn
+from ..github_app_recheck import store_call
 from ..config import ExternalReviewSettings
+from ..git_sources.base import (
+    PLUGIN_I18N_LOCALE_PATTERN,
+    PLUGIN_I18N_MAX_BYTES,
+    PLUGIN_I18N_MAX_FILES,
+    parse_i18n_metadata_json,
+)
+from ..plugin_credits import normalize_plugin_credits
 from .archive import (
+    MAX_METADATA_BYTES,
+    _normalize_member_path,
+    METADATA_FILES,
+    parse_plugin_metadata_bytes,
     ArchivePrechecker,
     PrecheckError,
     github_repo_name,
 )
+from ..media_proxy import detect_safe_image_mime
+from ..plugin_name import plugin_name_key
 from .diff import DIFF_TOOL_VERSION, ArtifactDiffService
 from .external_review import (
     ExternalReviewClient,
@@ -37,7 +52,7 @@ from .metadata_runtime import INDEX_FAILURE_TTL, SHADOW_STAGE, precheck_selectio
 from .models import JobType, PublicationStatus, ReviewStatus
 from .notifications import ArtifactNotificationDispatcher
 from .orchestration import ReviewOrchestrator, StageToolSnapshot, review_run_type_for_job
-from .policy import ReviewPolicyStage, parse_review_policy
+from .policy import PluginCategory, ReviewPolicyStage, parse_review_policy
 from .publication import check_publish_payload
 from .publication_authorization import PublicationAuthorizationClient, PublicationAuthorizationError
 from .repository import ArtifactRepository, artifact_status_event
@@ -63,6 +78,183 @@ from .whitelist import (
 )
 
 LOGGER = logging.getLogger(__name__)
+
+ZIP_README_MAX_BYTES = 512 * 1024
+ZIP_LOGO_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _read_zip_member_bounded(
+    archive: zipfile.ZipFile, member: zipfile.ZipInfo, limit: int
+) -> bytes:
+    if member.file_size > limit:
+        raise ArtifactStorageError("zip_asset_too_large", "ZIP 插件资料超过大小限制")
+    chunks: list[bytes] = []
+    total = 0
+    with archive.open(member, "r") as stream:
+        while chunk := stream.read(min(64 * 1024, limit - total + 1)):
+            total += len(chunk)
+            if total > limit:
+                raise ArtifactStorageError("zip_asset_too_large", "ZIP 插件资料超过大小限制")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _extract_zip_assets(path: Path) -> tuple[str | None, str | None, bytes | None, str | None]:
+    try:
+        with zipfile.ZipFile(path) as archive:
+            readme: str | None = None
+            readme_name: str | None = None
+
+            logo: bytes | None = None
+            logo_mime: str | None = None
+            for member in archive.infolist():
+                try:
+                    name = _normalize_member_path(str(member.orig_filename or ""))
+                except PrecheckError:
+                    continue
+                if member.is_dir() or PurePosixPath(name).parent != PurePosixPath("."):
+                    continue
+                lower = name.lower()
+                if lower == "readme.md":
+                    raw = _read_zip_member_bounded(archive, member, ZIP_README_MAX_BYTES)
+                    try:
+                        readme = raw.decode("utf-8")
+                    except UnicodeDecodeError as exc:
+                        raise ArtifactStorageError(
+                            "zip_readme_invalid_utf8", "README.md 必须使用 UTF-8 编码"
+                        ) from exc
+                    readme_name = name
+                elif lower == "logo.png":
+                    raw = _read_zip_member_bounded(archive, member, ZIP_LOGO_MAX_BYTES)
+                    mime = detect_safe_image_mime(raw)
+                    if mime not in {"image/png", "image/jpeg", "image/webp"}:
+                        raise ArtifactStorageError(
+                            "zip_logo_invalid", "logo.png 不是受支持的安全图片"
+                        )
+                    logo = raw
+                    logo_mime = mime
+            return readme, readme_name, logo, logo_mime
+    except ArtifactStorageError:
+        raise
+    except (OSError, zipfile.BadZipFile, RuntimeError) as exc:
+        raise ArtifactStorageError("zip_asset_read_failed", "无法读取已验证的 ZIP 插件包") from exc
+
+
+def _zip_display_metadata(path: Path) -> dict[str, Any]:
+    with zipfile.ZipFile(path) as archive:
+        normalized_members: dict[str, zipfile.ZipInfo] = {}
+        for member in archive.infolist():
+            try:
+                normalized = _normalize_member_path(str(member.orig_filename or ""))
+            except PrecheckError:
+                continue
+            normalized_members.setdefault(normalized, member)
+        names = list(normalized_members)
+        metadata_name = next((name for name in METADATA_FILES if name in normalized_members), None)
+        if not metadata_name:
+            raise ArtifactStorageError("metadata_missing", "ZIP 缺少根目录 metadata.yaml")
+        raw = _read_zip_member_bounded(
+            archive, normalized_members[metadata_name], MAX_METADATA_BYTES
+        )
+        metadata = parse_plugin_metadata_bytes(raw)
+        i18n = {}
+        prefix = ".astrbot-plugin/i18n/"
+        locales = sorted(
+            name
+            for name in names
+            if name.startswith(prefix)
+            and name.endswith(".json")
+            and PLUGIN_I18N_LOCALE_PATTERN.fullmatch(name[len(prefix) : -5])
+        )
+        for name in locales[:PLUGIN_I18N_MAX_FILES]:
+            member = normalized_members[name]
+            if member.file_size > PLUGIN_I18N_MAX_BYTES:
+                continue
+            raw = _read_zip_member_bounded(archive, member, PLUGIN_I18N_MAX_BYTES)
+            translated = parse_i18n_metadata_json(raw)
+            if translated:
+                i18n[name[len(prefix) : -5]] = {"metadata": translated}
+    result = {
+        key: str(metadata.get(key) or "").strip()
+        for key in (
+            "author",
+            "name",
+            "display_name",
+            "desc",
+            "short_desc",
+            "astrbot_version",
+            "social_link",
+        )
+    }
+    for key in ("tags", "support_platforms"):
+        values = metadata.get(key)
+        result[key] = (
+            [v.strip() for v in values if isinstance(v, str) and v.strip()]
+            if isinstance(values, list)
+            else []
+        )
+    category = metadata.get("category")
+    valid_category = isinstance(category, str) and category in set(PluginCategory)
+    result["category"] = category if valid_category else "other"
+    result["category_explicit"] = valid_category
+    return {**result, **normalize_plugin_credits(metadata), "i18n": i18n}
+
+
+async def _prepare_zip_publication_assets(
+    storage: ArtifactStorage,
+    artifact: Mapping[str, Any],
+    verified_archive: Path | None,
+    created_keys: list[str],
+) -> dict[str, Any]:
+    if str(artifact.get("hosting_mode") or "git") != "zip":
+        return {}
+    with tempfile.TemporaryDirectory(prefix="zip-publish-assets-") as directory:
+        archive_path = verified_archive
+        if archive_path is None:
+            archive_path = Path(directory) / "source.zip"
+            downloaded = await storage.download_quarantine(
+                str(artifact["quarantine_key"]), archive_path
+            )
+            if downloaded.sha256 != str(artifact["archive_sha256"]):
+                raise ArtifactStorageError("sha256_mismatch", "隔离包摘要与已批准的插件包不一致")
+        readme, readme_name, logo, logo_mime = await asyncio.to_thread(
+            _extract_zip_assets, archive_path
+        )
+        payload: dict[str, Any] = {
+            **await asyncio.to_thread(_zip_display_metadata, archive_path),
+            "readme_content": readme or "",
+            "readme_filename": readme_name or "",
+        }
+        if logo is None or logo_mime is None:
+            payload.update({"logo": "", "logo_object_key": "", "logo_mime": "", "logo_sha256": ""})
+            return payload
+        extension = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}[logo_mime]
+        digest = hashlib.sha256(logo).hexdigest()
+        logo_key = (
+            f"plugin-assets/{artifact['plugin_id']}/logo/{artifact['id']}/{digest[:24]}.{extension}"
+        )
+        logo_path = Path(directory) / f"logo.{extension}"
+        logo_path.write_bytes(logo)
+        if await storage.stat_published(logo_key) is None:
+            created_keys.append(logo_key)
+        await storage.publish_verified_file(
+            logo_path,
+            logo_key,
+            digest,
+            len(logo),
+            content_type=logo_mime,
+        )
+        payload.update(
+            {
+                "logo": f"/v1/plugins/{artifact['plugin_id']}/logo",
+                "logo_object_key": logo_key,
+                "logo_mime": logo_mime,
+                "logo_sha256": digest,
+            }
+        )
+        return payload
+
+
 ARTIFACT_WORKER_VERSION = "artifact-worker-v1"
 
 
@@ -88,6 +280,7 @@ class ArtifactJobRunner:
         repository: ArtifactRepository,
         storage: ArtifactStorage,
         prechecker: ArchivePrechecker,
+        max_plugin_tags_loader: Callable[[], Awaitable[int]] | None = None,
         scanner: Any = None,
         worker_id: str,
         lease_seconds: int,
@@ -110,6 +303,7 @@ class ArtifactJobRunner:
         self.storage_refresh = storage_refresh
         self.storage = storage
         self.prechecker = prechecker
+        self.max_plugin_tags_loader = max_plugin_tags_loader
         self.scanner = scanner
         self.worker_id = worker_id
         self.lease_seconds = lease_seconds
@@ -122,6 +316,7 @@ class ArtifactJobRunner:
         self._next_prune: datetime | None = None
         self._next_heartbeat_prune: datetime | None = None
         self._next_external_reconcile_scan_at: datetime | None = None
+        self._next_cleanup_scan_at: datetime | None = None
         if external_review_client is not None:
             self.external_review_client: ExternalReviewClient | None = external_review_client
         elif external_review_settings is not None and external_review_settings.configured:
@@ -155,6 +350,7 @@ class ArtifactJobRunner:
             PrecheckStage(
                 advanced_review_enabled=advanced_review_enabled,
                 image_digest=runtime_image_digest,
+                max_plugin_tags_loader=max_plugin_tags_loader,
             ),
             DiffGraphStage(ArtifactDiffService()),
             RoutingStage(auto_approve_enabled=auto_approve_enabled),
@@ -208,10 +404,42 @@ class ArtifactJobRunner:
             with suppress(TimeoutError):
                 await asyncio.wait_for(self._stopping.wait(), timeout=self.poll_seconds)
 
+    async def _run_persistent_cleanup_queue(self, limit: int) -> None:
+        store = getattr(self.repository, "store", None)
+        if store is None or not hasattr(store, "claim_zip_cleanup"):
+            return
+        for _ in range(max(1, int(limit))):
+            claim = await store_call(store, "claim_zip_cleanup")
+            if not claim:
+                break
+            key = str(claim.get("quarantine_key") or "")
+            if not key:
+                continue
+            try:
+                if claim.get("purpose") == "published":
+                    deleted = await self.repository.cleanup_published_logo(key, self.storage)
+                else:
+                    deleted = await self.repository.cleanup_zip_quarantine(
+                        key, self.storage, grace_until=claim.get("grace_until")
+                    )
+            except Exception:
+                LOGGER.warning("Failed to process persistent cleanup key %s", key, exc_info=True)
+                deleted = False
+            await store_call(
+                store,
+                "finish_zip_cleanup",
+                key,
+                claim["claimed_at"],
+                missing=not deleted,
+            )
+
     async def run_once(self, *, limit: int = 1, check_external_reconciles: bool = True) -> int:
         self._heartbeat_capacity = max(1, int(limit))
         await self._publish_worker_heartbeat(capacity=limit)
         now = self._clock()
+        if self._next_cleanup_scan_at is None or now >= self._next_cleanup_scan_at:
+            self._next_cleanup_scan_at = now + timedelta(seconds=60)
+            await self._run_persistent_cleanup_queue(limit)
         if self._next_heartbeat_prune is None or now >= self._next_heartbeat_prune:
             self._next_heartbeat_prune = now + timedelta(hours=1)
             prune_heartbeats = getattr(
@@ -290,6 +518,7 @@ class ArtifactJobRunner:
         self._last_heartbeat_state = None
         self._next_heartbeat_prune = None
         self._next_external_reconcile_scan_at = None
+        self._next_cleanup_scan_at = None
 
     def configure_advanced_review(
         self, enabled: bool, *, auto_approve_enabled: bool = False
@@ -1264,7 +1493,14 @@ class ArtifactJobRunner:
                             "sha256_mismatch", "提交记录与白名单任务固定的包摘要不一致"
                         )
                     inspection = await asyncio.to_thread(
-                        inspect_whitelist_archive, self.prechecker, path, artifact, repo_version
+                        inspect_whitelist_archive,
+                        self.prechecker,
+                        path,
+                        artifact,
+                        repo_version,
+                        max_plugin_tags=await self.max_plugin_tags_loader()
+                        if self.max_plugin_tags_loader
+                        else 8,
                     )
                 except PrecheckError as exc:
                     if not audit:
@@ -1372,11 +1608,18 @@ class ArtifactJobRunner:
         if artifact.get("approval_payload") is not None:
             check_publish_payload(artifact, artifact["approval_payload"])
         try:
+            hosting_mode = str(artifact.get("hosting_mode") or "git")
+            plugin_name = str(artifact.get("plugin_name") or artifact["plugin_id"])
+            repo_name = (
+                plugin_name_key(plugin_name)
+                if hosting_mode == "zip"
+                else github_repo_name(str(artifact["source_repo"]))
+            )
             published_key = build_published_key(
                 author_id=str(artifact.get("owner_user_id") or ""),
-                repo_name=github_repo_name(str(artifact["source_repo"])),
+                repo_name=repo_name,
                 version=str(artifact["version"]),
-                plugin_name=str(artifact.get("plugin_name") or artifact["plugin_id"]),
+                plugin_name=plugin_name_key(plugin_name) if hosting_mode == "zip" else plugin_name,
                 suffix=str(artifact["path_suffix"]),
             )
         except (ArtifactStorageError, PrecheckError) as exc:
@@ -1413,7 +1656,10 @@ class ArtifactJobRunner:
                 retryable=False,
             )
         authorization = None
-        if (artifact.get("submitted_by_snapshot") or {}).get("repository_authorization"):
+        hosting_mode = str(artifact.get("hosting_mode") or "git")
+        if (artifact.get("submitted_by_snapshot") or {}).get(
+            "repository_authorization"
+        ) or hosting_mode == "zip":
             try:
                 if self.publication_authorizer is None:
                     raise PublicationAuthorizationError(
@@ -1422,9 +1668,15 @@ class ArtifactJobRunner:
                 authorization = await self.publication_authorizer.verify(artifact)
             except PublicationAuthorizationError as exc:
                 raise JobExecutionError(exc.code, str(exc), retryable=exc.retryable) from exc
+
         if verified_archive is not None:
             check_verified_repository(artifact["whitelist_approval"], authorization)
+        old_logo_key = str(artifact.get("plugin_logo_object_key") or "")
+        created_keys: list[str] = []
         try:
+            zip_assets = await _prepare_zip_publication_assets(
+                self.storage, artifact, verified_archive, created_keys
+            )
             if verified_archive is None:
                 published = await self.storage.publish_if_absent(
                     str(artifact["quarantine_key"]),
@@ -1453,7 +1705,14 @@ class ArtifactJobRunner:
                 download_url="",
                 verified_archive_sha256=artifact["archive_sha256"] if verified_archive else None,
                 verified_repository=authorization if verified_archive is not None else None,
-                expected_repo=authorization["repo"] if authorization else artifact["plugin_repo"],
+                published_metadata=zip_assets,
+                expected_repo=(
+                    ""
+                    if hosting_mode == "zip"
+                    else authorization["repo"]
+                    if authorization
+                    else artifact["plugin_repo"]
+                ),
                 expected_owner_user_id=(
                     authorization["owner_user_id"] if authorization else artifact["owner_user_id"]
                 ),
@@ -1462,12 +1721,38 @@ class ArtifactJobRunner:
                 raise JobExecutionError(
                     "artifact_not_found", "Artifact disappeared during publish", retryable=False
                 )
+            if hosting_mode == "zip":
+                invalidate = getattr(self, "seo_cache_invalidator", None)
+                if callable(invalidate):
+                    invalidate()
+            new_logo_key = str(zip_assets.get("logo_object_key") or "")
+            if old_logo_key and old_logo_key != new_logo_key:
+                try:
+                    await self._cleanup_logo(artifact, old_logo_key)
+                except (ArtifactStorageError, JobExecutionError):
+                    LOGGER.exception(
+                        "Failed to clean up previous logo for %s", artifact["plugin_id"]
+                    )
+                    store = getattr(self.repository, "store", None)
+                    if store is not None and hasattr(store, "enqueue_zip_cleanup"):
+                        try:
+                            await store_call(
+                                store, "enqueue_zip_cleanup", old_logo_key, "published"
+                            )
+                        except Exception:
+                            LOGGER.exception(
+                                "Failed to queue previous logo cleanup for %s",
+                                artifact["plugin_id"],
+                            )
         except Exception:
             await self.repository.enqueue_job(
                 {
                     "artifact_id": artifact["id"],
                     "type": JobType.CLEANUP_ORPHAN.value,
-                    "payload": {"published_key": published_key},
+                    "payload": {
+                        "published_key": published_key,
+                        "asset_keys": created_keys,
+                    },
                     "max_attempts": 5,
                     "idempotency_key": f"cleanup-orphan:{job['id']}:{job.get('attempts', 0)}",
                 }
@@ -1532,6 +1817,17 @@ class ArtifactJobRunner:
             raise JobExecutionError(
                 "publication_in_progress", "插件包正在发布，稍后检查孤立对象", retryable=True
             )
+        for asset_key in (job.get("payload") or {}).get("asset_keys") or []:
+            artifact = await self._artifact_for_job(job)
+            await self._cleanup_logo(artifact, str(asset_key))
+
+    async def _cleanup_logo(self, artifact: Mapping[str, Any], key: str) -> None:
+        if not key.startswith(f"plugin-assets/{artifact['plugin_id']}/logo/"):
+            return
+        if not await self.repository.cleanup_orphan(
+            artifact["id"], key, self.storage.revoke_published
+        ):
+            raise JobExecutionError("publication_in_progress", "插件图标正在发布", retryable=True)
 
     async def _artifact_for_job(
         self, job: Mapping[str, Any], *, publication: bool = False

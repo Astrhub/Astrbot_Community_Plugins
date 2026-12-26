@@ -17,6 +17,7 @@ import { usePluginStore } from "../stores/plugins";
 import { useAuthStore } from "../stores/auth";
 import { useSiteStore } from "../stores/site";
 import { avatarVariantUrl, resolveMyAvatarUrl } from "../utils/github";
+import { submissionBlockReason } from "../utils/submissionAccess";
 
 const AuthModal = defineAsyncComponent(() => import("./AuthModal.vue"));
 
@@ -54,6 +55,31 @@ const canAccessWorkbench = computed(
   () =>
     isAdminUser.value ||
     Boolean(currentUser.value?.is_developer || currentUser.value?.has_delegated_plugins),
+);
+const canSubmitZip = computed(() => {
+  const user = currentUser.value;
+  if (!user) return false;
+  if (typeof user.can_submit_zip_plugin === "boolean") return user.can_submit_zip_plugin;
+  return Boolean(
+    user.email_verified ||
+    user.is_developer ||
+    ["core_admin", "admin"].includes(String(user.role || "")),
+  );
+});
+const canSubmitGit = computed(() => {
+  const user = currentUser.value;
+  if (!user) return false;
+  if (typeof user.can_submit_plugin === "boolean") return user.can_submit_plugin;
+  return Boolean(user.is_developer || isAdminUser.value);
+});
+const canSubmitEntry = computed(() => {
+  const user = currentUser.value;
+  if (!user) return false;
+  if (submissionBlockReason(user, siteConfig.value.market?.submissions_enabled)) return false;
+  return canSubmitGit.value || canSubmitZip.value;
+});
+const submitEntryPath = computed(() =>
+  canSubmitZip.value && !canSubmitGit.value ? "/submit?mode=zip" : "/submit?mode=git",
 );
 const hasUnreadNotifications = computed(() => unreadNotificationCount.value > 0);
 const myPublicUsername = computed(() =>
@@ -280,6 +306,13 @@ onBeforeUnmount(() => {
         <router-link class="nav-link nav-link--optional" to="/">插件墙</router-link>
         <router-link class="nav-link nav-link--optional" to="/docs/rest">文档</router-link>
 
+        <router-link
+          v-if="canSubmitEntry"
+          class="nav-link nav-link--optional"
+          :to="submitEntryPath"
+        >
+          提交插件
+        </router-link>
         <announcement-button />
 
         <router-link

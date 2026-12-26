@@ -1,26 +1,32 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import math
 import mimetypes
 import re
 import stat
 import unicodedata
 import zipfile
+import zlib
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass
+from copy import copy
+from dataclasses import asdict, dataclass
+from datetime import date, datetime
+from lzma import LZMAError
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 import yaml
-from packaging.version import InvalidVersion, Version
+from packaging.version import Version
 
-from ..config import ArtifactSettings
+from ..config import DEFAULT_ARTIFACT_MAX_FILE_BYTES, DEFAULT_ARTIFACT_MAX_FILES, ArtifactSettings
 from ..plugin_name import PLUGIN_NAME_INVALID_MESSAGE, is_valid_plugin_name
-from .policy import resolve_plugin_category
+from .policy import LEGACY_PLUGIN_CATEGORIES, PluginCategory
 
-PRECHECK_RULESET_VERSION = "precheck-v2"
+PRECHECK_RULESET_VERSION = "precheck-v3"
 GITHUB_HOSTS = {"github.com", "www.github.com"}
 NATIVE_SUFFIXES = {
     ".a",
@@ -178,6 +184,141 @@ def artifact_release_tag(artifact: Mapping[str, Any]) -> str:
     return str(release.get("tag_name") or "").strip() if isinstance(release, Mapping) else ""
 
 
+@dataclass(frozen=True, slots=True)
+class PrecheckIssue:
+    code: str
+    severity: Literal["error", "warning"]
+    category: Literal["archive", "structure", "metadata"]
+    message: str
+    path: str = ""
+    field: str = ""
+    hint: str = ""
+
+    def to_dict(self) -> dict[str, str]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class PrecheckStructureSummary:
+    has_root_main_py: bool
+    metadata_file: str | None
+    detected_wrapper_dir: str | None
+    file_count: int
+    unpacked_bytes: int
+    redundant_entries: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**asdict(self), "redundant_entries": list(self.redundant_entries)}
+
+
+@dataclass(frozen=True, slots=True)
+class PrecheckReport:
+    valid: bool
+    issues: tuple[PrecheckIssue, ...]
+    structure: PrecheckStructureSummary
+    metadata: dict[str, Any] | None
+    metadata_raw_text: str | None
+    result: PrecheckResult | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "valid": self.valid,
+            "issues": [issue.to_dict() for issue in self.issues],
+            "structure": self.structure.to_dict(),
+            "metadata": self.metadata,
+            "metadata_raw_text": self.metadata_raw_text,
+        }
+
+
+MAX_PRECHECK_ISSUES = 200
+METADATA_FILES = ("metadata.yaml", "metadata.yml")
+ZIP_ERRORS = (
+    zipfile.BadZipFile,
+    OSError,
+    RuntimeError,
+    EOFError,
+    zlib.error,
+    LZMAError,
+    ValueError,
+)
+
+
+SUPPORTED_COMPRESSION = {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}
+
+
+class _EntryList(list[zipfile.ZipInfo]):
+    def __init__(self, max_files: int) -> None:
+        super().__init__()
+        self.limit = max(max_files * 2, max_files + 256)
+
+    def append(self, item: zipfile.ZipInfo) -> None:
+        if len(self) >= self.limit:
+            raise PrecheckError("too_many_files", "插件包条目数量超过限制")
+        super().append(item)
+
+
+class _BoundedZipFile(zipfile.ZipFile):
+    def __init__(self, path: Path, max_files: int) -> None:
+        self.max_files = max_files
+        super().__init__(path)
+
+    def _RealGetContents(self) -> None:
+        # ZipFile populates filelist before infolist() can enforce an entry limit.
+        self.filelist = _EntryList(self.max_files)
+        super()._RealGetContents()
+
+
+@dataclass
+class _ReadBudget:
+    max_bytes: int | None = None
+    max_ratio: int | None = None
+    total: int = 0
+
+    def read(
+        self, archive: zipfile.ZipFile, info: zipfile.ZipInfo, path: str, max_bytes: int
+    ) -> bytes:
+        if info.compress_type not in SUPPORTED_COMPRESSION:
+            raise PrecheckError(
+                "unsupported_compression", "插件包使用了不支持的压缩算法", path=path
+            )
+        # ZipExtFile truncates at file_size, so read past the declared size without mutating it.
+        probe = copy(info)
+        probe.file_size = max_bytes + 1
+        # Verify CRC after accounting for the final chunk, including corrupt entries.
+        probe.CRC = None
+        content = bytearray()
+        limit = max_bytes
+        if self.max_bytes is not None:
+            limit = min(limit, self.max_bytes - self.total)
+        if path in METADATA_FILES:
+            limit = min(limit, MAX_METADATA_BYTES)
+        compressed = max(info.compress_size, 1)
+        if self.max_ratio is not None:
+            limit = min(limit, self.max_ratio * compressed)
+        with archive.open(probe, "r") as stream:
+            while chunk := stream.read(min(64 * 1024, limit + 1 - len(content))):
+                entry_read = len(content) + len(chunk)
+                self.total += len(chunk)
+                if self.max_bytes is not None and self.total > self.max_bytes:
+                    raise PrecheckError(
+                        "archive_unpacked_too_large", "插件包解压后大小超过限制", path=path
+                    )
+                if path in METADATA_FILES and entry_read > MAX_METADATA_BYTES:
+                    raise PrecheckError(
+                        "metadata_too_large", "metadata.yaml 超过大小限制", path=path
+                    )
+                if entry_read > max_bytes:
+                    raise PrecheckError("file_too_large", "插件包中的单个文件超过限制", path=path)
+                if self.max_ratio is not None and entry_read / compressed > self.max_ratio:
+                    raise PrecheckError("zip_bomb_suspected", "插件包压缩比异常", path=path)
+                content.extend(chunk)
+        if len(content) != info.file_size:
+            raise PrecheckError("zip_size_mismatch", "插件包文件大小校验失败", path=path)
+        if zlib.crc32(content) != info.CRC:
+            raise PrecheckError("zip_read_failed", "插件包文件校验失败", path=path)
+        return bytes(content)
+
+
 class ArchivePrechecker:
     def __init__(self, settings: ArtifactSettings) -> None:
         self.settings = settings
@@ -186,127 +327,335 @@ class ArchivePrechecker:
         self,
         archive_path: Path,
         *,
-        expected_repo: str,
+        expected_repo: str = "",
         expected_release_tag: str = "",
+        strict_root: bool = False,
+        hosting_mode: Literal["git", "zip"] = "git",
+        expected_name: str = "",
+        expected_author: str = "",
+        max_plugin_tags: int | None = None,
     ) -> PrecheckResult:
+        report = self.inspect_report(
+            archive_path,
+            expected_repo=expected_repo,
+            expected_release_tag=expected_release_tag,
+            strict_root=strict_root,
+            hosting_mode=hosting_mode,
+            expected_name=expected_name,
+            expected_author=expected_author,
+            max_plugin_tags=max_plugin_tags,
+        )
+        if report.result is None:
+            first = next(issue for issue in report.issues if issue.severity == "error")
+            raise PrecheckError(first.code, first.message, path=first.path)
+        return report.result
+
+    def inspect_report(
+        self,
+        archive_path: Path,
+        *,
+        expected_repo: str = "",
+        expected_release_tag: str = "",
+        strict_root: bool = False,
+        hosting_mode: Literal["git", "zip"] = "git",
+        max_plugin_tags: int | None = None,
+        expected_author: str = "",
+        expected_name: str = "",
+    ) -> PrecheckReport:
+        scan = _ArchiveScan(self.settings, strict_root)
         try:
-            archive = zipfile.ZipFile(archive_path)
-        except (zipfile.BadZipFile, OSError) as exc:
-            raise PrecheckError("invalid_zip", "插件包不是可读取的 ZIP 文件") from exc
+            archive = _BoundedZipFile(archive_path, self.settings.max_files)
+        except PrecheckError as exc:
+            return scan.failed(exc.code, str(exc))
+        except ZIP_ERRORS:
+            return scan.failed("invalid_zip", "插件包不是可读取的 ZIP 文件")
 
         with archive:
-            files = [item for item in archive.infolist() if not item.is_dir()]
-            if len(files) > self.settings.max_files:
-                raise PrecheckError("too_many_files", "插件包文件数量超过限制")
+            entries = archive.infolist()
+            files = [item for item in entries if not item.filename.endswith("/")]
+            scan.file_count = len(files)
             if not files:
-                raise PrecheckError("empty_archive", "插件包为空")
+                return scan.failed("empty_archive", "插件包为空")
+            if len(files) > self.settings.max_files:
+                return scan.failed("too_many_files", "插件包文件数量超过限制")
+            if sum(item.file_size for item in files) > self.settings.max_unpacked_bytes:
+                return scan.failed("archive_unpacked_too_large", "插件包解压后大小超过限制")
+            scan.read_entries(archive, entries)
 
-            normalized = [(item, _normalize_member_path(item.filename)) for item in files]
-            prefix = _common_wrapper_prefix([path for _, path in normalized])
-            seen: set[str] = set()
-            seen_casefold: set[str] = set()
-            total_unpacked = 0
-            members: list[ArchiveMember] = []
-            content_by_path: dict[str, bytes] = {}
+        structure = scan.check_structure()
+        issues = scan.issues
+        metadata = None
+        raw_text = None
+        result = None
+        path = structure.metadata_file
+        if path and scan.sizes[path] > MAX_METADATA_BYTES:
+            issues.append(
+                PrecheckIssue(
+                    "metadata_too_large", "error", "metadata", "metadata.yaml 超过大小限制", path
+                )
+            )
+        elif path and path in scan.metadata_bytes:
+            try:
+                raw_text = _decode_metadata(scan.metadata_bytes[path])
+                metadata = _parse_metadata(raw_text)
+            except PrecheckError as exc:
+                issues.append(PrecheckIssue(exc.code, "error", "metadata", str(exc), path))
+        if metadata is not None:
+            version, normalized = _validate_metadata(
+                metadata,
+                issues,
+                path=path or "",
+                hosting_mode=hosting_mode,
+                expected_repo=expected_repo,
+                expected_author=expected_author,
+                expected_name=expected_name,
+                expected_release_tag=expected_release_tag,
+                max_plugin_tags=max_plugin_tags,
+            )
+            if not any(issue.severity == "error" for issue in issues):
+                result = PrecheckResult(
+                    metadata=metadata,
+                    version=version,
+                    normalized_version=normalized,
+                    tree_sha256=_tree_digest(scan.members),
+                    members=tuple(sorted(scan.members, key=lambda member: member.path)),
+                    warnings=tuple(i.message for i in issues if i.category == "metadata"),
+                )
+        return PrecheckReport(
+            result is not None,
+            tuple(issues[:MAX_PRECHECK_ISSUES]),
+            structure,
+            metadata,
+            raw_text,
+            result,
+        )
 
-            for info, raw_path in normalized:
-                path = _strip_prefix(raw_path, prefix)
-                if not path:
-                    raise PrecheckError("invalid_path", "插件包包含空文件路径")
-                _validate_depth(path, self.settings.max_path_depth)
-                folded = path.casefold()
-                if path in seen or folded in seen_casefold:
-                    raise PrecheckError(
-                        "duplicate_path", "插件包包含重复或大小写冲突路径", path=path
-                    )
-                seen.add(path)
-                seen_casefold.add(folded)
-                if info.flag_bits & 0x1:
-                    raise PrecheckError("encrypted_entry", "插件包不能包含加密文件", path=path)
-                mode = info.external_attr >> 16
-                if stat.S_ISLNK(mode):
-                    raise PrecheckError("symlink_not_allowed", "插件包不能包含符号链接", path=path)
-                if info.file_size > self.settings.max_file_bytes:
-                    raise PrecheckError("file_too_large", "插件包中的单个文件超过限制", path=path)
-                total_unpacked += info.file_size
-                if total_unpacked > self.settings.max_unpacked_bytes:
-                    raise PrecheckError("archive_unpacked_too_large", "插件包解压后大小超过限制")
-                ratio = info.file_size / max(info.compress_size, 1)
-                if ratio > self.settings.max_compression_ratio:
-                    raise PrecheckError("zip_bomb_suspected", "插件包压缩比异常", path=path)
 
-                suffix = PurePosixPath(path).suffix.lower()
-                if suffix in NATIVE_SUFFIXES:
-                    raise PrecheckError(
-                        "native_binary_not_supported",
-                        "P1 不接受原生可执行制品",
-                        path=path,
-                    )
-                try:
-                    content = archive.read(info)
-                except (RuntimeError, zipfile.BadZipFile, OSError) as exc:
-                    raise PrecheckError("zip_read_failed", "插件包文件读取失败", path=path) from exc
-                if len(content) != info.file_size:
-                    raise PrecheckError("zip_size_mismatch", "插件包文件大小校验失败", path=path)
-                if content.startswith(b"version https://git-lfs.github.com/spec/v1"):
-                    raise PrecheckError(
-                        "git_lfs_not_supported", "P1 不支持 Git LFS 指针", path=path
-                    )
-                if path == ".gitmodules":
-                    raise PrecheckError("submodule_not_supported", "P1 不支持 Git submodule")
+class _ArchiveScan:
+    def __init__(self, settings: ArtifactSettings, strict_root: bool) -> None:
+        self.settings = settings
+        self.strict_root = strict_root
+        self.file_count = 0
+        self.budget = _ReadBudget(settings.max_unpacked_bytes, settings.max_compression_ratio)
+        self.seen_files: set[str] = set()
+        self.seen_dirs: set[str] = set()
+        self.explicit_dirs: set[str] = set()
+        self.issues: list[PrecheckIssue] = []
+        self.members: list[ArchiveMember] = []
+        self.metadata_bytes: dict[str, bytes] = {}
+        self.sizes: dict[str, int] = {}
+        self.redundant: dict[str, None] = {}
 
-                is_text, line_count = _text_details(path, content)
-                if is_text:
-                    content_by_path[path] = content
-                members.append(
-                    ArchiveMember(
-                        path=path,
-                        source_name=info.filename,
-                        language=LANGUAGE_BY_SUFFIX.get(suffix, "text" if is_text else ""),
-                        mime_type=mimetypes.guess_type(path)[0]
-                        or ("text/plain" if is_text else "application/octet-stream"),
-                        sha256=hashlib.sha256(content).hexdigest(),
-                        size_bytes=len(content),
-                        line_count=line_count,
-                        is_text=is_text,
+    def failed(self, code: str, message: str) -> PrecheckReport:
+        issue = PrecheckIssue(code, "error", "archive", message)
+        summary = PrecheckStructureSummary(
+            False, None, None, self.file_count, self.budget.total, ()
+        )
+        return PrecheckReport(False, (issue,), summary, None, None, None)
+
+    def error(self, code: str, message: str, path: str) -> None:
+        if len(self.issues) < MAX_PRECHECK_ISSUES:
+            self.issues.append(PrecheckIssue(code, "error", "archive", message, path))
+
+    def read_entries(self, archive: zipfile.ZipFile, entries: list[zipfile.ZipInfo]) -> None:
+        normalized = []
+        for info in entries:
+            try:
+                path = _normalize_member_path(info.orig_filename)
+            except PrecheckError as exc:
+                self.error(exc.code, str(exc), info.orig_filename.replace("\x00", "\\0"))
+                continue
+            normalized.append((info, path))
+        prefix = ""
+        if not self.strict_root:
+            prefix = _common_wrapper_prefix([p for info, p in normalized if not info.is_dir()])
+        for info, raw_path in normalized:
+            if prefix and info.is_dir() and raw_path.rstrip("/") == prefix:
+                continue
+            path = _strip_prefix(raw_path, prefix)
+            if len(self.redundant) < 20:
+                redundant = _redundant_entry(path, info.is_dir())
+                if redundant:
+                    self.redundant[redundant] = None
+            if not info.is_dir():
+                self.sizes.setdefault(path, info.file_size)
+            if not self.check_entry(info, path) or info.is_dir():
+                continue
+            if path in METADATA_FILES and info.file_size > MAX_METADATA_BYTES:
+                continue
+            try:
+                content = self.budget.read(archive, info, path, self.settings.max_file_bytes)
+            except PrecheckError as exc:
+                if exc.code == "metadata_too_large":
+                    self.issues.append(PrecheckIssue(exc.code, "error", "metadata", str(exc), path))
+                else:
+                    self.error(exc.code, str(exc), path)
+                if exc.code == "archive_unpacked_too_large":
+                    break
+                continue
+            except ZIP_ERRORS:
+                self.error("zip_read_failed", "插件包文件读取失败", path)
+                continue
+            if path in METADATA_FILES:
+                self.metadata_bytes[path] = content
+            if content.startswith(b"version https://git-lfs.github.com/spec/v1"):
+                self.error("git_lfs_not_supported", "P1 不支持 Git LFS 指针", path)
+                continue
+            is_text, line_count = _text_details(path, content)
+            suffix = PurePosixPath(path).suffix.lower()
+            self.members.append(
+                ArchiveMember(
+                    path=path,
+                    source_name=info.filename,
+                    language=LANGUAGE_BY_SUFFIX.get(suffix, "text" if is_text else ""),
+                    mime_type=mimetypes.guess_type(path)[0]
+                    or ("text/plain" if is_text else "application/octet-stream"),
+                    sha256=hashlib.sha256(content).hexdigest(),
+                    size_bytes=len(content),
+                    line_count=line_count,
+                    is_text=is_text,
+                )
+            )
+
+    def check_entry(self, info: zipfile.ZipInfo, path: str) -> bool:
+        before = len(self.issues)
+        member = PurePosixPath(path)
+        if len(member.parts) > self.settings.max_path_depth:
+            self.error("path_too_deep", "插件包目录层级超过限制", path)
+            return False
+        folded = path.casefold()
+        parents = {parent.as_posix().casefold() for parent in member.parents if parent.parts}
+        same_kind = self.explicit_dirs if info.is_dir() else self.seen_files
+        other_kind = self.seen_files if info.is_dir() else self.seen_dirs
+        if folded in same_kind:
+            self.error("duplicate_path", "插件包包含重复或大小写冲突路径", path)
+        elif parents & self.seen_files or folded in other_kind:
+            self.error("duplicate_path", "插件包包含文件与目录同名路径冲突", path)
+        self.seen_dirs.update(parents)
+        if info.is_dir():
+            self.explicit_dirs.add(folded)
+            self.seen_dirs.add(folded)
+        else:
+            self.seen_files.add(folded)
+        if info.compress_type not in SUPPORTED_COMPRESSION:
+            self.error("unsupported_compression", "插件包使用了不支持的压缩算法", path)
+        if info.flag_bits & 1:
+            self.error("encrypted_entry", "插件包不能包含加密文件", path)
+        if stat.S_ISLNK(info.external_attr >> 16):
+            self.error("symlink_not_allowed", "插件包不能包含符号链接", path)
+        if info.file_size > self.settings.max_file_bytes:
+            self.error("file_too_large", "插件包中的单个文件超过限制", path)
+        if info.file_size / max(info.compress_size, 1) > self.settings.max_compression_ratio:
+            self.error("zip_bomb_suspected", "插件包压缩比异常", path)
+        if not info.is_dir() and member.suffix.lower() in NATIVE_SUFFIXES:
+            self.error("native_binary_not_supported", "P1 不接受原生可执行制品", path)
+        if member.name == ".gitmodules":
+            self.error("submodule_not_supported", "P1 不支持 Git submodule", path)
+        return before < MAX_PRECHECK_ISSUES and len(self.issues) == before
+
+    def check_structure(self) -> PrecheckStructureSummary:
+        paths = self.sizes
+        metadata_paths = [path for path in METADATA_FILES if path in paths]
+        metadata_file = metadata_paths[0] if len(metadata_paths) == 1 else None
+        if not metadata_paths:
+            self.issues.append(
+                PrecheckIssue(
+                    "metadata_missing", "error", "structure", "插件包根目录缺少 metadata.yaml/yml"
+                )
+            )
+        elif not metadata_file:
+            self.issues.append(
+                PrecheckIssue(
+                    "metadata_ambiguous",
+                    "error",
+                    "structure",
+                    "插件包同时包含 metadata.yaml 和 metadata.yml",
+                )
+            )
+        if "main.py" not in paths:
+            self.issues.append(
+                PrecheckIssue(
+                    "entrypoint_missing",
+                    "error",
+                    "structure",
+                    "插件包根目录缺少 main.py",
+                    "main.py",
+                )
+            )
+        elif not paths["main.py"]:
+            self.issues.append(
+                PrecheckIssue(
+                    "entrypoint_empty",
+                    "error",
+                    "structure",
+                    "插件包根目录的 main.py 不能为空",
+                    "main.py",
+                )
+            )
+        wrapper = None
+        if self.strict_root and ("main.py" not in paths or not metadata_file):
+            directory = _common_wrapper_prefix(
+                [
+                    p
+                    for p in paths
+                    if not p.startswith("__MACOSX/") and PurePosixPath(p).name != ".DS_Store"
+                ]
+            )
+            if directory and any(f"{directory}/{p}" in paths for p in ("main.py", *METADATA_FILES)):
+                wrapper = directory
+                self.issues.append(
+                    PrecheckIssue(
+                        "archive_wrapper_dir_detected",
+                        "error",
+                        "structure",
+                        f"检测到插件内容多套了一层目录 {directory}/",
+                        f"{directory}/",
+                        hint=f"请进入 {directory}/ 目录内部重新打包后上传",
                     )
                 )
-
-            metadata_paths = [path for path in ("metadata.yaml", "metadata.yml") if path in seen]
-            if not metadata_paths:
-                raise PrecheckError("metadata_missing", "插件包根目录缺少 metadata.yaml/yml")
-            if len(metadata_paths) > 1:
-                raise PrecheckError(
-                    "metadata_ambiguous", "插件包同时包含 metadata.yaml 和 metadata.yml"
+        if self.redundant:
+            self.issues.append(
+                PrecheckIssue(
+                    "redundant_archive_entry",
+                    "warning",
+                    "structure",
+                    "插件包包含冗余文件或目录",
+                    next(iter(self.redundant)),
+                    hint="请清理系统文件、Python 缓存和 Git 目录后重新打包",
                 )
-            if "main.py" not in seen:
-                raise PrecheckError("entrypoint_missing", "插件包根目录缺少 main.py")
-            metadata = parse_plugin_metadata_bytes(content_by_path.get(metadata_paths[0], b""))
-            version, normalized_version = _validate_metadata(metadata, expected_repo=expected_repo)
-            validate_release_version(
-                expected_release_tag,
-                package_version=version,
-                normalized_package_version=normalized_version,
             )
-            metadata_warnings = tuple(plugin_metadata_warnings(metadata))
-            tree_sha256 = _tree_digest(members)
-            return PrecheckResult(
-                metadata=metadata,
-                version=version,
-                normalized_version=normalized_version,
-                tree_sha256=tree_sha256,
-                members=tuple(sorted(members, key=lambda item: item.path)),
-                warnings=metadata_warnings,
-            )
+        return PrecheckStructureSummary(
+            "main.py" in paths,
+            metadata_file,
+            wrapper,
+            self.file_count,
+            self.budget.total,
+            tuple(self.redundant),
+        )
 
 
-def read_package_version(archive_path: Path, *, expected_repo: str) -> str:
+def _redundant_entry(path: str, is_dir: bool) -> str:
+    parts = PurePosixPath(path).parts
+    for index, part in enumerate(parts if is_dir else parts[:-1]):
+        if part in {"__MACOSX", "__pycache__", ".git"}:
+            return "/".join(parts[: index + 1]) + "/"
+    return path if parts[-1] == ".DS_Store" else ""
+
+
+def read_package_version(
+    archive_path: Path,
+    *,
+    expected_repo: str = "",
+    strict_root: bool = False,
+    hosting_mode: Literal["git", "zip"] = "git",
+    max_files: int = DEFAULT_ARTIFACT_MAX_FILES,
+) -> str:
     """Read only the bounded root metadata entry before associating a ZIP with a review."""
     try:
-        with zipfile.ZipFile(archive_path) as archive:
-            files = [item for item in archive.infolist() if not item.is_dir()]
-            paths = [_normalize_member_path(item.filename) for item in files]
-            prefix = _common_wrapper_prefix(paths)
+        with _BoundedZipFile(archive_path, max_files) as archive:
+            files = [item for item in archive.infolist() if not item.filename.endswith("/")]
+            paths = [_normalize_member_path(item.orig_filename) for item in files]
+            prefix = "" if strict_root else _common_wrapper_prefix(paths)
             entries = [
                 item
                 for item, path in zip(files, paths, strict=True)
@@ -318,17 +667,36 @@ def read_package_version(archive_path: Path, *, expected_repo: str) -> str:
                 raise PrecheckError("metadata_ambiguous", "插件包根目录包含多个元数据文件")
             if entries[0].file_size > MAX_METADATA_BYTES:
                 raise PrecheckError("metadata_too_large", "metadata.yaml 超过大小限制")
-            with archive.open(entries[0]) as stream:
-                metadata = parse_plugin_metadata_bytes(stream.read(MAX_METADATA_BYTES + 1))
-    except (zipfile.BadZipFile, RuntimeError, OSError) as exc:
+            content = _ReadBudget().read(archive, entries[0], "metadata.yaml", MAX_METADATA_BYTES)
+            metadata = parse_plugin_metadata_bytes(content)
+    except PrecheckError:
+        raise
+    except ZIP_ERRORS as exc:
         raise PrecheckError("invalid_zip", "插件包不是可读取的 ZIP 文件") from exc
-    version, _ = _validate_metadata(metadata, expected_repo=expected_repo)
+    issues: list[PrecheckIssue] = []
+    version, _ = _validate_metadata(
+        metadata,
+        issues,
+        path=entries[0].filename,
+        expected_repo=expected_repo,
+        hosting_mode=hosting_mode,
+    )
+    for issue in issues:
+        if issue.severity == "error":
+            raise PrecheckError(issue.code, issue.message, path=issue.path)
     return version
 
 
-def read_member(archive_path: Path, source_name: str) -> bytes:
-    with zipfile.ZipFile(archive_path) as archive:
-        return archive.read(source_name)
+def read_member(
+    archive_path: Path,
+    source_name: str,
+    *,
+    max_bytes: int = DEFAULT_ARTIFACT_MAX_FILE_BYTES,
+    max_files: int = DEFAULT_ARTIFACT_MAX_FILES,
+) -> bytes:
+    with _BoundedZipFile(archive_path, max_files) as archive:
+        info = archive.getinfo(source_name)
+        return _ReadBudget().read(archive, info, source_name, max_bytes)
 
 
 def normalize_version(value: str) -> str:
@@ -336,7 +704,7 @@ def normalize_version(value: str) -> str:
     candidate = raw[1:] if raw[:1].lower() == "v" else raw
     try:
         return str(Version(candidate))
-    except InvalidVersion as exc:
+    except ValueError as exc:
         raise PrecheckError("version_invalid", "metadata 版本号无法解析") from exc
 
 
@@ -373,7 +741,7 @@ def normalize_supported_git_repo(value: str) -> str:
 
     try:
         return parse_repository_ref(value).normalized_repo
-    except GitSourceError as exc:
+    except (GitSourceError, ValueError) as exc:
         raise PrecheckError(
             "repo_invalid",
             "metadata repo 必须是受支持平台的公开 HTTPS 仓库地址",
@@ -389,9 +757,9 @@ def _normalize_member_path(value: str) -> str:
         raise PrecheckError("path_traversal", "插件包包含非法路径")
     normalized = unicodedata.normalize("NFC", value)
     path = PurePosixPath(normalized)
-    if path.is_absolute() or any(part in {"", ".", ".."} for part in path.parts):
+    if not path.parts or path.is_absolute() or ".." in path.parts:
         raise PrecheckError("path_traversal", "插件包包含路径穿越")
-    if path.parts and re.match(r"^[A-Za-z]:", path.parts[0]):
+    if any(re.match(r"^[A-Za-z]:", part) for part in path.parts):
         raise PrecheckError("path_traversal", "插件包包含绝对路径")
     return path.as_posix()
 
@@ -414,11 +782,6 @@ def _strip_prefix(path: str, prefix: str) -> str:
     return path[len(marker) :] if path.startswith(marker) else path
 
 
-def _validate_depth(path: str, maximum: int) -> None:
-    if len(PurePosixPath(path).parts) > maximum:
-        raise PrecheckError("path_too_deep", "插件包目录层级超过限制", path=path)
-
-
 def _text_details(path: str, content: bytes) -> tuple[bool, int | None]:
     suffix = PurePosixPath(path).suffix.lower()
     if b"\x00" in content or (suffix not in TEXT_SUFFIXES and not path.startswith("README")):
@@ -431,20 +794,79 @@ def _text_details(path: str, content: bytes) -> tuple[bool, int | None]:
 
 
 def parse_plugin_metadata_bytes(content: bytes) -> dict[str, Any]:
+    return _parse_metadata(_decode_metadata(content))
+
+
+def _decode_metadata(content: bytes) -> str:
     if len(content) > MAX_METADATA_BYTES:
         raise PrecheckError("metadata_too_large", "metadata.yaml 超过大小限制")
     try:
-        text = content.decode("utf-8")
-        if any(isinstance(event, yaml.AliasEvent) for event in yaml.parse(text)):
-            raise PrecheckError("metadata_alias_not_allowed", "metadata.yaml 不能使用 YAML alias")
-        payload = yaml.load(text, Loader=_UniqueKeyLoader)
+        return content.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise PrecheckError("metadata_invalid", "metadata.yaml 必须使用 UTF-8 编码") from exc
+
+
+def _normalize_json_value(value: Any, depth: int = 0) -> Any:
+    if depth > 32:
+        raise ValueError("metadata nesting exceeds 32 levels")
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, list):
+        return [_normalize_json_value(item, depth + 1) for item in value]
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            name = str(_normalize_json_value(key, depth + 1))
+            if name in result:
+                raise ValueError("duplicate normalized metadata key")
+            result[name] = _normalize_json_value(item, depth + 1)
+        return result
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("non-finite number")
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return value
+    raise TypeError("unsupported metadata value")
+
+
+def _yaml_location(mark: yaml.Mark | None) -> str:
+    return f"（第 {mark.line + 1} 行，第 {mark.column + 1} 列）" if mark else ""
+
+
+def _parse_metadata(text: str) -> dict[str, Any]:
+    try:
+        for event in yaml.parse(text):
+            if isinstance(event, yaml.AliasEvent):
+                raise PrecheckError(
+                    "metadata_alias_not_allowed",
+                    f"metadata.yaml 不能使用 YAML alias{_yaml_location(event.start_mark)}",
+                )
+        payload = _normalize_json_value(yaml.load(text, Loader=_UniqueKeyLoader))
+        json.dumps(payload, allow_nan=False, ensure_ascii=False).encode("utf-8")
     except PrecheckError:
         raise
-    except (UnicodeDecodeError, yaml.YAMLError) as exc:
+    except yaml.YAMLError as exc:
+        location = _yaml_location(getattr(exc, "problem_mark", None))
+        problem = getattr(exc, "problem", "") or ""
+        message = "无法安全解析"
+        if problem.startswith("duplicate key:"):
+            key = problem.removeprefix("duplicate key:").strip()
+            message = f"包含重复字段 {key}"
+        elif problem == "metadata key must be a scalar":
+            message = "键名必须是标量"
+        raise PrecheckError("metadata_invalid", f"metadata.yaml {message}{location}") from exc
+    except (
+        ValueError,
+        TypeError,
+        RecursionError,
+        OverflowError,
+        KeyError,
+        IndexError,
+        AttributeError,
+    ) as exc:
         raise PrecheckError("metadata_invalid", "metadata.yaml 无法安全解析") from exc
     if not isinstance(payload, dict):
         raise PrecheckError("metadata_invalid", "metadata.yaml 顶层必须是对象")
-    metadata = {str(key): value for key, value in payload.items()}
+    metadata = payload
     # Match AstrBot: an explicitly empty desc must not be replaced by its legacy alias.
     if "desc" not in metadata and "description" in metadata:
         metadata["desc"] = metadata["description"]
@@ -456,7 +878,7 @@ class _UniqueKeyLoader(yaml.SafeLoader):
         mapping: dict[Any, Any] = {}
         for key_node, value_node in node.value:
             key = self.construct_object(key_node, deep=deep)
-            if not isinstance(key, (str, int, float, bool, type(None))):
+            if not isinstance(key, (str, int, float, bool, date, type(None))):
                 raise yaml.constructor.ConstructorError(
                     "while constructing a mapping",
                     node.start_mark,
@@ -474,31 +896,118 @@ class _UniqueKeyLoader(yaml.SafeLoader):
         return mapping
 
 
-def _validate_metadata(metadata: dict[str, Any], *, expected_repo: str) -> tuple[str, str]:
-    required = ("name", "desc", "version", "author", "repo")
-    missing = [
-        key
-        for key in required
-        if not isinstance(metadata.get(key), str) or not metadata[key].strip()
-    ]
-    if missing:
-        raise PrecheckError(
-            "metadata_required_field_missing",
-            "metadata 缺少必填字段：" + ", ".join(missing),
+def _valid_https_url(value: Any) -> bool:
+    if not isinstance(value, str) or re.search(r"[\x00-\x1f\x7f]", value):
+        return False
+    url = value.strip()
+    if re.search(r"[\s\\]", url):
+        return False
+    try:
+        parsed = urlparse(url)
+        return parsed.scheme == "https" and bool(parsed.hostname) and parsed.port != 0
+    except ValueError:
+        return False
+
+
+def _validate_metadata(
+    metadata: dict[str, Any],
+    issues: list[PrecheckIssue],
+    *,
+    path: str,
+    hosting_mode: Literal["git", "zip"],
+    expected_repo: str,
+    expected_author: str = "",
+    expected_name: str = "",
+    expected_release_tag: str = "",
+    max_plugin_tags: int | None = None,
+) -> tuple[str, str]:
+    def error(code: str, field: str, message: str) -> None:
+        issues.append(PrecheckIssue(code, "error", "metadata", message, path, field))
+
+    def required(field: str) -> str:
+        value = metadata.get(field)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        error("metadata_required_field_missing", field, f"metadata 缺少必填字段：{field}")
+        return ""
+
+    name = required("name")
+    required("desc")
+    version = required("version")
+    author = required("author")
+    if name and not is_valid_plugin_name(name):
+        error("plugin_name_invalid", "name", PLUGIN_NAME_INVALID_MESSAGE)
+    if author and re.search(r"[/\x00-\x1f\x7f]", metadata["author"]):
+        error("plugin_author_invalid", "author", "metadata author 不能包含斜杠或控制字符")
+    for field, actual, expected in (
+        ("name", name, expected_name),
+        ("author", author, expected_author),
+    ):
+        if expected.strip() and actual.lower() != expected.strip().lower():
+            error("plugin_identity_mismatch", field, f"metadata {field} 与目标插件不一致")
+
+    if hosting_mode == "git":
+        repo = required("repo")
+        if repo:
+            try:
+                actual_repo = normalize_supported_git_repo(repo)
+                if expected_repo and actual_repo != normalize_supported_git_repo(expected_repo):
+                    error("metadata_repo_mismatch", "repo", "metadata repo 与登记仓库不一致")
+            except PrecheckError as exc:
+                error(exc.code, "repo", str(exc))
+    else:
+        repo = metadata.get("repo")
+        if repo not in (None, "") and not _valid_https_url(repo):
+            issues.append(
+                PrecheckIssue(
+                    "metadata_repo_invalid_hint",
+                    "warning",
+                    "metadata",
+                    "metadata repo 建议填写有效的 HTTPS 地址",
+                    path,
+                    "repo",
+                    "纯 ZIP 托管不绑定或同步 Git 仓库，可留空",
+                )
+            )
+
+    normalized = ""
+    if version:
+        path_safe = re.fullmatch(r"[A-Za-z0-9._-]+", version)
+        if not path_safe:
+            error("version_path_unsafe", "version", "metadata 版本号不能安全用于 CDN 路径")
+        try:
+            normalized = normalize_version(version)
+            if expected_release_tag and path_safe:
+                validate_release_version(
+                    expected_release_tag,
+                    package_version=version,
+                    normalized_package_version=normalized,
+                )
+        except PrecheckError as exc:
+            error(exc.code, "version", str(exc))
+
+    for field in ("display_name", "short_desc", "astrbot_version"):
+        if field in metadata and not isinstance(metadata[field], str):
+            error("metadata_field_type_invalid", field, f"metadata {field} 必须是字符串")
+    tags = metadata.get("tags")
+    if "tags" in metadata:
+        if (
+            not isinstance(tags, list)
+            or not tags
+            or any(not isinstance(tag, str) or not tag.strip() for tag in tags)
+        ):
+            error("metadata_tags_invalid", "tags", "metadata tags 必须是非空字符串组成的列表")
+        elif max_plugin_tags is not None and len(tags) > max_plugin_tags:
+            error("metadata_tags_invalid", "tags", f"插件标签不能超过 {max_plugin_tags} 个")
+    link = metadata.get("social_link")
+    if "social_link" in metadata and not _valid_https_url(link):
+        error(
+            "metadata_social_link_invalid",
+            "social_link",
+            "metadata social_link 必须是有效的 HTTPS 地址",
         )
-    name = str(metadata["name"]).strip()
-    if not is_valid_plugin_name(name):
-        raise PrecheckError("plugin_name_invalid", PLUGIN_NAME_INVALID_MESSAGE)
-    author = str(metadata["author"]).strip()
-    if "/" in author or any(ord(ch) < 32 or ord(ch) == 127 for ch in author):
-        raise PrecheckError("plugin_author_invalid", "metadata author 不能包含斜杠或控制字符")
-    actual_repo = normalize_supported_git_repo(str(metadata["repo"]))
-    if actual_repo != normalize_supported_git_repo(expected_repo):
-        raise PrecheckError("metadata_repo_mismatch", "metadata repo 与登记仓库不一致")
-    version = str(metadata["version"]).strip()
-    if not re.fullmatch(r"[A-Za-z0-9._-]+", version):
-        raise PrecheckError("version_path_unsafe", "metadata 版本号不能安全用于 CDN 路径")
-    return version, normalize_version(version)
+    issues.extend(_metadata_warning_issues(metadata, path))
+    return version, normalized
 
 
 VIEW_TARGETS = frozenset(
@@ -510,7 +1019,20 @@ VIEW_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9_-]+$")
 
 def plugin_metadata_warnings(metadata: dict[str, Any]) -> list[str]:
     """Collect metadata issues that AstrBot 4.30 rejects at load time."""
-    return _plugin_category_warnings(metadata) + _plugin_view_warnings(metadata)
+    return [issue.message for issue in _metadata_warning_issues(metadata, "")]
+
+
+def _metadata_warning_issues(metadata: dict[str, Any], path: str) -> list[PrecheckIssue]:
+    view_field = "views" if "views" in metadata else "pages"
+    groups = (
+        ("metadata_category_warning", "category", _plugin_category_warnings(metadata)),
+        ("metadata_view_warning", view_field, _plugin_view_warnings(metadata)),
+    )
+    return [
+        PrecheckIssue(code, "warning", "metadata", warning, path, field)
+        for code, field, warnings in groups
+        for warning in warnings
+    ]
 
 
 def _plugin_category_warnings(metadata: dict[str, Any]) -> list[str]:
@@ -519,7 +1041,10 @@ def _plugin_category_warnings(metadata: dict[str, Any]) -> list[str]:
     value = metadata.get("category")
     if not isinstance(value, str):
         return [f"metadata category 必须是官方分类 ID 字符串，收到 {type(value).__name__}"]
-    if resolve_plugin_category(value) is None:
+    if value in LEGACY_PLUGIN_CATEGORIES:
+        official = LEGACY_PLUGIN_CATEGORIES[value].value
+        return [f"metadata category {value!r} 是历史分类别名，建议改为官方分类 ID {official!r}"]
+    if value not in set(PluginCategory):
         return [f"metadata category {value!r} 不是 AstrBot 官方分类 ID，市场与客户端都会忽略该值"]
     return []
 
@@ -536,6 +1061,8 @@ def _plugin_view_warnings(metadata: dict[str, Any]) -> list[str]:
     warnings: list[str] = []
     names: list[str] = []
     for index, declaration in enumerate(declarations):
+        if len(warnings) >= MAX_PRECHECK_ISSUES:
+            return warnings[:MAX_PRECHECK_ISSUES]
         label = f"{key}[{index}]"
         if not isinstance(declaration, dict):
             warnings.append(f"{label} 必须是对象，AstrBot 4.30 会拒绝加载该插件")

@@ -543,7 +543,11 @@ def build_email_account_router(
         if not new_email or not is_valid_email(new_email):
             raise _http_error(400, "invalid_email", "请输入有效的邮箱地址")
         old_email = clean_email(user.get("email"))
-        if old_email and normalize_email(old_email) == normalize_email(new_email):
+        if (
+            old_email
+            and normalize_email(old_email) == normalize_email(new_email)
+            and (user.get("email_verified_at") or not settings.email_verification_required)
+        ):
             raise _http_error(400, "email_unchanged", "新邮箱不能与当前邮箱相同")
 
         if not settings.email_verification_required:

@@ -154,7 +154,7 @@ async def _review_fixture(
                 "type": "precheck",
                 "status": "succeeded",
                 "attempt": 1,
-                "ruleset_version": "precheck-v2",
+                "ruleset_version": "precheck-v3",
                 "tool_name": "precheck",
                 "tool_version": "precheck-v2",
                 "policy_version_id": policy["id"],

@@ -319,6 +319,7 @@ def test_five_tier_lifecycle_oauth_binding_unbinding_and_api_keys(
             "ARTIFACTS_ENABLED": "true",
             "ARTIFACT_LOCAL_ROOT": str(tmp_path / "artifacts"),
             "ARTIFACT_CDN_BASE_URL": "https://cdn.example.test",
+            "GITHUB_METADATA_SYNC_ENABLED": "false",
         }
     )
     client.__enter__()

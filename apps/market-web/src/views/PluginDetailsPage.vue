@@ -126,6 +126,7 @@ const displayName = computed(() => plugin.value?.display_name || plugin.value?.n
 const description = computed(
   () => plugin.value?.desc || plugin.value?.short_desc || "查看 AstrBot 社区插件详情。",
 );
+const isZipHosted = computed(() => plugin.value?.hosting_mode === "zip");
 const canonicalPath = computed(() =>
   plugin.value ? pluginDetailPath(plugin.value) || route.path : route.path,
 );
@@ -161,6 +162,7 @@ const repoProviderLabel = computed(() => getGitProviderLabel(repoProvider.value)
 const isGithubRepo = computed(() => isGithubRepoUrl(plugin.value?.repo));
 const showDirectCloneVersionHint = computed(
   () =>
+    !isZipHosted.value &&
     Boolean(plugin.value?.repo) &&
     !isGithubRepoUrl(plugin.value?.repo) &&
     plugin.value?.cdn_enabled !== true,
@@ -677,6 +679,9 @@ async function toggleCommentLike(payload: { comment: Comment; liked: boolean }):
                 <div class="plugin-hero__badges">
                   <p class="plugin-kicker">AstrBot 社区插件</p>
                   <n-tag size="small" type="success" :bordered="false" class="plugin-version-pill">
+                    <n-tag v-if="isZipHosted" size="small" type="warning" :bordered="false">
+                      ZIP 托管
+                    </n-tag>
                     {{ formattedVersion }}
                   </n-tag>
                   <n-tag v-if="plugin.cdn_enabled" size="small" type="info" :bordered="false">
@@ -722,7 +727,7 @@ async function toggleCommentLike(payload: { comment: Comment; liked: boolean }):
               <span v-else class="sidebar-muted">点赞已关闭</span>
 
               <n-button
-                v-if="plugin.repo"
+                v-if="!isZipHosted && plugin.repo"
                 tag="a"
                 :href="plugin.repo"
                 target="_blank"
@@ -741,7 +746,7 @@ async function toggleCommentLike(payload: { comment: Comment; liked: boolean }):
 
             <div class="plugin-hero__utility-actions">
               <n-button
-                v-if="plugin.repo"
+                v-if="!isZipHosted && plugin.repo"
                 tertiary
                 size="small"
                 class="plugin-hero__copy-repo"
@@ -758,7 +763,7 @@ async function toggleCommentLike(payload: { comment: Comment; liked: boolean }):
               </n-button>
 
               <n-button
-                v-if="canManagePlugin"
+                v-if="canManagePlugin && !isZipHosted"
                 tertiary
                 size="small"
                 :loading="refreshingMetadata"
@@ -1016,6 +1021,7 @@ async function toggleCommentLike(payload: { comment: Comment; liked: boolean }):
         <section class="plugin-tab-body" :aria-label="`插件${activeTab}内容`">
           <div v-if="readmeVisited" v-show="activeTab === 'readme'">
             <plugin-details
+              :key="plugin.id"
               embedded
               :show-comments="false"
               :show-heading="false"
@@ -1029,7 +1035,7 @@ async function toggleCommentLike(payload: { comment: Comment; liked: boolean }):
             :changelog="changelogData"
             :loading="changelogLoading"
             :error="changelogError"
-            :repo-url="plugin.repo || ''"
+            :repo-url="isZipHosted ? '' : plugin.repo || ''"
             :repo-provider="repoProvider"
             @refresh="loadChangelog({ refresh: true })"
             @retry="loadChangelog()"
@@ -1060,7 +1066,7 @@ async function toggleCommentLike(payload: { comment: Comment; liked: boolean }):
       </div>
 
       <plugin-metadata-refresh-modal
-        v-if="plugin"
+        v-if="plugin && !isZipHosted"
         v-model:show="showRefreshModal"
         :plugin="plugin"
         @refreshed="handleMetadataRefreshed"

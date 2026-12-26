@@ -655,6 +655,7 @@ def test_cdn_enable_succeeds_after_redis_github_cache_expires(tmp_path):
         return httpx.Response(200, json=repo())
 
     store, cfg, user, session, access = asyncio.run(authorized(tmp_path, handler))
+    cfg = cfg.with_updates(github_metadata_sync_enabled=False)
     # Simulate 8-hour Redis cache expiry while persistent CredentialStore entry remains valid.
     store.delete_github_authorization(access.reference)
     store.state["plugins"].append(

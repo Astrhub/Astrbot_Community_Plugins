@@ -26,6 +26,11 @@ import {
   parseRetryReviewPreview,
   parseReviewContextResponse,
   retryPublicationResponseSchema,
+  zipDiagnosticsSchema,
+  zipPrecheckReportSchema,
+  zipSubmissionResultSchema,
+  type ZipPrecheckIssue,
+  type ZipPrecheckStructure,
 } from "@/schemas/artifacts";
 import { requireMarketResponse } from "@/schemas/plugin";
 
@@ -60,6 +65,8 @@ export class ArtifactApiError extends Error {
     message: string,
     readonly status: number,
     readonly code: string = "",
+    readonly issues: ZipPrecheckIssue[] = [],
+    readonly structure?: ZipPrecheckStructure,
   ) {
     super(message);
     this.name = "ArtifactApiError";
@@ -73,7 +80,7 @@ export function isArtifactAccessError(error: unknown): error is ArtifactApiError
   );
 }
 
-function generateIdempotencyUuid(): string {
+export function generateIdempotencyUuid(): string {
   const nativeUuid = globalThis.crypto?.randomUUID?.();
   if (nativeUuid) return nativeUuid;
   const bytes = new Uint8Array(16);
@@ -169,10 +176,13 @@ export const useArtifactStore = defineStore("artifacts", () => {
         errorText(data.message) ||
         errorText(data.detail);
       const code = errorText(detail.code) || errorText(data.code);
+      const diagnostics = zipDiagnosticsSchema.safeParse(data.detail ?? data);
       throw new ArtifactApiError(
         withRetryAfter(response, message || `请求失败（HTTP ${response.status}）`),
         response.status,
         code,
+        diagnostics.data?.issues,
+        diagnostics.data?.structure,
       );
     }
     return payload;
@@ -612,6 +622,42 @@ export const useArtifactStore = defineStore("artifacts", () => {
     }
   }
 
+  async function precheckZipPackage(file: File, pluginId?: string) {
+    const body = new FormData();
+    body.set("file", file);
+    if (pluginId) body.set("plugin_id", pluginId);
+    const result = await request("/v1/plugins/zip/precheck", { method: "POST", body });
+    return requireMarketResponse(zipPrecheckReportSchema, result, "ZIP 预检响应异常");
+  }
+
+  async function submitZipPlugin(options: {
+    file: File;
+    category?: string;
+    idempotencyKey: string;
+  }) {
+    if (
+      !options.idempotencyKey ||
+      options.idempotencyKey.length > 128 ||
+      Array.from(options.idempotencyKey).some((character) => {
+        const code = character.charCodeAt(0);
+        return code < 32 || code === 127;
+      })
+    ) {
+      throw new Error("idempotency_key 必须不超过 128 个字符且不能包含控制字符");
+    }
+    const body = new FormData();
+    body.set("file", options.file);
+    if (options.category) body.set("category", options.category);
+    body.set("idempotency_key", options.idempotencyKey);
+    submitting.value = true;
+    try {
+      const result = await request("/v1/plugins/zip/submissions", { method: "POST", body });
+      return requireMarketResponse(zipSubmissionResultSchema, result, new ArtifactReceiptError());
+    } finally {
+      submitting.value = false;
+    }
+  }
+
   async function submitUpload(
     pluginId: string,
     file: File,
@@ -783,6 +829,8 @@ export const useArtifactStore = defineStore("artifacts", () => {
     closeGroup,
     resetQueue,
     loadDetail,
+    precheckZipPackage,
+    submitZipPlugin,
     submitUpload,
     submitGithub,
     approve,

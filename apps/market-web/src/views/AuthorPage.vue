@@ -107,12 +107,12 @@
                   个人设置
                 </router-link>
                 <router-link
-                  v-if="canSubmitPlugin"
-                  to="/submit"
+                  v-if="canSubmitPlugin || canSubmitZipPlugin"
+                  :to="submitEntryPath"
                   class="header-action-btn header-action-btn--primary"
                 >
                   <n-icon size="15"><add-outline /></n-icon>
-                  提交插件
+                  {{ canSubmitZipPlugin && !canSubmitPlugin ? "上传 ZIP 发布" : "提交插件" }}
                 </router-link>
               </template>
             </div>
@@ -204,13 +204,22 @@
           </div>
         </n-alert>
 
+        <n-alert v-if="isOwnProfile && submissionBlock" type="warning" :bordered="false">{{
+          submissionBlock
+        }}</n-alert>
         <n-alert
-          v-if="isOwnProfile && !isDeveloper && !ownerPlugins.length && !delegatedPlugins.length"
+          v-else-if="
+            isOwnProfile && !isDeveloper && !ownerPlugins.length && !delegatedPlugins.length
+          "
           type="info"
           :bordered="false"
           class="developer-onboarding-alert"
         >
-          当前账号为注册用户，绑定至少一个 OAuth 账号成为开发者后即可提交与管理插件。
+          {{
+            canSubmitZipPlugin
+              ? "当前账号已验证邮箱，可直接上传 ZIP 发布插件。使用 Git 仓库发布时，请先绑定对应平台账号。"
+              : "验证邮箱后即可上传 ZIP 发布插件。使用 Git 仓库发布时，请先绑定对应平台账号。"
+          }}
           <div class="onboarding-actions">
             <n-button
               v-if="enabledOAuthProviders.length === 1 && singleEnabledOAuthProvider"
@@ -279,15 +288,19 @@
             <h2>还没有提交过插件</h2>
             <p>
               {{
-                isDeveloper
+                canSubmitPlugin || canSubmitZipPlugin
                   ? "提交你的第一个社区插件，即可在此统一编辑与管理。"
                   : delegatedPlugins.length
                     ? "你还没有自己名下的插件，可在下方协助管理主号授权给你的插件。"
-                    : "绑定 OAuth 账号成为开发者后，即可在这里提交并管理插件。"
+                    : submissionBlock || "验证邮箱后可上传 ZIP，绑定 Git 账号后可从仓库发布。"
               }}
             </p>
-            <router-link v-if="canSubmitPlugin" to="/submit" class="empty-cta-link">
-              提交插件
+            <router-link
+              v-if="canSubmitPlugin || canSubmitZipPlugin"
+              :to="submitEntryPath"
+              class="empty-cta-link"
+            >
+              {{ canSubmitZipPlugin && !canSubmitPlugin ? "上传 ZIP 发布" : "提交插件" }}
             </router-link>
           </div>
 
@@ -343,6 +356,9 @@
                       :class="plugin.cdn_enabled === true ? 'cdn-chip--on' : 'cdn-chip--off'"
                     >
                       {{ plugin.cdn_enabled === true ? "CDN 已开启" : "CDN 未开启" }}
+                    </span>
+                    <span v-if="plugin.hosting_mode === 'zip'" class="cdn-chip cdn-chip--zip">
+                      ZIP 托管
                     </span>
                     <span
                       v-if="
@@ -486,6 +502,9 @@
                         :class="plugin.cdn_enabled === true ? 'cdn-chip--on' : 'cdn-chip--off'"
                       >
                         {{ plugin.cdn_enabled === true ? "CDN 已开启" : "CDN 未开启" }}
+                      </span>
+                      <span v-if="plugin.hosting_mode === 'zip'" class="cdn-chip cdn-chip--zip">
+                        ZIP 托管
                       </span>
                     </div>
 
@@ -641,6 +660,7 @@ import {
 } from "@/utils/userBioMarkdown";
 import { PLUGIN_CATEGORY_LABELS, PLUGIN_CATEGORY_OPTIONS, usePluginStore } from "@/stores/plugins";
 import { useAuthStore } from "@/stores/auth";
+import { submissionBlockReason } from "@/utils/submissionAccess";
 import { useSiteStore } from "@/stores/site";
 import { requireAuthorPage } from "@/schemas/community";
 import { resolveMaxPluginTags } from "@/schemas/site";
@@ -769,10 +789,23 @@ const canLoadMyPlugins = computed(
     isOwnProfile.value && (isDeveloper.value || Boolean(currentUser.value?.has_delegated_plugins)),
 );
 
+const submissionBlock = computed(() =>
+  submissionBlockReason(currentUser.value, siteConfig.value.market?.submissions_enabled),
+);
 const canSubmitPlugin = computed(
   () =>
-    Boolean(siteConfig.value.market?.submissions_enabled) &&
-    (isDeveloper.value || isAdminUser.value || Boolean(currentUser.value?.can_submit_plugin)),
+    !submissionBlock.value &&
+    (currentUser.value?.can_submit_plugin ?? (isDeveloper.value || isAdminUser.value)),
+);
+const canSubmitZipPlugin = computed(() => {
+  if (submissionBlock.value || !currentUser.value) return false;
+  if (typeof currentUser.value.can_submit_zip_plugin === "boolean") {
+    return currentUser.value.can_submit_zip_plugin;
+  }
+  return isAdminUser.value || isDeveloper.value || Boolean(currentUser.value.email_verified);
+});
+const submitEntryPath = computed(() =>
+  canSubmitZipPlugin.value && !canSubmitPlugin.value ? "/submit?mode=zip" : "/submit?mode=git",
 );
 
 const maxPluginTags = computed(() => resolveMaxPluginTags(siteConfig.value.market));
@@ -1207,7 +1240,7 @@ async function togglePluginCdn({
   enabled: boolean;
   whitelist?: boolean;
 }): Promise<void> {
-  if (isPluginBusy(plugin)) return;
+  if (isPluginBusy(plugin) || plugin.hosting_mode === "zip") return;
   try {
     const action = whitelist === undefined ? "cdn" : "whitelist";
     const { updated, applied } = await withPluginBusy(plugin, action, () =>
@@ -1795,6 +1828,12 @@ watch(username, () => {
   white-space: nowrap;
   border-radius: 999px;
   border: 1px solid var(--border-base);
+}
+
+.cdn-chip--zip {
+  color: var(--primary-color);
+  background: color-mix(in srgb, var(--primary-color) 10%, transparent);
+  border-color: color-mix(in srgb, var(--primary-color) 32%, transparent);
 }
 
 .cdn-chip--on {

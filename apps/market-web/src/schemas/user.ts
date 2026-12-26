@@ -66,6 +66,7 @@ export const userSchema = z
     has_oauth_binding: z.boolean().optional(),
     has_github_app_installation: z.boolean().optional(),
     can_submit_plugin: z.boolean().optional(),
+    can_submit_zip_plugin: z.boolean().optional(),
     has_delegated_plugins: z.boolean().optional(),
     has_active_plugins: z.boolean().optional(),
     has_password: z.boolean().optional(),

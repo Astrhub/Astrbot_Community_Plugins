@@ -582,6 +582,7 @@ async def _run_migration_scenario(url: str) -> None:
             "20261219_028_author_rereview_modes",
             "20261225_029_pyright_and_review_extensions",
             "20261226_030_worker_idle_perf_and_storage_revision",
+            "20261226_031_zip_plugin_hosting",
         ]
         await apply_schema_migrations(connection, migrations[:external_review_index])
         await connection.execute(
@@ -777,6 +778,7 @@ async def _run_migration_scenario(url: str) -> None:
             "20261219_028_author_rereview_modes",
             "20261225_029_pyright_and_review_extensions",
             "20261226_030_worker_idle_perf_and_storage_revision",
+            "20261226_031_zip_plugin_hosting",
         ]
         assert await apply_schema_migrations(connection, migrations) == []
         await connection.execute(

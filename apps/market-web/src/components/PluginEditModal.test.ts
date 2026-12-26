@@ -200,4 +200,37 @@ describe("PluginEditModal", () => {
     );
     listed.unmount();
   });
+  it("locks ZIP hosting identity and keeps CDN enabled", () => {
+    const wrapper = mountModal({
+      plugin: {
+        ...plugin,
+        hosting_mode: "zip",
+        cdn_enabled: false,
+        repo: "",
+        author: "Zip Author",
+      },
+      isAdminUser: true,
+    });
+
+    expect(wrapper.get(".zip-hosting-note").text()).toContain("不可修改插件名和作者标识");
+    expect(
+      wrapper
+        .get('.zip-identity-lock .n-input[aria-label="插件名（已锁定）"] input')
+        .attributes("disabled"),
+    ).toBeDefined();
+    expect(
+      wrapper
+        .get('.zip-identity-lock .n-input[aria-label="作者标识（已锁定）"] input')
+        .attributes("disabled"),
+    ).toBeDefined();
+    expect(
+      wrapper
+        .get('.zip-identity-lock .n-input[aria-label="Git 仓库（已锁定）"] input')
+        .attributes("disabled"),
+    ).toBeDefined();
+    expect(wrapper.get('[role="switch"]').attributes("aria-checked")).toBe("true");
+    expect(wrapper.get('[role="switch"]').attributes("aria-disabled")).toBe("true");
+    expect(wrapper.find('[aria-labelledby="modal-cdn-wl-label-demo"]').exists()).toBe(false);
+    wrapper.unmount();
+  });
 });

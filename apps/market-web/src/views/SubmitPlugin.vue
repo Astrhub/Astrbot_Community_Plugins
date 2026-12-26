@@ -15,7 +15,9 @@
         </div>
         <div class="header-right">
           <n-dropdown
-            v-if="!isLocalAdminDirectSubmit && availableProviders.length > 0"
+            v-if="
+              activeMode === 'git' && !isLocalAdminDirectSubmit && availableProviders.length > 0
+            "
             trigger="click"
             :options="providerDropdownOptions"
             @select="handleSelectProvider"
@@ -45,6 +47,12 @@
             管理员登录
           </n-button>
           <n-button
+            v-else-if="!currentUser && activeMode === 'zip'"
+            type="primary"
+            @click="showAuth = true"
+            >登录</n-button
+          >
+          <n-button
             v-else-if="!currentUser && hasEnabledOAuthLogin"
             type="primary"
             @click="connectSelectedProvider"
@@ -62,26 +70,32 @@
       <section class="submit-aside">
         <n-card :bordered="false" class="info-panel">
           <h2>上架规则</h2>
-          <p v-if="!siteConfig.market.submissions_enabled">当前站点已暂停插件提交。</p>
-          <p v-else-if="isLocalMode">
-            当前为本地自用模式，管理员登录后可直接填写受支持平台的公开 Git
-            仓库地址并自动读取元数据。
-          </p>
-          <p v-else>
-            普通邮箱注册用户可先浏览、点赞与评论；提交或上架插件前需绑定至少一个 OAuth 账号或安装
-            GitHub App 授权组织仓库，成为开发者并校验仓库归属。
-          </p>
-          <ul>
-            <li>仓库必须是 GitHub、GitLab、Gitee、AtomGit 或 Gitea 上的公开 HTTPS 仓库。</li>
-            <li>插件名须以 astrbot_plugin_ 开头，允许大小写混用，不支持短横线。</li>
-          </ul>
-          <p class="rule-tip">
-            {{
-              isLocalMode
-                ? "输入仓库地址后点击“读取信息”可自动填充插件字段，确认后即可提交。"
-                : "连接受支持的 Git 平台后选择你可管理的插件仓库（团队组织仓库可通过 GitHub App 授权），信息会自动填充，确认后即可提交。"
-            }}
-          </p>
+          <p v-if="submissionBlock">{{ submissionBlock }}</p>
+          <template v-if="activeMode === 'zip'">
+            <p>纯 ZIP 插件无需绑定 Git 仓库，审查通过后由社区源 CDN 直接提供下载。</p>
+            <p>请使用 AstrBot &gt;= v4.27.0 客户端安装，后续版本也需上传 ZIP。</p>
+          </template>
+          <template v-else>
+            <p v-if="isLocalMode">
+              当前为本地自用模式，管理员登录后可直接填写受支持平台的公开 Git
+              仓库地址并自动读取元数据。
+            </p>
+            <p v-else>
+              普通邮箱注册用户可先浏览、点赞与评论；提交或上架插件前需绑定至少一个 OAuth 账号或安装
+              GitHub App 授权组织仓库，成为开发者并校验仓库归属。
+            </p>
+            <ul>
+              <li>仓库必须是 GitHub、GitLab、Gitee、AtomGit 或 Gitea 上的公开 HTTPS 仓库。</li>
+              <li>插件名须以 astrbot_plugin_ 开头，允许大小写混用，不支持短横线。</li>
+            </ul>
+            <p class="rule-tip">
+              {{
+                isLocalMode
+                  ? "输入仓库地址后点击“读取信息”可自动填充插件字段，确认后即可提交。"
+                  : "连接受支持的 Git 平台后选择你可管理的插件仓库（团队组织仓库可通过 GitHub App 授权），信息会自动填充，确认后即可提交。"
+              }}
+            </p>
+          </template>
         </n-card>
       </section>
 
@@ -92,7 +106,7 @@
               <h2>插件信息</h2>
               <div class="form-title-actions">
                 <n-button
-                  v-if="showGithubOneClickImport"
+                  v-if="activeMode === 'git' && showGithubOneClickImport"
                   class="import-metadata-btn"
                   size="small"
                   type="primary"
@@ -113,6 +127,16 @@
                     currentUser.login
                   }}
                 </n-tag>
+                <n-tag
+                  v-else-if="isLocalMode && !hasEnabledOAuthLogin"
+                  type="warning"
+                  :bordered="false"
+                >
+                  请先登录管理员账号
+                </n-tag>
+                <n-tag v-else-if="activeMode === 'zip'" type="warning" :bordered="false"
+                  >请先登录</n-tag
+                >
                 <n-tag v-else-if="isLocalMode" type="warning" :bordered="false">
                   请先登录管理员账号
                 </n-tag>
@@ -124,400 +148,515 @@
             </div>
           </template>
 
-          <n-form ref="formRef" :model="formData" :rules="rules" label-placement="top">
-            <n-grid :x-gap="16" :y-gap="10" :cols="2" responsive="screen">
-              <n-grid-item
-                v-if="!isLocalAdminDirectSubmit && delegatedSubmissionGrants.length"
-                span="2"
+          <NTabs v-model:value="activeMode" type="line" animated>
+            <NTabPane name="git" tab="Git 仓库发布">
+              <n-alert v-if="!canSubmitGit" type="warning" :bordered="false" class="mode-alert">
+                Git 仓库发布需要开发者或管理员权限，并确认当前账号已获得插件提交权限。
+              </n-alert>
+              <n-form
+                ref="formRef"
+                :model="formData"
+                :rules="rules"
+                label-placement="top"
+                :disabled="!canSubmitGit"
               >
-                <n-form-item label="发布归属">
-                  <div class="owner-scope-field">
-                    <n-select
-                      :value="selectedOwnerKey"
-                      :options="ownerScopeOptions"
-                      :disabled="submitting"
-                      data-testid="submission-owner-select"
-                      @update:value="handleOwnerScopeChange"
-                    />
-                    <p v-if="selectedDelegatedGrant" class="repository-hint delegated-submit-hint">
-                      提交后的插件将归属 @{{ selectedDelegatedGrant.owner_username }}
-                      主号名下，并优先复用主号的 GitHub App 授权。
-                    </p>
-                  </div>
-                </n-form-item>
-              </n-grid-item>
-              <n-grid-item span="2">
-                <n-form-item
-                  :label="
-                    isLocalAdminDirectSubmit
-                      ? 'Git 插件仓库地址'
-                      : `选择 ${selectedProviderLabel} 插件仓库`
-                  "
-                  path="repo"
-                >
-                  <div class="repository-section">
-                    <n-input-group v-if="isLocalAdminDirectSubmit">
+                <n-grid :x-gap="16" :y-gap="10" :cols="2" responsive="screen">
+                  <n-grid-item
+                    v-if="!isLocalAdminDirectSubmit && delegatedSubmissionGrants.length"
+                    span="2"
+                  >
+                    <n-form-item label="发布归属">
+                      <div class="owner-scope-field">
+                        <n-select
+                          :value="selectedOwnerKey"
+                          :options="ownerScopeOptions"
+                          :disabled="submitting"
+                          data-testid="submission-owner-select"
+                          @update:value="handleOwnerScopeChange"
+                        />
+                        <p
+                          v-if="selectedDelegatedGrant"
+                          class="repository-hint delegated-submit-hint"
+                        >
+                          提交后的插件将归属 @{{ selectedDelegatedGrant.owner_username }}
+                          主号名下，并优先复用主号的 GitHub App 授权。
+                        </p>
+                      </div>
+                    </n-form-item>
+                  </n-grid-item>
+                  <n-grid-item span="2">
+                    <n-form-item
+                      :label="
+                        isLocalAdminDirectSubmit
+                          ? 'Git 插件仓库地址'
+                          : `选择 ${selectedProviderLabel} 插件仓库`
+                      "
+                      path="repo"
+                    >
+                      <div class="repository-section">
+                        <n-input-group v-if="isLocalAdminDirectSubmit">
+                          <n-input
+                            v-model:value="formData.repo"
+                            placeholder="https://github.com/owner/astrbot_plugin_example 或 gitlab/gitee/atomgit/gitea"
+                            :disabled="submitting"
+                            :input-props="{
+                              name: 'plugin-repo',
+                              autocomplete: 'off',
+                              spellcheck: 'false',
+                            }"
+                          />
+                          <n-button
+                            :loading="metadataLoading"
+                            :disabled="submitting || !formData.repo.trim()"
+                            @click="() => fetchMetadataFromRepo(false)"
+                          >
+                            读取信息
+                          </n-button>
+                          <n-button
+                            type="primary"
+                            secondary
+                            :loading="metadataLoading"
+                            :disabled="submitting || !formData.repo.trim()"
+                            @click="() => fetchMetadataFromRepo(true)"
+                          >
+                            一键导入
+                          </n-button>
+                        </n-input-group>
+                        <template v-else>
+                          <div class="repository-picker">
+                            <n-select
+                              :value="selectedRepositoryId"
+                              :options="repositoryOptions"
+                              :loading="repositoriesLoading"
+                              :disabled="
+                                !currentUser ||
+                                needsOAuthBinding ||
+                                needsProviderConnection ||
+                                submitting
+                              "
+                              filterable
+                              placeholder="搜索或选择 astrbot_plugin_ 开头的仓库"
+                              :aria-label="`选择 ${selectedProviderLabel} 插件仓库`"
+                              @update:value="selectRepository"
+                              @update:show="refreshRepositoriesOnOpen"
+                            />
+                          </div>
+                          <n-alert
+                            v-if="restrictedOrganizations.length"
+                            type="warning"
+                            :bordered="false"
+                            class="restricted-orgs-alert"
+                          >
+                            以下 GitHub 组织限制了第三方 OAuth 应用访问：{{
+                              restrictedOrganizations.join("、")
+                            }}。这些组织下的仓库暂未显示，可在 GitHub 组织设置中放行 OAuth
+                            应用，或改用 GitHub App 授权组织仓库。
+                            <div v-if="githubAppAvailable" class="connect-actions">
+                              <n-button
+                                class="connect-github"
+                                size="small"
+                                secondary
+                                type="primary"
+                                @click="installGithubApp"
+                              >
+                                安装 GitHub App 授权组织仓库
+                              </n-button>
+                            </div>
+                          </n-alert>
+                          <n-alert v-if="needsOAuthBinding" type="warning" :bordered="false">
+                            当前账号尚未绑定 OAuth 身份或安装 GitHub App。绑定至少一个 OAuth
+                            账号或安装 GitHub App 授权组织仓库成为开发者后，即可提交与上架插件。
+                            <div class="connect-actions">
+                              <n-button
+                                v-for="item in enabledOAuthProviders"
+                                :key="item.provider"
+                                class="connect-github"
+                                :type="
+                                  item.provider === enabledOAuthProviders[0]?.provider
+                                    ? 'primary'
+                                    : 'default'
+                                "
+                                @click="connectProvider(item.provider)"
+                              >
+                                <template #icon>
+                                  <git-provider-icon :provider="item.provider" :size="15" />
+                                </template>
+                                连接 {{ item.label }}
+                              </n-button>
+                              <n-button
+                                v-if="githubAppAvailable"
+                                class="connect-github"
+                                :type="enabledOAuthProviders.length ? 'default' : 'primary'"
+                                @click="installGithubApp"
+                              >
+                                <template #icon>
+                                  <git-provider-icon provider="github" :size="15" />
+                                </template>
+                                安装 GitHub App 授权组织仓库
+                              </n-button>
+                              <n-button
+                                class="connect-github"
+                                tertiary
+                                tag="a"
+                                href="/settings/personal"
+                                >前往个人设置</n-button
+                              >
+                            </div>
+                          </n-alert>
+                          <n-alert
+                            v-else-if="needsProviderConnection"
+                            type="info"
+                            :bordered="false"
+                          >
+                            <template v-if="githubAppOnlyConnection">
+                              通过 GitHub App
+                              授权组织仓库后，即可选择你可管理的公开插件仓库，无需填写访问令牌。
+                            </template>
+                            <template v-else>
+                              连接
+                              {{ selectedProviderLabel }}
+                              后即可选择你可管理的公开插件仓库，无需填写访问令牌。
+                            </template>
+                            <div class="connect-actions">
+                              <n-button
+                                v-if="showConnectProviderButton"
+                                class="connect-github"
+                                type="primary"
+                                @click="connectSelectedProvider"
+                              >
+                                <template #icon>
+                                  <git-provider-icon :provider="selectedProvider" :size="15" />
+                                </template>
+                                连接 {{ selectedProviderLabel }}
+                              </n-button>
+                              <n-button
+                                v-if="selectedProvider === 'github' && githubAppAvailable"
+                                class="connect-github"
+                                :type="githubAppOnlyConnection ? 'primary' : 'default'"
+                                :secondary="!githubAppOnlyConnection"
+                                @click="installGithubApp"
+                              >
+                                安装 GitHub App 授权组织仓库
+                              </n-button>
+                            </div>
+                          </n-alert>
+                          <p
+                            v-else-if="repositoriesError"
+                            class="metadata-feedback is-error"
+                            role="alert"
+                          >
+                            {{ repositoriesError }}
+                          </p>
+                          <p
+                            v-else-if="currentUser && !repositoriesLoading && !repositories.length"
+                            class="repository-hint"
+                          >
+                            没有找到可管理的公开 {{ selectedProviderLabel }} 插件仓库。仓库名需以
+                            astrbot_plugin_ 开头。
+                          </p>
+                          <n-button
+                            v-if="nextRepositoryPage"
+                            size="small"
+                            :loading="repositoriesLoading"
+                            @click="loadRepositories(true)"
+                            >继续加载仓库</n-button
+                          >
+                        </template>
+                        <a
+                          v-if="formData.repo"
+                          :href="formData.repo"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          class="repository-url"
+                          >{{ formData.repo }}</a
+                        >
+                        <n-alert
+                          v-if="showNonGithubDirectCloneHint"
+                          type="info"
+                          :bordered="false"
+                          style="margin-top: 8px"
+                        >
+                          非 GitHub 仓库在未启用 CDN 时，AstrBot 端需升级至 v4.27.0
+                          及以上版本才能直接从仓库安装；如需兼容旧版 AstrBot，建议开启社区源 CDN。
+                        </n-alert>
+                        <p v-if="metadataLoading" class="repository-hint" role="status">
+                          正在读取插件信息…
+                        </p>
+                        <p v-if="metadataStatus.text" :class="metadataFeedbackClass">
+                          {{ metadataStatus.text }}
+                        </p>
+                        <n-button
+                          v-if="metadataStatus.type === 'error'"
+                          size="small"
+                          @click="() => fetchMetadataFromRepo()"
+                          >重试读取信息</n-button
+                        >
+                      </div>
+                    </n-form-item>
+                  </n-grid-item>
+                  <n-grid-item span="2 m:1">
+                    <n-form-item label="插件名" path="name">
                       <n-input
-                        v-model:value="formData.repo"
-                        placeholder="https://github.com/owner/astrbot_plugin_example 或 gitlab/gitee/atomgit/gitea"
-                        :disabled="submitting"
+                        v-model:value="formData.name"
+                        placeholder="例如：astrbot_plugin_example…"
                         :input-props="{
-                          name: 'plugin-repo',
+                          name: 'plugin-name',
                           autocomplete: 'off',
                           spellcheck: 'false',
                         }"
                       />
-                      <n-button
-                        :loading="metadataLoading"
-                        :disabled="submitting || !formData.repo.trim()"
-                        @click="() => fetchMetadataFromRepo(false)"
-                      >
-                        读取信息
-                      </n-button>
-                      <n-button
-                        type="primary"
-                        secondary
-                        :loading="metadataLoading"
-                        :disabled="submitting || !formData.repo.trim()"
-                        @click="() => fetchMetadataFromRepo(true)"
-                      >
-                        一键导入
-                      </n-button>
-                    </n-input-group>
-                    <template v-else>
-                      <div class="repository-picker">
-                        <n-select
-                          :value="selectedRepositoryId"
-                          :options="repositoryOptions"
-                          :loading="repositoriesLoading"
-                          :disabled="
-                            !currentUser ||
-                            needsOAuthBinding ||
-                            needsProviderConnection ||
-                            submitting
-                          "
-                          filterable
-                          placeholder="搜索或选择 astrbot_plugin_ 开头的仓库"
-                          :aria-label="`选择 ${selectedProviderLabel} 插件仓库`"
-                          @update:value="selectRepository"
-                          @update:show="refreshRepositoriesOnOpen"
-                        />
-                      </div>
-                      <n-alert
-                        v-if="restrictedOrganizations.length"
-                        type="warning"
-                        :bordered="false"
-                        class="restricted-orgs-alert"
-                      >
-                        以下 GitHub 组织限制了第三方 OAuth 应用访问：{{
-                          restrictedOrganizations.join("、")
-                        }}。这些组织下的仓库暂未显示，可在 GitHub 组织设置中放行 OAuth 应用，或改用
-                        GitHub App 授权组织仓库。
-                        <div v-if="githubAppAvailable" class="connect-actions">
-                          <n-button
-                            class="connect-github"
-                            size="small"
-                            secondary
-                            type="primary"
-                            @click="installGithubApp"
+                    </n-form-item>
+                  </n-grid-item>
+                  <n-grid-item span="2 m:1">
+                    <n-form-item label="展示名称（可选）" path="display_name">
+                      <n-input
+                        v-model:value="formData.display_name"
+                        placeholder="给用户看的名称…"
+                        :input-props="{
+                          name: 'plugin-display-name',
+                          autocomplete: 'off',
+                        }"
+                      />
+                    </n-form-item>
+                  </n-grid-item>
+                  <n-grid-item span="2">
+                    <n-form-item label="插件简介" path="desc">
+                      <n-input
+                        v-model:value="formData.desc"
+                        type="textarea"
+                        placeholder="填写插件描述…"
+                        :input-props="{
+                          name: 'plugin-description',
+                          autocomplete: 'off',
+                        }"
+                        :show-count="true"
+                        :rows="4"
+                        :resizable="false"
+                      />
+                    </n-form-item>
+                  </n-grid-item>
+                  <n-grid-item span="2">
+                    <n-form-item label="卡片短描述（可选）" path="short_desc">
+                      <n-input
+                        v-model:value="formData.short_desc"
+                        placeholder="可选，一句话介绍插件…"
+                        :input-props="{ name: 'plugin-short-description', autocomplete: 'off' }"
+                      />
+                    </n-form-item>
+                  </n-grid-item>
+                  <n-grid-item span="2 m:1">
+                    <n-form-item label="作者显示名" path="author">
+                      <n-input
+                        v-model:value="formData.author"
+                        placeholder="默认建议与 GitHub 用户名一致…"
+                        :input-props="{
+                          name: 'plugin-author',
+                          autocomplete: 'off',
+                          spellcheck: 'false',
+                        }"
+                      />
+                    </n-form-item>
+                  </n-grid-item>
+                  <n-grid-item span="2 m:1">
+                    <n-form-item label="官方分类（可选）" path="category">
+                      <n-select
+                        v-model:value="formData.category"
+                        :options="pluginCategoryOptions"
+                        placeholder="不选择则归为其他…"
+                        aria-label="官方分类"
+                      />
+                    </n-form-item>
+                  </n-grid-item>
+                  <n-grid-item span="2">
+                    <n-form-item label="社交链接" path="social_link">
+                      <n-input
+                        v-model:value="formData.social_link"
+                        type="url"
+                        placeholder="可选，例如：https://github.com/owner…"
+                        :input-props="{
+                          name: 'plugin-social-link',
+                          autocomplete: 'off',
+                          inputmode: 'url',
+                          spellcheck: 'false',
+                        }"
+                      />
+                    </n-form-item>
+                  </n-grid-item>
+                  <n-grid-item span="2">
+                    <n-form-item label="标签" path="tags">
+                      <n-dynamic-tags v-model:value="formData.tags" :max="maxPluginTags" />
+                    </n-form-item>
+                  </n-grid-item>
+                  <n-grid-item v-if="!isLocalMode" span="2">
+                    <n-form-item label="社区源 CDN">
+                      <section class="cdn-panel cdn-options" aria-label="社区源 CDN 设置">
+                        <div class="cdn-controls">
+                          <div class="cdn-switch-item">
+                            <span id="submit-cdn-label" class="cdn-label">社区源 CDN</span>
+                            <n-switch
+                              v-model:value="formData.cdn_enabled"
+                              aria-labelledby="submit-cdn-label"
+                              aria-describedby="submit-cdn-state"
+                              :disabled="submitting"
+                            />
+                            <span
+                              id="submit-cdn-state"
+                              class="cdn-state"
+                              :class="formData.cdn_enabled ? 'cdn-state--on' : 'cdn-state--off'"
+                            >
+                              {{ formData.cdn_enabled ? "已开启" : "已关闭" }}
+                            </span>
+                          </div>
+                          <div
+                            v-if="isAdminUser && !selectedDelegatedGrant && formData.cdn_enabled"
+                            class="cdn-switch-item"
                           >
-                            安装 GitHub App 授权组织仓库
-                          </n-button>
+                            <span id="submit-cdn-wl-label" class="cdn-label">管理员白名单直发</span>
+                            <n-switch
+                              v-model:value="formData.cdn_whitelist"
+                              class="cdn-whitelist-switch"
+                              aria-labelledby="submit-cdn-wl-label"
+                              aria-describedby="submit-cdn-wl-state"
+                              :disabled="submitting"
+                            />
+                            <span
+                              id="submit-cdn-wl-state"
+                              class="cdn-state"
+                              :class="
+                                formData.cdn_whitelist ? 'cdn-state--whitelist' : 'cdn-state--off'
+                              "
+                            >
+                              {{ formData.cdn_whitelist ? "已开启" : "已关闭" }}
+                            </span>
+                          </div>
                         </div>
-                      </n-alert>
-                      <n-alert v-if="needsOAuthBinding" type="warning" :bordered="false">
-                        当前账号尚未绑定 OAuth 身份或安装 GitHub App。绑定至少一个 OAuth 账号或安装
-                        GitHub App 授权组织仓库成为开发者后，即可提交与上架插件。
-                        <div class="connect-actions">
-                          <n-button
-                            v-for="item in enabledOAuthProviders"
-                            :key="item.provider"
-                            class="connect-github"
-                            :type="
-                              item.provider === enabledOAuthProviders[0]?.provider
-                                ? 'primary'
-                                : 'default'
+                        <p class="cdn-note">
+                          <template
+                            v-if="
+                              isAdminUser &&
+                              !selectedDelegatedGrant &&
+                              formData.cdn_enabled &&
+                              formData.cdn_whitelist
                             "
-                            @click="connectProvider(item.provider)"
                           >
-                            <template #icon>
-                              <git-provider-icon :provider="item.provider" :size="15" />
-                            </template>
-                            连接 {{ item.label }}
-                          </n-button>
-                          <n-button
-                            v-if="githubAppAvailable"
-                            class="connect-github"
-                            :type="enabledOAuthProviders.length ? 'default' : 'primary'"
-                            @click="installGithubApp"
-                          >
-                            <template #icon>
-                              <git-provider-icon provider="github" :size="15" />
-                            </template>
-                            安装 GitHub App 授权组织仓库
-                          </n-button>
-                          <n-button
-                            class="connect-github"
-                            tertiary
-                            tag="a"
-                            href="/settings/personal"
-                            >前往个人设置</n-button
-                          >
-                        </div>
-                      </n-alert>
-                      <n-alert v-else-if="needsProviderConnection" type="info" :bordered="false">
-                        <template v-if="githubAppOnlyConnection">
-                          通过 GitHub App
-                          授权组织仓库后，即可选择你可管理的公开插件仓库，无需填写访问令牌。
-                        </template>
-                        <template v-else>
-                          连接
-                          {{ selectedProviderLabel }}
-                          后即可选择你可管理的公开插件仓库，无需填写访问令牌。
-                        </template>
-                        <div class="connect-actions">
-                          <n-button
-                            v-if="showConnectProviderButton"
-                            class="connect-github"
-                            type="primary"
-                            @click="connectSelectedProvider"
-                          >
-                            <template #icon>
-                              <git-provider-icon :provider="selectedProvider" :size="15" />
-                            </template>
-                            连接 {{ selectedProviderLabel }}
-                          </n-button>
-                          <n-button
-                            v-if="selectedProvider === 'github' && githubAppAvailable"
-                            class="connect-github"
-                            :type="githubAppOnlyConnection ? 'primary' : 'default'"
-                            :secondary="!githubAppOnlyConnection"
-                            @click="installGithubApp"
-                          >
-                            安装 GitHub App 授权组织仓库
-                          </n-button>
-                        </div>
-                      </n-alert>
-                      <p
-                        v-else-if="repositoriesError"
-                        class="metadata-feedback is-error"
-                        role="alert"
-                      >
-                        {{ repositoriesError }}
-                      </p>
-                      <p
-                        v-else-if="currentUser && !repositoriesLoading && !repositories.length"
-                        class="repository-hint"
-                      >
-                        没有找到可管理的公开 {{ selectedProviderLabel }} 插件仓库。仓库名需以
-                        astrbot_plugin_ 开头。
-                      </p>
-                      <n-button
-                        v-if="nextRepositoryPage"
-                        size="small"
-                        :loading="repositoriesLoading"
-                        @click="loadRepositories(true)"
-                        >继续加载仓库</n-button
-                      >
-                    </template>
-                    <a
-                      v-if="formData.repo"
-                      :href="formData.repo"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      class="repository-url"
-                      >{{ formData.repo }}</a
-                    >
-                    <n-alert
-                      v-if="showNonGithubDirectCloneHint"
-                      type="info"
-                      :bordered="false"
-                      style="margin-top: 8px"
-                    >
-                      非 GitHub 仓库在未启用 CDN 时，AstrBot 端需升级至 v4.27.0
-                      及以上版本才能直接从仓库安装；如需兼容旧版 AstrBot，建议开启社区源 CDN。
-                    </n-alert>
-                    <p v-if="metadataLoading" class="repository-hint" role="status">
-                      正在读取插件信息…
-                    </p>
-                    <p v-if="metadataStatus.text" :class="metadataFeedbackClass">
-                      {{ metadataStatus.text }}
-                    </p>
-                    <n-button
-                      v-if="metadataStatus.type === 'error'"
-                      size="small"
-                      @click="() => fetchMetadataFromRepo()"
-                      >重试读取信息</n-button
-                    >
-                  </div>
-                </n-form-item>
-              </n-grid-item>
-              <n-grid-item span="2 m:1">
-                <n-form-item label="插件名" path="name">
-                  <n-input
-                    v-model:value="formData.name"
-                    placeholder="例如：astrbot_plugin_example…"
-                    :input-props="{
-                      name: 'plugin-name',
-                      autocomplete: 'off',
-                      spellcheck: 'false',
-                    }"
-                  />
-                </n-form-item>
-              </n-grid-item>
-              <n-grid-item span="2 m:1">
-                <n-form-item label="展示名称（可选）" path="display_name">
-                  <n-input
-                    v-model:value="formData.display_name"
-                    placeholder="给用户看的名称…"
-                    :input-props="{
-                      name: 'plugin-display-name',
-                      autocomplete: 'off',
-                    }"
-                  />
-                </n-form-item>
-              </n-grid-item>
-              <n-grid-item span="2">
-                <n-form-item label="插件简介" path="desc">
-                  <n-input
-                    v-model:value="formData.desc"
-                    type="textarea"
-                    placeholder="填写插件描述…"
-                    :input-props="{
-                      name: 'plugin-description',
-                      autocomplete: 'off',
-                    }"
-                    :show-count="true"
-                    :rows="4"
-                    :resizable="false"
-                  />
-                </n-form-item>
-              </n-grid-item>
-              <n-grid-item span="2">
-                <n-form-item label="卡片短描述（可选）" path="short_desc">
-                  <n-input
-                    v-model:value="formData.short_desc"
-                    placeholder="可选，一句话介绍插件…"
-                    :input-props="{ name: 'plugin-short-description', autocomplete: 'off' }"
-                  />
-                </n-form-item>
-              </n-grid-item>
-              <n-grid-item span="2 m:1">
-                <n-form-item label="作者显示名" path="author">
-                  <n-input
-                    v-model:value="formData.author"
-                    placeholder="默认建议与 GitHub 用户名一致…"
-                    :input-props="{
-                      name: 'plugin-author',
-                      autocomplete: 'off',
-                      spellcheck: 'false',
-                    }"
-                  />
-                </n-form-item>
-              </n-grid-item>
-              <n-grid-item span="2 m:1">
-                <n-form-item label="官方分类（可选）" path="category">
+                            仅限管理员自有插件。符合条件的新包直接排队发布，发布时验证插件包、版本和仓库权限。
+                          </template>
+                          <template v-else-if="formData.cdn_enabled">
+                            开启 CDN 后自动跟踪新版本，每次版本更新都需要审查。通过前仍可通过原 Git
+                            仓库安装。
+                          </template>
+                          <template v-else>
+                            {{
+                              siteConfig.market.plugin_auto_approve_enabled
+                                ? "当前站点已开启自动通过，不使用 CDN 可直接上架。"
+                                : "不使用 CDN，仅按站点规则进行上架审核，不进入包审查。"
+                            }}
+                          </template>
+                        </p>
+                      </section>
+                    </n-form-item>
+                  </n-grid-item>
+                </n-grid>
+              </n-form>
+            </NTabPane>
+            <NTabPane name="zip" tab="上传 ZIP 发布">
+              <n-alert v-if="!currentUser" type="warning" :bordered="false" class="mode-alert">
+                <template v-if="isLocalMode && !hasEnabledOAuthLogin">
+                  当前为本地自用模式，请先登录管理员账号后上传 ZIP 插件包。
+                  <n-button text tag="a" href="/admin" type="primary">管理员登录</n-button>
+                </template>
+                <template v-else>
+                  请先登录后上传 ZIP 插件包。
+                  <n-button text type="primary" @click="showAuth = true">登录</n-button>
+                </template>
+              </n-alert>
+              <n-alert v-else-if="submissionBlock" type="warning" :bordered="false">{{
+                submissionBlock
+              }}</n-alert>
+              <n-alert
+                v-else-if="!canSubmitZip"
+                type="warning"
+                :bordered="false"
+                class="mode-alert"
+              >
+                <template v-if="!currentUser.email_verified">
+                  ZIP 发布需要先验证邮箱，<router-link to="/settings/personal"
+                    >前往设置验证邮箱</router-link
+                  >。
+                </template>
+                <template v-else>当前账号暂时没有 ZIP 发布权限，请联系管理员。</template>
+              </n-alert>
+              <template v-else>
+                <n-radio-group
+                  v-model:value="zipAction"
+                  :disabled="submitting"
+                  aria-label="ZIP 发布方式"
+                >
+                  <n-radio-button value="create">首次发布新插件</n-radio-button>
+                  <n-radio-button value="update">更新已有纯 ZIP 插件</n-radio-button>
+                </n-radio-group>
+                <template v-if="zipAction === 'update'">
                   <n-select
-                    v-model:value="formData.category"
-                    :options="pluginCategoryOptions"
-                    placeholder="不选择则归为其他…"
-                    aria-label="官方分类"
+                    v-model:value="zipTargetId"
+                    :options="zipOptions"
+                    :loading="loadingZipTargets"
+                    :disabled="submitting"
+                    filterable
+                    placeholder="选择要更新的纯 ZIP 插件"
                   />
-                </n-form-item>
-              </n-grid-item>
-              <n-grid-item span="2">
-                <n-form-item label="社交链接" path="social_link">
-                  <n-input
-                    v-model:value="formData.social_link"
-                    type="url"
-                    placeholder="可选，例如：https://github.com/owner…"
-                    :input-props="{
-                      name: 'plugin-social-link',
-                      autocomplete: 'off',
-                      inputmode: 'url',
-                      spellcheck: 'false',
-                    }"
-                  />
-                </n-form-item>
-              </n-grid-item>
-              <n-grid-item span="2">
-                <n-form-item label="标签" path="tags">
-                  <n-dynamic-tags v-model:value="formData.tags" :max="maxPluginTags" />
-                </n-form-item>
-              </n-grid-item>
-              <n-grid-item v-if="!isLocalMode" span="2">
-                <n-form-item label="社区源 CDN">
-                  <section class="cdn-panel cdn-options" aria-label="社区源 CDN 设置">
-                    <div class="cdn-controls">
-                      <div class="cdn-switch-item">
-                        <span id="submit-cdn-label" class="cdn-label">社区源 CDN</span>
-                        <n-switch
-                          v-model:value="formData.cdn_enabled"
-                          aria-labelledby="submit-cdn-label"
-                          aria-describedby="submit-cdn-state"
-                          :disabled="submitting"
-                        />
-                        <span
-                          id="submit-cdn-state"
-                          class="cdn-state"
-                          :class="formData.cdn_enabled ? 'cdn-state--on' : 'cdn-state--off'"
-                        >
-                          {{ formData.cdn_enabled ? "已开启" : "已关闭" }}
-                        </span>
-                      </div>
-                      <div
-                        v-if="isAdminUser && !selectedDelegatedGrant && formData.cdn_enabled"
-                        class="cdn-switch-item"
-                      >
-                        <span id="submit-cdn-wl-label" class="cdn-label">管理员白名单直发</span>
-                        <n-switch
-                          v-model:value="formData.cdn_whitelist"
-                          class="cdn-whitelist-switch"
-                          aria-labelledby="submit-cdn-wl-label"
-                          aria-describedby="submit-cdn-wl-state"
-                          :disabled="submitting"
-                        />
-                        <span
-                          id="submit-cdn-wl-state"
-                          class="cdn-state"
-                          :class="
-                            formData.cdn_whitelist ? 'cdn-state--whitelist' : 'cdn-state--off'
-                          "
-                        >
-                          {{ formData.cdn_whitelist ? "已开启" : "已关闭" }}
-                        </span>
-                      </div>
-                    </div>
-                    <p class="cdn-note">
-                      <template
-                        v-if="
-                          isAdminUser &&
-                          !selectedDelegatedGrant &&
-                          formData.cdn_enabled &&
-                          formData.cdn_whitelist
-                        "
-                      >
-                        仅限管理员自有插件。符合条件的新包直接排队发布，发布时验证插件包、版本和仓库权限。
-                      </template>
-                      <template v-else-if="formData.cdn_enabled">
-                        开启 CDN 后自动跟踪新版本，每次版本更新都需要审查。通过前仍可通过原 Git
-                        仓库安装。
-                      </template>
-                      <template v-else>
-                        {{
-                          siteConfig.market.plugin_auto_approve_enabled
-                            ? "当前站点已开启自动通过，不使用 CDN 可直接上架。"
-                            : "不使用 CDN，仅按站点规则进行上架审核，不进入包审查。"
-                        }}
-                      </template>
-                    </p>
-                  </section>
-                </n-form-item>
-              </n-grid-item>
-            </n-grid>
-          </n-form>
+                  <n-alert v-if="zipTargetsError" type="error">{{ zipTargetsError }}</n-alert>
+                  <p v-else-if="!loadingZipTargets && !zipOptions.length">
+                    暂无自有或协管的纯 ZIP 插件。
+                  </p>
+                </template>
+                <template v-else>
+                  <n-form-item label="站点分类（可选）">
+                    <n-select
+                      v-model:value="zipCategory"
+                      :options="zipCategoryOptions"
+                      clearable
+                      placeholder="沿用 ZIP metadata.yaml 中的分类"
+                      :disabled="submitting"
+                    />
+                  </n-form-item>
+                  <p>
+                    不选时使用包内 metadata.yaml
+                    的分类；选择后，如果包内未指定分类，首次发布会保留所选站点分类。
+                  </p>
+                </template>
+                <ZipPackageUploadCard
+                  v-if="zipAction === 'create' || zipTarget"
+                  :key="JSON.stringify([currentUser.id, zipAction, zipTarget?.id])"
+                  :mode="zipTarget ? 'upload-artifact' : 'create-zip'"
+                  :plugin-id="zipTarget ? String(zipTarget.id) : undefined"
+                  :expected-name="zipTarget?.name"
+                  :expected-author="zipTarget?.author"
+                  hosting-mode="zip"
+                  :max-plugin-tags="maxPluginTags"
+                  :submitting="submitting"
+                  :server-precheck="precheckZipForSubmission"
+                  :server-error="zipSubmitError"
+                  @reset-idempotency-key="resetZipIdempotencyKey"
+                  @submit="handleZipSubmit"
+                />
+                <n-card v-if="zipSubmission" class="zip-submission-result" size="small">
+                  <n-alert type="success" :bordered="false">
+                    ZIP 插件已提交，插件包正在进入审查队列。
+                  </n-alert>
+                  <div class="zip-submission-links">
+                    <router-link :to="zipAuthorPath">查看我的插件</router-link>
+                    <router-link
+                      :to="{ path: '/plugin-workbench', query: { artifact: zipSubmission.id } }"
+                    >
+                      打开制品工作台
+                    </router-link>
+                  </div>
+                </n-card>
+              </template>
+            </NTabPane>
+          </NTabs>
 
-          <template #footer>
+          <template v-if="activeMode === 'git'" #footer>
             <div class="form-actions">
               <n-button quaternary @click="goBack">取消</n-button>
               <n-button
@@ -551,7 +690,9 @@
       </section>
     </main>
 
+    <AuthModal v-if="showAuth" v-model:show="showAuth" destination="/submit?mode=zip" />
     <n-modal
+      v-if="activeMode === 'git'"
       v-model:show="showBatchImportModal"
       preset="card"
       title="一键导入已有 GitHub 插件"
@@ -773,7 +914,7 @@
 <script setup lang="ts">
 import { computed, h, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from "vue";
 import { storeToRefs } from "pinia";
-import { useRouter } from "vue-router";
+import { useRoute, useRouter } from "vue-router";
 import { useSeo, useSeoContext } from "../composables/useSeo";
 import {
   NButton,
@@ -792,6 +933,10 @@ import {
   NLayoutHeader,
   NModal,
   NSelect,
+  NRadioButton,
+  NRadioGroup,
+  NTabPane,
+  NTabs,
   NSpace,
   NSwitch,
   NTag,
@@ -800,6 +945,11 @@ import {
 } from "naive-ui";
 import { ArrowBack, ChevronDownOutline } from "@vicons/ionicons5";
 import { PLUGIN_CATEGORY_OPTIONS, usePluginStore } from "@/stores/plugins";
+import ZipPackageUploadCard from "@/components/zip/ZipPackageUploadCard.vue";
+import AuthModal from "@/components/AuthModal.vue";
+import { generateIdempotencyUuid, useArtifactStore } from "@/stores/artifacts";
+import type { PluginArtifact } from "@/schemas/artifacts";
+import { submissionBlockReason } from "@/utils/submissionAccess";
 import { useAuthStore } from "@/stores/auth";
 import { useSiteStore } from "@/stores/site";
 import { resolveMaxPluginTags } from "@/schemas/site";
@@ -808,6 +958,7 @@ import ThemeModeButton from "@/components/ThemeModeButton.vue";
 import { useGithubAppCallback } from "@/composables/useGithubAppCallback";
 import { getGitProviderLabel, isGithubRepoUrl, isSupportedGitRepoUrl } from "@/utils/github";
 import type {
+  Plugin,
   GithubPluginRepository,
   OAuthProviderKey,
   PluginManagementGrant,
@@ -816,6 +967,28 @@ import type {
 
 const PLUGIN_NAME_PATTERN = /^astrbot_plugin_[a-z0-9][a-z0-9_]{0,95}$/i;
 const router = useRouter();
+const route = useRoute();
+type SubmitMode = "git" | "zip";
+
+function normalizeSubmitMode(value: unknown): SubmitMode {
+  return value === "zip" ? "zip" : "git";
+}
+
+const activeMode = shallowRef<SubmitMode>(normalizeSubmitMode(route.query.mode));
+
+watch(
+  () => route.query.mode,
+  (value) => {
+    const nextMode = normalizeSubmitMode(value);
+    if (activeMode.value !== nextMode) activeMode.value = nextMode;
+  },
+  { immediate: true },
+);
+
+watch(activeMode, (mode) => {
+  if (String(route.query.mode || "") === mode) return;
+  void router.replace({ query: { ...route.query, mode } });
+});
 const goBack = () => router.back();
 const { brandName } = useSeoContext();
 useSeo({
@@ -840,6 +1013,179 @@ const isAdminUser = computed(
 );
 const isLocalMode = computed(() => siteConfig.value.storage_mode === "local");
 const isLocalAdminDirectSubmit = computed(() => isLocalMode.value && isAdminUser.value);
+const showAuth = shallowRef(false);
+const artifactStore = useArtifactStore();
+const submitting = shallowRef(false);
+const submissionBlock = computed(() =>
+  submissionBlockReason(currentUser.value, siteConfig.value.market?.submissions_enabled),
+);
+const zipSubmission = shallowRef<PluginArtifact | null>(null);
+const zipSubmitError = shallowRef<unknown>(null);
+const zipCategory = shallowRef<string | null>(null);
+const zipIdempotencyKey = shallowRef(generateIdempotencyUuid());
+const zipAction = shallowRef<"create" | "update">("create");
+const zipTargetId = shallowRef<string | null>(null);
+const zipTargets = shallowRef<Plugin[]>([]);
+const loadingZipTargets = shallowRef(false);
+const zipTargetsError = shallowRef("");
+const zipOptions = computed(() =>
+  zipTargets.value.map((plugin) => ({
+    label: `${plugin.display_name || plugin.name} · ${plugin.author} (#${plugin.id})`,
+    value: String(plugin.id),
+  })),
+);
+const zipTarget = computed(() =>
+  zipAction.value === "update"
+    ? zipTargets.value.find((plugin) => String(plugin.id) === zipTargetId.value)
+    : undefined,
+);
+const isDeveloper = computed(() => Boolean(currentUser.value?.is_developer));
+const canSubmitGit = computed(() => {
+  if (!currentUser.value) return false;
+  if (typeof currentUser.value.can_submit_plugin === "boolean") {
+    return currentUser.value.can_submit_plugin;
+  }
+  return (
+    isLocalAdminDirectSubmit.value ||
+    isAdminUser.value ||
+    isDeveloper.value ||
+    hasOwnPersonalAuth.value ||
+    Boolean(currentUser.value.github_login || currentUser.value.oauth_identities?.length)
+  );
+});
+const canSubmitZip = computed(() => {
+  if (!currentUser.value || submissionBlock.value) return false;
+  if (typeof currentUser.value.can_submit_zip_plugin === "boolean") {
+    return currentUser.value.can_submit_zip_plugin;
+  }
+  return isAdminUser.value || isDeveloper.value || Boolean(currentUser.value.email_verified);
+});
+const zipAuthorPath = computed(() => {
+  const username =
+    currentUser.value?.public_username ||
+    currentUser.value?.github_login ||
+    currentUser.value?.username;
+  return username ? `/author/${encodeURIComponent(username)}` : "/settings/personal";
+});
+const zipCategoryOptions = PLUGIN_CATEGORY_OPTIONS;
+
+let submitSeq = 0;
+let zipPending = false;
+function resetZipIdempotencyKey(): void {
+  submitSeq++;
+  if (zipPending) {
+    submitting.value = false;
+    zipPending = false;
+  }
+  zipIdempotencyKey.value = generateIdempotencyUuid();
+  zipSubmitError.value = null;
+  zipSubmission.value = null;
+}
+
+watch([zipCategory, zipTargetId, zipAction, activeMode, canSubmitZip], resetZipIdempotencyKey, {
+  flush: "sync",
+});
+watch(
+  () => currentUser.value?.id,
+  () => {
+    resetZipIdempotencyKey();
+    zipCategory.value = null;
+    zipTargetId.value = null;
+    zipAction.value = "create";
+    showAuth.value = false;
+  },
+  { flush: "sync" },
+);
+
+const canLoadZipTargets = computed(
+  () =>
+    activeMode.value === "zip" &&
+    canSubmitZip.value &&
+    (isDeveloper.value || isAdminUser.value || Boolean(currentUser.value?.has_delegated_plugins)),
+);
+watch(
+  [() => currentUser.value?.id, canLoadZipTargets],
+  async ([, allowed], _, onCleanup) => {
+    let stale = false;
+    onCleanup(() => {
+      stale = true;
+    });
+    zipTargets.value = [];
+    zipTargetsError.value = "";
+    loadingZipTargets.value = allowed;
+    if (!allowed) return;
+    try {
+      const { items, delegated_items } = await store.loadMyPluginPortfolio();
+      if (!stale)
+        zipTargets.value = [...items, ...delegated_items].filter(
+          (plugin) => plugin.hosting_mode === "zip",
+        );
+    } catch (error) {
+      if (!stale) zipTargetsError.value = errorMessage(error, "加载纯 ZIP 插件失败");
+    } finally {
+      if (!stale) loadingZipTargets.value = false;
+    }
+  },
+  { immediate: true },
+);
+
+async function handleZipSubmit(file: File): Promise<void> {
+  if (
+    activeMode.value !== "zip" ||
+    !currentUser.value ||
+    !canSubmitZip.value ||
+    submitting.value ||
+    zipSubmission.value
+  )
+    return;
+  const pluginId = zipTarget.value && String(zipTarget.value.id);
+  if (zipAction.value === "update" && !pluginId) return;
+  const snapshot = {
+    file,
+    pluginId,
+    userId: currentUser.value.id,
+    seq: ++submitSeq,
+    category: zipCategory.value || undefined,
+    idempotencyKey: zipIdempotencyKey.value,
+  } as const;
+  const isCurrent = () => snapshot.seq === submitSeq && currentUser.value?.id === snapshot.userId;
+  zipSubmitError.value = null;
+  try {
+    submitting.value = true;
+    zipPending = true;
+    const artifact = snapshot.pluginId
+      ? await artifactStore.submitUpload(snapshot.pluginId, snapshot.file)
+      : (
+          await store.submitZipPlugin({
+            file: snapshot.file,
+            category: snapshot.category,
+            idempotencyKey: snapshot.idempotencyKey,
+          })
+        ).artifact;
+    if (!isCurrent()) return;
+    zipSubmission.value = artifact;
+    message.success("ZIP 插件已提交，正在进入审查队列");
+    if (!snapshot.pluginId) await authStore.loadCurrentUser({ force: true });
+  } catch (error) {
+    if (!isCurrent()) return;
+    if (zipSubmission.value) {
+      message.warning(errorMessage(error, "插件已提交，但刷新账号信息失败"));
+      return;
+    }
+    zipSubmitError.value = error;
+    message.error(errorMessage(error, "ZIP 提交失败"));
+  } finally {
+    if (isCurrent()) {
+      submitting.value = false;
+      zipPending = false;
+    }
+  }
+}
+
+async function precheckZipForSubmission(file: File) {
+  if (zipTarget.value) return store.precheckZipPackage(file, String(zipTarget.value.id));
+  return store.precheckZipPackage(file);
+}
 const delegatedSubmissionGrants = shallowRef<PluginManagementGrant[]>([]);
 const selectedOwnerKey = shallowRef("self");
 const delegatedHasAppInstallations = shallowRef(false);
@@ -961,7 +1307,6 @@ const connectSelectedProvider = () => connectProvider(selectedProvider.value);
 const installGithubApp = () => store.installGithubApp("/submit");
 
 const formRef = ref<FormInst | null>(null);
-const submitting = shallowRef(false);
 const metadataLoading = shallowRef(false);
 const lastPreviewRepo = shallowRef("");
 const maxPluginTags = computed(() => resolveMaxPluginTags(siteConfig.value.market));
@@ -1110,6 +1455,7 @@ onMounted(() => {
   repositoryRefreshTimer = window.setInterval(refreshRepositoriesAutomatically, 60_000);
 });
 onUnmounted(() => {
+  submitSeq++;
   repositoryRequestId++;
   metadataRequestId++;
   window.removeEventListener("focus", refreshRepositoriesAutomatically);
@@ -1219,6 +1565,7 @@ function refreshRepositoriesOnOpen(show: boolean): void {
 watch(
   [
     () => currentUser.value?.id,
+    activeMode,
     () => currentUser.value?.has_oauth_binding,
     () => currentUser.value?.has_github_app_installation,
     () => currentUser.value?.oauth_identities,
@@ -1249,6 +1596,7 @@ watch(
 async function loadRepositories(append: boolean, silent = false): Promise<void> {
   const requestId = ++repositoryRequestId;
   if (
+    activeMode.value !== "git" ||
     !currentUser.value ||
     isLocalAdminDirectSubmit.value ||
     (needsOAuthBinding.value && !selectedDelegatedGrant.value)
@@ -1755,7 +2103,7 @@ function submissionMessage(result: Record<string, unknown>): string {
 }
 
 const handleSubmit = async () => {
-  if (!formRef.value || submitting.value) return;
+  if (!canSubmitGit.value || !formRef.value || submitting.value) return;
   if (!siteConfig.value.market?.submissions_enabled) {
     message.warning("当前站点已暂停插件提交");
     return;
@@ -2152,5 +2500,19 @@ const handleSubmit = async () => {
   :deep(.n-input-group .n-button) {
     width: 100%;
   }
+}
+.mode-alert {
+  margin-bottom: 12px;
+}
+
+.zip-submission-result {
+  margin-top: 12px;
+}
+
+.zip-submission-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 12px;
 }
 </style>

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import asyncio
-import secrets
 from bisect import bisect_left, bisect_right
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+import secrets
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -88,6 +89,24 @@ _QUEUE_FILTER_SQL = f"""
 
 
 class ArtifactRepository(Protocol):
+    store: Any
+
+    async def cleanup_zip_quarantine(
+        self, key: str, storage: Any, *, grace_until: Any = None
+    ) -> bool:
+        """Delete an expired upload only when no artifact references it."""
+
+    async def cleanup_published_logo(self, key: str, storage: Any) -> bool:
+        """Delete an unreferenced published logo after releasing database locks."""
+
+    def zip_submission(self, artifact_id: str, *args: Any) -> Any:
+        """Create the plugin and its review records in one transaction."""
+
+    async def create_artifact_in_transaction(
+        self, connection: Any, payload: Mapping[str, Any], *, submission_generation: int
+    ) -> dict[str, Any]:
+        """Insert the first artifact using the open submission transaction."""
+
     async def create_artifact(
         self,
         payload: Mapping[str, Any],
@@ -688,6 +707,7 @@ class ArtifactRepository(Protocol):
         expected_cdn_generation: int = 0,
         verified_archive_sha256: str | None = None,
         verified_repository: Mapping[str, str] | None = None,
+        published_metadata: Mapping[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """Publish the reviewed bytes, advancing the listing only for its live repository version."""
 
@@ -766,6 +786,39 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
     def rebind_store(self, store: Any) -> None:
         self.store = store
 
+    async def cleanup_zip_quarantine(
+        self, key: str, storage: Any, *, grace_until: Any = None
+    ) -> bool:
+        from .quarantine_cleanup import cleanup_failed_quarantine_object
+
+        return await cleanup_failed_quarantine_object(
+            repository=self,
+            storage=storage,
+            quarantine_key=key,
+            grace_until=grace_until,
+        )
+
+    async def cleanup_published_logo(self, key: str, storage: Any) -> bool:
+        async with self._pool().acquire() as connection, connection.transaction():
+            if await connection.fetchval(
+                "SELECT 1 FROM market_plugins WHERE metadata->>'logo_object_key' = $1 LIMIT 1",
+                key,
+            ):
+                return False
+            if await connection.fetchval(
+                """SELECT 1 FROM plugin_artifacts a
+                   JOIN market_plugins p ON p.id=a.plugin_id
+                   WHERE a.publication_status='publishing'
+                     AND p.metadata->>'logo_object_key' <> $1 LIMIT 1""",
+                key,
+            ):
+                return False
+        await storage.revoke_published(key)
+        return True
+
+    def zip_submission(self, artifact_id: str, *args: Any):
+        return self.store.zip_submission(*args)
+
     async def create_artifact(
         self,
         payload: Mapping[str, Any],
@@ -773,42 +826,51 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
         submission_generation: int | None = None,
         review_claim: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
+        async with self._pool().acquire() as db, db.transaction():
+            return await self.create_artifact_in_transaction(
+                db, payload, submission_generation=submission_generation, review_claim=review_claim
+            )
+
+    async def create_artifact_in_transaction(
+        self,
+        connection: asyncpg.Connection,
+        payload: Mapping[str, Any],
+        *,
+        submission_generation: int | None = None,
+        review_claim: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
         artifact_id = str(payload.get("id") or new_domain_id("artifact"))
-        async with self._pool().acquire() as connection:
-            async with connection.transaction():
-                if review_claim:
-                    await self._lock_review_claim(connection, review_claim, payload)
-                if submission_generation is not None and payload.get("supersedes_artifact_id"):
-                    status = await connection.fetchval(
-                        "SELECT review_status FROM plugin_artifacts WHERE id=$1 AND plugin_id=$2 FOR UPDATE",
-                        payload["supersedes_artifact_id"],
-                        payload["plugin_id"],
-                    )
-                    if status != ReviewStatus.CHANGES_REQUESTED.value:
-                        raise ArtifactStateError(
-                            ArtifactErrorCode.SUPERSEDED_ARTIFACT_INVALID, str(status), "resubmit"
-                        )
-                row = await self._insert_artifact(connection, artifact_id, payload)
-                if row is None:
-                    row = await self._submission_duplicate(
-                        connection, payload, submission_generation
-                    )
-                    check_review_reuse(row, payload)
-                elif submission_generation is not None:
-                    artifact = await self._load_artifact(connection, artifact_id, lock=True)
-                    assert artifact is not None
-                    job = initial_job(artifact, submission_generation)
-                    await self._insert_initial_job(connection, job, artifact["policy_version_id"])
-                    if job["type"] == JobType.PRECHECK.value:
-                        await self._insert_outbox(connection, _submitted_event(artifact))
-                if review_claim:
-                    await connection.execute(
-                        """UPDATE plugin_cdn_review_requests SET artifact_id=$4
-                           WHERE plugin_id=$1 AND generation=$2 AND requested_version=$3""",
-                        *CdnSubscriptions.key(review_claim),
-                        row["id"],
-                    )
-                return _record(row)
+        if review_claim:
+            await self._lock_review_claim(connection, review_claim, payload)
+        if submission_generation is not None and payload.get("supersedes_artifact_id"):
+            status = await connection.fetchval(
+                "SELECT review_status FROM plugin_artifacts WHERE id=$1 AND plugin_id=$2 FOR UPDATE",
+                payload["supersedes_artifact_id"],
+                payload["plugin_id"],
+            )
+            if status != ReviewStatus.CHANGES_REQUESTED.value:
+                raise ArtifactStateError(
+                    ArtifactErrorCode.SUPERSEDED_ARTIFACT_INVALID, str(status), "resubmit"
+                )
+        row = await self._insert_artifact(connection, artifact_id, payload)
+        if row is None:
+            row = await self._submission_duplicate(connection, payload, submission_generation)
+            check_review_reuse(row, payload)
+        elif submission_generation is not None:
+            artifact = await self._load_artifact(connection, artifact_id, lock=True)
+            assert artifact is not None
+            job = initial_job(artifact, submission_generation)
+            await self._insert_initial_job(connection, job, artifact["policy_version_id"])
+            if job["type"] == JobType.PRECHECK.value:
+                await self._insert_outbox(connection, _submitted_event(artifact))
+        if review_claim:
+            await connection.execute(
+                """UPDATE plugin_cdn_review_requests SET artifact_id=$4
+                   WHERE plugin_id=$1 AND generation=$2 AND requested_version=$3""",
+                *CdnSubscriptions.key(review_claim),
+                row["id"],
+            )
+        return _record(row)
 
     @staticmethod
     async def _lock_review_claim(connection, claim, payload) -> None:
@@ -1035,13 +1097,16 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
             + _CAN_RETRY_PUBLISH_SQL
             + """ AS can_retry_publish,
                    p.name AS plugin_name,
+                   p.author AS plugin_author,
                    p.repo AS plugin_repo,
+                   p.hosting_mode,
                    p.repo_version,
                    p.repo_external_id,
                    COALESCE(p.metadata->'cdn_enabled', 'true'::jsonb) = 'true'::jsonb AS cdn_enabled,
                    COALESCE((p.metadata->>'cdn_generation')::integer, 0) AS cdn_generation,
                    p.metadata @> '{"cdn_whitelist": true}'::jsonb AS cdn_whitelist,
                    p.current_artifact_id,
+                   p.metadata->>'logo_object_key' AS plugin_logo_object_key,
                    p.owner_user_id,
                    p.owner_github_login,
                    owner_user.role AS owner_role,
@@ -1128,6 +1193,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
     async def cleanup_orphan(
         self, artifact_id: str | None, key: str, remove: Callable[[str], Awaitable[None]]
     ) -> bool:
+        should_remove = False
         async with self._pool().acquire() as connection, connection.transaction():
             status = await connection.fetchval(
                 "SELECT publication_status FROM plugin_artifacts WHERE id=$1 FOR UPDATE",
@@ -1135,11 +1201,27 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
             )
             if status == "publishing":
                 return False
-            if not await connection.fetchval(
+            if key.startswith("plugin-assets/"):
+                plugin = await connection.fetchrow(
+                    """SELECT p.id, p.metadata->>'logo_object_key' AS logo FROM market_plugins p
+                       JOIN plugin_artifacts a ON p.id=a.plugin_id WHERE a.id=$1 FOR UPDATE OF p""",
+                    artifact_id,
+                )
+                if not plugin or plugin["logo"] == key:
+                    return True
+                if await connection.fetchval(
+                    "SELECT 1 FROM plugin_artifacts WHERE plugin_id=$1 AND publication_status='publishing'",
+                    plugin["id"],
+                ):
+                    return False
+                should_remove = True
+            elif not await connection.fetchval(
                 "SELECT id FROM plugin_artifacts WHERE published_key=$1", key
             ):
-                await remove(key)
-            return True
+                should_remove = True
+        if should_remove:
+            await remove(key)
+        return True
 
     async def get_artifact_by_published_key(self, published_key: str) -> dict[str, Any] | None:
         row = await self._pool().fetchrow(
@@ -2950,6 +3032,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
         expected_cdn_generation: int = 0,
         verified_archive_sha256: str | None = None,
         verified_repository: Mapping[str, str] | None = None,
+        published_metadata: Mapping[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         async with self._pool().acquire() as connection:
             async with connection.transaction():
@@ -2987,7 +3070,69 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                     artifact_id,
                     published_key,
                 )
-                if matches_latest_version(row):
+                if str(row.get("hosting_mode") or "git") == "zip":
+                    plugin = await connection.fetchrow(
+                        "SELECT * FROM market_plugins WHERE id=$1 FOR NO KEY UPDATE",
+                        row["plugin_id"],
+                    )
+                    assert plugin is not None
+                    if row["submitted_by"] != plugin["owner_user_id"]:
+                        proof = row["submitted_by_snapshot"]["repository_authorization"]
+                        active = await connection.fetchval(
+                            """SELECT true FROM plugin_management_grants g
+                               WHERE g.id=$1 AND g.grantee_user_id=$2 AND g.owner_user_id=$3
+                                 AND g.status='active' AND (g.scope='all_future' OR EXISTS (
+                                   SELECT 1 FROM plugin_management_grant_plugins gp
+                                   WHERE gp.grant_id=g.id AND gp.plugin_id=$4)) FOR SHARE OF g""",
+                            proof["management_grant_id"],
+                            row["submitted_by"],
+                            plugin["owner_user_id"],
+                            plugin["id"],
+                        )
+                        if not active:
+                            raise ValueError("plugin_management_grant_revoked")
+                    plugin_patch = _published_plugin_patch(
+                        dict(plugin), row, published_metadata, download_url
+                    )
+                    category = plugin_patch.pop("category", plugin["category"])
+                    category_source = plugin_patch.pop("category_source", plugin["category_source"])
+                    await connection.execute(
+                        """
+                        UPDATE market_plugins
+                           SET current_artifact_id=$2,
+                               repo_version=$3,
+                               version_updated_at=now(),
+                               metadata=(metadata - ARRAY['display_name','desc','tags','social_link','category','category_source','repo_version','author','name']) || $4::jsonb,
+                               display_name=$5, desc_text=$6, tags=$7, social_link=$8,
+                               category=$9, category_source=$10,
+                               status=CASE WHEN status='pending' THEN 'listed' ELSE status END,
+                               listed_at=CASE WHEN status='pending' THEN now() ELSE listed_at END,
+                               updated_at=now()
+                         WHERE id=$1
+                        """,
+                        row["plugin_id"],
+                        artifact_id,
+                        row["version"],
+                        {
+                            k: v
+                            for k, v in plugin_patch.items()
+                            if k
+                            not in {"display_name", "desc", "tags", "social_link", "repo_version"}
+                        },
+                        plugin_patch["display_name"],
+                        plugin_patch["desc"],
+                        plugin_patch["tags"],
+                        plugin_patch["social_link"],
+                        category,
+                        category_source,
+                    )
+                    if plugin["status"] == "pending":
+                        await connection.execute(
+                            """UPDATE market_submissions SET status='listed'
+                               WHERE plugin_id=$1 AND status='pending'""",
+                            plugin["id"],
+                        )
+                elif matches_latest_version(row):
                     await connection.execute(
                         """UPDATE market_plugins SET current_artifact_id=$2, status='listed',
                                   updated_at=now() WHERE id=$1""",
@@ -3359,6 +3504,47 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
     def rebind_store(self, store: Any) -> None:
         self.store = store
 
+    async def cleanup_zip_quarantine(
+        self, key: str, storage: Any, *, grace_until: Any = None
+    ) -> bool:
+        async with self._lock:
+            if any(row.get("quarantine_key") == key for row in self.artifacts.values()):
+                return False
+            if any(
+                row["payload"].get("quarantine_key") == key
+                for row in self.store.state["submissions"]
+            ):
+                return False
+        await storage.delete_quarantine(key)
+        return True
+
+    async def cleanup_published_logo(self, key: str, storage: Any) -> bool:
+        async with self._lock:
+            if any(plugin.get("logo_object_key") == key for plugin in self.store.state["plugins"]):
+                return False
+            if any(
+                artifact["publication_status"] == "publishing"
+                for artifact in self.artifacts.values()
+            ):
+                return False
+        await storage.revoke_published(key)
+        return True
+
+    @asynccontextmanager
+    async def zip_submission(
+        self, artifact_id: str, *args: Any
+    ) -> AsyncIterator[tuple[dict[str, Any], None]]:
+        async with self._lock:
+            try:
+                async with self.store.zip_submission(*args) as transaction:
+                    yield transaction
+            except BaseException:
+                self.artifacts.pop(artifact_id, None)
+                for rows, field in ((self.jobs, "artifact_id"), (self.outbox, "aggregate_id")):
+                    for row_id in [k for k, row in rows.items() if row[field] == artifact_id]:
+                        del rows[row_id]
+                raise
+
     async def create_artifact(
         self,
         payload: Mapping[str, Any],
@@ -3367,106 +3553,121 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
         review_claim: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         async with self._lock:
-            request = None
-            if review_claim:
-                subscriptions = CdnSubscriptions(self.store)
-                request = subscriptions.active_request(review_claim)
-                plugin = self._plugin(str(payload["plugin_id"])) or {}
-                check_publication_cdn(plugin, review_claim["generation"])
-                if (
-                    request["artifact_id"]
-                    or request["source_target"] != review_claim["source_target"]
-                    or subscriptions.rows[review_claim["plugin_id"]]["authorization"]
-                    != review_claim["authorization"]
-                    or plugin.get("id") != review_claim["plugin_id"]
-                    or plugin.get("normalized_repo") != payload["source_repo"]
-                    or plugin.get("owner_user_id")
-                    != review_claim["authorization"]["plugin_owner_user_id"]
-                ):
-                    raise CdnPublicationError()
-                subscriptions.check_memory_binding(
-                    review_claim["authorization"],
-                    payload["source_repo"],
-                    plugin_id=str(review_claim["plugin_id"]),
-                )
-                for previous in self.artifacts.values():
-                    evidence = (previous.get("submitted_by_snapshot") or {}).get(
-                        "review_snapshot"
-                    ) or {}
-                    if (
-                        previous["plugin_id"] == payload["plugin_id"]
-                        and previous["source_repo"] == payload["source_repo"]
-                        and previous["archive_sha256"] != payload["archive_sha256"]
-                        and review_claim["requested_version"]
-                        in (
-                            previous.get("normalized_version"),
-                            evidence.get("normalized_package_version"),
-                        )
-                    ):
-                        raise PrecheckError(
-                            "review_source_conflict", "此版本已送审其他 ZIP，不能自动替换"
-                        )
-            for artifact in self.artifacts.values():
-                if (
-                    artifact["plugin_id"] == payload["plugin_id"]
-                    and artifact["archive_sha256"] == payload["archive_sha256"]
-                ):
-                    check_review_reuse(artifact, payload)
-                    if request is not None:
-                        request["artifact_id"] = artifact["id"]
-                    return deepcopy(artifact)
-            now = _utc_now()
-            artifact = {
-                "id": str(payload.get("id") or new_domain_id("artifact")),
-                "plugin_id": str(payload["plugin_id"]),
-                "version": str(payload.get("version") or ""),
-                "normalized_version": str(payload.get("normalized_version") or ""),
-                "source_type": str(payload["source_type"]),
-                "source_repo": str(payload["source_repo"]),
-                "source_ref": str(payload.get("source_ref") or ""),
-                "source_commit_sha": str(payload.get("source_commit_sha") or ""),
-                "archive_sha256": str(payload["archive_sha256"]),
-                "tree_sha256": str(payload.get("tree_sha256") or ""),
-                "size_bytes": int(payload.get("size_bytes") or 0),
-                "quarantine_key": str(payload["quarantine_key"]),
-                "published_key": None,
-                "path_suffix": str(payload.get("path_suffix") or secrets.token_hex(5)),
-                "download_url": None,
-                "review_status": ReviewStatus.QUARANTINED.value,
-                "publication_status": PublicationStatus.UNPUBLISHED.value,
-                "risk_level": "none",
-                "base_artifact_id": payload.get("base_artifact_id"),
-                "supersedes_artifact_id": payload.get("supersedes_artifact_id"),
-                "policy_version_id": payload.get("policy_version_id"),
-                "review_coverage": dict(payload.get("review_coverage") or {}),
-                "automated_review_completed_at": None,
-                "submitted_by": payload.get("submitted_by"),
-                "submitted_by_snapshot": dict(payload.get("submitted_by_snapshot") or {}),
-                "suggested_category": str(payload.get("suggested_category") or ""),
-                "category_confidence": payload.get("category_confidence"),
-                "category_reason": str(payload.get("category_reason") or ""),
-                "rejection_code": "",
-                "created_at": now,
-                "updated_at": now,
-                "reviewed_at": None,
-                "published_at": None,
-                "revoked_at": None,
-            }
-            job = (
-                initial_job(
-                    self._with_plugin(artifact, publication_context=True), submission_generation
-                )
-                if submission_generation is not None
-                else None
+            return await self.create_artifact_in_transaction(
+                None,
+                payload,
+                submission_generation=submission_generation,
+                review_claim=review_claim,
             )
-            self.artifacts[artifact["id"]] = artifact
-            if job is not None:
-                await self.enqueue_job(job)
-                if job["type"] == JobType.PRECHECK.value:
-                    await self.enqueue_outbox(_submitted_event(artifact))
-            if request is not None:
-                request["artifact_id"] = artifact["id"]
-            return deepcopy(artifact)
+
+    async def create_artifact_in_transaction(
+        self,
+        connection: None,
+        payload: Mapping[str, Any],
+        *,
+        submission_generation: int | None = None,
+        review_claim: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        request = None
+        if review_claim:
+            subscriptions = CdnSubscriptions(self.store)
+            request = subscriptions.active_request(review_claim)
+            plugin = self._plugin(str(payload["plugin_id"])) or {}
+            check_publication_cdn(plugin, review_claim["generation"])
+            if (
+                request["artifact_id"]
+                or request["source_target"] != review_claim["source_target"]
+                or subscriptions.rows[review_claim["plugin_id"]]["authorization"]
+                != review_claim["authorization"]
+                or plugin.get("id") != review_claim["plugin_id"]
+                or plugin.get("normalized_repo") != payload["source_repo"]
+                or plugin.get("owner_user_id")
+                != review_claim["authorization"]["plugin_owner_user_id"]
+            ):
+                raise CdnPublicationError()
+            subscriptions.check_memory_binding(
+                review_claim["authorization"],
+                payload["source_repo"],
+                plugin_id=str(review_claim["plugin_id"]),
+            )
+            for previous in self.artifacts.values():
+                evidence = (previous.get("submitted_by_snapshot") or {}).get(
+                    "review_snapshot"
+                ) or {}
+                if (
+                    previous["plugin_id"] == payload["plugin_id"]
+                    and previous["source_repo"] == payload["source_repo"]
+                    and previous["archive_sha256"] != payload["archive_sha256"]
+                    and review_claim["requested_version"]
+                    in (
+                        previous.get("normalized_version"),
+                        evidence.get("normalized_package_version"),
+                    )
+                ):
+                    raise PrecheckError(
+                        "review_source_conflict", "此版本已送审其他 ZIP，不能自动替换"
+                    )
+        for artifact in self.artifacts.values():
+            if (
+                artifact["plugin_id"] == payload["plugin_id"]
+                and artifact["archive_sha256"] == payload["archive_sha256"]
+            ):
+                check_review_reuse(artifact, payload)
+                if request is not None:
+                    request["artifact_id"] = artifact["id"]
+                return deepcopy(artifact)
+        now = _utc_now()
+        artifact = {
+            "id": str(payload.get("id") or new_domain_id("artifact")),
+            "plugin_id": str(payload["plugin_id"]),
+            "version": str(payload.get("version") or ""),
+            "normalized_version": str(payload.get("normalized_version") or ""),
+            "source_type": str(payload["source_type"]),
+            "source_repo": str(payload["source_repo"]),
+            "source_ref": str(payload.get("source_ref") or ""),
+            "source_commit_sha": str(payload.get("source_commit_sha") or ""),
+            "archive_sha256": str(payload["archive_sha256"]),
+            "tree_sha256": str(payload.get("tree_sha256") or ""),
+            "size_bytes": int(payload.get("size_bytes") or 0),
+            "quarantine_key": str(payload["quarantine_key"]),
+            "published_key": None,
+            "path_suffix": str(payload.get("path_suffix") or secrets.token_hex(5)),
+            "download_url": None,
+            "review_status": ReviewStatus.QUARANTINED.value,
+            "publication_status": PublicationStatus.UNPUBLISHED.value,
+            "risk_level": "none",
+            "base_artifact_id": payload.get("base_artifact_id"),
+            "supersedes_artifact_id": payload.get("supersedes_artifact_id"),
+            "policy_version_id": payload.get("policy_version_id"),
+            "review_coverage": dict(payload.get("review_coverage") or {}),
+            "automated_review_completed_at": None,
+            "submitted_by": payload.get("submitted_by"),
+            "submitted_by_snapshot": dict(payload.get("submitted_by_snapshot") or {}),
+            "suggested_category": str(payload.get("suggested_category") or ""),
+            "category_confidence": payload.get("category_confidence"),
+            "category_reason": str(payload.get("category_reason") or ""),
+            "rejection_code": "",
+            "created_at": now,
+            "updated_at": now,
+            "reviewed_at": None,
+            "published_at": None,
+            "revoked_at": None,
+        }
+        job = (
+            initial_job(
+                self._with_plugin(artifact, publication_context=True), submission_generation
+            )
+            if submission_generation is not None
+            else None
+        )
+        self.artifacts[artifact["id"]] = artifact
+        if job is not None:
+            await self.enqueue_job(job)
+            if job["type"] == JobType.PRECHECK.value:
+                await self.enqueue_outbox(_submitted_event(artifact))
+        if request is not None:
+            request["artifact_id"] = artifact["id"]
+        return deepcopy(artifact)
 
     async def get_artifact(self, artifact_id: str) -> dict[str, Any] | None:
         artifact = self.artifacts.get(artifact_id)
@@ -3483,13 +3684,26 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
     async def cleanup_orphan(
         self, artifact_id: str | None, key: str, remove: Callable[[str], Awaitable[None]]
     ) -> bool:
+        should_remove = False
         async with self._lock:
             artifact = self.artifacts.get(artifact_id or "")
             if artifact and artifact["publication_status"] == "publishing":
                 return False
-            if not await self.get_artifact_by_published_key(key):
-                await remove(key)
-            return True
+            if key.startswith("plugin-assets/"):
+                plugin = self._plugin(artifact["plugin_id"]) if artifact else None
+                if not plugin or plugin.get("logo_object_key") == key:
+                    return True
+                if any(
+                    a["plugin_id"] == plugin["id"] and a["publication_status"] == "publishing"
+                    for a in self.artifacts.values()
+                ):
+                    return False
+                should_remove = True
+            elif not await self.get_artifact_by_published_key(key):
+                should_remove = True
+        if should_remove:
+            await remove(key)
+        return True
 
     async def get_artifact_by_published_key(self, published_key: str) -> dict[str, Any] | None:
         artifact = next(
@@ -4997,6 +5211,7 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
         expected_cdn_generation: int = 0,
         verified_archive_sha256: str | None = None,
         verified_repository: Mapping[str, str] | None = None,
+        published_metadata: Mapping[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         async with self._lock:
             artifact = self.artifacts.get(artifact_id)
@@ -5022,6 +5237,22 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
             self._check_version_slot(current)
             validate_publication_transition(artifact["publication_status"], "published")
             now = _utc_now()
+            zip_patch = (
+                _published_plugin_patch(plugin, current, published_metadata, download_url)
+                if current.get("hosting_mode") == "zip"
+                else None
+            )
+            if zip_patch is not None and current["submitted_by"] != plugin["owner_user_id"]:
+                proof = current["submitted_by_snapshot"]["repository_authorization"]
+                if not self.store.find_active_plugin_management_grant(
+                    current["submitted_by"],
+                    owner_user_id=plugin["owner_user_id"],
+                    plugin_id=plugin["id"],
+                    grant_id=proof["management_grant_id"],
+                ):
+                    raise ValueError("plugin_management_grant_revoked")
+            if zip_patch is not None or matches_latest_version(current):
+                self.store.apply_artifact_publication(plugin["id"], artifact_id, now, zip_patch)
             artifact.update(
                 publication_status="published",
                 published_key=published_key,
@@ -5029,8 +5260,6 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
                 published_at=now,
                 updated_at=now,
             )
-            if matches_latest_version(current):
-                plugin.update(current_artifact_id=artifact_id, status="listed", updated_at=now)
             return deepcopy(artifact)
 
     async def revoke_artifact(self, artifact_id: str) -> dict[str, Any] | None:
@@ -5380,8 +5609,11 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
             "whitelist_approval": approval,
             "approval_payload": original,
             "plugin_name": plugin.get("name", artifact["plugin_id"]),
+            "plugin_author": plugin.get("author", ""),
+            "hosting_mode": plugin.get("hosting_mode") or artifact.get("hosting_mode"),
             "plugin_repo": plugin.get("repo", artifact.get("source_repo", "")),
             "repo_version": plugin.get("repo_version", ""),
+            "plugin_logo_object_key": plugin.get("logo_object_key", ""),
             "current_artifact_id": plugin.get("current_artifact_id"),
             "can_retry_publish": self._can_retry_publish(artifact),
             "published_version": current.get("version", ""),
@@ -5485,6 +5717,59 @@ def _publication_binding_valid(
     )
 
 
+def _published_plugin_patch(
+    plugin: Mapping[str, Any],
+    artifact: Mapping[str, Any],
+    published_metadata: Mapping[str, Any] | None,
+    download_url: str,
+) -> dict[str, Any]:
+    source = published_metadata or {}
+    for field in ("name", "author"):
+        registered = str(plugin.get(field) or "").strip().lower()
+        if not registered or registered != str(source.get(field) or "").strip().lower():
+            raise ValueError("plugin_identity_mismatch")
+    patch = {
+        key: source[key]
+        for key in (
+            "display_name",
+            "desc",
+            "short_desc",
+            "tags",
+            "support_platforms",
+            "astrbot_version",
+            "social_link",
+            "contributors",
+            "links",
+            "i18n",
+            "readme_content",
+            "readme_filename",
+            "logo",
+            "logo_object_key",
+            "logo_mime",
+            "logo_sha256",
+        )
+        if key in source
+    }
+    patch.update(
+        {
+            "version": str(artifact.get("version") or ""),
+            "repo_version": str(artifact.get("version") or ""),
+            "download_url": str(download_url or ""),
+        }
+    )
+    plugin_meta = plugin.get("metadata") if isinstance(plugin.get("metadata"), Mapping) else {}
+    category_explicit = bool(
+        plugin.get("category_explicit")
+        if "category_explicit" in plugin
+        else plugin_meta.get("category_explicit", False)
+    )
+    if str(plugin.get("category_source") or "") != "reviewer" and not category_explicit:
+        patch["category"] = str(source.get("category") or "other")
+        patch["category_source"] = "user"
+        patch["category_explicit"] = False
+    return patch
+
+
 def _check_publication_review(
     artifact: Mapping[str, Any],
     expected_artifact: Mapping[str, Any],
@@ -5520,33 +5805,54 @@ def _check_publication_review(
     if artifact.get("approval_payload") is not None:
         check_publish_payload(artifact, artifact["approval_payload"])
     proof = (artifact.get("submitted_by_snapshot") or {}).get("repository_authorization")
-    if (
-        normalize_supported_git_repo(artifact["plugin_repo"])
-        != normalize_supported_git_repo(artifact["source_repo"])
-        or (expected_repo is not None and artifact["plugin_repo"] != expected_repo)
-        or (
-            expected_owner_user_id is not None
-            and artifact["owner_user_id"] != expected_owner_user_id
-        )
-        or (proof and (not expected_repo or not expected_owner_user_id))
-        or (
-            proof
-            and proof.get("id")
-            and artifact.get("repo_external_id")
-            and str(proof["id"]) != artifact["repo_external_id"]
-        )
-    ):
-        raise ValueError("repository_authorization_changed")
+    if artifact.get("hosting_mode") == "zip":
+        if (
+            not proof
+            or proof.get("mode") != "zip"
+            or proof.get("user_id") != artifact["submitted_by"]
+            or proof.get("acting_user_id") != artifact["submitted_by"]
+            or bool(proof.get("management_grant_id"))
+            != (artifact["submitted_by"] != artifact["owner_user_id"])
+        ):
+            raise ValueError("repository_authorization_changed")
+        if (
+            str(artifact.get("source_repo") or "")
+            or expected_repo not in {None, ""}
+            or (
+                expected_owner_user_id is not None
+                and artifact.get("owner_user_id") != expected_owner_user_id
+            )
+        ):
+            raise ValueError("repository_authorization_changed")
+    else:
+        if (
+            normalize_supported_git_repo(artifact["plugin_repo"])
+            != normalize_supported_git_repo(artifact["source_repo"])
+            or (expected_repo is not None and artifact["plugin_repo"] != expected_repo)
+            or (
+                expected_owner_user_id is not None
+                and artifact["owner_user_id"] != expected_owner_user_id
+            )
+            or (proof and (not expected_repo or not expected_owner_user_id))
+            or (
+                proof
+                and proof.get("id")
+                and artifact.get("repo_external_id")
+                and str(proof["id"]) != artifact["repo_external_id"]
+            )
+        ):
+            raise ValueError("repository_authorization_changed")
+
     if verified_archive_sha256 is not None and not artifact.get("whitelist_approval"):
         raise ValueError("artifact_not_approved")
-    if artifact.get("whitelist_approval"):
+    if artifact.get("hosting_mode") != "zip" and artifact.get("whitelist_approval"):
         if not expected_repo or not expected_owner_user_id:
             raise ValueError("repository_authorization_changed")
         if verified_archive_sha256 != artifact["archive_sha256"]:
             raise ValueError("artifact_identity_changed")
         check_whitelist_approval(artifact)
         check_verified_repository(artifact["whitelist_approval"], verified_repository)
-    if artifact.get("binding_valid") is False:
+    if artifact.get("hosting_mode") != "zip" and artifact.get("binding_valid") is False:
         raise ValueError("repository_authorization_changed")
 
 

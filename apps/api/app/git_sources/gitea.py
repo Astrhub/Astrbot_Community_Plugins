@@ -247,6 +247,7 @@ class GiteaAdapter(BaseGitProviderAdapter):
             headers=self._headers(access_token),
             params={"ref": branch} if branch else None,
         )
+        self._check_metadata_response(path, resp)
         if resp.status_code != 200:
             return None
         return bytes(resp.content or b"")
@@ -257,18 +258,14 @@ class GiteaAdapter(BaseGitProviderAdapter):
         path: str,
         branch: str,
         access_token: str = "",
-    ) -> list[dict[str, Any]]:
+    ) -> list[dict[str, Any]] | None:
         suffix = f"/{quote(path, safe='/')}" if path else ""
-        resp = await self.safe_request(
-            "GET",
+        return await self._fetch_directory(
             f"{self.api_base}/repos/{quote(ref.owner, safe='')}/{quote(ref.repo_name, safe='')}"
             f"/contents{suffix}",
             headers=self._headers(access_token),
             params={"ref": branch} if branch else None,
         )
-        if resp.status_code != 200 or not isinstance(resp.json(), list):
-            return []
-        return list(resp.json())
 
     @staticmethod
     def _raw_web_url(ref: RepositoryRef, branch: str, filename: str) -> str:
@@ -309,7 +306,7 @@ class GiteaAdapter(BaseGitProviderAdapter):
         root_entries = await self._fetch_contents_dir(ref, "", default_branch, access_token)
         root_files = {
             str(item.get("name") or ""): item
-            for item in root_entries
+            for item in root_entries or []
             if item.get("type") == "file" and item.get("name")
         }
         root_lower = {name.lower(): name for name in root_files}
@@ -321,6 +318,7 @@ class GiteaAdapter(BaseGitProviderAdapter):
             "_default_branch": default_branch,
             "_metadata_filename": metadata_filename,
             **parsed_meta,
+            "_has_root_main_py": "main.py" in root_files if root_entries is not None else None,
         }
         logo_name = root_lower.get("logo.png")
         if logo_name:
@@ -346,13 +344,13 @@ class GiteaAdapter(BaseGitProviderAdapter):
             )
         if any(
             item.get("type") == "dir" and item.get("name") == ".astrbot-plugin"
-            for item in root_entries
+            for item in root_entries or []
         ):
             i18n_entries = await self._fetch_contents_dir(
                 ref, ".astrbot-plugin/i18n", default_branch, access_token
             )
             i18n: dict[str, dict[str, str]] = {}
-            for entry in i18n_entries[:PLUGIN_I18N_MAX_FILES]:
+            for entry in (i18n_entries or [])[:PLUGIN_I18N_MAX_FILES]:
                 fname = str(entry.get("name") or "")
                 if entry.get("type") != "file" or not fname.endswith(".json"):
                     continue
@@ -494,7 +492,7 @@ class GiteaAdapter(BaseGitProviderAdapter):
             root_entries = await self._fetch_contents_dir(ref, "", branch, access_token)
             file_names = [
                 str(item.get("name") or "")
-                for item in root_entries
+                for item in root_entries or []
                 if item.get("type") == "file" and item.get("name")
             ]
             filename = match_changelog_filename(file_names) or ""

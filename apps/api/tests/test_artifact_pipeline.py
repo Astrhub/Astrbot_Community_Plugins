@@ -57,17 +57,19 @@ def plugin_zip(
     main_source: str = "print('safe')\n",
     wrapped: bool = False,
     version: str = "v1.0.0",
+    name: str = "astrbot_plugin_demo",
+    repo: str = "https://github.com/alice/astrbot_plugin_demo",
     extra_files: dict[str, str] | None = None,
 ) -> bytes:
-    prefix = "astrbot_plugin_demo-commit/" if wrapped else ""
+    prefix = f"{name}-commit/" if wrapped else ""
     metadata = "\n".join(
         [
-            "name: astrbot_plugin_demo",
+            f"name: {name}",
             "display_name: Demo",
             "desc: Demo plugin",
             f"version: {version}",
             "author: Alice",
-            "repo: https://github.com/alice/astrbot_plugin_demo",
+            f"repo: {repo}",
             "",
         ]
     )
@@ -787,6 +789,7 @@ def test_full_single_track_pipeline_publishes_immutable_version_and_gates_feed(
         )
         try:
             submitted = await service.submit_upload(
+                precheck_config=settings.artifacts,
                 plugin=plugin,
                 user=owner,
                 stream=byte_stream(plugin_zip()),
@@ -943,6 +946,7 @@ def test_advanced_precheck_fixes_policy_before_active_policy_changes(tmp_path: P
         )
         try:
             submitted = await artifact_service.submit_upload(
+                precheck_config=settings.artifacts,
                 plugin=plugin,
                 user=owner,
                 stream=byte_stream(plugin_zip()),
@@ -1067,6 +1071,7 @@ def test_external_deterministic_critical_finding_auto_rejects_in_routing(tmp_pat
         )
         try:
             submitted = await service.submit_upload(
+                precheck_config=settings.artifacts,
                 plugin=plugin,
                 user=owner,
                 stream=byte_stream(
@@ -1154,6 +1159,7 @@ def test_terminal_precheck_failure_closes_run_and_marks_processing_failed(tmp_pa
         )
         try:
             submitted = await service.submit_upload(
+                precheck_config=settings.artifacts,
                 plugin=plugin,
                 user=owner,
                 stream=byte_stream(plugin_zip()),
@@ -1279,6 +1285,7 @@ def test_precheck_and_diff_recover_lost_worker_leases(tmp_path: Path) -> None:
         )
         try:
             submitted = await service.submit_upload(
+                precheck_config=settings.artifacts,
                 plugin=plugin,
                 user=owner,
                 stream=byte_stream(plugin_zip(main_source=VERSION_LOOKUP_SOURCE)),
@@ -1372,6 +1379,7 @@ def test_object_success_database_failure_never_exposes_release(tmp_path: Path) -
         )
         try:
             submitted = await service.submit_upload(
+                precheck_config=settings.artifacts,
                 plugin=plugin,
                 user=owner,
                 stream=byte_stream(plugin_zip()),
@@ -1466,6 +1474,7 @@ def test_publish_retries_transient_storage_error_and_fails_immediately_on_perman
         )
         try:
             submitted = await service.submit_upload(
+                precheck_config=settings.artifacts,
                 plugin=plugin,
                 user=owner,
                 stream=byte_stream(plugin_zip()),

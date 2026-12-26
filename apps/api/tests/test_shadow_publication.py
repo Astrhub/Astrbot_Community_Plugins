@@ -65,7 +65,7 @@ def test_manual_publish_and_routing_are_isolated_from_shadow_runtime(tmp_path, a
                 "type": "precheck",
                 "artifact_id": aid,
                 "status": "succeeded",
-                "ruleset_version": "precheck-v2",
+                "ruleset_version": "precheck-v3",
                 "policy_version_id": policy["id"],
                 "raw_result": {
                     "metadata": metadata,

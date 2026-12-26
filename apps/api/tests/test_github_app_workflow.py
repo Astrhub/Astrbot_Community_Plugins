@@ -93,7 +93,9 @@ class Github:
         if path == prefix + "/contents/metadata.yaml":
             content = base64.b64encode(f"version: {self.version}\n".encode()).decode()
             return httpx.Response(200, json={"content": content})
-        if path in {prefix + "/contents", prefix + "/commits"}:
+        if path == prefix + "/contents":
+            return httpx.Response(200, json=[{"type": "file", "name": "main.py"}])
+        if path == prefix + "/commits":
             return httpx.Response(200, json=[])
         if path == prefix + "/commits/main":
             return httpx.Response(200, json={"sha": self.sha})

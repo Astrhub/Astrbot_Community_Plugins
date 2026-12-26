@@ -266,6 +266,7 @@ class GitLabAdapter(BaseGitProviderAdapter):
             headers=self._headers(access_token),
             params={"ref": branch_or_sha},
         )
+        self._check_metadata_response(file_path, resp)
         if resp.status_code != 200:
             return None
         return bytes(resp.content or b"")
@@ -277,21 +278,17 @@ class GitLabAdapter(BaseGitProviderAdapter):
         path: str = "",
         ref: str = "",
         access_token: str = "",
-    ) -> list[dict[str, Any]]:
+    ) -> list[dict[str, Any]] | None:
         params: dict[str, str] = {"per_page": "100"}
         if path:
             params["path"] = path
         if ref:
             params["ref"] = ref
-        resp = await self.safe_request(
-            "GET",
+        return await self._fetch_directory(
             f"{self.api_base}/projects/{encoded_project}/repository/tree",
             headers=self._headers(access_token),
             params=params,
         )
-        if resp.status_code != 200 or not isinstance(resp.json(), list):
-            return []
-        return list(resp.json())
 
     @staticmethod
     def _raw_web_url(ref: RepositoryRef, branch: str, filename: str) -> str:
@@ -338,7 +335,7 @@ class GitLabAdapter(BaseGitProviderAdapter):
         )
         root_files = {
             str(item.get("name") or ""): item
-            for item in root_entries
+            for item in root_entries or []
             if item.get("type") == "blob" and item.get("name")
         }
         root_lower = {name.lower(): name for name in root_files}
@@ -350,6 +347,7 @@ class GitLabAdapter(BaseGitProviderAdapter):
             "_default_branch": default_branch,
             "_metadata_filename": metadata_filename,
             **parsed_meta,
+            "_has_root_main_py": "main.py" in root_files if root_entries is not None else None,
         }
         logo_name = root_lower.get("logo.png")
         if logo_name:
@@ -366,13 +364,13 @@ class GitLabAdapter(BaseGitProviderAdapter):
             payload["changelog_url"] = self._raw_web_url(ref, default_branch, changelog_name)
         if any(
             item.get("type") == "tree" and item.get("name") == ".astrbot-plugin"
-            for item in root_entries
+            for item in root_entries or []
         ):
             i18n_entries = await self._fetch_tree(
                 encoded, path=".astrbot-plugin/i18n", ref=default_branch, access_token=access_token
             )
             i18n: dict[str, dict[str, str]] = {}
-            for entry in i18n_entries[:PLUGIN_I18N_MAX_FILES]:
+            for entry in (i18n_entries or [])[:PLUGIN_I18N_MAX_FILES]:
                 fname = str(entry.get("name") or "")
                 if entry.get("type") != "blob" or not fname.endswith(".json"):
                     continue
@@ -513,7 +511,7 @@ class GitLabAdapter(BaseGitProviderAdapter):
             root_entries = await self._fetch_tree(encoded, ref=branch, access_token=access_token)
             blob_names = [
                 str(item.get("name") or "")
-                for item in root_entries
+                for item in root_entries or []
                 if item.get("type") == "blob" and item.get("name")
             ]
             filename = match_changelog_filename(blob_names) or ""

@@ -582,9 +582,14 @@ def test_pg_redis_store_pg_authoritative_sessions_legacy_migration_and_redis_out
                 return dict(row)
             if "to_jsonb(s) AS session_row" in query:
                 for row in self.sessions.values():
-                    if row["token_hash"] == args[0] and row["revoked_at"] is None:
-                        if row["user_id"] == self.user_row["id"]:
-                            return {"session_row": dict(row), "user_row": dict(self.user_row)}
+                    if row["token_hash"] != args[0]:
+                        continue
+                    if "s.revoked_at IS NULL" in query and row["revoked_at"] is not None:
+                        continue
+                    if row["user_id"] == self.user_row["id"]:
+                        return {"session_row": dict(row), "user_row": dict(self.user_row)}
+                    if "LEFT JOIN market_users" in query:
+                        return {"session_row": dict(row), "user_row": None}
                 return None
             if "UPDATE market_user_sessions" in query and "WHERE id = $1 AND user_id = $2" in query:
                 row = self.sessions.get(args[0])
@@ -722,6 +727,20 @@ def test_pg_redis_store_pg_authoritative_sessions_legacy_migration_and_redis_out
                 "last_seen_at": now_iso,
             }
         )
+        cached = store.redis.data.copy()
+        readonly = await store.get_user_by_session(legacy_token, read_only=True)
+        assert readonly and readonly["id"] == "usr_1"
+        assert not store.pool.sessions and store.redis.data == cached
+        for user_id, revoked in [("usr_1", now_iso), ("deleted", None)]:
+            store.pool.sessions["old"] = {
+                "token_hash": hash_session_token(legacy_token),
+                "user_id": user_id,
+                "revoked_at": revoked,
+            }
+            assert await store.get_user_by_session(legacy_token, read_only=True) is None
+            assert await store.get_session_by_token(legacy_token) is None
+            assert store.redis.data == cached
+        store.pool.sessions.clear()
         migrated_user = await store.get_user_by_session(legacy_token)
         assert migrated_user is not None and migrated_user["id"] == "usr_1"
         assert store._legacy_session_key(legacy_token) not in store.redis.data

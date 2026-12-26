@@ -85,6 +85,7 @@ from .config import (
     load_settings,
     normalize_smtp_auth_method,
     normalize_smtp_encryption,
+    plugin_tag_limit,
 )
 from .email_account_routes import build_email_account_router
 from .sessions import (
@@ -152,6 +153,7 @@ from .oauth_identities import (
     GITHUB_INSTANCE_URL,
     GITHUB_PROVIDER,
     author_oauth_profiles,
+    can_submit_zip_plugin,
     has_submission_authorization,
     has_bound_oauth_identity,
     is_developer_tier,
@@ -168,6 +170,7 @@ from .object_storage import (
 from .object_storage.models import ObjectStorageError, StoragePurpose
 from .media_proxy import detect_safe_image_mime
 from .plugin_identity import PluginIdentityConflict, plugin_canonical_path
+from .plugin_credits import is_https_url, normalize_plugin_credits
 from .plugin_name import PLUGIN_NAME_INVALID_MESSAGE, is_valid_plugin_name
 from .plugin_ranking import (
     RANKING_WINDOW_DAYS,
@@ -325,15 +328,6 @@ PLUGIN_I18N_MAX_FILES = 16
 PLUGIN_I18N_MAX_BYTES = 1_000_000
 PLUGIN_I18N_LOCALE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 PLUGIN_I18N_METADATA_FIELDS = ("display_name", "desc", "short_desc")
-PLUGIN_CREDIT_LINK_KEYS = ("homepage", "issues", "documentation", "community")
-PLUGIN_CREDIT_FUNDING_KEYS = (
-    "github",
-    "afdian",
-    "open_collective",
-    "buy_me_a_coffee",
-    "patreon",
-    "ko_fi",
-)
 ASTRBOT_MARKET_SCHEMA_VERSION = 1
 ASTRBOT_MARKET_SPEC_VERSION = "2026-11-25"
 GITHUB_APP_OPTION_KEYS = {
@@ -442,6 +436,7 @@ PUBLIC_MARKET_PLUGIN_FIELDS: frozenset[str] = frozenset(
         "links",
         "owner_username",
         "owner_github_login",
+        "hosting_mode",
         "created_at",
         "updated_at",
         "version_updated_at",
@@ -528,6 +523,10 @@ def create_app(
         object_storage=app.state.storage_manager.service,
         storage_refresh=app.state.storage_manager.refresh,
     )
+    if app.state.artifact_runtime.job_runner is not None:
+        app.state.artifact_runtime.job_runner.seo_cache_invalidator = lambda: invalidate_seo_caches(
+            app
+        )
     app.state.email_daily_counter = {"date": "", "count": 0}
     app.state.github_api_token_index = 0
     app.state.artifact_runtime.github_token_loader = partial(github_repository_read_token, app)
@@ -573,7 +572,7 @@ def create_app(
         return await access.list_repositories(page)
 
     register_routes(app)
-    app.include_router(build_artifact_router())
+    app.include_router(build_artifact_router(runtime_settings_for_app=runtime_settings_for_app))
     app.include_router(
         build_github_app_router(
             runtime_settings_for_app=runtime_settings_for_app,
@@ -1735,6 +1734,7 @@ def register_routes(app: FastAPI) -> None:
             "can_submit_plugin": tier_ctx["has_oauth_binding"]
             or tier_ctx["has_github_app_installation"]
             or allow_local_admin_repo_override(settings, user),
+            "can_submit_zip_plugin": can_submit_zip_plugin(user, tier_ctx["account_tier"]),
             "can_create_write_api_key": can_issue_write_api_key(
                 tier_ctx["account_tier"], tier_ctx["has_oauth_binding"]
             ),
@@ -2100,7 +2100,14 @@ def register_routes(app: FastAPI) -> None:
             app=request.app,
             capture_source=data["cdn_enabled"],
             resolve_version_timestamp=True,
+            require_metadata_response=not data["cdn_enabled"],
         )
+        has_root_main_py = fetched_metadata.pop("_has_root_main_py", None)
+        if not data["cdn_enabled"] and settings.github_metadata_sync_enabled:
+            try:
+                _require_root_main_py(has_root_main_py)
+            except GithubMetadataError as exc:
+                raise error(exc.status_code, exc.message) from exc
         if explicit_category_submitted:
             fetched_metadata.pop("category", None)
         elif existing and has_market_category_override(existing):
@@ -2183,6 +2190,21 @@ def register_routes(app: FastAPI) -> None:
             if not grant:
                 raise error(403, "Forbidden")
             access = PluginManagementAccess("collaborator", grant)
+        if plugin.get("hosting_mode") == "zip":
+            if not payload.enabled:
+                raise HTTPException(
+                    409,
+                    {"code": "zip_plugin_cdn_required", "message": "纯 ZIP 插件必须保持 CDN 开启"},
+                )
+            if payload.whitelist is True:
+                raise HTTPException(
+                    400,
+                    {
+                        "code": "zip_plugin_whitelist_unsupported",
+                        "message": "纯 ZIP 插件不支持白名单直发",
+                    },
+                )
+            return plugin
         subscriptions = CdnSubscriptions(store)
         existing_sub = await subscriptions.get(plugin_id)
         whitelist_unchanged = payload.whitelist is None or bool(payload.whitelist) == cdn_whitelist(
@@ -2261,20 +2283,22 @@ def register_routes(app: FastAPI) -> None:
         "/v1/plugins/{plugin_id}/readme",
         tags=["plugins"],
         summary="获取插件 README",
-        description="从服务端缓存或 GitHub 获取插件 README/仓库内 Markdown 文件。无需登录。",
+        description="读取 Git 仓库文档或已发布的 ZIP 根目录 README。未上架的 ZIP 文档仅供管理者读取。",
         responses={
             200: {"description": "README 内容"},
+            304: {"description": "ZIP README 内容未变更"},
             400: {"description": "仓库路径无效"},
             404: {"description": "插件或 README 不存在"},
         },
     )
     async def plugin_readme(
         request: Request,
+        response: Response,
         plugin_id: str,
         path: str = "",
-    ) -> dict[str, Any]:
+    ) -> Any:
         plugin = await get_plugin_or_404(request, plugin_id)
-        return await plugin_readme_response(request, plugin, path, refresh=False)
+        return await plugin_readme_response(request, plugin, path, refresh=False, response=response)
 
     @app.post(
         "/v1/plugins/{plugin_id}/readme/refresh",
@@ -2293,6 +2317,14 @@ def register_routes(app: FastAPI) -> None:
         path: str = "",
     ) -> dict[str, Any]:
         plugin = await get_plugin_or_404(request, plugin_id)
+        if plugin.get("hosting_mode") == "zip":
+            raise HTTPException(
+                400,
+                {
+                    "code": "zip_plugin_git_unsupported",
+                    "message": "纯 ZIP 插件不支持刷新 Git README",
+                },
+            )
         return await plugin_readme_response(request, plugin, path, refresh=True)
 
     @app.get(
@@ -2370,6 +2402,12 @@ def register_routes(app: FastAPI) -> None:
         plugin = await get_plugin_or_404(request, plugin_id)
         store = get_store(request)
         access = await resolve_plugin_management_access(store, user, plugin)
+        is_zip_plugin = plugin.get("hosting_mode") == "zip"
+        if is_zip_plugin and "repo" in payload.model_fields_set:
+            raise HTTPException(
+                400,
+                {"code": "zip_plugin_git_unsupported", "message": "纯 ZIP 插件不支持 Git 仓库操作"},
+            )
         if access.role == "none":
             raise error(403, "Forbidden")
         patch = payload.model_dump(exclude_unset=True)
@@ -2385,8 +2423,20 @@ def register_routes(app: FastAPI) -> None:
         requested_category = patch.get("category")
         if "repo" in patch:
             await require_submission_oauth_gate(request, user, allow_override=is_admin(user))
-        if access.role != "collaborator":
+
+        if not is_zip_plugin and access.role != "collaborator":
             await require_repository_access(request, user, plugin["repo"], admin_override=True)
+        if is_zip_plugin:
+            for field in ("name", "author"):
+                value = patch.get(field)
+                if value and str(value) != str(plugin.get(field) or ""):
+                    raise HTTPException(
+                        400,
+                        {
+                            "code": "zip_plugin_identity_immutable",
+                            "message": f"纯 ZIP 插件的 {field} 不能修改",
+                        },
+                    )
         if "name" in patch:
             validate_plugin_name(patch["name"])
         if "author" in patch:
@@ -2421,6 +2471,7 @@ def register_routes(app: FastAPI) -> None:
                 ),
                 resolve_version_timestamp=repo_changed,
             )
+            fetched_metadata.pop("_has_root_main_py", None)
             if category_in_patch or has_market_category_override(plugin):
                 fetched_metadata.pop("category", None)
             elif "category" in fetched_metadata:
@@ -2474,10 +2525,13 @@ def register_routes(app: FastAPI) -> None:
         access = await resolve_plugin_management_access(store, user, plugin)
         if access.role == "none":
             raise error(403, "Forbidden")
-        await require_plugin_submission_gate(
-            store, user, plugin["owner_user_id"], allow_override=is_admin(user)
-        )
-        await require_plugin_repository_access(request, user, plugin, access, admin_override=True)
+        if plugin.get("hosting_mode") != "zip":
+            await require_plugin_submission_gate(
+                store, user, plugin["owner_user_id"], allow_override=is_admin(user)
+            )
+            await require_plugin_repository_access(
+                request, user, plugin, access, admin_override=True
+            )
         if plugin.get("status") == "listed":
             return plugin
         updated = await call_store(request, "request_plugin_listing", plugin_id, user["id"])
@@ -2534,6 +2588,14 @@ def register_routes(app: FastAPI) -> None:
         user = await require_user(request)
         plugin = await get_plugin_or_404(request, plugin_id)
         access = await resolve_plugin_management_access(get_store(request), user, plugin)
+        if plugin.get("hosting_mode") == "zip":
+            raise HTTPException(
+                400,
+                {
+                    "code": "zip_plugin_git_unsupported",
+                    "message": "纯 ZIP 插件不支持 Git 元数据刷新",
+                },
+            )
         if access.role == "none":
             raise error(403, "Forbidden")
         await require_plugin_repository_access(request, user, plugin, access, admin_override=True)
@@ -2837,6 +2899,8 @@ def register_routes(app: FastAPI) -> None:
         if not can_moderate_plugins(user):
             raise error(403, "Forbidden")
         plugin = await get_plugin_or_404(request, plugin_id)
+        if plugin.get("hosting_mode") == "zip":
+            raise error(400, "zip_plugin_git_unsupported")
         if plugin.get("cdn_enabled") is True:
             require_review_intake(request.app.state.artifact_runtime)
         refresh_payload = payload or PluginGithubRefreshPayload()
@@ -3789,8 +3853,8 @@ def settings_with_runtime_config(settings: Settings, runtime_config: dict[str, s
             runtime_config.get("PLUGIN_AUTO_APPROVE_ENABLED"),
             settings.plugin_auto_approve_enabled,
         ),
-        max_plugin_tags=clamp_max_plugin_tags(
-            parse_int(runtime_config.get("MAX_PLUGIN_TAGS"), settings.max_plugin_tags)
+        max_plugin_tags=plugin_tag_limit(
+            runtime_config.get("MAX_PLUGIN_TAGS"), settings.max_plugin_tags
         ),
         email_provider=normalize_email_provider(
             runtime_config.get("EMAIL_PROVIDER", settings.email_provider)
@@ -3986,6 +4050,7 @@ async def enrich_private_user(request: Request, user: dict[str, Any]) -> dict[st
     return {
         **private_user(user),
         **tier_ctx,
+        "can_submit_zip_plugin": can_submit_zip_plugin(user, tier_ctx["account_tier"]),
         "can_submit_plugin": can_submit,
         "has_delegated_plugins": has_delegated,
     }
@@ -4080,7 +4145,37 @@ async def plugin_readme_response(
     path: str,
     *,
     refresh: bool,
-) -> dict[str, Any]:
+    response: Response | None = None,
+) -> dict[str, Any] | Response:
+    if plugin.get("hosting_mode") == "zip":
+        private_headers = {
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        }
+        public = plugin.get("status") == "listed"
+        if not public:
+            access = await resolve_plugin_management_access(
+                get_store(request), await current_user(request), plugin
+            )
+            if access.role == "none":
+                raise HTTPException(404, "Plugin not found", headers=private_headers)
+        normalized_path = normalize_plugin_readme_path(path)
+        readme_name = str(plugin.get("readme_filename") or "readme.md")
+        if normalized_path and normalized_path.lower() != readme_name.lower():
+            raise HTTPException(404, "Plugin README not found", headers=private_headers)
+        content = plugin.get("readme_content")
+        if not isinstance(content, str) or not content:
+            raise HTTPException(404, "Plugin README not found", headers=private_headers)
+        headers = private_headers.copy()
+        if public:
+            etag = f'"{hashlib.sha256(content.encode()).hexdigest()}"'
+            headers.update({"Cache-Control": "public, max-age=3600", "ETag": etag})
+            validators = request.headers.get("if-none-match", "").split(",")
+            if any(value.strip().removeprefix("W/") in {etag, "*"} for value in validators):
+                return Response(status_code=304, headers=headers)
+        if response is not None:
+            response.headers.update(headers)
+        return build_plugin_readme_document(content, source_url="")
     normalized_path = normalize_plugin_readme_path(path)
     cache_key = plugin_readme_cache_key(
         str(plugin.get("id") or ""),
@@ -5379,6 +5474,7 @@ async def refresh_plugin_github_metadata_for_plugin(
         return plugin
     repo_version = str(metadata.pop("version", "") or "").strip()
     source_target = metadata.pop("_review_source", None)
+    metadata.pop("_has_root_main_py", None)
     observation = (
         CdnObservation(plugin["repo"], cdn_generation(plugin), repo_version, source_target)
         if repo_version and capture_source
@@ -5430,6 +5526,7 @@ async def safe_fetch_plugin_github_metadata(
     previous_version: str = "",
     calibrated_version: str = "",
     resolve_version_timestamp: bool = False,
+    require_metadata_response: bool = False,
 ) -> dict[str, Any]:
     try:
         return await fetch_plugin_github_metadata(
@@ -5443,6 +5540,7 @@ async def safe_fetch_plugin_github_metadata(
             previous_version=previous_version,
             calibrated_version=calibrated_version,
             resolve_version_timestamp=resolve_version_timestamp,
+            require_metadata_response=require_metadata_response,
         )
     except GithubMetadataError:
         return {}
@@ -5968,6 +6066,21 @@ async def fetch_plugin_releases(
         return items
 
 
+MISSING_ROOT_MAIN_MESSAGE = "仓库根目录缺少 main.py，请补齐插件入口文件后重试"
+ROOT_MAIN_UNAVAILABLE_MESSAGE = "无法校验仓库根目录入口文件 main.py，请稍后重试"
+
+
+def _require_root_main_py(has_main: bool | None) -> None:
+    if has_main is False:
+        raise GithubMetadataError(MISSING_ROOT_MAIN_MESSAGE, 400)
+    if has_main is not True:
+        raise GithubMetadataError(ROOT_MAIN_UNAVAILABLE_MESSAGE, 502)
+
+
+def _has_root_main_py(entries: list[dict[str, Any]]) -> bool:
+    return any(entry.get("type") == "file" and entry.get("name") == "main.py" for entry in entries)
+
+
 async def fetch_plugin_submission_metadata_preview(
     repo: str,
     settings: Settings,
@@ -5977,48 +6090,22 @@ async def fetch_plugin_submission_metadata_preview(
     app: FastAPI | None = None,
 ) -> dict[str, Any]:
     ref = validate_git_repo(repo)
-    if ref.provider in THIRD_PARTY_PROVIDERS:
-        preview = build_plugin_submission_metadata_preview(
-            ref.owner,
-            ref.repo_name,
-            settings=settings,
-            repo_url=ref.repo_url,
+    metadata = None
+    has_main = None
+    if settings.github_metadata_sync_enabled and ref.provider in THIRD_PARTY_PROVIDERS:
+        adapter = _git_adapter_for(app, settings, ref.provider)
+        access_token = await _optional_provider_access_token(
+            store, settings, user, ref.provider, adapter
         )
-        if settings.github_metadata_sync_enabled:
-            adapter = _git_adapter_for(app, settings, ref.provider)
-            access_token = await _optional_provider_access_token(
-                store, settings, user, ref.provider, adapter
-            )
-            try:
-                metadata = await adapter.fetch_repository_metadata(ref, access_token=access_token)
-            except GitSourceError as exc:
-                raise GithubMetadataError(exc.message, exc.status_code) from exc
-            preview = build_plugin_submission_metadata_preview(
-                ref.owner,
-                ref.repo_name,
-                metadata=metadata,
-                settings=settings,
-                repo_url=ref.repo_url,
-            )
-        if strict:
-            required_fields = {
-                "name": "插件名",
-                "desc": "插件简介",
-                "author": "作者",
-                "repo": "仓库地址",
-            }
-            missing = [label for field, label in required_fields.items() if not preview.get(field)]
-            if missing:
-                raise GithubMetadataError(
-                    f"元数据缺少必填字段：{'、'.join(missing)}，请完善 metadata.yaml 后重试",
-                    400,
-                )
-        return preview
-
-    owner = ref.owner
-    repo_name = ref.repo_name
-    preview = build_plugin_submission_metadata_preview(owner, repo_name, settings=settings)
-    if settings.github_metadata_sync_enabled:
+        try:
+            metadata = await adapter.fetch_repository_metadata(ref, access_token=access_token)
+        except GitSourceError as exc:
+            raise GithubMetadataError(exc.message, exc.status_code) from exc
+        except ValueError as exc:
+            raise GithubMetadataError("无法读取仓库元数据，请稍后重试", 502) from exc
+        has_main = metadata.get("_has_root_main_py")
+    elif settings.github_metadata_sync_enabled:
+        owner, repo_name = ref.owner, ref.repo_name
         runtime_config = await load_system_options(store) if store else {}
         token_statuses = parse_github_api_token_statuses(
             runtime_config.get("GITHUB_API_TOKEN_STATUS", "")
@@ -6039,16 +6126,33 @@ async def fetch_plugin_submission_metadata_preview(
                 metadata = await fetch_github_plugin_metadata_files(
                     client, owner, repo_name, headers, store=status_store
                 )
-        except httpx.HTTPError as exc:
+                root_entries = None
+                # Avoid a second request for incomplete form prefills.
+                if strict or all((metadata or {}).get(key) for key in ("name", "author", "desc")):
+                    try:
+                        root_entries = await fetch_github_repo_directory(
+                            client, owner, repo_name, "", headers, store=status_store
+                        )
+                    except (httpx.HTTPError, GithubMetadataError, ValueError) as exc:
+                        LOGGER.info(
+                            "GitHub root directory unavailable for %s/%s: %s",
+                            owner,
+                            repo_name,
+                            type(exc).__name__,
+                        )
+        except (httpx.HTTPError, ValueError) as exc:
             raise GithubMetadataError("GitHub metadata fetch failed", 502) from exc
-        preview = build_plugin_submission_metadata_preview(
-            owner,
-            repo_name,
-            metadata=metadata,
-            settings=settings,
-        )
+        if root_entries is not None:
+            has_main = _has_root_main_py(root_entries)
 
+    preview = build_plugin_submission_metadata_preview(
+        ref.owner, ref.repo_name, metadata=metadata, settings=settings, repo_url=ref.repo_url
+    )
+    if not strict and isinstance(has_main, bool):
+        preview["has_root_main_py"] = has_main
     if strict:
+        if settings.github_metadata_sync_enabled:
+            _require_root_main_py(has_main)
         required_fields = {
             "name": "插件名",
             "desc": "插件简介",
@@ -6092,6 +6196,7 @@ async def fetch_plugin_github_metadata(
     previous_version: str = "",
     calibrated_version: str = "",
     resolve_version_timestamp: bool = False,
+    require_metadata_response: bool = False,
 ) -> dict[str, Any]:
     if not settings.github_metadata_sync_enabled:
         return {}
@@ -6121,6 +6226,8 @@ async def fetch_plugin_github_metadata(
             )
         except GitSourceError as exc:
             raise GithubMetadataError(exc.message, exc.status_code) from exc
+        except ValueError as exc:
+            raise GithubMetadataError("无法读取仓库元数据，请稍后重试", 502) from exc
         if not raw_meta:
             return {}
         metadata_filename = str(raw_meta.get("_metadata_filename") or "")
@@ -6130,6 +6237,7 @@ async def fetch_plugin_github_metadata(
             "updated_at": str(raw_meta.get("updated_at") or ""),
             "repo_provider": ref.provider,
             "normalized_repo": ref.normalized_repo,
+            "_has_root_main_py": raw_meta.get("_has_root_main_py"),
         }
         if target and target.repo_external_id == str(raw_meta.get("repo_external_id") or ""):
             payload["_review_source"] = target
@@ -6223,6 +6331,8 @@ async def fetch_plugin_github_metadata(
                 ref=metadata_ref,
             )
             metadata_ready = metadata_files is not None
+            if require_metadata_response and not metadata_ready:
+                raise GithubMetadataError("无法读取仓库元数据，请稍后重试", 502)
             metadata = metadata_files or {}
             review_source = None
             if capture_source and metadata.get("version"):
@@ -6239,6 +6349,7 @@ async def fetch_plugin_github_metadata(
             )
             root_updates: dict[str, Any] = {}
             if root_entries is not None:
+                root_updates["_has_root_main_py"] = _has_root_main_py(root_entries)
                 root_updates["logo"] = github_root_file_raw_url(
                     owner,
                     repo_name,
@@ -6314,7 +6425,7 @@ async def fetch_plugin_github_metadata(
                     target_ref=metadata_ref or default_branch,
                     store=status_store,
                 )
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, ValueError) as exc:
         raise GithubMetadataError("GitHub metadata fetch failed", 502) from exc
     payload: dict[str, Any] = {
         "stars": int(repository.get("stargazers_count") or 0),
@@ -6650,10 +6761,13 @@ async def fetch_github_repo_directory(
         return []
     if response.status_code != 200:
         return None
-    data = response.json()
+    try:
+        data = response.json()
+    except ValueError:
+        return None
     if not isinstance(data, list):
         return [] if not_found_as_empty else None
-    return [entry for entry in data if isinstance(entry, dict)]
+    return data if all(isinstance(entry, dict) for entry in data) else None
 
 
 def github_raw_file_url(owner: str, repo: str, default_branch: str, filename: str) -> str:
@@ -6853,72 +6967,11 @@ def github_response_message(response: Any) -> str:
     return ""
 
 
-def _https_credit_url(value: Any) -> str:
-    if not isinstance(value, str):
-        return ""
-    text = value.strip()
-    return text if is_https_url(text) else ""
-
-
 def metadata_yaml_fields_present(raw_meta: dict[str, Any]) -> bool:
     for key in (*PLUGIN_METADATA_SYNC_FIELDS, "contributors", "links", "version"):
         if key in raw_meta:
             return True
     return False
-
-
-def normalize_plugin_credits(raw_metadata: Any) -> dict[str, Any]:
-    source = raw_metadata if isinstance(raw_metadata, dict) else {}
-    contributors: list[dict[str, Any]] = []
-    seen_names: set[str] = set()
-    raw_contributors = source.get("contributors")
-    if isinstance(raw_contributors, list):
-        for item in raw_contributors:
-            if not isinstance(item, dict):
-                continue
-            name = item.get("name")
-            if not isinstance(name, str) or not name.strip():
-                continue
-            name_key = name.strip().casefold()
-            if name_key in seen_names:
-                continue
-            seen_names.add(name_key)
-            contributor: dict[str, Any] = {"name": name.strip()}
-            raw_contact = item.get("contact")
-            if isinstance(raw_contact, dict):
-                contact: dict[str, str] = {}
-                email = raw_contact.get("email")
-                if isinstance(email, str) and email.strip():
-                    contact["email"] = email.strip()
-                homepage = _https_credit_url(raw_contact.get("homepage"))
-                if homepage:
-                    contact["homepage"] = homepage
-                if contact:
-                    contributor["contact"] = contact
-            contributors.append(contributor)
-
-    links: dict[str, Any] = {}
-    raw_links = source.get("links")
-    if isinstance(raw_links, dict):
-        for key in PLUGIN_CREDIT_LINK_KEYS:
-            url = _https_credit_url(raw_links.get(key))
-            if url:
-                links[key] = url
-        raw_funding = raw_links.get("funding")
-        if isinstance(raw_funding, dict):
-            funding: dict[str, Any] = {}
-            for key in PLUGIN_CREDIT_FUNDING_KEYS:
-                url = _https_credit_url(raw_funding.get(key))
-                if url:
-                    funding[key] = url
-            raw_custom = raw_funding.get("custom")
-            if isinstance(raw_custom, list):
-                custom = [url for url in (_https_credit_url(item) for item in raw_custom) if url]
-                if custom:
-                    funding["custom"] = custom
-            if funding:
-                links["funding"] = funding
-    return {"contributors": contributors, "links": links}
 
 
 def normalize_plugin_metadata_field(field: str, value: Any) -> Any:
@@ -7773,8 +7826,8 @@ def build_market_settings(settings: Settings, runtime_config: dict[str, str]) ->
             runtime_config.get("PLUGIN_AUTO_APPROVE_ENABLED"),
             settings.plugin_auto_approve_enabled,
         ),
-        "max_plugin_tags": clamp_max_plugin_tags(
-            parse_int(runtime_config.get("MAX_PLUGIN_TAGS"), settings.max_plugin_tags)
+        "max_plugin_tags": plugin_tag_limit(
+            runtime_config.get("MAX_PLUGIN_TAGS"), settings.max_plugin_tags
         ),
         "api_token": runtime_config.get("GITHUB_API_TOKEN", settings.github_api_token),
         "api_token_status": runtime_config.get("GITHUB_API_TOKEN_STATUS", ""),
@@ -8698,17 +8751,6 @@ def parse_int(value: str | int | None, default: int) -> int:
         return default
 
 
-def is_https_url(value: Any) -> bool:
-    text = str(value or "").strip()
-    if not text:
-        return False
-    try:
-        parsed = urlparse(text)
-    except ValueError:
-        return False
-    return parsed.scheme.lower() == "https" and bool(parsed.netloc)
-
-
 def parse_utc_datetime(value: Any) -> datetime | None:
     if not isinstance(value, str):
         return None
@@ -8826,8 +8868,18 @@ def build_astrbot_plugin_source(
             )
             continue
         seen_lower_ids.add(lower_key)
+        if plugin.get("hosting_mode") == "zip" and (
+            not plugin.get("_artifact_publication_checked")
+            or plugin.get("artifact_publication_status") != "published"
+        ):
+            continue
         included_plugins.append(plugin)
-        entries[plugin_key] = format_astrbot_plugin(plugin, name, author=author)
+        entries[plugin_key] = format_astrbot_plugin(
+            plugin,
+            name,
+            author=author,
+            web_url=settings.web_url if settings is not None else "",
+        )
     feed: dict[str, dict[str, Any]] = {
         "$meta": build_astrbot_market_meta(settings, included_plugins),
     }
@@ -8910,6 +8962,7 @@ def format_astrbot_plugin(
     name: str,
     *,
     author: str | None = None,
+    web_url: str = "",
 ) -> dict[str, Any]:
     resolved_author = str(
         author
@@ -8932,13 +8985,21 @@ def format_astrbot_plugin(
             if cdn_enabled(plugin) and matches and published
             else ""
         )
+    repo = str(plugin.get("repo") or "").strip().rstrip("/")
+    if plugin.get("hosting_mode") == "zip" and plugin.get("status") == "listed":
+        owner_username = str(
+            plugin.get("owner_username") or plugin.get("owner_github_login") or ""
+        ).strip()
+        repo = (
+            f"{web_url.rstrip('/')}/plugin/{quote(owner_username, safe='')}/{quote(name, safe='')}"
+        )
     record: dict[str, Any] = {
         "name": name,
         "display_name": str(plugin.get("display_name") or "").strip(),
         "desc": str(plugin.get("desc") or "").strip(),
         "short_desc": str(plugin.get("short_desc") or "").strip(),
         "author": resolved_author,
-        "repo": str(plugin.get("repo") or "").strip().rstrip("/"),
+        "repo": repo,
         "tags": [
             str(tag).strip()
             for tag in (plugin.get("tags") if isinstance(plugin.get("tags"), list) else [])

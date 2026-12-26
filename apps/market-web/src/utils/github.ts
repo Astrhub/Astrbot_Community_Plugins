@@ -161,13 +161,15 @@ export function resolvePluginLogoUrl(plugin: PluginLogoSource, apiBaseUrl = ""):
   if (/^(?:https?:\/\/[^/]+)?\/plugin_default\.png(?:\?.*)?$/.test(logo)) {
     return DEFAULT_PLUGIN_LOGO_URL;
   }
+  const base = apiBaseUrl.replace(/\/+$/, "");
+  if (/^\/v1\/plugins\/[^/?#]+\/logo(?:[?#].*)?$/.test(logo)) return base + logo;
   const provider =
     (typeof plugin.repo_provider === "string" ? plugin.repo_provider.trim().toLowerCase() : "") ||
     detectGitProvider(typeof plugin.repo === "string" ? plugin.repo : "");
   const pluginId =
     typeof plugin.id === "string" || typeof plugin.id === "number" ? String(plugin.id).trim() : "";
   if (pluginId && isOverseasProxyProvider(provider)) {
-    return `${apiBaseUrl}/v1/plugins/${encodeURIComponent(pluginId)}/logo`;
+    return `${base}/v1/plugins/${encodeURIComponent(pluginId)}/logo`;
   }
   return githubRawUrl(logo);
 }

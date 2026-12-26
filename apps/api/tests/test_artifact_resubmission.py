@@ -51,7 +51,11 @@ def test_upload_and_github_resubmission_create_new_artifacts_and_full_precheck(
                 "tags": [],
             },
         ).json()["plugin"]
-        original_zip = plugin_zip(main_source="VALUE = 1\n")
+        original_zip = plugin_zip(
+            main_source="VALUE = 1\n",
+            name="astrbot_plugin_resubmit",
+            repo=plugin["repo"],
+        )
         submitted = client.post(
             f"/v1/plugins/{plugin['id']}/artifacts/upload",
             headers=owner_headers,
@@ -87,7 +91,11 @@ def test_upload_and_github_resubmission_create_new_artifacts_and_full_precheck(
         assert duplicate.status_code == 409
         assert duplicate.json()["code"] == "resubmission_content_unchanged"
 
-        revised_zip = plugin_zip(main_source="VALUE = 2\n")
+        revised_zip = plugin_zip(
+            main_source="VALUE = 2\n",
+            name="astrbot_plugin_resubmit",
+            repo=plugin["repo"],
+        )
         upload = client.post(
             f"/v1/plugins/{plugin['id']}/artifacts/upload",
             headers=owner_headers,
@@ -108,7 +116,11 @@ def test_upload_and_github_resubmission_create_new_artifacts_and_full_precheck(
         assert repeated_upload.status_code == 202
         assert repeated_upload.json()["artifact"]["id"] == upload_artifact["id"]
 
-        github_zip = plugin_zip(main_source="VALUE = 3\n")
+        github_zip = plugin_zip(
+            main_source="VALUE = 3\n",
+            name="astrbot_plugin_resubmit",
+            repo=plugin["repo"],
+        )
         github = app.state.artifact_runtime.service.github
 
         async def resolve(_: str, requested_ref: str = "") -> ResolvedGithubSource:
@@ -155,7 +167,11 @@ def test_upload_and_github_resubmission_create_new_artifacts_and_full_precheck(
             files={
                 "file": (
                     "plugin.zip",
-                    plugin_zip(main_source="VALUE = 4\n"),
+                    plugin_zip(
+                        main_source="VALUE = 4\n",
+                        name="astrbot_plugin_resubmit",
+                        repo=plugin["repo"],
+                    ),
                     "application/zip",
                 )
             },

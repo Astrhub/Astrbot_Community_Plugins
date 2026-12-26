@@ -4,14 +4,13 @@ import asyncio
 import hashlib
 import logging
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 from ..archive import (
     PRECHECK_RULESET_VERSION,
     ArchivePrechecker,
-    PrecheckError,
     artifact_release_tag,
     read_member,
 )
@@ -20,6 +19,7 @@ from ..metadata_runtime import ReleaseDirectory, precheck_selection, select_runt
 from ..models import JobStatus, JobType, ReviewStatus
 from ..policy import parse_review_policy, policy_is_external_compatible
 from ..storage import build_content_key
+from ..zip_precheck import _enforce_zip_author_limit, build_upload_precheck_options
 from .base import StageContext, StageOutcome
 from .diff_graph import diff_job_input_sha256
 
@@ -29,12 +29,21 @@ LOGGER = logging.getLogger(__name__)
 class PrecheckStage:
     job_type = JobType.PRECHECK.value
 
-    def __init__(self, *, advanced_review_enabled: bool = True, image_digest: str = "") -> None:
+    def __init__(
+        self,
+        *,
+        advanced_review_enabled: bool = True,
+        image_digest: str = "",
+        max_plugin_tags_loader: Callable[[], Awaitable[int]] | None = None,
+    ) -> None:
+        self.max_plugin_tags_loader = max_plugin_tags_loader
         self.advanced_review_enabled = advanced_review_enabled
         self.image_digest = image_digest
         self.directory = ReleaseDirectory()
 
     async def execute(self, context: StageContext) -> StageOutcome:
+        # Status transitions return artifact columns without the joined plugin identity.
+        plugin = context.artifact
         current_status = str(context.artifact["review_status"])
         if current_status == ReviewStatus.PRECHECKING.value:
             transitioned = context.artifact
@@ -86,50 +95,60 @@ class PrecheckStage:
                     "sha256_mismatch",
                     "Quarantine artifact digest changed",
                 )
-            try:
-                result = await asyncio.to_thread(
-                    prechecker.inspect,
-                    archive_path,
-                    expected_repo=str(context.artifact["source_repo"]),
-                    expected_release_tag=artifact_release_tag(context.artifact),
-                )
-            except PrecheckError as exc:
+            source_type = str(context.artifact.get("source_type") or "")
+            max_tags = await self.max_plugin_tags_loader() if self.max_plugin_tags_loader else 8
+            precheck = await asyncio.to_thread(
+                prechecker.inspect_report,
+                archive_path,
+                expected_release_tag=artifact_release_tag(context.artifact),
+                **build_upload_precheck_options(
+                    plugin, source_type=source_type, max_plugin_tags=max_tags
+                ),
+            )
+            precheck = _enforce_zip_author_limit(precheck)
+            diagnostics = {
+                "issues": [issue.to_dict() for issue in precheck.issues],
+                "structure": precheck.structure.to_dict(),
+            }
+            result = precheck.result
+            if result is None:
+                first = next(issue for issue in precheck.issues if issue.severity == "error")
                 if run is None:
                     run = await context.repository.create_review_run(run_fields)
                 await context.repository.complete_review_run(
                     run["id"],
                     {
                         "status": "failed",
-                        "summary": str(exc),
-                        "raw_result": {"code": exc.code, "path": exc.path},
-                        "error_code": exc.code,
+                        "summary": first.message,
+                        "raw_result": {**diagnostics, "code": first.code, "path": first.path},
+                        "error_code": first.code,
                     },
                 )
                 risk = (
-                    "critical" if exc.code in {"path_traversal", "zip_bomb_suspected"} else "high"
+                    "critical" if first.code in {"path_traversal", "zip_bomb_suspected"} else "high"
                 )
                 rejected = await context.repository.decide_artifact(
                     str(context.artifact["id"]),
                     action="auto_reject",
                     target_status=ReviewStatus.REJECTED.value,
-                    reason=str(exc),
+                    reason=first.message,
                     reviewer=None,
                     idempotency_key=f"precheck-reject:{context.artifact['id']}",
                     policy_version_id=policy_version_id,
                     risk_level=risk,
-                    rejection_code=exc.code,
+                    rejection_code=first.code,
                 )
                 if rejected:
                     await context.emit_status(
                         "artifact_precheck_failed",
                         "precheck-failed",
-                        {"code": exc.code},
+                        {"code": first.code},
                     )
                 return StageOutcome.blocked(
-                    exc.code,
-                    str(exc),
+                    first.code,
+                    first.message,
                     coverage={"precheck_completed": True},
-                    details={"path": exc.path, "risk_level": risk},
+                    details={"path": first.path, "risk_level": risk},
                 )
 
             selection = None
@@ -165,7 +184,13 @@ class PrecheckStage:
                 content_key = None
                 if member.is_text:
                     content_key = build_content_key(str(context.artifact["id"]), file_id)
-                    content = await asyncio.to_thread(read_member, archive_path, member.source_name)
+                    content = await asyncio.to_thread(
+                        read_member,
+                        archive_path,
+                        member.source_name,
+                        max_bytes=member.size_bytes,
+                        max_files=prechecker.settings.max_files,
+                    )
                     await context.storage.put_text_content(content_key, content)
                 manifest = member.as_manifest(content_key=content_key)
                 manifest.update(
@@ -198,6 +223,7 @@ class PrecheckStage:
                     "ruleset_version": PRECHECK_RULESET_VERSION,
                 },
                 "raw_result": {
+                    **diagnostics,
                     "version": result.version,
                     "normalized_version": result.normalized_version,
                     "file_count": len(result.members),
@@ -368,7 +394,10 @@ async def _recover_completed_precheck(context: StageContext) -> StageOutcome:
             "Precheck already rejected the artifact",
             coverage={"recovered": True},
         )
-    if any(run["status"] == "succeeded" for run in matching):
+    if any(
+        run["status"] == "succeeded" and run.get("ruleset_version") == PRECHECK_RULESET_VERSION
+        for run in matching
+    ):
         if latest["review_status"] == ReviewStatus.SCANNING.value:
             bound = await _ensure_compatible_policy(context)
             if isinstance(bound, StageOutcome):

@@ -261,8 +261,15 @@ def check_review_reuse(existing: Mapping[str, Any], payload: Mapping[str, Any]) 
         return
     previous = artifact_review_snapshot(existing)
     expected = normalize_version(snapshot["package_version"])
+    source_target = snapshot.get("source_target")
+    same_source = (
+        source_target is None
+        and existing.get("source_type") == "upload"
+        or source_target is not None
+        and matches_review_source(existing, ReviewSource(**source_target))
+    )
     if (
-        not matches_review_source(existing, ReviewSource(**snapshot["source_target"]))
+        not same_source
         or any(
             v and normalize_version(v) != expected
             for v in (

@@ -389,7 +389,7 @@ describe("AuthorPage visitor vs owner views and external link aggregation", () =
     await nextTick();
 
     expect(wrapper.get(".owner-badge").text()).toBe("本人主页");
-    expect(wrapper.text()).toContain("绑定至少一个 OAuth 账号成为开发者");
+    expect(wrapper.text()).toContain("验证邮箱后即可上传 ZIP 发布插件");
     expect(fetchMock).not.toHaveBeenCalledWith(
       expect.stringContaining("/v1/me/plugins"),
       expect.anything(),
@@ -1081,4 +1081,32 @@ describe("AuthorPage visitor vs owner views and external link aggregation", () =
       wrapper.unmount();
     }
   });
+
+  it.each([false, true])(
+    "routes ZIP-only publishers to ZIP (developer: %s)",
+    async (isDeveloper) => {
+      const { wrapper } = await mountAuthorPage({
+        currentUser: {
+          id: "u-zip",
+          public_username: "Alice",
+          role: "user",
+          is_developer: isDeveloper,
+          email: "zip@example.com",
+          email_verified: true,
+          can_submit_plugin: false,
+          can_submit_zip_plugin: true,
+        },
+      });
+
+      const zipLink = wrapper.findAll('a[href="/submit?mode=zip"]');
+      expect(zipLink.length).toBeGreaterThan(0);
+      expect(wrapper.find('a[href="/submit?mode=git"]').exists()).toBe(false);
+      expect(wrapper.text()).toContain("上传 ZIP 发布");
+      if (!isDeveloper) {
+        expect(wrapper.text()).toContain("当前账号已验证邮箱，可直接上传 ZIP 发布插件");
+        expect(wrapper.text()).not.toContain("验证邮箱后即可上传 ZIP 发布插件");
+      }
+      wrapper.unmount();
+    },
+  );
 });

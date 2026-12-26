@@ -52,14 +52,16 @@ class Upstream:
         self.on_download = None
         self.archive = self.zip("v1.0.0")
 
-    def zip(self, version, *, source="VALUE = 1\n", comment=b""):
+    def zip(self, version, *, source="VALUE = 1\n", comment=b"", wrapped=True):
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w") as archive:
             for filename, contents in {
                 "metadata.yaml": f"name: {self.name}\nversion: {version}\nrepo: {self.repo}\nauthor: alice\ndesc: demo\n",
                 "main.py": source,
             }.items():
-                archive.writestr(zipfile.ZipInfo(f"source/{filename}"), contents)
+                archive.writestr(
+                    zipfile.ZipInfo(f"source/{filename}" if wrapped else filename), contents
+                )
             archive.comment = comment
         return buf.getvalue()
 
@@ -150,7 +152,7 @@ class Market:
         )
         old_id = new_domain_id("artifact")
         old = await self.storage.put_quarantine(
-            byte_stream(origin.zip("v1.0.0", source="OLD = 1\n")),
+            byte_stream(origin.zip("v1.0.0", source="OLD = 1\n", wrapped=source_type != "upload")),
             build_quarantine_key(old_id),
             65536,
         )
@@ -231,6 +233,7 @@ async def market(root: Path):
             {
                 "APP_ENV_FILE": "/dev/null",
                 "OAUTH_CREDENTIAL_KEY": secrets.token_hex(32),
+                "ARTIFACT_AUTHORIZATION_TOKEN": secrets.token_hex(32),
                 "WEB_URL": "https://market.example.test",
                 "EMAIL_PROVIDER": "smtp",
                 "SMTP_HOST": "smtp.example.test",
@@ -263,6 +266,7 @@ async def market(root: Path):
         m.storage = LocalArtifactStorage(root, "https://market.example.test/packages")
         m.checker = ArchivePrechecker(m.settings.artifacts)
         app = create_app(m.settings, store=m.store)
+        m.app = app
         app.state.github_access_factory = partial(GithubRepositoryAccess, transport=transport)
         app.state.git_provider_adapter_factory = partial(get_provider_adapter, transport=transport)
         async with (
@@ -279,7 +283,11 @@ async def market(root: Path):
                 repository=m.repo, storage=m.storage, github=github, max_upload_bytes=65536
             )
             app.state.artifact_runtime = SimpleNamespace(
-                available=True, service=m.service, repository=m.repo, config=m.settings.artifacts
+                available=True,
+                service=m.service,
+                repository=m.repo,
+                config=m.settings.artifacts,
+                storage=m.storage,
             )
             try:
                 yield m
@@ -982,5 +990,30 @@ def test_upload_target_requires_explicit_mode_and_reuses_existing_quarantine(tmp
                 "precheck"
             ]
             assert len(list(m.storage.quarantine_root.rglob("source.zip"))) == 1
+
+    asyncio.run(run())
+
+
+def test_git_refresh_rejects_current_tag_limit_during_sync(tmp_path):
+    async def run():
+        async with market(tmp_path) as m:
+            origin, old = await m.add()
+            output = io.BytesIO()
+            with zipfile.ZipFile(output, "w") as archive:
+                archive.writestr(
+                    "source/metadata.yaml",
+                    f"name: {origin.name}\nversion: v2.0.0\nrepo: {origin.repo}\nauthor: alice\ndesc: demo\ntags: [one, two]\n",
+                )
+                archive.writestr("source/main.py", "VALUE = 2\n")
+            origin.archive = output.getvalue()
+            m.settings = m.settings.with_updates(max_plugin_tags=1)
+            m.app.state.settings = m.settings
+
+            response = await m.call(old)
+
+            assert response.status_code == 400, response.text
+            assert response.json()["code"] == "metadata_tags_invalid"
+            assert origin.downloads == 1
+            assert await m.db.fetchval("SELECT count(*) FROM plugin_artifacts") == 1
 
     asyncio.run(run())

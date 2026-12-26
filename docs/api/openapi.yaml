@@ -90,7 +90,7 @@ paths:
     get:
       tags: [Public]
       summary: 已上架插件列表
-      description: 仅返回 status=listed 的插件，支持搜索/筛选/排序/分页。
+      description: 仅返回 status=listed 的插件，支持搜索/筛选/排序/分页；公开插件字段包含 hosting_mode，纯 ZIP 插件不暴露 readme_content、logo_object_key 等私有资料字段。
       responses:
         "200":
           description: 插件列表
@@ -106,7 +106,7 @@ paths:
     get:
       tags: [Plugins]
       summary: 插件详情
-      description: 含评论树、点赞状态，以及当前登录用户的 can_manage 与 management_role（admin / owner / collaborator / none）。
+      description: 含评论树、点赞状态、hosting_mode，以及当前登录用户的 can_manage 与 management_role（admin / owner / collaborator / none）。纯 ZIP 插件的 README 通过独立 README 接口读取。
       parameters:
         - $ref: "#/components/parameters/PluginId"
       responses:
@@ -184,9 +184,11 @@ paths:
         "201":
           description: 提交已创建
         "400":
-          description: 校验失败（插件名/仓库 URL/分类/标签上限）
+          description: 校验失败（插件名、仓库 URL、分类、标签上限或非 CDN 提交确认缺少根目录 main.py）
         "403":
           description: 市场提交已关闭、缺少仓库授权或无代主号提交权限（plugin_delegated_submission_forbidden）
+        "502":
+          description: 启用同步的非 CDN 提交无法读取仓库元数据或校验根目录 main.py
   /v1/plugins/submissions/metadata-preview:
     post:
       tags: [Plugins]
@@ -208,9 +210,13 @@ paths:
                 owner_user_id: { type: string }
       responses:
         "200":
-          description: 预取成功
+          description: 预取成功；非严格预览在已知时返回布尔值 has_root_main_py
+        "400":
+          description: 严格预览确认缺少根目录 main.py 或必填元数据
         "403":
           description: 缺少仓库授权或无代主号提交权限
+        "502":
+          description: 上游查询失败，严格预览无法确认根目录 main.py
   /v1/plugins/{id}/request-list:
     post:
       tags: [Plugins]
@@ -422,7 +428,7 @@ paths:
     get:
       tags: [Admin]
       summary: 当前用户权限位
-      description: core_admin / admin / can_* 标志。
+      description: core_admin / admin / can_* 标志，包含 can_submit_zip_plugin（纯 ZIP 提交资格）。
       security:
         - cookieAuth: []
       responses:
@@ -445,7 +451,7 @@ paths:
     get:
       tags: [Me]
       summary: 当前用户信息
-      description: 含五级身份信息、has_delegated_plugins（是否有生效的收到协作授权）与 can_submit_plugin（含 all_future 协作授权）。
+      description: 含五级身份信息、has_delegated_plugins（是否有生效的收到协作授权）、can_submit_plugin（Git 提交资格）与 can_submit_zip_plugin（纯 ZIP 提交资格）。
       security:
         - cookieAuth: []
       responses:
@@ -1079,14 +1085,93 @@ paths:
         "200": { description: 已登记或返回现有插件 }
         "403": { description: 仓库/插件所有权不匹配 }
         "503": { description: artifact 功能未就绪 }
+  /v1/plugins/zip/submissions:
+    post:
+      tags: [Artifacts]
+      summary: 提交纯 ZIP 插件
+      description: 已验证邮箱的普通账号、开发者和管理员可以提交纯 ZIP。插件固定使用 hosting_mode=zip、cdn_enabled=true 且不写入 Git 仓库授权；提交成功后进入预检和审查队列，首个审查通过版本发布时才自动上架。
+      security: [{ cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, format: binary, description: 根目录直接包含 main.py 和 metadata.yaml 的 ZIP }
+                category: { type: string, description: 可选官方分类 ID }
+                idempotency_key:
+                  type: string
+                  maxLength: 128
+                  pattern: '^[^\x00-\x1f\x7f\x80-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]*$'
+                  description: 同一用户用同一键重试相同 ZIP 和分类时返回首次完整结果，不重新检查标签或待审上限。
+      responses:
+        "202": { description: 返回 plugin、artifact 和 precheck }
+        "400": { description: ZIP 或分类无效，或幂等键超过 128 个字符或含 Unicode Cc/Cf 控制或格式字符（invalid_idempotency_key） }
+        "403": { description: 站点关闭提交、邮箱未验证、账号被禁言或无提交资格 }
+        "409": { description: 作者与插件名重复、待审超限（zip_pending_limit_reached）、幂等键冲突（idempotency_key_conflict）或正在处理（idempotency_key_in_progress） }
+        "413": { description: ZIP 超过上传上限 }
+  /v1/plugins/{id}/logo:
+    get:
+      tags: [Plugins]
+      summary: 获取插件图标
+      description: Git 插件按海外仓库代理规则读取图标。纯 ZIP 只返回归属当前插件且摘要匹配的已发布图标。上架后公开缓存 1 小时，其他状态仅所有者、有效协作者或管理员可访问。
+      parameters: [{ $ref: "#/components/parameters/PluginId" }]
+      responses:
+        "200": { description: PNG、JPEG 或 WebP 图片字节流 }
+        "304": { description: ETag 命中，内容未变更 }
+        "404": { description: 插件不可见或没有已发布图标 }
+  /v1/plugins/{id}/readme:
+    get:
+      tags: [Plugins]
+      summary: 获取插件 README 文档
+      description: 纯 ZIP 仅读取已发布包根目录的 README.md。上架后公开缓存 1 小时，支持 If-None-Match；其他状态仅所有者、有效协作者和管理员可读，响应禁止缓存。Git 插件沿用仓库 README 获取与缓存规则。
+      parameters:
+        - $ref: "#/components/parameters/PluginId"
+        - name: path
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200": { description: README 文档及 source_url }
+        "304": { description: 已上架纯 ZIP 的 README 内容未变更 }
+        "404": { description: 插件不可见或 README 不存在 }
+  /v1/plugins/zip/precheck:
+    post:
+      tags: [Artifacts]
+      summary: 同步预检插件 ZIP，不保存制品或创建审查任务
+      description: 需验证邮箱或具备开发者及以上身份。按用户和 IP 分别限流，ZIP_PRECHECK_RPM 默认 12，设为 0 关闭限流。
+      security: [{ cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, format: binary, description: 根目录直接包含插件文件的 ZIP }
+                plugin_id: { type: string, description: 更新时核对管理权限和插件名，纯 ZIP 另核对作者，Git 另核对登记仓库 }
+      responses:
+        "200": { description: 返回 valid、issues、structure、metadata 和 metadata_raw_text；存在阻断错误时 valid 为 false }
+        "400": { description: 表单格式无效（invalid_multipart）或文件名不是 .zip（invalid_zip_filename） }
+        "401": { description: 未登录 }
+        "403": { description: 禁言、邮箱未验证或无插件管理权限 }
+        "404": { description: 目标插件不存在 }
+        "413": { description: 文件超过上传上限或请求体超过上传上限加 256 KiB（archive_too_large） }
+        "422": { description: 缺少 file 或 file 不是文件（zip_file_required） }
+        "429": { description: 超过预检频率限制，Retry-After 指示重试秒数 }
   /v1/plugins/{id}/artifacts/upload:
     post:
       tags: [Artifacts]
       summary: 流式上传 ZIP artifact；可关联要求修改的 supersedes artifact
+      description: 手工上传的 ZIP 必须根目录平铺。同步预检失败时不写入隔离区，也不创建制品。
       security: [{ cookieAuth: [] }]
       parameters: [{ $ref: "#/components/parameters/PluginId" }]
       responses:
         "202": { description: 已隔离并创建预检任务 }
+        "400": { description: 结构、登记身份或 Git 仓库不匹配 }
         "429": { description: 用户或来源 IP 超过 artifact 提交频率限制 }
         "413": { description: 上传超过限制 }
   /v1/plugins/{id}/artifacts/github:

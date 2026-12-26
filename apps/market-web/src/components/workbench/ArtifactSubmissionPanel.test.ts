@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 
-import { mount } from "@vue/test-utils";
-import { flushPromises } from "@vue/test-utils";
+import { mount, flushPromises } from "@vue/test-utils";
+import { NSelect, NTabs } from "naive-ui";
+import ZipPackageUploadCard from "../zip/ZipPackageUploadCard.vue";
+import { chooseZip, clickUpload, diagnostics, zipFile } from "../zip/zipUploadFixtures";
 import { describe, expect, it } from "vite-plus/test";
 import ArtifactSubmissionPanel from "./ArtifactSubmissionPanel.vue";
 import type { Plugin } from "@/types";
@@ -45,14 +47,8 @@ describe("ArtifactSubmissionPanel", () => {
 
     expect(wrapper.text()).toContain("重新提交修订版");
     expect(wrapper.text()).toContain("保留原版本、评论和审查历史");
-    const file = new File(["zip"], "plugin.zip", { type: "application/zip" });
-    const input = wrapper.get('input[type="file"]');
-    Object.defineProperty(input.element, "files", { value: [file] });
-    await input.trigger("change");
-    await wrapper
-      .findAll("button")
-      .find((button) => button.text().includes("重新提交 ZIP"))
-      ?.trigger("click");
+    const file = await chooseZip(wrapper, zipFile("repo: https://github.com/alice/demo"));
+    await clickUpload(wrapper, "重新提交 ZIP");
 
     expect(wrapper.emitted("upload")).toEqual([
       [
@@ -63,5 +59,52 @@ describe("ArtifactSubmissionPanel", () => {
         },
       ],
     ]);
+    wrapper.unmount();
+  });
+  it("discards reports between targets, leaves Git mode and displays server issues", async () => {
+    const zip = { ...plugin, id: "second", author: "Alice", hosting_mode: "zip" as const };
+    const wrapper = mount(ArtifactSubmissionPanel, {
+      props: { plugins: [plugin, zip], submitting: false, maxPluginTags: 1 },
+    });
+    const select = wrapper.getComponent(NSelect);
+    select.vm.$emit("update:value", plugin.id);
+    await flushPromises();
+    await chooseZip(wrapper, zipFile("repo: https://github.com/alice/demo", "first.zip"));
+    expect(wrapper.text()).toContain("本地预检通过");
+    select.vm.$emit("update:value", zip.id);
+    await flushPromises();
+    expect(wrapper.text()).not.toContain("first.zip");
+    expect(wrapper.find(".zip-upload-card__summary").exists()).toBe(false);
+    select.vm.$emit("update:value", plugin.id);
+    await flushPromises();
+    wrapper.getComponent(NTabs).vm.$emit("update:value", "github");
+    await flushPromises();
+    expect(wrapper.getComponent(NTabs).props("value")).toBe("github");
+    select.vm.$emit("update:value", zip.id);
+    await flushPromises();
+    expect(wrapper.getComponent(NTabs).props("value")).toBe("upload");
+    expect(wrapper.getComponent(ZipPackageUploadCard).props("pluginId")).toBe("second");
+    await chooseZip(wrapper, zipFile("tags: [one, two]"));
+    expect(wrapper.text()).toContain("插件标签不能超过 1 个");
+    await chooseZip(wrapper);
+    await clickUpload(wrapper);
+    expect(wrapper.emitted("upload")).toHaveLength(1);
+    await wrapper.setProps({ uploadFailure: { pluginId: zip.id, error: diagnostics } });
+    expect(wrapper.get(".zip-upload-card__issues").text()).toContain("服务端作者不匹配");
+    expect(wrapper.text()).toContain("7 个文件");
+    wrapper.unmount();
+  });
+
+  it("does not bind a revision to a different plugin with a matching name", async () => {
+    const wrapper = mount(ArtifactSubmissionPanel, {
+      props: {
+        plugins: [{ ...plugin, id: "other" }],
+        supersedesArtifact: supersedes,
+        submitting: false,
+      },
+    });
+    await flushPromises();
+    expect(wrapper.findComponent(ZipPackageUploadCard).exists()).toBe(false);
+    wrapper.unmount();
   });
 });

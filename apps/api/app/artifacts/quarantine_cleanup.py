@@ -25,6 +25,7 @@ async def cleanup_failed_quarantine_object(
     expected_sha256: str = "",
     exclude_artifact_id: str = "",
     exclude_rereview_request_id: str = "",
+    grace_until: Any = None,
 ) -> bool:
     """Delete a failed quarantine write only after verifying zero references under lock."""
     key = str(quarantine_key or "").strip()
@@ -202,9 +203,27 @@ async def cleanup_failed_quarantine_object(
                     key,
                 )
                 return False
+
             try:
                 await storage.delete_quarantine(key)
             except Exception as exc:
+                if getattr(exc, "code", "") == "object_missing":
+                    deadline = grace_until
+                    if deadline is not None:
+                        from datetime import UTC, datetime
+
+                        if isinstance(deadline, str):
+                            deadline = datetime.fromisoformat(deadline.replace("Z", "+00:00"))
+                        if deadline.tzinfo is None:
+                            deadline = deadline.replace(tzinfo=UTC)
+                        if datetime.now(UTC) < deadline:
+                            LOGGER.warning(
+                                "quarantine_cleanup_deferred reason=missing_during_grace "
+                                "quarantine_key=%s",
+                                key,
+                            )
+                            return False
+                    return True
                 LOGGER.warning(
                     "quarantine_cleanup_failed reason=storage_delete_failed quarantine_key=%s "
                     "error_type=%s",

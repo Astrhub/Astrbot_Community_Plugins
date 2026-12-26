@@ -43,6 +43,16 @@ const routes: RouteRecordRaw[] = [
     path: "/submit",
     name: "SubmitPlugin",
     component: SubmitPlugin,
+    beforeEnter(to) {
+      const mode = to.query.mode;
+      if (mode === "git" || mode === "zip") return true;
+      return {
+        name: "SubmitPlugin",
+        query: { ...to.query, mode: "git" },
+        hash: to.hash,
+        replace: true,
+      };
+    },
   },
   {
     path: "/settings",

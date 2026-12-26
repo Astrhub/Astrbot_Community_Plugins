@@ -121,8 +121,8 @@ create_app(settings, store)
 | 表 | 主键 | 核心字段与约束 |
 | --- | --- | --- |
 | `market_users` | `id` | `github_id`（UNIQUE）、大小写不敏感 `github_login` / `internal_username` 唯一索引、`password_hash`、`auth_source`、`github_token`、`role`（`core_admin` / `admin` / `user`）、禁言字段 |
-| `market_plugins` | `id` | `repo`（UNIQUE）、`repo_provider`、`repo_external_id`、`normalized_repo`（UNIQUE）、`(owner_user_id, name)`、大小写不敏感 `(owner_github_login, name)` 与 `(author, name)` 唯一索引、`display_name`、`desc_text`、`tags`（`jsonb` + GIN 索引）、`status`（`pending` / `listed` / `unlisted`）、`stars`、`likes`、`comments_count`、`metadata`（`jsonb`） |
-| `market_submissions` | `id` | `plugin_id`（FK CASCADE）、`user_id`（FK CASCADE）、`payload`（`jsonb`）、`status` |
+| `market_plugins` | `id` | `hosting_mode`（`git` / `zip`）、`repo`（仅 `hosting_mode = 'git'` 非空唯一索引）、`repo_provider`（纯 ZIP 为 `zip`）、`repo_external_id`、`normalized_repo`（条件唯一索引）、`(owner_user_id, name)`、大小写不敏感 `(owner_github_login, name)` 与 `(author, name)` 唯一索引、`display_name`、`desc_text`、`tags`（`jsonb` + GIN 索引）、`status`（`pending` / `listed` / `unlisted`）、`stars`、`likes`、`comments_count`、`metadata`（`jsonb`，含纯 ZIP 发布的 `README.md` / `logo` 资产索引与 `category_explicit` 标记） |
+| `market_submissions` | `id` | `plugin_id`（可空 FK CASCADE，纯 ZIP 处理中允许先占位）、`idempotency_key`、`request_digest`、`reservation_token`、`lease_expires_at`、`result_json`、`user_id`（FK CASCADE）、`payload`（`jsonb`）、`status` |
 | `market_comments` | `id` | `plugin_id`（FK）、`user_id`（FK）、`parent_id`（自引用 FK，支持嵌套）、`body`、`likes`、`deleted`、`deleted_by` / `deleted_at`；有效评论部分索引 `WHERE deleted = false` |
 | `market_plugin_likes` | `(plugin_id, user_id)` | 联合主键，保证每用户对同一插件仅能点赞一次 |
 | `market_comment_likes` | `(comment_id, user_id)` | 联合主键，保证每用户对同一评论仅能点赞一次 |
@@ -133,7 +133,7 @@ create_app(settings, store)
 
 版本化迁移另建账号扩展、持久化会话、通用对象存储与插件包审查体系表，包括 `market_oauth_identities`、`market_oauth_credentials`（由 `OAUTH_CREDENTIAL_KEY` 加密保存各平台 OAuth 访问与刷新令牌）、`market_user_sessions`（仅存会话令牌 SHA-256 哈希、信任设备标记、设备标签与固定绝对过期时间）、`market_git_repository_bindings`（记录第三方仓库归属绑定、代次与撤销/转移审计）、`market_storage_secrets`、`market_storage_profiles`、`market_storage_bindings`、`market_storage_objects`、`market_storage_url_aliases`、`market_storage_migrations`、`market_storage_migration_items`、`market_storage_blob_objects` / `market_storage_blob_chunks`（分块对象表）、`plugin_artifacts`（`source_type` 支持 `upload` / `github` / `git`）、`artifact_files`、`review_runs`、`review_findings`、`review_decisions`、`review_comments`、`review_policies`、`plugin_cdn_subscriptions`、`artifact_jobs`、`outbox_events` 与 `market_schema_migrations`。`market_plugins.repo_version` 随仓库元数据更新，`current_artifact_id` 仅由发布或下架事务更新。历史迁移脚本的 checksum 一旦被篡改，服务将拒绝启动。
 
-`plugin_cdn_review_requests` 按插件、CDN 授权代次和版本记录送审目标。`author_rereview_requests`（迁移 `020` 与 `028`）记录 Git 刷新（`git_refresh`）与手工 ZIP 重审（`reuse_existing` / `upload_new`）请求及 `request_sha256` 幂等摘要，同一插件同时只允许一个作者重审请求取包。迁移 `027` 新增 `external_review_requests`（同一 artifact 至多一个 `active` 请求）与 `external_review_reports`（按 `(request_id, sequence)` 保存逐轮报告原文与摘要），用于协调外部审查服务的异步派发、进度回调、补查与重试替换。
+`plugin_cdn_review_requests` 按插件、CDN 授权代次和版本记录送审目标。`author_rereview_requests`（迁移 `020` 与 `028`）记录 Git 刷新（`git_refresh`）与手工 ZIP 重审（`reuse_existing` / `upload_new`）请求及 `request_sha256` 幂等摘要，同一插件同时只允许一个作者重审请求取包。迁移 `027` 新增 `external_review_requests`（同一 artifact 至多一个 `active` 请求）与 `external_review_reports`（按 `(request_id, sequence)` 保存逐轮报告原文与摘要），用于协调外部审查服务的异步派发、进度回调、补查与重试替换。迁移 `031` 新增纯 ZIP 托管模型（`market_plugins.hosting_mode`、`market_submissions` 幂等占位与 `zip_quarantine_cleanup` 持久化清理队列表）：纯 ZIP 插件（`hosting_mode = 'zip'`）不写入 `plugin_cdn_subscriptions`，发布时提取包内根目录 `README.md` 与 `logo.png`（写入按 artifact 隔离的公开对象路径），首次发布通过后自动由 `pending` 转为 `listed`。
 
 当前版本的 CDN 自动送审进入 `blocked` 时，主站在同一事务中更新送审请求和订阅，并将 `cdn_review_blocked` 写入 `outbox_events`。事件按插件、授权代次、版本和错误码去重，无需关联 `plugin_artifacts`。临时错误进入 `error` 等待重试，不发送受阻通知。
 
@@ -218,8 +218,10 @@ create_app(settings, store)
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| `POST` | `/v1/plugins/submissions/metadata-preview` | 核验仓库权限后从 GitHub 预取 `metadata.yaml`（支持 `all_future` 协作者传 `owner_user_id` 代主号预取） |
-| `POST` | `/v1/plugins/submissions` | 提交新插件或更新已有插件；`all_future` 协作者可传 `owner_user_id` 以主号名义代提交，插件归属主号 |
+| `POST` | `/v1/plugins/submissions/metadata-preview` | 核验仓库权限后从受支持 Git 平台预取 `metadata.yaml` 与根目录 `main.py` 状态（支持 `all_future` 协作者传 `owner_user_id` 代主号预取） |
+| `POST` | `/v1/plugins/submissions` | 提交新 Git 插件或更新已有插件；`all_future` 协作者可传 `owner_user_id` 以主号名义代提交，插件归属主号 |
+| `POST` | `/v1/plugins/zip/precheck` | 对上传的 ZIP 包执行有界流式结构与 `metadata.yaml` 预检（`precheck-v3`），返回结构化 `issues[]` 与 `structure`，不写入数据库或隔离存储；不传 `plugin_id` 时受 `MARKET_SUBMISSIONS_ENABLED` 控制 |
+| `POST` | `/v1/plugins/zip/submissions` | 已验证邮箱用户提交纯 ZIP 插件（`hosting_mode = 'zip'`，固定开启 CDN，不依赖 OAuth 或 `plugin_cdn_subscriptions`），支持 `idempotency_key` 幂等重试与可选站点 `category` 覆写 |
 | `PATCH` | `/v1/plugins/{id}` | 编辑插件元数据（所有者、管理员或生效协作者；协作者禁止修改 `repo`） |
 | `PATCH` | `/v1/plugins/{id}/cdn` | 开启或关闭插件社区源 CDN（核心管理员、所有者或生效协作者；管理员自有插件可切换白名单直发） |
 | `POST` | `/v1/plugins/{id}/request-list` · `unlist` | 申请上架 / 自主下架（所有者或生效协作者） |
@@ -272,7 +274,8 @@ create_app(settings, store)
 | 管理管理员队伍、创建/删除本地用户、发布公告 | 支持 | — | — | — | — |
 | 审核上架/下架、审查插件包、删除任意评论、禁言用户 | 支持 | 支持 | — | — | — |
 | 管理任意插件 CDN | 支持 | 仅自有插件 | 仅自有插件 | — | — |
-| 提交插件、修改仓库、上传制品 | 支持 | 支持 | 需有效 OAuth 或对应仓库的 GitHub App 安装授权 | — | — |
+| 提交 Git 插件、修改仓库 | 支持 | 支持 | 需有效 OAuth 或对应仓库的 GitHub App 安装授权 | — | — |
+| 提交纯 ZIP 插件（`can_submit_zip_plugin`） | 支持 | 支持 | 支持 | 已验证邮箱 | — |
 | 创建 `market:write` API Key | 支持 | 支持 | 需有效 OAuth | — | — |
 | 评论、点赞、回复、站内信、创建 `market:read` API Key | 支持 | 支持 | 支持 | 支持 | — |
 | 浏览插件、详情、作者页与插件源 | 支持 | 支持 | 支持 | 支持 | 支持 |
@@ -371,7 +374,7 @@ create_app(settings, store)
 | `/` | `Home.vue` | 插件市场首页（支持分页与瀑布流切换、筛选与排序） |
 | `/plugin/:username/:name` | `PluginDetailsPage.vue` | 规范插件详情页（含运行时与客户端 SEO、JSON-LD、README 与评论；大小写或历史登录名别名 301 重定向） |
 | `/author/:username` | `AuthorPage.vue` | 作者个人主页（公开访客视图展示已上架插件与聚合外链；本人访问时展示全部状态插件并支持弹窗编辑、CDN 开关与上下架管理；大小写或历史登录名别名 301 重定向） |
-| `/submit` | `SubmitPlugin.vue` | 插件提交页（社区模式顶部切换受支持 Git 平台，GitHub 侧支持持久批量一键导入已有插件；本地模式支持管理员直填 URL） |
+| `/submit` | `SubmitPlugin.vue` | 插件提交页（支持 `?mode=git` 与 `?mode=zip` 切换：Git 模式支持受支持平台仓库选择与 GitHub 批量一键导入，本地模式支持管理员直填 URL；ZIP 模式提供浏览器端 `fflate` / `yaml` 预检、表单/YAML 双向编辑、外包目录一键平铺与纯 ZIP 首次发布/版本更新） |
 | `/setup` | `Setup.vue` | 首次安装向导（`noindex,nofollow`） |
 | `/admin` | `AdminLogin.vue` | 内部管理员登录页（`noindex,nofollow`） |
 | `/admin/settings` | `Settings.vue` | 核心管理员系统设置页（`/settings` 重定向至此，`noindex,nofollow`） |
@@ -385,7 +388,7 @@ create_app(settings, store)
 
 ### 关键组件
 
-- 公共与市场视图：`AppHeader`、`AppFooter`、`GitProviderIcon`、`PluginCard`、`PluginEditModal`、`PluginDetails`（含站内 README 渲染与仓库文件导航）、`PluginComment`、`SearchToolbar`、`CategoryFilter`、`AppPagination`、`ThemeModeButton`、`IrisMask`。
+- 公共与市场视图：`AppHeader`、`AppFooter`、`GitProviderIcon`、`PluginCard`、`PluginEditModal`、`PluginDetails`（含站内 README 渲染与仓库文件导航，纯 ZIP 隐藏 Git 操作）、`PluginComment`、`SearchToolbar`、`CategoryFilter`、`AppPagination`、`ThemeModeButton`、`IrisMask`、`components/zip/ZipPackageUploadCard`（浏览器端 ZIP 预检、元数据回写与外包目录平铺）。
 - 个人与后台设置（`components/settings/`）：`AccessKeyManager`、`AdminUserManagement`、`NotificationPreferencesSection`、`ProfileAccountSection`。
 - 审查工作台（`components/workbench/`）：`ArtifactSubmissionPanel`、`PluginReviewWorkspace`、`ReviewSummaryPanel`、`ReviewFileBrowser`、`ReviewDiffViewer`、`ReviewCommentThread`、`ReviewManualPanel`、`ReviewDecisionPanel`、`ReviewHistoryTimeline`、`ReviewPolicyPanel`。
 
@@ -416,7 +419,7 @@ GitHub Actions（`.github/workflows/ci.yml`）仅按变更代码路径运行质�
 
 ## AstrBot 集成
 
-AstrBot 客户端通过 `/plugins.json`（及等价 `/v1/astrbot/plugins(.json)` 与 `*-md5.json`）消费插件列表。Feed 遵循 AstrBot `2026-11-25` 规范（Schema Version 1），顶层包含 `$meta` 市场元数据（含官方 10 个分类定义的 `categories`）并以 `${author}/${name}` 作为插件键，不输出客户端保留字段 `market_plugin_id`。条目保留归一化后的公开 HTTPS 仓库地址 `repo`（`gitcode.com` 统一归一化为 `atomgit.com`），`version` 优先同步仓库的 `repo_version`（未同步时为空字符串，不虚构默认版本号），后台元数据同步还会采集根目录的 `logo.png`、README 与 CHANGELOG 的 HTTPS raw 地址（`readme_url`、`changelog_url`）以及 `.astrbot-plugin/i18n/<locale>.json` 中的 `metadata` 翻译。仅当当前已发布 artifact 的规范化版本与 `repo_version` 一致时才输出 `download_url`；URL 始终由运行时 `WEB_URL` 和 `/packages/{plugin_id}/{artifact_id}` 组成，所有存储后端都经 API 读取，不输出图床或对象存储直连地址，也不信任历史 URL。成功 GET（含 Range）在内容读取后复核发布状态，同一来源 IP 对同一插件在 1 分钟内只原子累加一次 `download_count`，HEAD 与失败响应不计数；计数不改变插件更新时间。新旧插件包地址均使用 `public, max-age=0, must-revalidate`，旧 `/packages/{published_key}` 别名继续兼容并计数。插件卡片和详情页展示累计下载次数，结构化数据同步包含下载交互计数。
+AstrBot 客户端通过 `/plugins.json`（及等价 `/v1/astrbot/plugins(.json)` 与 `*-md5.json`）消费插件列表。Feed 遵循 AstrBot `2026-11-25` 规范（Schema Version 1），顶层包含 `$meta` 市场元数据（含官方 10 个分类定义的 `categories`）并以 `${author}/${name}` 作为插件键，不输出客户端保留字段 `market_plugin_id`。条目对 Git 插件保留归一化后的公开 HTTPS 仓库地址 `repo`（`gitcode.com` 统一归一化为 `atomgit.com`），对纯 ZIP 托管插件（`hosting_mode = 'zip'`）输出市场详情页规范 URL `{WEB_URL}/plugin/{登记者用户名}/{插件名}` 与已发布版本的 `download_url`（要求 AstrBot `>= v4.27.0`），`version` 优先同步仓库或已发布制品的 `repo_version`（未同步时为空字符串，不虚构默认版本号），后台元数据同步与纯 ZIP 发布还会采集根目录的 `logo.png`、README 与 CHANGELOG（Git 模式采集 HTTPS raw 地址，纯 ZIP 模式由 `/v1/plugins/{id}/readme` 与 `/v1/plugins/{id}/logo` 提供同源读取）以及 `.astrbot-plugin/i18n/<locale>.json` 中的 `metadata` 翻译。仅当当前已发布 artifact 的规范化版本与 `repo_version` 一致时才输出 `download_url`；URL 始终由运行时 `WEB_URL` 和 `/packages/{plugin_id}/{artifact_id}` 组成，所有存储后端都经 API 读取，不输出图床或对象存储直连地址，也不信任历史 URL。成功 GET（含 Range）在内容读取后复核发布状态，同一来源 IP 对同一插件在 1 分钟内只原子累加一次 `download_count`，HEAD 与失败响应不计数；计数不改变插件更新时间。新旧插件包地址均使用 `public, max-age=0, must-revalidate`，旧 `/packages/{published_key}` 别名继续兼容并计数。插件卡片和详情页展示累计下载次数，结构化数据同步包含下载交互计数。
 后台同步会把 `metadata.yaml` 顶层的 `contributors` 与 `links` 规范化后写入 Feed。社区站点详情页把市场上架账号标为发布者、把源仓库主人标为作者，贡献者按名字与作者去重后展示。
 
 插件详情页按插件 ID、仓库和 `changelog_url` 缓存根目录更新日志。清空该字段时自动发现根目录文件，Releases 缓存仍按插件和仓库复用。

@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import re
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 from urllib.parse import quote
@@ -187,6 +188,22 @@ def is_developer_tier(tier: AccountTier | str | None) -> bool:
         AccountTier.ADMIN.value,
         AccountTier.CORE_ADMIN.value,
     }
+
+
+def can_submit_zip_plugin(user: Mapping[str, Any] | None, tier: AccountTier | str | None) -> bool:
+    if not user:
+        return False
+    muted_until = str(user.get("muted_until") or "").strip()
+    if muted_until:
+        try:
+            if datetime.fromisoformat(muted_until.replace("Z", "+00:00")).astimezone(
+                UTC
+            ) > datetime.now(UTC):
+                return False
+        except ValueError:
+            # Ignore malformed legacy muted_until values; treat the user as not muted.
+            pass
+    return bool(user.get("email_verified_at")) or is_developer_tier(tier)
 
 
 def can_unbind_oauth_identity(

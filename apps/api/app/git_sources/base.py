@@ -337,6 +337,34 @@ class BaseGitProviderAdapter(ABC):
                 retryable=True,
             ) from exc
 
+    def _check_metadata_response(self, path: str, response: httpx.Response) -> None:
+        if path in {"metadata.yaml", "metadata.yml"} and response.status_code not in {200, 404}:
+            raise GitSourceError(
+                f"{self.provider}_metadata_unavailable",
+                "无法读取仓库元数据，请稍后重试",
+                status_code=502,
+                retryable=True,
+            )
+
+    async def _fetch_directory(
+        self, url: str, *, headers: dict[str, str], params: Mapping[str, Any] | None
+    ) -> list[dict[str, Any]] | None:
+        try:
+            response = await self.safe_request("GET", url, headers=headers, params=params)
+        except GitSourceError as exc:
+            if not exc.retryable:
+                raise
+            return None
+        if response.status_code != 200:
+            return None
+        try:
+            entries = response.json()
+        except ValueError:
+            return None
+        if not isinstance(entries, list) or not all(isinstance(item, dict) for item in entries):
+            return None
+        return entries
+
     async def exchange_code(self, code: str) -> OAuthTokenSet:
         response = await self.safe_request(
             "POST",

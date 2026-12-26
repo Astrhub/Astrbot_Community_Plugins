@@ -118,8 +118,10 @@ const isCollaborator = computed(() => props.plugin?.management_role === "collabo
 const collaboratorOwnerLabel = computed(
   () => props.plugin?.delegated_owner_username || props.plugin?.owner_username || "",
 );
-const cdnEnabled = computed(() => props.plugin?.cdn_enabled === true);
+const cdnEnabled = computed(() => isZipHosted.value || props.plugin?.cdn_enabled === true);
 const whitelistEnabled = computed(() => cdnEnabled.value && props.plugin?.cdn_whitelist === true);
+const isZipHosted = computed(() => props.plugin?.hosting_mode === "zip");
+const cdnLockedOn = computed(() => isZipHosted.value || props.plugin?.cdn_enabled === true);
 const pluginKey = computed(() => (props.plugin ? String(props.plugin.id) : ""));
 const pluginTitle = computed(() => {
   if (!props.plugin) return "编辑插件";
@@ -182,7 +184,7 @@ function submitForm(): void {
 }
 
 function handleToggleCdn(enabled: boolean, whitelist?: boolean): void {
-  if (!props.plugin || isBusy.value) return;
+  if (!props.plugin || isBusy.value || isZipHosted.value) return;
   emit("toggleCdn", {
     plugin: props.plugin,
     enabled,
@@ -225,7 +227,7 @@ function handleToggleCdn(enabled: boolean, whitelist?: boolean): void {
             <span>{{ plugin.name }}</span>
             <span aria-hidden="true">·</span>
             <span>{{ pluginVersion }}</span>
-            <template v-if="plugin.repo">
+            <template v-if="plugin.repo && !isZipHosted">
               <span aria-hidden="true">·</span>
               <button
                 type="button"
@@ -248,6 +250,14 @@ function handleToggleCdn(enabled: boolean, whitelist?: boolean): void {
         >；仓库地址修改与协作者管理仅限主号操作。
       </p>
       <form id="plugin-edit-form" class="edit-form" @submit.prevent="submitForm">
+        <p v-if="isZipHosted" class="zip-hosting-note" role="note">
+          纯 ZIP 托管插件不可修改插件名和作者标识，也没有 Git 仓库；展示资料仍可正常编辑。
+        </p>
+        <div v-if="isZipHosted" class="zip-identity-lock" aria-label="纯 ZIP 托管标识">
+          <n-input :value="plugin.name" disabled aria-label="插件名（已锁定）" />
+          <n-input :value="plugin.author || '未设置'" disabled aria-label="作者标识（已锁定）" />
+          <n-input value="无 Git 仓库" disabled aria-label="Git 仓库（已锁定）" />
+        </div>
         <div class="field">
           <div class="field-label">
             <label :for="`edit-display-name-${pluginKey}`">展示名称</label>
@@ -335,11 +345,11 @@ function handleToggleCdn(enabled: boolean, whitelist?: boolean): void {
           <div class="cdn-switch-item">
             <span :id="`modal-cdn-label-${pluginKey}`" class="cdn-label">社区源 CDN</span>
             <n-switch
-              :value="cdnEnabled"
+              :value="cdnLockedOn"
               :aria-labelledby="`modal-cdn-label-${pluginKey}`"
               :aria-describedby="`modal-cdn-state-${pluginKey}`"
-              :disabled="isBusy && busyAction !== 'cdn'"
-              :aria-disabled="isBusy"
+              :disabled="isZipHosted || (isBusy && busyAction !== 'cdn')"
+              :aria-disabled="isZipHosted || isBusy"
               :loading="busyAction === 'cdn'"
               @update:value="(enabled: boolean) => handleToggleCdn(enabled)"
             />
@@ -358,14 +368,17 @@ function handleToggleCdn(enabled: boolean, whitelist?: boolean): void {
               {{ busyAction === "cdn" ? "保存中…" : cdnEnabled ? "已开启" : "已关闭" }}
             </span>
           </div>
-          <div v-if="isAdminUser && cdnEnabled && !isCollaborator" class="cdn-switch-item">
+          <div
+            v-if="isAdminUser && cdnEnabled && !isCollaborator && !isZipHosted"
+            class="cdn-switch-item"
+          >
             <span :id="`modal-cdn-wl-label-${pluginKey}`" class="cdn-label">白名单直发</span>
             <n-switch
               :value="whitelistEnabled"
               :aria-labelledby="`modal-cdn-wl-label-${pluginKey}`"
               :aria-describedby="`modal-cdn-wl-state-${pluginKey}`"
               :disabled="isBusy && busyAction !== 'whitelist'"
-              :aria-disabled="isBusy"
+              :aria-disabled="isZipHosted || isBusy"
               :loading="busyAction === 'whitelist'"
               @update:value="(whitelist: boolean) => handleToggleCdn(true, whitelist)"
             />
@@ -394,7 +407,12 @@ function handleToggleCdn(enabled: boolean, whitelist?: boolean): void {
           </template>
           <template v-else>CDN 已关闭，仍可通过原 Git 仓库安装，不影响插件上架。</template>
           <template
-            v-if="plugin.repo && !isGithubRepoUrl(plugin.repo) && plugin.cdn_enabled !== true"
+            v-if="
+              !isZipHosted &&
+              plugin.repo &&
+              !isGithubRepoUrl(plugin.repo) &&
+              plugin.cdn_enabled !== true
+            "
           >
             非 GitHub 仓库关闭 CDN 后，需要 AstrBot v4.27.0 及以上版本才能直接从仓库安装。
           </template>
@@ -720,6 +738,24 @@ function handleToggleCdn(enabled: boolean, whitelist?: boolean): void {
   .modal-footer__left,
   .modal-footer__right {
     justify-content: flex-end;
+  }
+}
+.zip-hosting-note {
+  margin: 0 0 12px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.zip-identity-lock {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 16px;
+}
+
+@media (max-width: 560px) {
+  .zip-identity-lock {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 </style>
