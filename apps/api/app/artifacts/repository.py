@@ -5757,10 +5757,16 @@ def _published_plugin_patch(
             "download_url": str(download_url or ""),
         }
     )
-    if str(plugin.get("category_source") or "") != "reviewer":
+    plugin_meta = plugin.get("metadata") if isinstance(plugin.get("metadata"), Mapping) else {}
+    category_explicit = bool(
+        plugin.get("category_explicit")
+        if "category_explicit" in plugin
+        else plugin_meta.get("category_explicit", False)
+    )
+    if str(plugin.get("category_source") or "") != "reviewer" and not category_explicit:
         patch["category"] = str(source.get("category") or "other")
         patch["category_source"] = "user"
-        patch["category_explicit"] = bool(source.get("category_explicit", True))
+        patch["category_explicit"] = False
     return patch
 
 

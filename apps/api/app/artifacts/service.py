@@ -75,9 +75,12 @@ async def _archive_chunks(path: Path) -> AsyncIterable[bytes]:
 def _zip_plugin_payload(checked: PrecheckResult, category: str) -> dict[str, Any]:
     metadata = checked.metadata
     name = str(metadata["name"]).strip()
-    category = category or str(metadata.get("category") or "other")
-    if category not in {item.value for item in PluginCategory}:
-        category = "other"
+    explicit_site_category = bool(category and category in {item.value for item in PluginCategory})
+    resolved_category = (
+        category if explicit_site_category else str(metadata.get("category") or "other")
+    )
+    if resolved_category not in {item.value for item in PluginCategory}:
+        resolved_category = "other"
     return {
         "name": name,
         "display_name": str(metadata.get("display_name") or name),
@@ -92,8 +95,9 @@ def _zip_plugin_payload(checked: PrecheckResult, category: str) -> dict[str, Any
         "cdn_whitelist": False,
         "tags": metadata.get("tags") or [],
         "social_link": str(metadata.get("social_link") or ""),
-        "category": category,
+        "category": resolved_category,
         "category_source": "user",
+        "category_explicit": explicit_site_category,
         "version": checked.version,
         "repo_version": checked.version,
     }

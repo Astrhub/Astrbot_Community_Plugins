@@ -336,10 +336,12 @@ def build_artifact_router(
         with tempfile.TemporaryDirectory(prefix="zip-precheck-") as directory:
             archive_path = Path(directory) / "source.zip"
             plugin_id = await _save_precheck_upload(request, archive_path, config.max_upload_bytes)
+            settings = await runtime_settings_for_app(request.app)
+            if not plugin_id and not settings.market_submissions_enabled:
+                raise HTTPException(status_code=403, detail="Plugin submissions are closed")
             plugin: dict[str, Any] = {}
             if plugin_id:
                 plugin, _ = await _managed_plugin(request, plugin_id, user)
-            settings = await runtime_settings_for_app(request.app)
             try:
                 report = await inspect_zip_upload(
                     archive_path,

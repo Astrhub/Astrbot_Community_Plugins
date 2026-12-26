@@ -16,7 +16,7 @@ import pytest
 
 from app.artifacts.external_review import build_external_review_request_record
 from app.artifacts.quarantine_cleanup import cleanup_failed_quarantine_object
-from app.artifacts.repository import PgArtifactRepository
+from app.artifacts.repository import PgArtifactRepository, _published_plugin_patch
 from app.artifacts.external_review_contract import ReviewRequest
 from app.config import load_settings
 from app.main import create_app
@@ -1172,3 +1172,108 @@ def test_git_upload_checks_registered_identity_and_flat_root_before_storage(tmp_
         }[case] in {i["code"] for i in upload.json()["issues"]}
         assert not app.state.artifact_runtime.repository.artifacts
         assert not list(tmp_path.rglob("source.zip"))
+
+
+def test_published_plugin_patch_preserves_pg_metadata_explicit_category():
+    pg_row = {
+        "id": "p-pg",
+        "name": "astrbot_plugin_demo",
+        "author": "Alice",
+        "category": "utility",
+        "category_source": "user",
+        "metadata": {"category_explicit": True},
+    }
+    artifact = {"version": "1.0.0"}
+    source_meta = {
+        "name": "astrbot_plugin_demo",
+        "author": "Alice",
+        "display_name": "Demo",
+        "desc": "desc",
+        "tags": [],
+        "social_link": "",
+        "category": "game",
+    }
+
+    preserved = _published_plugin_patch(
+        pg_row, artifact, source_meta, "https://cdn.example/demo.zip"
+    )
+    assert "category" not in preserved
+    assert "category_explicit" not in preserved
+
+    pg_row_implicit = {**pg_row, "metadata": {"category_explicit": False}}
+    updated = _published_plugin_patch(
+        pg_row_implicit, artifact, source_meta, "https://cdn.example/demo.zip"
+    )
+    assert updated["category"] == "game"
+    assert updated["category_source"] == "user"
+    assert updated["category_explicit"] is False
+
+
+def test_zip_precheck_closed_for_new_submission_but_allows_existing_plugin(tmp_path):
+    app, store = _app(tmp_path)
+    with TestClient(app) as client:
+        headers = _verified_user(store, client)
+        raw = _zip_assets("1.0.0")
+        created = _submit(client, headers, raw).json()
+        plugin_id = created["plugin"]["id"]
+
+        store.state["options"]["MARKET_SUBMISSIONS_ENABLED"] = "false"
+        blocked = client.post(
+            "/v1/plugins/zip/precheck",
+            headers=headers,
+            files={"file": ("plugin.zip", raw, "application/zip")},
+        )
+        assert blocked.status_code == 403
+        assert blocked.json()["error"] == "Plugin submissions are closed"
+
+        allowed = client.post(
+            "/v1/plugins/zip/precheck",
+            headers=headers,
+            data={"plugin_id": plugin_id},
+            files={"file": ("plugin.zip", _zip_assets("1.0.1"), "application/zip")},
+        )
+        assert allowed.status_code == 200, allowed.text
+        assert allowed.json()["valid"] is True
+
+
+def test_unverified_user_can_request_verification_for_current_email(tmp_path, monkeypatch):
+    from app.auth import hash_password
+
+    sent: list[tuple[str, str]] = []
+
+    async def fake_send_email(_app_obj, _settings, to_email, subject, _body):
+        sent.append((to_email, subject))
+
+    monkeypatch.setattr("app.main.send_email", fake_send_email)
+    app, store = _app(tmp_path)
+    with TestClient(app) as client:
+        store.state["options"]["EMAIL_PROVIDER"] = "smtp"
+        store.state["options"]["EMAIL_VERIFICATION_REQUIRED"] = "true"
+        user = store.create_email_user(
+            username="unverified_u",
+            email="unverified@example.test",
+            password_hash=hash_password("Passw0rd123!"),
+            email_verified_at=None,
+        )
+        session = store.create_session(user["id"])
+        client.cookies.set(app.state.settings.session_cookie_name, session["token"])
+        headers = {"Origin": "https://market.example.test"}
+
+        resp = client.post(
+            "/v1/me/email/change/request",
+            headers=headers,
+            json={"current_password": "Passw0rd123!", "new_email": "unverified@example.test"},
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["accepted"] is True
+        assert resp.json()["verification_required"] is True
+        assert sent and sent[0][0] == "unverified@example.test"
+
+        store.state["options"]["EMAIL_VERIFICATION_REQUIRED"] = "false"
+        rejected = client.post(
+            "/v1/me/email/change/request",
+            headers=headers,
+            json={"current_password": "Passw0rd123!", "new_email": "unverified@example.test"},
+        )
+        assert rejected.status_code == 400
+        assert rejected.json()["code"] == "email_unchanged"
