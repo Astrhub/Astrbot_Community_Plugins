@@ -201,6 +201,7 @@ def can_submit_zip_plugin(user: Mapping[str, Any] | None, tier: AccountTier | st
             ) > datetime.now(UTC):
                 return False
         except ValueError:
+            # Ignore malformed legacy muted_until values; treat the user as not muted.
             pass
     return bool(user.get("email_verified_at")) or is_developer_tier(tier)
 

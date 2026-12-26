@@ -49,7 +49,7 @@ from .models import (
 from .policy import PluginCategory, parse_review_policy, policy_is_external_compatible
 from .publication import matches_latest_version
 from .quarantine_cleanup import cleanup_failed_quarantine_object
-from .repository import ArtifactRepository, artifact_status_event
+from .repository import ArtifactRepository, PgArtifactRepository, artifact_status_event
 from .review_source import ReviewSource
 from .storage import ArtifactStorage, ArtifactStorageError, build_quarantine_key
 from ..store import ZipSubmissionReservation
@@ -223,10 +223,16 @@ class ArtifactService:
             reservation = reserved
         quarantine_key = ""
         try:
-            for stale_key in await store_call(store, "pending_zip_cleanup"):
-                claim = await store_call(store, "claim_zip_cleanup", stale_key)
-                if claim:
-                    await self._cleanup_zip_quarantine(stale_key, claim)
+            # PostgreSQL drains zip_quarantine_cleanup in the background worker;
+            # single-process stores only process a small bounded batch inline.
+            if not isinstance(self.repository, PgArtifactRepository):
+                for _ in range(2):
+                    claim = await store_call(store, "claim_zip_cleanup")
+                    if not claim:
+                        break
+                    stale_key = str(claim.get("quarantine_key") or "")
+                    if stale_key:
+                        await self._cleanup_zip_quarantine(stale_key, claim)
             if category and category not in {item.value for item in PluginCategory}:
                 raise ArtifactServiceError("invalid_category", "插件分类不是官方分类 ID")
             report = await inspect_zip_upload(

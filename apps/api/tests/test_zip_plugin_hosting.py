@@ -285,7 +285,7 @@ def test_external_review_git_hosted_manual_upload_is_upload_origin() -> None:
     assert request.origin_kind == "upload"
 
 
-def test_quarantine_cleanup_deletes_after_database_connection_is_released():
+def test_quarantine_cleanup_deletes_while_advisory_lock_is_held():
     events: list[str] = []
 
     class Connection:
@@ -299,11 +299,13 @@ def test_quarantine_cleanup_deletes_after_database_connection_is_released():
         def transaction(self):
             return self
 
-        async def execute(self, *_args):
-            events.append("query")
+        async def execute(self, query, *_args):
+            if "pg_advisory_xact_lock" in query:
+                events.append("lock")
+            else:
+                events.append("query")
 
         async def fetchval(self, query, *_args):
-
             if "to_regclass" in query or query.strip().startswith(
                 "SELECT to_regclass('external_review_requests')"
             ):
@@ -320,7 +322,7 @@ def test_quarantine_cleanup_deletes_after_database_connection_is_released():
 
     class Storage:
         async def delete_quarantine(self, _key):
-            assert "db-exit" in events
+            assert "lock" in events and "db-exit" not in events
             events.append("delete")
 
     async def run():
@@ -332,7 +334,7 @@ def test_quarantine_cleanup_deletes_after_database_connection_is_released():
         )
 
     asyncio.run(run())
-    assert events.index("db-exit") < events.index("delete")
+    assert events.index("lock") < events.index("delete") < events.index("db-exit")
 
 
 def _zip_assets(

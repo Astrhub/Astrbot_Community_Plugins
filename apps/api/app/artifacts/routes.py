@@ -404,7 +404,7 @@ def build_artifact_router(
             with archive_path.open("rb") as source:
                 digest = await asyncio.to_thread(hashlib.file_digest, source, "sha256")
             try:
-                return await service.submit_zip_plugin(
+                result = await service.submit_zip_plugin(
                     user=user,
                     archive_path=archive_path,
                     config=config,
@@ -419,6 +419,7 @@ def build_artifact_router(
                 raise _http_error(409, "plugin_name_taken", str(exc)) from exc
             except Exception as exc:
                 _raise_artifact_error(exc)
+        return result
 
     @router.post(
         "/v1/plugins/{plugin_id}/artifacts/upload",

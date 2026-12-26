@@ -406,11 +406,14 @@ class ArtifactJobRunner:
 
     async def _run_persistent_cleanup_queue(self, limit: int) -> None:
         store = getattr(self.repository, "store", None)
-        if store is None or not hasattr(store, "pending_zip_cleanup"):
+        if store is None or not hasattr(store, "claim_zip_cleanup"):
             return
-        for key in (await store_call(store, "pending_zip_cleanup"))[: max(1, int(limit))]:
-            claim = await store_call(store, "claim_zip_cleanup", key)
+        for _ in range(max(1, int(limit))):
+            claim = await store_call(store, "claim_zip_cleanup")
             if not claim:
+                break
+            key = str(claim.get("quarantine_key") or "")
+            if not key:
                 continue
             try:
                 if claim.get("purpose") == "published":
