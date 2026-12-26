@@ -2348,14 +2348,14 @@ class InMemoryMarketStore(app_grants.MemoryGithubAppStore, plugin_grants.MemoryP
         return created + timedelta(seconds=self.session_ttl_seconds)
 
     def _is_session_expired(self, session: dict[str, Any], now: datetime | None = None) -> bool:
-        if session.get("revoked_at"):
+        if session.get("revoked_at") is not None:
             return True
         expires_at = self._session_expires_at_dt(session)
         return expires_at is None or expires_at <= (now or datetime.now(UTC))
 
     def _find_session_by_token_hash(self, token_hash: str) -> dict[str, Any] | None:
         for session in self.state["sessions"]:
-            if session.get("revoked_at"):
+            if session.get("revoked_at") is not None:
                 continue
             if self._session_token_hash(session) == token_hash:
                 return session
@@ -2417,22 +2417,25 @@ class InMemoryMarketStore(app_grants.MemoryGithubAppStore, plugin_grants.MemoryP
             return None
         return deepcopy(session)
 
-    def get_user_by_session(self, token: str) -> dict[str, Any] | None:
+    def get_user_by_session(self, token: str, *, read_only: bool = False) -> dict[str, Any] | None:
         token_hash = hash_session_token(token)
         session = self._find_session_by_token_hash(token_hash)
         if not session:
             return None
         if self._is_session_expired(session):
-            self.revoke_session(token)
+            if not read_only:
+                self.revoke_session(token)
             return None
         user = self.get_user_by_id(session["user_id"])
         if not user:
             return None
         expected_version = int(user.get("session_version") or 1)
         if int(session.get("session_version") or 1) != expected_version:
-            self.revoke_session(token)
+            if not read_only:
+                self.revoke_session(token)
             return None
-        session["last_seen_at"] = utc_now()
+        if not read_only:
+            session["last_seen_at"] = utc_now()
         return user
 
     def list_user_sessions(self, user_id: str) -> list[dict[str, Any]]:
@@ -3622,8 +3625,10 @@ class LocalFileMarketStore(InMemoryMarketStore):
         with self._lock:
             return super().get_session_by_token(token)
 
-    def get_user_by_session(self, token: str) -> dict[str, Any] | None:
+    def get_user_by_session(self, token: str, *, read_only: bool = False) -> dict[str, Any] | None:
         with self._lock:
+            if read_only:
+                return super().get_user_by_session(token, read_only=True)
             token_hash = hash_session_token(token)
             session = self._find_session_by_token_hash(token_hash)
             if not session:
@@ -6945,6 +6950,8 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
         self,
         token: str,
         now_dt: datetime,
+        *,
+        read_only: bool = False,
     ) -> tuple[dict[str, Any], dict[str, Any]] | None:
         if self.redis is None:
             return None
@@ -6960,21 +6967,24 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
         session = self._normalize_session_record(parse_json(legacy_payload))
         session["token_hash"] = hash_session_token(token)
         if self._is_session_expired(session, now_dt):
-            await self._best_effort_redis_delete(legacy_key)
-            await self._best_effort_delete_github_authorization(session["token_hash"])
+            if not read_only:
+                await self._best_effort_redis_delete(legacy_key)
+                await self._best_effort_delete_github_authorization(session["token_hash"])
             return None
 
         user = await self.get_user_by_id(session["user_id"])
         if not user:
-            await self._best_effort_redis_delete(legacy_key)
+            if not read_only:
+                await self._best_effort_redis_delete(legacy_key)
             return None
         expected_version = int(user.get("session_version") or 1)
         if int(session.get("session_version") or 1) != expected_version:
-            await self._best_effort_redis_delete(legacy_key)
-            await self._best_effort_delete_github_authorization(session["token_hash"])
+            if not read_only:
+                await self._best_effort_redis_delete(legacy_key)
+                await self._best_effort_delete_github_authorization(session["token_hash"])
             return None
 
-        if self.pool is not None:
+        if self.pool is not None and not read_only:
             created_dt = _parse_utc_timestamp(session.get("created_at")) or now_dt
             last_seen_dt = _parse_utc_timestamp(session.get("last_seen_at")) or created_dt
             expires_dt = self._session_expires_at_dt(session) or (
@@ -7027,34 +7037,38 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
         return (session, user)
 
     async def _load_active_session_by_token(
-        self, token: str
+        self, token: str, *, read_only: bool = False
     ) -> tuple[dict[str, Any], dict[str, Any]] | None:
         token_hash = hash_session_token(token)
         now_dt = datetime.now(UTC)
-        if self.pool is not None:
-            row = await self.pool.fetchrow(
-                """
-                SELECT to_jsonb(s) AS session_row,
-                       to_jsonb(u) AS user_row
-                  FROM market_user_sessions s
-                  JOIN market_users u ON u.id = s.user_id
-                 WHERE s.token_hash = $1
-                   AND s.revoked_at IS NULL
-                """,
-                token_hash,
-            )
-            if row:
-                session = self._normalize_session_record(serialize_value(row["session_row"]))
-                user = self._normalize_user(serialize_value(row["user_row"]))
-                expected_version = int(user.get("session_version") or 1)
-                if (
-                    self._is_session_expired(session, now_dt)
-                    or int(session.get("session_version") or 1) != expected_version
-                ):
-                    await self.revoke_session(token)
-                    return None
-                return (session, user)
-        return await self._migrate_legacy_redis_session(token, now_dt)
+        if self.pool is None:
+            return None
+        row = await self.pool.fetchrow(
+            """
+            SELECT to_jsonb(s) AS session_row,
+                   to_jsonb(u) AS user_row
+              FROM market_user_sessions s
+         LEFT JOIN market_users u ON u.id = s.user_id
+             WHERE s.token_hash = $1
+            """,
+            token_hash,
+        )
+        if row is None:
+            return await self._migrate_legacy_redis_session(token, now_dt, read_only=read_only)
+        session_row = row["session_row"]
+        if session_row.get("revoked_at") is not None or row["user_row"] is None:
+            return None
+        session = self._normalize_session_record(serialize_value(session_row))
+        user = self._normalize_user(serialize_value(row["user_row"]))
+        expected_version = int(user.get("session_version") or 1)
+        if (
+            self._is_session_expired(session, now_dt)
+            or int(session.get("session_version") or 1) != expected_version
+        ):
+            if not read_only:
+                await self.revoke_session(token)
+            return None
+        return (session, user)
 
     async def get_session_by_token(self, token: str) -> dict[str, Any] | None:
         loaded = await self._load_active_session_by_token(token)
@@ -7063,11 +7077,15 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
         session, _user = loaded
         return deepcopy(session)
 
-    async def get_user_by_session(self, token: str) -> dict[str, Any] | None:
-        loaded = await self._load_active_session_by_token(token)
+    async def get_user_by_session(
+        self, token: str, *, read_only: bool = False
+    ) -> dict[str, Any] | None:
+        loaded = await self._load_active_session_by_token(token, read_only=read_only)
         if not loaded:
             return None
         session, user = loaded
+        if read_only:
+            return user
         now_dt = datetime.now(UTC)
         seen_dt = _parse_utc_timestamp(session.get("last_seen_at"))
         stale = (

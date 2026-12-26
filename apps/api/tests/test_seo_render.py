@@ -496,7 +496,12 @@ def test_dynamic_sitemap_only_lists_authors_with_listed_plugins_and_invalidates_
     orphan["owner_github_login"] = ""
     store.update_plugin_status(orphan["id"], "listed", admin["id"])
 
-    client, _ = _setup_client(tmp_path, monkeypatch, store=store)
+    client, _ = _setup_client(
+        tmp_path,
+        monkeypatch,
+        store=store,
+        env={"GITHUB_METADATA_SYNC_ENABLED": "false"},
+    )
 
     # Pending plugin and empty author are excluded from sitemap.
     first = client.get("/sitemap.xml")
@@ -820,6 +825,7 @@ def test_concurrent_invalidation_prevents_stale_sitemap_cache_write(
                 "WEB_URL": "https://market.example.org",
                 "SITE_NAME": "测试插件市场",
                 "SITE_DESCRIPTION": "自定义市场描述",
+                "GITHUB_METADATA_SYNC_ENABLED": "false",
                 "ENABLE_DEV_AUTH": "false",
             }
         )

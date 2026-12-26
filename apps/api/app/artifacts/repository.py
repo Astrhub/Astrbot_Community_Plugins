@@ -1035,6 +1035,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
             + _CAN_RETRY_PUBLISH_SQL
             + """ AS can_retry_publish,
                    p.name AS plugin_name,
+                   p.author AS plugin_author,
                    p.repo AS plugin_repo,
                    p.repo_version,
                    p.repo_external_id,
@@ -5380,6 +5381,8 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
             "whitelist_approval": approval,
             "approval_payload": original,
             "plugin_name": plugin.get("name", artifact["plugin_id"]),
+            "plugin_author": plugin.get("author", ""),
+            "hosting_mode": plugin.get("hosting_mode") or artifact.get("hosting_mode"),
             "plugin_repo": plugin.get("repo", artifact.get("source_repo", "")),
             "repo_version": plugin.get("repo_version", ""),
             "current_artifact_id": plugin.get("current_artifact_id"),

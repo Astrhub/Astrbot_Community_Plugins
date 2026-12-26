@@ -88,6 +88,7 @@ class ArtifactJobRunner:
         repository: ArtifactRepository,
         storage: ArtifactStorage,
         prechecker: ArchivePrechecker,
+        max_plugin_tags_loader: Callable[[], Awaitable[int]] | None = None,
         scanner: Any = None,
         worker_id: str,
         lease_seconds: int,
@@ -110,6 +111,7 @@ class ArtifactJobRunner:
         self.storage_refresh = storage_refresh
         self.storage = storage
         self.prechecker = prechecker
+        self.max_plugin_tags_loader = max_plugin_tags_loader
         self.scanner = scanner
         self.worker_id = worker_id
         self.lease_seconds = lease_seconds
@@ -155,6 +157,7 @@ class ArtifactJobRunner:
             PrecheckStage(
                 advanced_review_enabled=advanced_review_enabled,
                 image_digest=runtime_image_digest,
+                max_plugin_tags_loader=max_plugin_tags_loader,
             ),
             DiffGraphStage(ArtifactDiffService()),
             RoutingStage(auto_approve_enabled=auto_approve_enabled),
@@ -1264,7 +1267,14 @@ class ArtifactJobRunner:
                             "sha256_mismatch", "提交记录与白名单任务固定的包摘要不一致"
                         )
                     inspection = await asyncio.to_thread(
-                        inspect_whitelist_archive, self.prechecker, path, artifact, repo_version
+                        inspect_whitelist_archive,
+                        self.prechecker,
+                        path,
+                        artifact,
+                        repo_version,
+                        max_plugin_tags=await self.max_plugin_tags_loader()
+                        if self.max_plugin_tags_loader
+                        else 8,
                     )
                 except PrecheckError as exc:
                     if not audit:

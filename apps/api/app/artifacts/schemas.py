@@ -669,6 +669,33 @@ class StableRiskPayload(BaseModel):
         return " ".join(value.split()) if value else ""
 
 
+class ZipPrecheckIssue(BaseModel):
+    code: str
+    severity: Literal["error", "warning"]
+    category: Literal["archive", "structure", "metadata"]
+    message: str
+    path: str
+    field: str
+    hint: str
+
+
+class ZipPrecheckStructure(BaseModel):
+    has_root_main_py: bool
+    metadata_file: Literal["metadata.yaml", "metadata.yml"] | None
+    detected_wrapper_dir: str | None
+    file_count: int
+    unpacked_bytes: int
+    redundant_entries: list[str]
+
+
+class ZipPrecheckResponse(BaseModel):
+    valid: bool
+    issues: list[ZipPrecheckIssue]
+    structure: ZipPrecheckStructure
+    metadata: dict[str, Any] | None
+    metadata_raw_text: str | None
+
+
 class PluginRegistrationPayload(BaseModel):
     cdn_enabled: Literal[True] = True
     name: str = Field(min_length=1, max_length=120)

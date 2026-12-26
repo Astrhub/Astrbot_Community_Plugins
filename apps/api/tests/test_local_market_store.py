@@ -5,6 +5,7 @@ import shutil
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 import yaml
@@ -199,9 +200,14 @@ def test_local_mode_env_bootstrap_and_direct_admin_submission(tmp_path, monkeypa
         }
 
     async def fake_safe_metadata(*_args, **_kwargs):
-        return {"stars": 12, "version": "1.2.3"}
+        return {"stars": 12, "version": "1.2.3", "_has_root_main_py": True}
 
     monkeypatch.setattr(main_module, "fetch_github_plugin_metadata_files", fake_fetch_preview)
+    monkeypatch.setattr(
+        main_module,
+        "fetch_github_repo_directory",
+        AsyncMock(return_value=[{"name": "main.py", "type": "file"}]),
+    )
     monkeypatch.setattr(main_module, "safe_fetch_plugin_github_metadata", fake_safe_metadata)
 
     settings = load_settings(

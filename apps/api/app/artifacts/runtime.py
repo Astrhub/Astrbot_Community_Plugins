@@ -8,7 +8,8 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from ..config import ArtifactSettings, Settings
+from ..config import ArtifactSettings, Settings, plugin_tag_limit
+from ..github_app_recheck import store_call
 from ..object_storage.models import StoragePurpose
 from .archive import ArchivePrechecker
 from .github_source import GithubSourceClient, RepositoryTokenLoader
@@ -115,6 +116,7 @@ class ArtifactRuntime:
                         token_loader=self.github_token_loader,
                     ),
                     max_upload_bytes=self.config.max_upload_bytes,
+                    max_files=self.config.max_files,
                 )
                 identity = worker_id()
                 notifications = ArtifactNotificationDispatcher(
@@ -128,6 +130,7 @@ class ArtifactRuntime:
                     repository=repository,
                     storage=storage,
                     prechecker=ArchivePrechecker(self.config),
+                    max_plugin_tags_loader=self._max_plugin_tags,
                     worker_id=identity,
                     lease_seconds=self.config.job_lease_seconds,
                     poll_seconds=self.config.worker_poll_seconds,
@@ -154,6 +157,10 @@ class ArtifactRuntime:
             except Exception:
                 self.set_component_error("artifact_components_initialization_failed")
         self.started = True
+
+    async def _max_plugin_tags(self) -> int:
+        options = await store_call(self.store, "list_options")
+        return plugin_tag_limit(options.get("MAX_PLUGIN_TAGS"), self.settings.max_plugin_tags)
 
     async def close(self) -> None:
         self.started = False

@@ -29,10 +29,11 @@ def mock_repository_authorization_boundary(monkeypatch):
     monkeypatch.setattr(main_module, "create_app", create_app)
 
 
-def make_client(enable_dev_auth: bool = True) -> TestClient:
+def make_client(enable_dev_auth: bool = True, *, metadata_sync: bool = True) -> TestClient:
     settings = load_settings(
         {
             "ENABLE_DEV_AUTH": "true" if enable_dev_auth else "false",
+            "GITHUB_METADATA_SYNC_ENABLED": str(metadata_sync),
             "CORS_ORIGIN": "http://127.0.0.1:5173",
             "MARKET_API_KEYS": "local:test-key:market:read|market:write",
             "DATABASE_URL": "postgresql://test:test@127.0.0.1:5432/test",
@@ -981,7 +982,7 @@ def test_plugin_owners_can_edit_their_own_metadata() -> None:
 
 
 def test_submission_listing_comments_and_moderation_flow() -> None:
-    client = make_client()
+    client = make_client(metadata_sync=False)
     store = client.app.state.store
     admin = store.create_internal_admin("admin", "hash")
     login = client.get("/v1/auth/debug-login?login=alice")
@@ -1509,7 +1510,7 @@ def test_owner_can_manage_own_plugins_without_bypassing_review() -> None:
 
 
 def test_core_admin_can_review_plugin_submissions() -> None:
-    client = make_client()
+    client = make_client(metadata_sync=False)
     store = client.app.state.store
     store.create_internal_admin("admin", main_module.hash_password("password123"))
     owner_login = client.get("/v1/auth/debug-login?login=alice")
@@ -1573,7 +1574,7 @@ def test_listed_in_app_notification_survives_settings_lookup_failure(monkeypatch
 
 
 def test_review_and_unlist_notifications_can_send_email(monkeypatch) -> None:
-    client = make_client()
+    client = make_client(metadata_sync=False)
     enable_test_email(client)
     sent: list[dict[str, str]] = []
 
@@ -1617,7 +1618,7 @@ def test_review_and_unlist_notifications_can_send_email(monkeypatch) -> None:
 
 
 def test_pending_review_email_is_sent_to_one_opted_in_admin(monkeypatch) -> None:
-    client = make_client()
+    client = make_client(metadata_sync=False)
     enable_test_email(client)
     sent: list[dict[str, str]] = []
 
@@ -1852,6 +1853,7 @@ def test_plugin_auto_approve_and_max_tags_are_enforced() -> None:
             "REDIS_URL": "redis://127.0.0.1:6379/0",
             "PLUGIN_AUTO_APPROVE_ENABLED": "true",
             "MAX_PLUGIN_TAGS": "1",
+            "GITHUB_METADATA_SYNC_ENABLED": "false",
         }
     )
     client = TestClient(main_module.create_app(settings=settings, store=InMemoryMarketStore()))
@@ -2540,7 +2542,7 @@ def test_system_settings_require_core_admin(tmp_path) -> None:
 
 
 def test_astrbot_plugin_source_matches_core_custom_registry_format() -> None:
-    client = make_client()
+    client = make_client(metadata_sync=False)
     login = client.get("/v1/auth/debug-login?login=alice")
     client.app.state.store.update_user_role(login.json()["user"]["id"], Role.ADMIN.value)
     submitted = client.post(
@@ -2654,8 +2656,10 @@ def test_submission_enriches_plugin_metadata_from_github(monkeypatch) -> None:
                     200,
                     {"content": base64.b64encode(metadata_text.encode()).decode()},
                 )
-            if url.endswith("/contents/logo.png"):
-                return FakeResponse(200, {"name": "logo.png"})
+            if url.endswith("/contents"):
+                return FakeResponse(
+                    200, [{"name": "main.py", "type": "file"}, {"name": "logo.png", "type": "file"}]
+                )
             return FakeResponse(404, {})
 
     monkeypatch.setattr(main_module.httpx, "AsyncClient", FakeAsyncClient)
@@ -2972,6 +2976,8 @@ def test_submission_uses_explicit_display_name_and_desc_fields(monkeypatch) -> N
                         "default_branch": "main",
                     },
                 )
+            if url.endswith("/contents"):
+                return FakeResponse(200, [{"name": "main.py", "type": "file"}])
             if url.endswith("/contents/metadata.yml"):
                 return FakeResponse(
                     200,
@@ -3022,6 +3028,8 @@ def test_github_metadata_uses_system_fallback_token(monkeypatch) -> None:
                         "default_branch": "main",
                     },
                 )
+            if url.endswith("/contents"):
+                return FakeResponse(200, [{"name": "main.py", "type": "file"}])
             return FakeResponse(404, {})
 
     monkeypatch.setattr(main_module.httpx, "AsyncClient", FakeAsyncClient)
@@ -3601,7 +3609,7 @@ async def run_pg_redis_store_round_trip(database_url: str, redis_url: str) -> No
 
 
 def test_public_plugin_endpoints_strip_internal_fields_and_preserve_owner_admin_views() -> None:
-    client = make_client()
+    client = make_client(metadata_sync=False)
     store = client.app.state.store
 
     admin_login = client.get("/v1/auth/debug-login?login=moderator").json()["user"]
@@ -3898,6 +3906,7 @@ def test_submission_and_repo_patch_respect_market_category_precedence(monkeypatc
 
     async def fake_safe_fetch(*args, **kwargs):
         return {
+            "_has_root_main_py": True,
             "version": "v1.0.0",
             "category": "utility",
             "stars": 5,

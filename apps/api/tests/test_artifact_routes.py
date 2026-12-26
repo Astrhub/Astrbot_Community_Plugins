@@ -378,7 +378,7 @@ def test_history_page_serves_selected_zip_and_revocation_never_retargets_current
         packages = {}
         for version in ("v1.0.0", "v2.0.0"):
             store.update_plugin_metadata(plugin_id, {"repo_version": version})
-            content = _make_plugin_zip(repo=repo, version=version)
+            content = _make_plugin_zip(repo=repo, version=version, wrapped=False)
             response = client.post(
                 f"/v1/plugins/{plugin_id}/artifacts/upload",
                 headers=owner_headers,

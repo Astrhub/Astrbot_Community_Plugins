@@ -179,7 +179,12 @@ def initial_job(artifact: Mapping[str, Any], generation: int) -> dict[str, Any]:
 
 
 def inspect_whitelist_archive(
-    prechecker: ArchivePrechecker, path: Path, artifact: Mapping[str, Any], repo_version: str
+    prechecker: ArchivePrechecker,
+    path: Path,
+    artifact: Mapping[str, Any],
+    repo_version: str,
+    *,
+    max_plugin_tags: int = 8,
 ) -> PrecheckResult:
     size = path.stat().st_size
     if size > prechecker.settings.max_upload_bytes:
@@ -193,6 +198,9 @@ def inspect_whitelist_archive(
         path,
         expected_repo=artifact["source_repo"],
         expected_release_tag=artifact_release_tag(artifact),
+        strict_root=artifact.get("source_type") == "upload",
+        expected_name=str(artifact.get("plugin_name") or ""),
+        max_plugin_tags=max_plugin_tags,
     )
     if normalize_version(repo_version) != result.normalized_version:
         raise PrecheckError("repo_version_changed", "包内版本与仓库版本不一致")

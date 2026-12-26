@@ -46,14 +46,16 @@ def _make_plugin_zip(
     author: str = "alice",
     desc: str = "Demo plugin",
     repo: str = "https://gitea.com/alice/astrbot_plugin_gt_cdn",
+    wrapped: bool = True,
 ) -> bytes:
     buf = io.BytesIO()
+    prefix = f"{name}/" if wrapped else ""
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr(
-            f"{name}/metadata.yaml",
+            f"{prefix}metadata.yaml",
             f"name: {name}\ndesc: {desc}\nauthor: {author}\nversion: {version}\nrepo: {repo}\n",
         )
-        zf.writestr(f"{name}/main.py", "def register():\n    return True\n")
+        zf.writestr(f"{prefix}main.py", "def register():\n    return True\n")
     return buf.getvalue()
 
 
@@ -349,9 +351,22 @@ def test_third_party_submit_preview_readme_feed_and_redirect_guard(
     readme_md = b"# Multi Git Plugin\n\nRendered via backend."
     i18n_en = json.dumps({"metadata": {"display_name": "Multi Git EN"}}).encode("utf-8")
 
+    root_status = "present"
+
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         raw_path = request.url.raw_path.decode("ascii", errors="ignore").split("?", 1)[0]
+        if root_status == "metadata_error" and "metadata.yaml" in path:
+            return httpx.Response(503)
+        if path.endswith(("/repository/tree", "/contents")) and not request.url.params.get("path"):
+            if root_status == "missing":
+                return httpx.Response(200, json=[])
+            if root_status == "unavailable":
+                return httpx.Response(503)
+            if root_status == "malformed":
+                return httpx.Response(200, json={})
+            if root_status == "timeout":
+                raise httpx.ReadTimeout("directory unavailable")
         if provider == "gitlab":
             if raw_path.endswith("/repository/files/metadata.yaml/raw"):
                 return httpx.Response(200, content=meta_yaml)
@@ -365,6 +380,7 @@ def test_third_party_submit_preview_readme_feed_and_redirect_guard(
                 return httpx.Response(
                     200,
                     json=[
+                        {"type": "blob", "name": "main.py"},
                         {"type": "blob", "name": "logo.png"},
                         {"type": "blob", "name": "README.md"},
                         {"type": "blob", "name": "CHANGELOG.md"},
@@ -409,6 +425,7 @@ def test_third_party_submit_preview_readme_feed_and_redirect_guard(
                 return httpx.Response(
                     200,
                     json=[
+                        {"type": "file", "name": "main.py"},
                         {"type": "file", "name": "logo.png"},
                         {"type": "file", "name": "README.md"},
                         {"type": "dir", "name": ".astrbot-plugin"},
@@ -443,6 +460,7 @@ def test_third_party_submit_preview_readme_feed_and_redirect_guard(
                 return httpx.Response(
                     200,
                     json=[
+                        {"type": "file", "name": "main.py"},
                         {"type": "file", "name": "logo.png"},
                         {"type": "file", "name": "README.md"},
                         {"type": "dir", "name": ".astrbot-plugin"},
@@ -501,6 +519,43 @@ def test_third_party_submit_preview_readme_feed_and_redirect_guard(
     client = TestClient(app)
     client.cookies.set(cfg.session_cookie_name, session["token"])
 
+    preview_path = "/v1/plugins/submissions/metadata-preview"
+    identity = {"repo": repo_url, "repository_id": "777"}
+    for root_status in ("missing", "unavailable", "malformed", "timeout"):
+        prefill = client.post(preview_path, json=identity)
+        assert prefill.status_code == 200 and prefill.json()["name"] == "astrbot_plugin_multi"
+        if root_status == "missing":
+            assert prefill.json()["has_root_main_py"] is False
+            status, message = 400, main_module.MISSING_ROOT_MAIN_MESSAGE
+        else:
+            assert "has_root_main_py" not in prefill.json()
+            status, message = 502, main_module.ROOT_MAIN_UNAVAILABLE_MESSAGE
+        strict = client.post(preview_path, json={**identity, "strict": True})
+        submission = client.post(
+            "/v1/plugins/submissions",
+            json={
+                **identity,
+                "name": "astrbot_plugin_multi",
+                "desc": "Multi",
+                "author": "alice",
+            },
+        )
+        for response in (strict, submission):
+            assert response.status_code == status and response.json()["error"] == message
+        assert not store.state["plugins"]
+    root_status = "metadata_error"
+    failed = client.post(
+        "/v1/plugins/submissions",
+        json={
+            **identity,
+            "name": "astrbot_plugin_multi",
+            "desc": "Multi",
+            "author": "alice",
+        },
+    )
+    assert failed.status_code == 502 and not store.state["plugins"]
+    root_status = "present"
+    assert client.post(preview_path, json=identity).json()["has_root_main_py"] is True
     preview = client.post(
         "/v1/plugins/submissions/metadata-preview",
         json={"repo": repo_url, "repository_id": "777", "strict": True},
@@ -1154,8 +1209,23 @@ def test_cdn_admin_whitelist_bypass_and_fail_closed_checks(tmp_path: Path, monke
 
         store.update_plugin_metadata(plugin["id"], {"repo_external_id": ""})
         upload_url = f"/v1/plugins/{plugin['id']}/artifacts/upload"
-        v2_zip = _make_plugin_zip(
+        wrapped = _make_plugin_zip(
             name=plugin["name"], repo=plugin["repo"], author="admin_dev", version="v1.0.1"
+        )
+        response = client.post(upload_url, files={"file": ("wrapped.zip", wrapped)})
+        assert response.status_code == 202
+        assert asyncio.run(runner.run_once()) == 1
+        blocked = asyncio.run(repo.get_artifact(response.json()["artifact"]["id"]))
+        assert (
+            blocked["review_status"] == "rejected"
+            and blocked["rejection_code"] == "metadata_missing"
+        )
+        v2_zip = _make_plugin_zip(
+            wrapped=False,
+            name=plugin["name"],
+            repo=plugin["repo"],
+            author="admin_dev",
+            version="v1.0.1",
         )
         mismatched = client.post(upload_url, files={"file": ("plugin.zip", v2_zip)})
         assert mismatched.status_code == 202
@@ -1171,6 +1241,7 @@ def test_cdn_admin_whitelist_bypass_and_fail_closed_checks(tmp_path: Path, monke
 
         store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.0.1"})
         valid = _make_plugin_zip(
+            wrapped=False,
             name=plugin["name"],
             repo=plugin["repo"],
             author="admin_dev",
@@ -1239,7 +1310,11 @@ def test_cdn_admin_whitelist_bypass_and_fail_closed_checks(tmp_path: Path, monke
 
         store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.0.2"})
         v3_zip = _make_plugin_zip(
-            name=plugin["name"], repo=plugin["repo"], author="admin_dev", version="v1.0.2"
+            wrapped=False,
+            name=plugin["name"],
+            repo=plugin["repo"],
+            author="admin_dev",
+            version="v1.0.2",
         )
         uploaded = client.post(upload_url, files={"file": ("plugin.zip", v3_zip)})
         assert uploaded.status_code == 202

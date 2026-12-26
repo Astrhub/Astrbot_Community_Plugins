@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from unittest.mock import AsyncMock
 import pytest
 from fastapi.testclient import TestClient
 
@@ -146,6 +147,11 @@ def test_metadata_preview_strict_validation_rejects_missing_required_fields(monk
         return {"name": "astrbot_plugin_test"}
 
     monkeypatch.setattr(main_module, "fetch_github_plugin_metadata_files", mock_fetch_metadata)
+    monkeypatch.setattr(
+        main_module,
+        "fetch_github_repo_directory",
+        AsyncMock(return_value=[{"name": "main.py", "type": "file"}]),
+    )
 
     with pytest.raises(main_module.GithubMetadataError) as exc_info:
         import asyncio
@@ -172,6 +178,11 @@ def test_metadata_preview_strict_validation_accepts_complete_metadata(monkeypatc
         }
 
     monkeypatch.setattr(main_module, "fetch_github_plugin_metadata_files", mock_fetch_metadata)
+    monkeypatch.setattr(
+        main_module,
+        "fetch_github_repo_directory",
+        AsyncMock(return_value=[{"name": "main.py", "type": "file"}]),
+    )
 
     import asyncio
 

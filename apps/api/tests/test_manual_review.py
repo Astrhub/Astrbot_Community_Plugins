@@ -219,7 +219,10 @@ def test_admin_and_core_admin_may_self_approve():
     asyncio.run(scenario())
 
 
-def test_retry_rejects_active_external_request_and_incompatible_policy_and_enqueues_precheck_or_diff():
+@pytest.mark.parametrize("legacy_ruleset", ["p1.1", "precheck-v2"])
+def test_retry_rejects_active_external_request_and_incompatible_policy_and_enqueues_precheck_or_diff(
+    legacy_ruleset,
+):
     async def scenario():
         repo, owner, plugin = make_repository()
         artifact = await repo.create_artifact(
@@ -272,13 +275,18 @@ def test_retry_rejects_active_external_request_and_incompatible_policy_and_enque
             },
         )
 
-        # 3. Legacy precheck ruleset (p1.1) triggers precheck re-run and preserves shadow history.
+        # A complete manifest cannot make an older ruleset reusable.
+        await repo.replace_artifact_files(
+            aid,
+            [{"path": "main.py", "size_bytes": 10, "sha256": "d" * 64, "is_text": True}],
+            "b" * 64,
+        )
         legacy_precheck = await repo.create_review_run(
             {
                 "artifact_id": aid,
                 "type": "precheck",
                 "status": "succeeded",
-                "ruleset_version": "p1.1",
+                "ruleset_version": legacy_ruleset,
                 "policy_version_id": compatible_policy["id"],
             }
         )
@@ -288,18 +296,13 @@ def test_retry_rejects_active_external_request_and_incompatible_policy_and_enque
         jobs = await repo.list_artifact_jobs(aid)
         assert len(jobs) == 1 and jobs[0]["type"] == "precheck"
 
-        # 4. Valid precheck-v2 + file manifest skips precheck and enqueues diff_graph(stage="diff").
-        await repo.replace_artifact_files(
-            aid,
-            [{"path": "main.py", "size_bytes": 10, "sha256": "d" * 64, "is_text": True}],
-            "b" * 64,
-        )
-        precheck_v2 = await repo.create_review_run(
+        # A current precheck and manifest allow retry to resume at diff.
+        current_precheck = await repo.create_review_run(
             {
                 "artifact_id": aid,
                 "type": "precheck",
                 "status": "succeeded",
-                "ruleset_version": "precheck-v2",
+                "ruleset_version": "precheck-v3",
                 "policy_version_id": compatible_policy["id"],
             }
         )
@@ -340,10 +343,10 @@ def test_retry_rejects_active_external_request_and_incompatible_policy_and_enque
         await repo.review_action(aid, **args, idempotency_key="retry-valid-precheck")
 
         assert repo.runs[diff_old["id"]]["superseded_at"]
-        assert not repo.runs[precheck_v2["id"]].get("superseded_at")
+        assert not repo.runs[current_precheck["id"]].get("superseded_at")
         assert (await repo.get_runtime_dispatch(dispatch["id"]))["status"] == "queued"
         visible = await repo.list_review_runs(aid, include_shadow=True)
-        assert {r["id"] for r in visible} == {precheck_v2["id"], shadow["id"]}
+        assert {r["id"] for r in visible} == {current_precheck["id"], shadow["id"]}
         active_jobs = await repo.list_artifact_jobs(aid)
         assert len(active_jobs) == 1
         assert active_jobs[0]["type"] == "diff_graph"

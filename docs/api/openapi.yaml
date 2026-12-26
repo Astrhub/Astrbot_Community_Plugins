@@ -184,9 +184,11 @@ paths:
         "201":
           description: 提交已创建
         "400":
-          description: 校验失败（插件名/仓库 URL/分类/标签上限）
+          description: 校验失败（插件名、仓库 URL、分类、标签上限或非 CDN 提交确认缺少根目录 main.py）
         "403":
           description: 市场提交已关闭、缺少仓库授权或无代主号提交权限（plugin_delegated_submission_forbidden）
+        "502":
+          description: 启用同步的非 CDN 提交无法读取仓库元数据或校验根目录 main.py
   /v1/plugins/submissions/metadata-preview:
     post:
       tags: [Plugins]
@@ -208,9 +210,13 @@ paths:
                 owner_user_id: { type: string }
       responses:
         "200":
-          description: 预取成功
+          description: 预取成功；非严格预览在已知时返回布尔值 has_root_main_py
+        "400":
+          description: 严格预览确认缺少根目录 main.py 或必填元数据
         "403":
           description: 缺少仓库授权或无代主号提交权限
+        "502":
+          description: 上游查询失败，严格预览无法确认根目录 main.py
   /v1/plugins/{id}/request-list:
     post:
       tags: [Plugins]
@@ -1079,6 +1085,31 @@ paths:
         "200": { description: 已登记或返回现有插件 }
         "403": { description: 仓库/插件所有权不匹配 }
         "503": { description: artifact 功能未就绪 }
+  /v1/plugins/zip/precheck:
+    post:
+      tags: [Artifacts]
+      summary: 同步预检插件 ZIP，不保存制品或创建审查任务
+      description: 需验证邮箱或具备开发者及以上身份。按用户和 IP 分别限流，ZIP_PRECHECK_RPM 默认 12，设为 0 关闭限流。
+      security: [{ cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, format: binary, description: 根目录直接包含插件文件的 ZIP }
+                plugin_id: { type: string, description: 更新时核对管理权限、作者、插件名及 Git 仓库 }
+      responses:
+        "200": { description: 返回 valid、issues、structure、metadata 和 metadata_raw_text；存在阻断错误时 valid 为 false }
+        "400": { description: 表单格式无效（invalid_multipart）或文件名不是 .zip（invalid_zip_filename） }
+        "401": { description: 未登录 }
+        "403": { description: 禁言、邮箱未验证或无插件管理权限 }
+        "404": { description: 目标插件不存在 }
+        "413": { description: 文件超过上传上限或请求体超过上传上限加 256 KiB（archive_too_large） }
+        "422": { description: 缺少 file 或 file 不是文件（zip_file_required） }
+        "429": { description: 超过预检频率限制，Retry-After 指示重试秒数 }
   /v1/plugins/{id}/artifacts/upload:
     post:
       tags: [Artifacts]

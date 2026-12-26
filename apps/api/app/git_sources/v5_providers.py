@@ -307,14 +307,15 @@ class _V5GitAdapter(BaseGitProviderAdapter):
     ) -> Any:
         encoded_path = quote(path, safe="/") if path else ""
         suffix = f"/{encoded_path}" if encoded_path else ""
-        resp = await self.safe_request(
-            "GET",
-            self._api(
-                f"/repos/{quote(ref.owner, safe='')}/{quote(ref.repo_name, safe='')}/contents{suffix}"
-            ),
-            headers=self._headers(access_token),
-            params={"ref": branch} if branch else None,
+        url = self._api(
+            f"/repos/{quote(ref.owner, safe='')}/{quote(ref.repo_name, safe='')}/contents{suffix}"
         )
+        params = {"ref": branch} if branch else None
+        headers = self._headers(access_token)
+        if not path:
+            return await self._fetch_directory(url, headers=headers, params=params)
+        resp = await self.safe_request("GET", url, headers=headers, params=params)
+        self._check_metadata_response(path, resp)
         if resp.status_code != 200:
             return None
         try:
@@ -398,6 +399,7 @@ class _V5GitAdapter(BaseGitProviderAdapter):
             "_default_branch": default_branch,
             "_metadata_filename": metadata_filename,
             **parsed_meta,
+            "_has_root_main_py": "main.py" in root_files if root_entries is not None else None,
         }
         logo_name = root_lower.get("logo.png")
         if logo_name:

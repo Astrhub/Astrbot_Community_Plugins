@@ -1,21 +1,30 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
 import re
+import tempfile
 import uuid
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Annotated, Any, NoReturn
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Response, UploadFile
 from pydantic import ValidationError
+from python_multipart.exceptions import MultipartParseError
+from starlette.datastructures import UploadFile as StarletteUploadFile
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.formparsers import MultiPartException
+from starlette.types import Message
 
-from ..auth import is_admin, is_core_admin, resolve_plugin_management_access
+from ..auth import PluginManagementAccess, is_admin, is_core_admin, resolve_plugin_management_access
+from ..config import Settings
 from ..github_authorization import require_plugin_repository_access, require_repository_access
 from ..github_app_recheck import store_call
 from ..oauth_identities import has_submission_authorization, is_developer_tier, resolve_account_tier
 from ..plugin_name import PLUGIN_NAME_INVALID_MESSAGE, is_valid_plugin_name
-from .archive import PrecheckError, normalize_supported_git_repo
+from .archive import ArchivePrechecker, PrecheckError, normalize_supported_git_repo
 from .author_rereview import request_author_rereview, request_author_upload_rereview
 from .comments import ReviewCommentError
 from .content import ArtifactContentError
@@ -76,6 +85,7 @@ from .schemas import (
     ReviewRunListResponse,
     StableRiskPayload,
     StableRiskResponse,
+    ZipPrecheckResponse,
 )
 from .service import (
     ArtifactService,
@@ -95,7 +105,9 @@ PRIVATE_READ_HEADERS = {
 }
 
 
-def build_artifact_router() -> APIRouter:
+def build_artifact_router(
+    *, runtime_settings_for_app: Callable[[Any], Awaitable[Settings]]
+) -> APIRouter:
     router = APIRouter()
 
     @router.get(
@@ -275,6 +287,59 @@ def build_artifact_router() -> APIRouter:
         except PermissionError as exc:
             raise _http_error(403, "plugin_owner_mismatch", "插件已由其他用户登记") from exc
         return {"plugin": plugin}
+
+    @router.post(
+        "/v1/plugins/zip/precheck",
+        tags=["user"],
+        summary="预检插件 ZIP",
+        response_model=ZipPrecheckResponse,
+        openapi_extra={
+            "requestBody": {
+                "required": True,
+                "content": {
+                    "multipart/form-data": {
+                        "schema": {
+                            "type": "object",
+                            "required": ["file"],
+                            "properties": {
+                                "file": {"type": "string", "format": "binary"},
+                                "plugin_id": {"type": "string"},
+                            },
+                        }
+                    }
+                },
+            }
+        },
+    )
+    async def precheck_zip(request: Request, response: Response) -> dict[str, Any]:
+        user = await _require_user(request, read_only=True)
+        _private_read_headers(response)
+        _ensure_submission_allowed(user)
+        store = request.app.state.store
+        if not user.get("email_verified_at") and not is_developer_tier(
+            await resolve_account_tier(store, user)
+        ):
+            raise _http_error(403, "email_verification_required", "请先在个人设置中完成邮箱验证")
+        config = request.app.state.artifact_runtime.config
+        await _enforce_rate_limit(request, user, "zip_precheck", config.zip_precheck_rpm)
+        with tempfile.TemporaryDirectory(prefix="zip-precheck-") as directory:
+            archive_path = Path(directory) / "source.zip"
+            plugin_id = await _save_precheck_upload(request, archive_path, config.max_upload_bytes)
+            plugin: dict[str, Any] = {}
+            if plugin_id:
+                plugin, _ = await _managed_plugin(request, plugin_id, user)
+            zip_hosted = not plugin or plugin.get("hosting_mode") == "zip"
+            settings = await runtime_settings_for_app(request.app)
+            report = await asyncio.to_thread(
+                ArchivePrechecker(config).inspect_report,
+                archive_path,
+                strict_root=True,
+                hosting_mode="zip" if zip_hosted else "git",
+                max_plugin_tags=settings.max_plugin_tags,
+                expected_name=str(plugin.get("name") or ""),
+                expected_repo="" if zip_hosted else str(plugin.get("repo") or ""),
+            )
+        return report.to_dict()
 
     @router.post(
         "/v1/plugins/{plugin_id}/artifacts/upload",
@@ -1282,7 +1347,47 @@ def build_artifact_router() -> APIRouter:
     return router
 
 
-async def _upload_stream(file: UploadFile) -> AsyncIterator[bytes]:
+async def _save_precheck_upload(request: Request, path: Path, max_bytes: int) -> str:
+    body_limit = max_bytes + 256 * 1024
+    declared = request.headers.get("content-length", "").strip()
+    if declared.isdecimal() and (len(declared) > 20 or int(declared) > body_limit):
+        raise _http_error(413, "archive_too_large", "插件包超过上传大小限制")
+    received = 0
+
+    async def bounded_receive() -> Message:
+        nonlocal received
+        message = await request.receive()
+        received += len(message.get("body", b""))
+        if received > body_limit:
+            # Starlette closes partially spooled files on MultiPartException.
+            raise MultiPartException("archive_too_large")
+        return message
+
+    bounded_request = Request(request.scope, receive=bounded_receive)
+    try:
+        async with bounded_request.form(max_files=1, max_fields=8, max_part_size=64 * 1024) as form:
+            file = form.get("file")
+            if not isinstance(file, StarletteUploadFile):
+                raise _http_error(422, "zip_file_required", "请上传 ZIP 文件")
+            if not file.filename or not file.filename.lower().endswith(".zip"):
+                raise _http_error(400, "invalid_zip_filename", "请上传 .zip 文件")
+            size = 0
+            with path.open("wb") as output:
+                async for chunk in _upload_stream(file):
+                    size += len(chunk)
+                    if size > max_bytes:
+                        raise _http_error(413, "archive_too_large", "插件包超过上传大小限制")
+                    await asyncio.to_thread(output.write, chunk)
+            return str(form.get("plugin_id", "")).strip()
+    except HTTPException:
+        raise
+    except (MultiPartException, MultipartParseError, StarletteHTTPException) as exc:
+        if received > body_limit:
+            raise _http_error(413, "archive_too_large", "插件包超过上传大小限制") from exc
+        raise _http_error(400, "invalid_multipart", "ZIP 上传表单格式无效") from exc
+
+
+async def _upload_stream(file: StarletteUploadFile) -> AsyncIterator[bytes]:
     while chunk := await file.read(1024 * 1024):
         yield chunk
 
@@ -1324,16 +1429,23 @@ async def _call_store(request: Request, method_name: str, *args: Any) -> Any:
     return await result if inspect.isawaitable(result) else result
 
 
-async def _require_user(request: Request) -> dict[str, Any]:
+async def _require_user(request: Request, *, read_only: bool = False) -> dict[str, Any]:
     settings = request.app.state.settings
     token = request.cookies.get(settings.session_cookie_name)
     if token:
-        user = await _call_store(request, "get_user_by_session", token)
+        user = await store_call(
+            request.app.state.store, "get_user_by_session", token, read_only=read_only
+        )
         if user:
             return user
     if settings.enable_dev_auth:
         login = request.headers.get("x-dev-github-login", "").strip()
         if login:
+            if read_only:
+                user = await _call_store(request, "get_user_by_github_login", login)
+                if not user:
+                    raise _http_error(401, "not_authenticated", "Not authenticated")
+                return user
             return await _call_store(
                 request,
                 "upsert_github_user",
@@ -1356,9 +1468,9 @@ async def _require_core_admin(request: Request) -> dict[str, Any]:
     return user
 
 
-async def _owned_plugin(
+async def _managed_plugin(
     request: Request, plugin_id: str, user: Mapping[str, Any]
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], PluginManagementAccess]:
     plugin = await _call_store(request, "get_plugin", plugin_id)
     if not plugin:
         raise _http_error(404, "plugin_not_found", "插件不存在")
@@ -1366,6 +1478,13 @@ async def _owned_plugin(
     access = await resolve_plugin_management_access(store, user, plugin)
     if access.role == "none":
         raise _http_error(403, "plugin_owner_required", "只能提交自己名下或协管的插件")
+    return plugin, access
+
+
+async def _owned_plugin(
+    request: Request, plugin_id: str, user: Mapping[str, Any]
+) -> dict[str, Any]:
+    plugin, access = await _managed_plugin(request, plugin_id, user)
     await require_plugin_repository_access(request, user, plugin, access, admin_override=True)
     return plugin
 
@@ -1484,7 +1603,12 @@ def _ensure_submission_allowed(user: Mapping[str, Any]) -> None:
 
 async def _enforce_submission_rate_limit(request: Request, user: Mapping[str, Any]) -> None:
     runtime = request.app.state.artifact_runtime
-    rpm = int(runtime.config.submission_rpm)
+    await _enforce_rate_limit(request, user, "artifact_submission", runtime.config.submission_rpm)
+
+
+async def _enforce_rate_limit(
+    request: Request, user: Mapping[str, Any], action: str, rpm: int
+) -> None:
     if rpm <= 0:
         return
     now = int(datetime.now(UTC).timestamp())
@@ -1493,13 +1617,13 @@ async def _enforce_submission_rate_limit(request: Request, user: Mapping[str, An
     user_id = str(user.get("id") or user.get("github_login") or "unknown")
     client_ip = str(request.client.host if request.client else "unknown")
     for scope, subject in (("user", user_id), ("ip", client_ip)):
-        key = f"rate_limit:artifact_submission:{scope}:{subject}:{window}"
+        key = f"rate_limit:{action}:{scope}:{subject}:{window}"
         count = await _increment_rate_limit(request, key, now + retry_after, now)
         if count > rpm:
             raise HTTPException(
                 status_code=429,
                 detail={
-                    "code": "artifact_submission_rate_limited",
+                    "code": f"{action}_rate_limited",
                     "message": f"提交过于频繁，请在 {retry_after} 秒后重试",
                 },
                 headers={"Retry-After": str(retry_after)},

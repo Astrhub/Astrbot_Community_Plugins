@@ -85,6 +85,7 @@ from .config import (
     load_settings,
     normalize_smtp_auth_method,
     normalize_smtp_encryption,
+    plugin_tag_limit,
 )
 from .email_account_routes import build_email_account_router
 from .sessions import (
@@ -573,7 +574,7 @@ def create_app(
         return await access.list_repositories(page)
 
     register_routes(app)
-    app.include_router(build_artifact_router())
+    app.include_router(build_artifact_router(runtime_settings_for_app=runtime_settings_for_app))
     app.include_router(
         build_github_app_router(
             runtime_settings_for_app=runtime_settings_for_app,
@@ -2100,7 +2101,14 @@ def register_routes(app: FastAPI) -> None:
             app=request.app,
             capture_source=data["cdn_enabled"],
             resolve_version_timestamp=True,
+            require_metadata_response=not data["cdn_enabled"],
         )
+        has_root_main_py = fetched_metadata.pop("_has_root_main_py", None)
+        if not data["cdn_enabled"] and settings.github_metadata_sync_enabled:
+            try:
+                _require_root_main_py(has_root_main_py)
+            except GithubMetadataError as exc:
+                raise error(exc.status_code, exc.message) from exc
         if explicit_category_submitted:
             fetched_metadata.pop("category", None)
         elif existing and has_market_category_override(existing):
@@ -2421,6 +2429,7 @@ def register_routes(app: FastAPI) -> None:
                 ),
                 resolve_version_timestamp=repo_changed,
             )
+            fetched_metadata.pop("_has_root_main_py", None)
             if category_in_patch or has_market_category_override(plugin):
                 fetched_metadata.pop("category", None)
             elif "category" in fetched_metadata:
@@ -3789,8 +3798,8 @@ def settings_with_runtime_config(settings: Settings, runtime_config: dict[str, s
             runtime_config.get("PLUGIN_AUTO_APPROVE_ENABLED"),
             settings.plugin_auto_approve_enabled,
         ),
-        max_plugin_tags=clamp_max_plugin_tags(
-            parse_int(runtime_config.get("MAX_PLUGIN_TAGS"), settings.max_plugin_tags)
+        max_plugin_tags=plugin_tag_limit(
+            runtime_config.get("MAX_PLUGIN_TAGS"), settings.max_plugin_tags
         ),
         email_provider=normalize_email_provider(
             runtime_config.get("EMAIL_PROVIDER", settings.email_provider)
@@ -5379,6 +5388,7 @@ async def refresh_plugin_github_metadata_for_plugin(
         return plugin
     repo_version = str(metadata.pop("version", "") or "").strip()
     source_target = metadata.pop("_review_source", None)
+    metadata.pop("_has_root_main_py", None)
     observation = (
         CdnObservation(plugin["repo"], cdn_generation(plugin), repo_version, source_target)
         if repo_version and capture_source
@@ -5430,6 +5440,7 @@ async def safe_fetch_plugin_github_metadata(
     previous_version: str = "",
     calibrated_version: str = "",
     resolve_version_timestamp: bool = False,
+    require_metadata_response: bool = False,
 ) -> dict[str, Any]:
     try:
         return await fetch_plugin_github_metadata(
@@ -5443,6 +5454,7 @@ async def safe_fetch_plugin_github_metadata(
             previous_version=previous_version,
             calibrated_version=calibrated_version,
             resolve_version_timestamp=resolve_version_timestamp,
+            require_metadata_response=require_metadata_response,
         )
     except GithubMetadataError:
         return {}
@@ -5968,6 +5980,21 @@ async def fetch_plugin_releases(
         return items
 
 
+MISSING_ROOT_MAIN_MESSAGE = "仓库根目录缺少 main.py，请补齐插件入口文件后重试"
+ROOT_MAIN_UNAVAILABLE_MESSAGE = "无法校验仓库根目录入口文件 main.py，请稍后重试"
+
+
+def _require_root_main_py(has_main: bool | None) -> None:
+    if has_main is False:
+        raise GithubMetadataError(MISSING_ROOT_MAIN_MESSAGE, 400)
+    if has_main is not True:
+        raise GithubMetadataError(ROOT_MAIN_UNAVAILABLE_MESSAGE, 502)
+
+
+def _has_root_main_py(entries: list[dict[str, Any]]) -> bool:
+    return any(entry.get("type") == "file" and entry.get("name") == "main.py" for entry in entries)
+
+
 async def fetch_plugin_submission_metadata_preview(
     repo: str,
     settings: Settings,
@@ -5977,48 +6004,22 @@ async def fetch_plugin_submission_metadata_preview(
     app: FastAPI | None = None,
 ) -> dict[str, Any]:
     ref = validate_git_repo(repo)
-    if ref.provider in THIRD_PARTY_PROVIDERS:
-        preview = build_plugin_submission_metadata_preview(
-            ref.owner,
-            ref.repo_name,
-            settings=settings,
-            repo_url=ref.repo_url,
+    metadata = None
+    has_main = None
+    if settings.github_metadata_sync_enabled and ref.provider in THIRD_PARTY_PROVIDERS:
+        adapter = _git_adapter_for(app, settings, ref.provider)
+        access_token = await _optional_provider_access_token(
+            store, settings, user, ref.provider, adapter
         )
-        if settings.github_metadata_sync_enabled:
-            adapter = _git_adapter_for(app, settings, ref.provider)
-            access_token = await _optional_provider_access_token(
-                store, settings, user, ref.provider, adapter
-            )
-            try:
-                metadata = await adapter.fetch_repository_metadata(ref, access_token=access_token)
-            except GitSourceError as exc:
-                raise GithubMetadataError(exc.message, exc.status_code) from exc
-            preview = build_plugin_submission_metadata_preview(
-                ref.owner,
-                ref.repo_name,
-                metadata=metadata,
-                settings=settings,
-                repo_url=ref.repo_url,
-            )
-        if strict:
-            required_fields = {
-                "name": "插件名",
-                "desc": "插件简介",
-                "author": "作者",
-                "repo": "仓库地址",
-            }
-            missing = [label for field, label in required_fields.items() if not preview.get(field)]
-            if missing:
-                raise GithubMetadataError(
-                    f"元数据缺少必填字段：{'、'.join(missing)}，请完善 metadata.yaml 后重试",
-                    400,
-                )
-        return preview
-
-    owner = ref.owner
-    repo_name = ref.repo_name
-    preview = build_plugin_submission_metadata_preview(owner, repo_name, settings=settings)
-    if settings.github_metadata_sync_enabled:
+        try:
+            metadata = await adapter.fetch_repository_metadata(ref, access_token=access_token)
+        except GitSourceError as exc:
+            raise GithubMetadataError(exc.message, exc.status_code) from exc
+        except ValueError as exc:
+            raise GithubMetadataError("无法读取仓库元数据，请稍后重试", 502) from exc
+        has_main = metadata.get("_has_root_main_py")
+    elif settings.github_metadata_sync_enabled:
+        owner, repo_name = ref.owner, ref.repo_name
         runtime_config = await load_system_options(store) if store else {}
         token_statuses = parse_github_api_token_statuses(
             runtime_config.get("GITHUB_API_TOKEN_STATUS", "")
@@ -6039,16 +6040,33 @@ async def fetch_plugin_submission_metadata_preview(
                 metadata = await fetch_github_plugin_metadata_files(
                     client, owner, repo_name, headers, store=status_store
                 )
-        except httpx.HTTPError as exc:
+                root_entries = None
+                # Avoid a second request for incomplete form prefills.
+                if strict or all((metadata or {}).get(key) for key in ("name", "author", "desc")):
+                    try:
+                        root_entries = await fetch_github_repo_directory(
+                            client, owner, repo_name, "", headers, store=status_store
+                        )
+                    except (httpx.HTTPError, GithubMetadataError, ValueError) as exc:
+                        LOGGER.info(
+                            "GitHub root directory unavailable for %s/%s: %s",
+                            owner,
+                            repo_name,
+                            type(exc).__name__,
+                        )
+        except (httpx.HTTPError, ValueError) as exc:
             raise GithubMetadataError("GitHub metadata fetch failed", 502) from exc
-        preview = build_plugin_submission_metadata_preview(
-            owner,
-            repo_name,
-            metadata=metadata,
-            settings=settings,
-        )
+        if root_entries is not None:
+            has_main = _has_root_main_py(root_entries)
 
+    preview = build_plugin_submission_metadata_preview(
+        ref.owner, ref.repo_name, metadata=metadata, settings=settings, repo_url=ref.repo_url
+    )
+    if not strict and isinstance(has_main, bool):
+        preview["has_root_main_py"] = has_main
     if strict:
+        if settings.github_metadata_sync_enabled:
+            _require_root_main_py(has_main)
         required_fields = {
             "name": "插件名",
             "desc": "插件简介",
@@ -6092,6 +6110,7 @@ async def fetch_plugin_github_metadata(
     previous_version: str = "",
     calibrated_version: str = "",
     resolve_version_timestamp: bool = False,
+    require_metadata_response: bool = False,
 ) -> dict[str, Any]:
     if not settings.github_metadata_sync_enabled:
         return {}
@@ -6121,6 +6140,8 @@ async def fetch_plugin_github_metadata(
             )
         except GitSourceError as exc:
             raise GithubMetadataError(exc.message, exc.status_code) from exc
+        except ValueError as exc:
+            raise GithubMetadataError("无法读取仓库元数据，请稍后重试", 502) from exc
         if not raw_meta:
             return {}
         metadata_filename = str(raw_meta.get("_metadata_filename") or "")
@@ -6130,6 +6151,7 @@ async def fetch_plugin_github_metadata(
             "updated_at": str(raw_meta.get("updated_at") or ""),
             "repo_provider": ref.provider,
             "normalized_repo": ref.normalized_repo,
+            "_has_root_main_py": raw_meta.get("_has_root_main_py"),
         }
         if target and target.repo_external_id == str(raw_meta.get("repo_external_id") or ""):
             payload["_review_source"] = target
@@ -6223,6 +6245,8 @@ async def fetch_plugin_github_metadata(
                 ref=metadata_ref,
             )
             metadata_ready = metadata_files is not None
+            if require_metadata_response and not metadata_ready:
+                raise GithubMetadataError("无法读取仓库元数据，请稍后重试", 502)
             metadata = metadata_files or {}
             review_source = None
             if capture_source and metadata.get("version"):
@@ -6239,6 +6263,7 @@ async def fetch_plugin_github_metadata(
             )
             root_updates: dict[str, Any] = {}
             if root_entries is not None:
+                root_updates["_has_root_main_py"] = _has_root_main_py(root_entries)
                 root_updates["logo"] = github_root_file_raw_url(
                     owner,
                     repo_name,
@@ -6314,7 +6339,7 @@ async def fetch_plugin_github_metadata(
                     target_ref=metadata_ref or default_branch,
                     store=status_store,
                 )
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, ValueError) as exc:
         raise GithubMetadataError("GitHub metadata fetch failed", 502) from exc
     payload: dict[str, Any] = {
         "stars": int(repository.get("stargazers_count") or 0),
@@ -6650,10 +6675,13 @@ async def fetch_github_repo_directory(
         return []
     if response.status_code != 200:
         return None
-    data = response.json()
+    try:
+        data = response.json()
+    except ValueError:
+        return None
     if not isinstance(data, list):
         return [] if not_found_as_empty else None
-    return [entry for entry in data if isinstance(entry, dict)]
+    return data if all(isinstance(entry, dict) for entry in data) else None
 
 
 def github_raw_file_url(owner: str, repo: str, default_branch: str, filename: str) -> str:
@@ -7773,8 +7801,8 @@ def build_market_settings(settings: Settings, runtime_config: dict[str, str]) ->
             runtime_config.get("PLUGIN_AUTO_APPROVE_ENABLED"),
             settings.plugin_auto_approve_enabled,
         ),
-        "max_plugin_tags": clamp_max_plugin_tags(
-            parse_int(runtime_config.get("MAX_PLUGIN_TAGS"), settings.max_plugin_tags)
+        "max_plugin_tags": plugin_tag_limit(
+            runtime_config.get("MAX_PLUGIN_TAGS"), settings.max_plugin_tags
         ),
         "api_token": runtime_config.get("GITHUB_API_TOKEN", settings.github_api_token),
         "api_token_status": runtime_config.get("GITHUB_API_TOKEN_STATUS", ""),

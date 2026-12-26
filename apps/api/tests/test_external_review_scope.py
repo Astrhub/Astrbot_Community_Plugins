@@ -384,6 +384,7 @@ async def _base_and_current() -> tuple[Any, dict[str, Any], dict[str, Any]]:
             "type": "precheck",
             "status": "succeeded",
             "tool_name": "precheck",
+            "ruleset_version": "precheck-v3",
             "tool_version": "precheck-v2",
             "policy_version_id": policy["id"],
             "coverage": {"outcome": "completed", "stage_name": "precheck"},

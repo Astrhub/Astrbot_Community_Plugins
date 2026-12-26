@@ -18,6 +18,7 @@ from ..cdn import (
     cdn_whitelist,
     store_call,
 )
+from ..config import DEFAULT_ARTIFACT_MAX_FILES
 from ..downloads import build_package_download_url
 from .archive import (
     PrecheckError,
@@ -66,6 +67,7 @@ class ArtifactService:
         storage: ArtifactStorage,
         github: GithubSourceClient,
         max_upload_bytes: int,
+        max_files: int = DEFAULT_ARTIFACT_MAX_FILES,
         content_limits: ArtifactContentLimits | None = None,
         comment_limits: ReviewCommentLimits | None = None,
         history_limits: ReviewHistoryLimits | None = None,
@@ -74,6 +76,7 @@ class ArtifactService:
         self.storage = storage
         self.github = github
         self.max_upload_bytes = max_upload_bytes
+        self.max_files = max_files
         self.content = ArtifactContentService(repository, storage, content_limits)
         self.comments = ReviewCommentService(repository, self.content, comment_limits)
         self.history = ReviewHistoryService(repository, history_limits)
@@ -778,7 +781,9 @@ class ArtifactService:
             stored = await self.storage.download_quarantine(key, path)
             if stored.sha256 != archive_sha256:
                 raise PrecheckError("sha256_mismatch", "隔离包摘要与下载内容不一致")
-            return await asyncio.to_thread(read_package_version, path, expected_repo=repo)
+            return await asyncio.to_thread(
+                read_package_version, path, expected_repo=repo, max_files=self.max_files
+            )
 
     async def _submission_proof(
         self, plugin: Mapping[str, Any], user: Mapping[str, Any]

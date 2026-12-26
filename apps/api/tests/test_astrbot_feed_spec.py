@@ -122,6 +122,7 @@ def test_plugins_json_follows_astrbot_2026_06_27_schema_and_stable_md5(monkeypat
                     200,
                     [
                         {"name": "metadata.yaml", "type": "file"},
+                        {"name": "main.py", "type": "file"},
                         {"name": "README.md", "type": "file"},
                         {"name": "CHANGELOG.md", "type": "file"},
                         {"name": "logo.png", "type": "file"},
@@ -283,7 +284,10 @@ def test_github_sync_clears_removed_readme_changelog_logo_and_i18n(monkeypatch) 
                     200, {"content": base64.b64encode(text.encode()).decode("ascii")}
                 )
             if url.endswith("/contents"):
-                items = [{"name": "metadata.yaml", "type": "file"}]
+                items = [
+                    {"name": "metadata.yaml", "type": "file"},
+                    {"name": "main.py", "type": "file"},
+                ]
                 if has_optional_files["enabled"]:
                     items.extend(
                         [
@@ -519,6 +523,7 @@ def test_github_sync_preserves_i18n_on_transient_errors_and_skips_deep_json(monk
                     200,
                     [
                         {"name": "metadata.yaml", "type": "file"},
+                        {"name": "main.py", "type": "file"},
                         {"name": ".astrbot-plugin", "type": "dir"},
                     ],
                 )
@@ -669,7 +674,13 @@ def test_github_sync_publishes_and_clears_plugin_credits(monkeypatch) -> None:
                     {"content": base64.b64encode(yaml_text["value"].encode()).decode("ascii")},
                 )
             if url.endswith("/contents"):
-                return FakeResponse(200, [{"name": "metadata.yaml", "type": "file"}])
+                return FakeResponse(
+                    200,
+                    [
+                        {"name": "metadata.yaml", "type": "file"},
+                        {"name": "main.py", "type": "file"},
+                    ],
+                )
             return FakeResponse(404, {})
 
     monkeypatch.setattr(main_module.httpx, "AsyncClient", FakeAsyncClient)

@@ -34,6 +34,7 @@ DEFAULT_ARTIFACT_LOCAL_ROOT = "/var/lib/astrbot-market/artifacts"
 DEFAULT_ARTIFACT_MAX_UPLOAD_BYTES = 32 * 1024 * 1024
 DEFAULT_ARTIFACT_MAX_UNPACKED_BYTES = 128 * 1024 * 1024
 DEFAULT_ARTIFACT_MAX_FILE_BYTES = 8 * 1024 * 1024
+DEFAULT_ARTIFACT_MAX_FILES = 2000
 DEFAULT_SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 7
 DEFAULT_TRUSTED_SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 365
 MAX_COOKIE_MAX_AGE_SECONDS = 60 * 60 * 24 * 400
@@ -357,6 +358,9 @@ class ArtifactSettings:
     review: ArtifactReviewSettings
     review_maintenance: bool = False
     external_review: ExternalReviewSettings = field(default_factory=ExternalReviewSettings)
+    zip_precheck_rpm: int = 12
+    zip_submission_rpm: int = 6
+    zip_max_pending_plugins_per_user: int = 5
 
     def validation_errors(self, database_url: str) -> tuple[str, ...]:
         if not self.enabled:
@@ -644,7 +648,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         market_comments_enabled=_bool(merged.get("MARKET_COMMENTS_ENABLED"), default=True),
         market_likes_enabled=_bool(merged.get("MARKET_LIKES_ENABLED"), default=True),
         plugin_auto_approve_enabled=_bool(merged.get("PLUGIN_AUTO_APPROVE_ENABLED")),
-        max_plugin_tags=_bounded_int(merged.get("MAX_PLUGIN_TAGS"), 8, 1, 50),
+        max_plugin_tags=plugin_tag_limit(merged.get("MAX_PLUGIN_TAGS")),
         email_provider=_email_provider(merged.get("EMAIL_PROVIDER", DEFAULT_EMAIL_PROVIDER)),
         smtp_host=merged.get("SMTP_HOST", ""),
         smtp_port=_int(merged.get("SMTP_PORT"), 587),
@@ -722,10 +726,15 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
                 1,
                 _int(merged.get("ARTIFACT_MAX_FILE_BYTES"), DEFAULT_ARTIFACT_MAX_FILE_BYTES),
             ),
-            max_files=max(1, _int(merged.get("ARTIFACT_MAX_FILES"), 2000)),
+            max_files=max(1, _int(merged.get("ARTIFACT_MAX_FILES"), DEFAULT_ARTIFACT_MAX_FILES)),
             max_compression_ratio=max(1, _int(merged.get("ARTIFACT_MAX_COMPRESSION_RATIO"), 100)),
             max_path_depth=max(1, _int(merged.get("ARTIFACT_MAX_PATH_DEPTH"), 16)),
             submission_rpm=max(0, _int(merged.get("ARTIFACT_SUBMISSION_RPM"), 6)),
+            zip_precheck_rpm=max(0, _int(merged.get("ZIP_PRECHECK_RPM"), 12)),
+            zip_submission_rpm=max(0, _int(merged.get("ZIP_SUBMISSION_RPM"), 6)),
+            zip_max_pending_plugins_per_user=max(
+                0, _int(merged.get("ZIP_MAX_PENDING_PLUGINS_PER_USER"), 5)
+            ),
             job_lease_seconds=max(30, _int(merged.get("ARTIFACT_JOB_LEASE_SECONDS"), 300)),
             worker_poll_seconds=max(1, _int(merged.get("ARTIFACT_WORKER_POLL_SECONDS"), 2)),
             quarantine_retention_days=max(
@@ -1219,6 +1228,10 @@ def _int(value: str | None, default: int) -> int:
         return int(value or default)
     except ValueError:
         return default
+
+
+def plugin_tag_limit(value: str | None, default: int = 8) -> int:
+    return _bounded_int(value, default, 1, 50)
 
 
 def _bounded_int(value: str | None, default: int, minimum: int, maximum: int) -> int:
