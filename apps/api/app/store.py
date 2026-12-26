@@ -1362,7 +1362,7 @@ class InMemoryMarketStore(app_grants.MemoryGithubAppStore, plugin_grants.MemoryP
                         plugin.update(zip_patch, version_updated_at=now)
                         if plugin["status"] == "pending":
                             plugin.update(status="listed", listed_at=now)
-                            pending = self._complete_pending_submissions(plugin_id, "listed")
+                            pending.extend(self._complete_pending_submissions(plugin_id, "listed"))
             except BaseException:
                 plugin.clear()
                 plugin.update(original)
