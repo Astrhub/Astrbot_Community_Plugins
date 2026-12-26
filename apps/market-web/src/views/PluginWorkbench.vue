@@ -30,6 +30,8 @@ import {
   WorkspaceReceiptError,
 } from "@/stores/reviewWorkspace";
 import { usePluginStore } from "@/stores/plugins";
+import { useSiteStore } from "@/stores/site";
+import { resolveMaxPluginTags } from "@/schemas/site";
 import { useAuthStore } from "@/stores/auth";
 import { useReviewPolicyStore } from "@/stores/reviewPolicy";
 import type { Plugin } from "@/types";
@@ -105,14 +107,10 @@ const {
 } = storeToRefs(policyStore);
 
 const myPlugins = shallowRef<Plugin[]>([]);
-const managedPluginIds = computed(() => {
-  const ids = new Set<string>();
-  for (const item of myPlugins.value) {
-    if (item.id != null && String(item.id)) ids.add(String(item.id));
-    if (item.name) ids.add(item.name);
-  }
-  return Array.from(ids);
-});
+const managedPluginIds = computed(() => myPlugins.value.map((plugin) => String(plugin.id)));
+const siteStore = useSiteStore();
+const maxPluginTags = computed(() => resolveMaxPluginTags(siteStore.siteConfig.market));
+const uploadFailure = shallowRef<{ pluginId: string; error: unknown } | null>(null);
 const initialized = shallowRef(false);
 let disposed = false;
 let selectedLoadSeq = 0;
@@ -186,6 +184,11 @@ const commandBusy = computed(
     loadingContext.value ||
     selectedArtifact.value?.id !== selectedId.value,
 );
+const selectedRereviewPlugin = computed(() => {
+  const artifact = selectedArtifact.value;
+  if (!artifact) return null;
+  return myPlugins.value.find((plugin) => String(plugin.id) === String(artifact.plugin_id)) || null;
+});
 const supersedesArtifact = computed(() => {
   const artifact = detail.value?.artifact;
   return !isAdmin.value && artifact?.review_status === "changes_requested" ? artifact : null;
@@ -680,18 +683,23 @@ async function submitUpload(payload: {
   file: File;
   supersedesArtifactId: string;
 }): Promise<void> {
+  const epoch = authStore.authEpoch;
+  uploadFailure.value = null;
   try {
     const artifact = await artifactStore.submitUpload(
       payload.pluginId,
       payload.file,
       payload.supersedesArtifactId,
     );
+    if (disposed || epoch !== authStore.authEpoch) return;
     message.success(
       payload.supersedesArtifactId ? "修订版已创建并进入隔离队列" : "插件包已进入隔离队列",
     );
     await refreshList();
     if (!disposed) await reviewRoute.setArtifact(artifact.id);
   } catch (error) {
+    if (disposed || epoch !== authStore.authEpoch) return;
+    uploadFailure.value = { pluginId: payload.pluginId, error };
     if (error instanceof ArtifactReceiptError) {
       message.warning(error.message);
       await refreshList({ selectFirst: false });
@@ -988,11 +996,9 @@ watch(
   },
 );
 
-let portfolioLoaded = false;
 async function loadManagedPlugins(): Promise<void> {
   const epoch = authStore.authEpoch;
   const userId = currentUser.value?.id;
-  portfolioLoaded = true;
   try {
     const owned = await pluginStore.loadMyPlugins();
     if (disposed || epoch !== authStore.authEpoch || userId !== currentUser.value?.id) return;
@@ -1003,7 +1009,6 @@ async function loadManagedPlugins(): Promise<void> {
     ];
   } catch (error) {
     if (!disposed && epoch === authStore.authEpoch && userId === currentUser.value?.id) {
-      portfolioLoaded = false;
       message.error(errorMessage(error, "加载协管插件失败"));
     }
   }
@@ -1013,7 +1018,7 @@ watch(
   [() => currentUser.value?.id, () => authStore.authEpoch],
   () => {
     myPlugins.value = [];
-    portfolioLoaded = false;
+    uploadFailure.value = null;
     selectedLoadSeq += 1;
     workspaceStore.resetForArtifact("");
   },
@@ -1021,21 +1026,10 @@ watch(
 );
 watch([() => currentUser.value?.id, () => authStore.authEpoch], () => {
   if (!initialized.value || !currentUser.value) return;
+  void loadManagedPlugins();
   void refreshList();
   if (!policyMode.value && selectedId.value) void loadSelected(selectedId.value);
 });
-watch(
-  [selectedArtifact, () => currentUser.value?.id, initialized, isAdmin, () => authStore.authEpoch],
-  ([artifact, userId, ready, admin]) => {
-    if (!ready || !userId || portfolioLoaded) return;
-    if (
-      !admin ||
-      (artifact?.publication_status === "unpublished" && artifact.owner_user_id !== String(userId))
-    ) {
-      void loadManagedPlugins();
-    }
-  },
-);
 
 onMounted(async () => {
   await authStore.loadCurrentUser();
@@ -1044,7 +1038,7 @@ onMounted(async () => {
     await reviewRoute.setView("summary");
     if (disposed) return;
   }
-  if (!isAdmin.value) await loadManagedPlugins();
+  await loadManagedPlugins();
   if (disposed || !currentUser.value) return;
   initialized.value = true;
   await refreshAll({ progress: false });
@@ -1055,7 +1049,6 @@ onBeforeUnmount(() => {
   initialized.value = false;
   selectedLoadSeq += 1;
   myPlugins.value = [];
-  portfolioLoaded = false;
   artifactStore.clearDetail();
   artifactStore.resetQueue();
   workspaceStore.resetForArtifact("");
@@ -1101,10 +1094,12 @@ onBeforeUnmount(() => {
       />
     </template>
 
-    <template v-if="!isAdmin && selection.view === 'summary'" #submission>
+    <template v-if="selection.view === 'summary' && (!isAdmin || myPlugins.length)" #submission>
       <div ref="submissionSection">
         <ArtifactSubmissionPanel
           :plugins="myPlugins"
+          :max-plugin-tags="maxPluginTags"
+          :upload-failure="uploadFailure"
           :submitting="submitting"
           :supersedes-artifact="supersedesArtifact"
           @upload="submitUpload"
@@ -1199,6 +1194,8 @@ onBeforeUnmount(() => {
     <template v-if="selection.view !== 'policy'" #thread>
       <AuthorRereviewPanel
         :artifact="selectedArtifact?.id === selectedId ? selectedArtifact : null"
+        :plugin="selectedRereviewPlugin"
+        :max-plugin-tags="maxPluginTags"
         :user-id="currentUser?.id"
         :managed-plugin-ids="managedPluginIds"
         :busy="commandBusy"

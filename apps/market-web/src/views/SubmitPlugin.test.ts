@@ -1283,4 +1283,44 @@ describe("SubmitPlugin repository selection", () => {
     expect(wrapper.find(".cdn-whitelist-switch").exists()).toBe(false);
     wrapper.unmount();
   });
+  it("shows the ZIP flow for a verified user with only ZIP permission", async () => {
+    const context = setup();
+    routeState.query = { mode: "zip" };
+    context.authStore.currentUser = {
+      id: "zip-user",
+      email: "zip@example.com",
+      email_verified: true,
+      can_submit_plugin: false,
+      can_submit_zip_plugin: true,
+    } as never;
+    const wrapper = context.mount();
+    await flushPromises();
+
+    expect(wrapper.text()).toContain("ZIP 插件包预检");
+    expect(wrapper.text()).not.toContain("需要开发者登录");
+    expect(wrapper.get('.n-tabs-tab.n-tabs-tab--active[data-name="zip"]').text()).toContain(
+      "上传 ZIP 发布",
+    );
+    wrapper.unmount();
+  });
+
+  it("links an unverified ZIP publisher to settings without requiring Git OAuth", async () => {
+    const context = setup();
+    routeState.query = { mode: "zip" };
+    context.authStore.currentUser = {
+      id: "zip-user",
+      email: "zip@example.com",
+      email_verified: false,
+      can_submit_plugin: false,
+      can_submit_zip_plugin: false,
+    } as never;
+    const wrapper = context.mount();
+    await flushPromises();
+
+    expect(wrapper.get('router-link[to="/settings/personal"]').text()).toContain(
+      "前往设置验证邮箱",
+    );
+    expect(wrapper.text()).not.toContain("连接 GitHub");
+    wrapper.unmount();
+  });
 });

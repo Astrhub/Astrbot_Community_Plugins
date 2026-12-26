@@ -53,6 +53,7 @@ const showUnlistModal = shallowRef(false);
 const unlistReason = shallowRef("");
 const displayName = computed(() => props.plugin.display_name || props.plugin.name);
 const detailPath = computed(() => pluginDetailPath(props.plugin));
+const isZipHosted = computed(() => props.plugin.hosting_mode === "zip");
 const publisherHandle = computed(() => pluginPublisherHandle(props.plugin));
 const publisherProfilePath = computed(() => pluginPublisherPath(publisherHandle.value));
 const formattedVersion = computed(() => {
@@ -157,6 +158,7 @@ async function unlistPlugin(): Promise<void> {
         <div class="plugin-title-row">
           <h2 class="plugin-name">{{ displayName }}</h2>
           <span v-if="isNew" class="new-badge" aria-label="新发布插件">NEW</span>
+          <span v-if="isZipHosted" class="zip-hosted-badge">ZIP 托管</span>
           <slot name="title-extra" />
         </div>
         <p class="version-author">
@@ -224,7 +226,7 @@ async function unlistPlugin(): Promise<void> {
       </div>
 
       <div class="plugin-actions" aria-label="插件快捷操作">
-        <n-tooltip trigger="hover" placement="top">
+        <n-tooltip v-if="!isZipHosted && plugin.repo" trigger="hover" placement="top">
           <template #trigger>
             <n-button
               quaternary
@@ -387,6 +389,16 @@ async function unlistPlugin(): Promise<void> {
   flex: 0 0 auto;
   padding: 2px 7px;
   color: var(--metric-like);
+  font-size: 9px;
+  font-weight: 750;
+  line-height: 1.3;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+}
+.zip-hosted-badge {
+  flex: 0 0 auto;
+  padding: 2px 7px;
+  color: var(--primary-color);
   font-size: 9px;
   font-weight: 750;
   line-height: 1.3;

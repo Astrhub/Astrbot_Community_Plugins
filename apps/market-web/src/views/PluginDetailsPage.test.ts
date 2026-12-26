@@ -9,6 +9,7 @@ import PluginDetailsPage from "./PluginDetailsPage.vue";
 import { useSeo } from "@/composables/useSeo";
 import { useAuthStore } from "@/stores/auth";
 import { useSiteStore } from "@/stores/site";
+import { usePluginStore } from "@/stores/plugins";
 import type { PluginChangelogDocument, PluginDetail, PluginVersionsResponse, User } from "@/types";
 
 const confirmExternalOpenMock = vi.fn();
@@ -161,7 +162,13 @@ function requestPathname(input: RequestInfo | URL): string {
 
 async function mountPluginDetailsPage(
   pluginOverrides: Partial<PluginDetail> = {},
-  options: { currentUser?: User | null; initialQuery?: string; attachTo?: HTMLElement } = {},
+  options: {
+    currentUser?: User | null;
+    initialQuery?: string;
+    attachTo?: HTMLElement;
+    readme?: string;
+    apiBaseUrl?: string;
+  } = {},
 ) {
   confirmExternalOpenMock.mockReset();
   const payload: PluginDetail = {
@@ -180,6 +187,14 @@ async function mountPluginDetailsPage(
       if (pathname === expectedPath || pathname === `/v1/plugins/${payload.id}`) {
         return new Response(JSON.stringify(payload), { status: 200 });
       }
+      if (pathname === `/v1/plugins/${payload.id}/readme`) {
+        return Response.json({
+          content: options.readme ?? "# 插件说明",
+          source_url: "",
+          fetched_at: "",
+          cached: true,
+        });
+      }
       if (pathname === `/v1/plugins/${payload.id}/changelog`) {
         return new Response(JSON.stringify(changelogFixture), { status: 200 });
       }
@@ -196,6 +211,8 @@ async function mountPluginDetailsPage(
   const pinia = createPinia();
   setActivePinia(pinia);
   const store = useAuthStore();
+  vi.spyOn(store, "loadCurrentUser").mockResolvedValue();
+  usePluginStore().apiBaseUrl = options.apiBaseUrl ?? "";
   const siteStore = useSiteStore();
   siteStore.siteConfig.web_url = "https://market.example";
   if (options.currentUser !== undefined) {
@@ -242,14 +259,6 @@ async function mountPluginDetailsPage(
       stubs: {
         AppHeader: { template: "<header data-testid='app-header' />" },
         AppFooter: { template: "<footer data-testid='app-footer' />" },
-        PluginDetails: {
-          props: ["embedded", "showComments", "showHeading", "plugin"],
-          emits: ["updated"],
-          template: `
-            <div data-testid="plugin-details-embedded" />
-            <div data-testid="plugin-details-refresh-modal" />
-          `,
-        },
         PluginComment: { template: "<div data-testid='plugin-comment-tab' />" },
       },
     },
@@ -315,6 +324,79 @@ describe("PluginDetailsPage", () => {
     expect(wrapper.find(".plugin-fact-plain").text()).toBe("Dave");
 
     wrapper.unmount();
+  });
+
+  it("keeps Git README previews scoped to the registered repository", async () => {
+    const { wrapper, requestedPaths } = await mountPluginDetailsPage(
+      {},
+      { readme: "[文档](docs/guide.md)\n\n~~~js\nfoo()\n~~~" },
+    );
+    onTestFinished(() => wrapper.unmount());
+    await vi.waitFor(() => expect(wrapper.find(".markdown-content a").exists()).toBe(true));
+    expect(wrapper.text()).toContain("刷新缓存");
+    expect(wrapper.get(".markdown-copy-code").text()).toBe("复制");
+    await wrapper.get(".markdown-content a").trigger("click");
+    await flushPromises();
+    expect(requestedPaths).toContain(
+      "/repos/AliceGH/astrbot_plugin_weather/contents/docs/guide.md",
+    );
+  });
+  it("renders ZIP hosting without Git actions", async () => {
+    const { wrapper, requestedPaths, store } = await mountPluginDetailsPage(
+      {
+        hosting_mode: "zip",
+        repo: "",
+        cdn_enabled: true,
+        logo: "/v1/plugins/plugin-weather/logo",
+      },
+      {
+        currentUser: { id: "admin", role: "admin" },
+        apiBaseUrl: "https://api.example",
+        readme: `# 纯 ZIP 说明
+
+<style>body{display:none}</style>
+
+<form><input><button>假按钮</button><textarea>输入</textarea><select></select></form>
+
+<iframe src="relative"></iframe>
+
+<p style="color:red" data-readme-owner="fake">正文</p>
+
+![相对图](./logo.png) [相对链接](/docs/info)
+
+<a href="https://example.org/docs" data-readme-internal="true" data-readme-kind="file" data-readme-raw-url="https://example.org/fake">外链</a>
+
+![远程图](https://example.org/logo.png)`,
+      },
+    );
+    onTestFinished(() => wrapper.unmount());
+
+    await vi.waitFor(() => expect(wrapper.get(".markdown-content h2").text()).toBe("纯 ZIP 说明"));
+    const md = wrapper.get(".markdown-content");
+    expect(store.currentUser?.role).toBe("admin");
+    expect(wrapper.findAll("h1")).toHaveLength(1);
+    expect(md.find("style, [style], form, input, button, textarea, select, iframe").exists()).toBe(
+      false,
+    );
+    expect(md.html()).not.toContain("data-readme-");
+    expect(md.findAll("img").map((img) => img.attributes("src"))).toEqual([
+      "https://example.org/logo.png",
+    ]);
+    expect(md.findAll("a[href]").map((link) => link.attributes("href"))).toEqual([
+      "https://example.org/docs",
+    ]);
+    await md.get("a[href]").trigger("click");
+    expect(confirmExternalOpenMock).toHaveBeenCalledWith("https://example.org/docs");
+    expect(wrapper.text()).not.toContain("刷新缓存");
+    expect(requestedPaths.filter((path) => path.includes("/readme"))).toEqual([
+      "/v1/plugins/plugin-weather/readme",
+    ]);
+    expect(wrapper.get(".plugin-hero__logo").attributes("src")).toBe(
+      "https://api.example/v1/plugins/plugin-weather/logo",
+    );
+    expect(wrapper.text()).toContain("ZIP 托管");
+    expect(wrapper.find('[data-testid="hero-repo-button"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="refresh-metadata-button"]').exists()).toBe(false);
   });
 
   it("keeps a report draft after network and quota errors, then shows only the server receipt", async () => {
@@ -497,7 +579,7 @@ describe("PluginDetailsPage", () => {
     );
     onTestFinished(() => wrapper.unmount());
 
-    const readmeSelector = '[data-testid="plugin-details-embedded"]';
+    const readmeSelector = ".plugin-details--embedded";
     const initialReadme = wrapper.get(readmeSelector).element;
     function expectReadmeVisible(visible: boolean) {
       const readme = wrapper.get(readmeSelector);

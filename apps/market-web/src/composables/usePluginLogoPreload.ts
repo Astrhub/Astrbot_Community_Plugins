@@ -2,7 +2,7 @@ import { onUnmounted, watch, type ComputedRef } from "vue";
 import type { Plugin } from "../types";
 import { resolvePluginLogoUrl } from "../utils/github";
 
-export function usePluginLogoPreload(plugins: ComputedRef<Plugin[]>): void {
+export function usePluginLogoPreload(plugins: ComputedRef<Plugin[]>, apiBaseUrl: string): void {
   const seen = new Set<string>();
   const pending = new Set<HTMLImageElement>();
   let queue: string[] = [];
@@ -36,9 +36,9 @@ export function usePluginLogoPreload(plugins: ComputedRef<Plugin[]>): void {
       if (connection?.saveData || ["slow-2g", "2g"].includes(connection?.effectiveType || ""))
         return;
       // Only warm a small upcoming batch. Default local images are shared and need no prefetch.
-      queue = [...new Set(items.slice(0, 6).map((plugin) => resolvePluginLogoUrl(plugin)))].filter(
-        (url) => /^https?:\/\//.test(url) && !seen.has(url),
-      );
+      queue = [
+        ...new Set(items.slice(0, 6).map((plugin) => resolvePluginLogoUrl(plugin, apiBaseUrl))),
+      ].filter((url) => /^https?:\/\//.test(url) && !seen.has(url));
       pump();
     },
     { immediate: true },

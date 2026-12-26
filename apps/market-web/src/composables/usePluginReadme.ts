@@ -26,7 +26,8 @@ export function usePluginReadme(pluginInput: MaybeRefOrGetter<Plugin | null | un
 
   async function load(options: LoadPluginReadmeOptions = {}): Promise<PluginReadmeDocument> {
     const plugin = toValue(pluginInput);
-    if (!plugin?.id || !plugin.repo) throw new Error("插件仓库信息不完整");
+    const isZipHosted = plugin?.hosting_mode === "zip";
+    if (!plugin?.id || (!plugin.repo && !isZipHosted)) throw new Error("插件仓库信息不完整");
     const path = String(options.path || "").trim();
     loading.value = true;
     error.value = null;
@@ -34,17 +35,19 @@ export function usePluginReadme(pluginInput: MaybeRefOrGetter<Plugin | null | un
       let result: PluginReadmeDocument;
       try {
         const cached = await store.loadPluginReadme(plugin.id, path, {
-          refresh: options.refresh,
+          refresh: isZipHosted ? false : options.refresh,
         });
         result = {
           ...cached,
-          context: readmeContextFromSource(cached.source_url, plugin.repo, path),
+          context: isZipHosted
+            ? { owner: "", repo: "", branch: "", path: path || "README.md" }
+            : readmeContextFromSource(cached.source_url, plugin.repo || "", path),
         };
       } catch (backendError) {
-        if (!isGithubRepoUrl(plugin.repo)) {
+        if (isZipHosted || !isGithubRepoUrl(plugin.repo || "")) {
           throw backendError instanceof Error ? backendError : new Error("加载 README 失败");
         }
-        result = await fetchReadmeDirect(plugin.repo, path);
+        result = await fetchReadmeDirect(plugin.repo || "", path);
       }
       document.value = result;
       return result;

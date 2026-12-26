@@ -56,6 +56,7 @@ const fullUser = {
   has_oauth_binding: true,
   has_github_app_installation: false,
   can_submit_plugin: true,
+  can_submit_zip_plugin: true,
   has_delegated_plugins: false,
   has_active_plugins: true,
   has_password: true,
@@ -100,6 +101,16 @@ describe("user schemas", () => {
     expect(compatible.id).toBe("u-1");
   });
 
+  it("keeps ZIP submission permission independent from Git repository permission", () => {
+    expect(
+      parseUser({ ...fullUser, can_submit_plugin: false, can_submit_zip_plugin: true })
+        ?.can_submit_zip_plugin,
+    ).toBe(true);
+    expect(
+      parseUser({ ...fullUser, can_submit_plugin: true, can_submit_zip_plugin: false })
+        ?.can_submit_zip_plugin,
+    ).toBe(false);
+  });
   it("exposes User, UserSession and OAuthIdentity as the exact schema output types", () => {
     const parsed = parseUser(fullUser);
     if (!parsed) throw new Error("expected user to parse");

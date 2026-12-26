@@ -3,12 +3,19 @@ import { computed, shallowRef, watch } from "vue";
 import { NAlert, NButton, NCard, NInput, NSelect, NTabPane, NTabs } from "naive-ui";
 import type { Plugin } from "@/types";
 import type { PluginArtifact } from "@/types/artifacts";
+import ZipPackageUploadCard from "@/components/zip/ZipPackageUploadCard.vue";
+import { DEFAULT_MAX_PLUGIN_TAGS } from "@/schemas/site";
 
-const props = defineProps<{
-  plugins: Plugin[];
-  submitting: boolean;
-  supersedesArtifact?: PluginArtifact | null;
-}>();
+const props = withDefaults(
+  defineProps<{
+    plugins: Plugin[];
+    submitting: boolean;
+    supersedesArtifact?: PluginArtifact | null;
+    maxPluginTags?: number;
+    uploadFailure?: { pluginId: string; error: unknown } | null;
+  }>(),
+  { maxPluginTags: DEFAULT_MAX_PLUGIN_TAGS },
+);
 
 const emit = defineEmits<{
   upload: [payload: { pluginId: string; file: File; supersedesArtifactId: string }];
@@ -16,52 +23,59 @@ const emit = defineEmits<{
 }>();
 
 const pluginId = shallowRef("");
+const activeTab = shallowRef<"upload" | "github">("upload");
 const sourceRef = shallowRef("");
-const selectedFile = shallowRef<File | null>(null);
 const pluginOptions = computed(() =>
   props.plugins.map((plugin) => ({
-    label: `${plugin.display_name || plugin.name} (${plugin.name})`,
+    label: `${plugin.display_name || plugin.name} (${plugin.name}) · ${plugin.author || plugin.id} #${plugin.id}`,
     value: String(plugin.id),
   })),
 );
+const selectedPlugin = computed(
+  () => props.plugins.find((plugin) => String(plugin.id) === pluginId.value) || null,
+);
+const isZipHosted = computed(() => selectedPlugin.value?.hosting_mode === "zip");
+watch(isZipHosted, (zip) => {
+  if (zip) activeTab.value = "upload";
+});
+watch(pluginId, () => {
+  sourceRef.value = "";
+});
 const isResubmission = computed(
   () => props.supersedesArtifact?.review_status === "changes_requested",
 );
 const title = computed(() => (isResubmission.value ? "重新提交修订版" : "提交新版本"));
 
 watch(
-  () => [props.supersedesArtifact?.id, props.plugins] as const,
+  () => [props.supersedesArtifact?.id, props.supersedesArtifact?.plugin_id, props.plugins] as const,
   () => {
     const artifact = props.supersedesArtifact;
     if (!artifact) return;
-    const plugin = props.plugins.find(
-      (item) => String(item.id) === artifact.plugin_id || item.name === artifact.plugin_id,
-    );
-    if (plugin) pluginId.value = String(plugin.id);
+    const plugin = props.plugins.find((item) => String(item.id) === String(artifact.plugin_id));
+    pluginId.value = plugin ? String(plugin.id) : "";
   },
   { immediate: true },
 );
 
-function handleFileChange(event: Event): void {
-  const input = event.target as HTMLInputElement;
-  selectedFile.value = input.files?.[0] ?? null;
+function supersedesArtifactId(): string {
+  return isResubmission.value ? props.supersedesArtifact?.id || "" : "";
 }
 
-function submitUpload(): void {
-  if (!pluginId.value || !selectedFile.value) return;
+function submitUpload(file: File): void {
+  if (!selectedPlugin.value || props.submitting) return;
   emit("upload", {
     pluginId: pluginId.value,
-    file: selectedFile.value,
-    supersedesArtifactId: isResubmission.value ? props.supersedesArtifact?.id || "" : "",
+    file,
+    supersedesArtifactId: supersedesArtifactId(),
   });
 }
 
 function submitGithub(): void {
-  if (!pluginId.value) return;
+  if (!selectedPlugin.value || isZipHosted.value || props.submitting) return;
   emit("github", {
     pluginId: pluginId.value,
     sourceRef: sourceRef.value.trim(),
-    supersedesArtifactId: isResubmission.value ? props.supersedesArtifact?.id || "" : "",
+    supersedesArtifactId: supersedesArtifactId(),
   });
 }
 </script>
@@ -76,7 +90,10 @@ function submitGithub(): void {
     </NAlert>
     <template v-else>
       <NAlert class="submission-panel__notice" type="info" :bordered="false">
-        请先在个人界面开启 CDN。普通版本通过审查后提供下载；符合管理员白名单条件的版本在发布时验证。
+        <template v-if="isZipHosted"
+          >当前插件为纯 ZIP 托管，只能上传 ZIP，社区源 CDN 固定开启。</template
+        >
+        <template v-else>请先在个人界面开启 CDN。普通版本通过审查后提供下载。</template>
       </NAlert>
       <NSelect
         v-model:value="pluginId"
@@ -85,26 +102,27 @@ function submitGithub(): void {
         filterable
         placeholder="选择要更新的插件"
         aria-label="选择要提交版本的插件"
-        :disabled="isResubmission"
+        :disabled="isResubmission || submitting"
       />
-      <NTabs type="segment" animated>
+      <NTabs v-model:value="activeTab" type="segment" animated>
         <NTabPane name="upload" tab="上传 ZIP">
-          <div class="submission-panel__form">
-            <label class="file-picker">
-              <span>{{ selectedFile?.name || "选择 .zip 插件包" }}</span>
-              <input type="file" accept=".zip,application/zip" @change="handleFileChange" />
-            </label>
-            <NButton
-              type="primary"
-              :loading="submitting"
-              :disabled="!pluginId || !selectedFile"
-              @click="submitUpload"
-            >
-              {{ isResubmission ? "重新提交 ZIP" : "提交 ZIP" }}
-            </NButton>
-          </div>
+          <ZipPackageUploadCard
+            v-if="selectedPlugin"
+            :key="selectedPlugin.id"
+            :server-error="uploadFailure?.pluginId === pluginId ? uploadFailure.error : null"
+            mode="upload-artifact"
+            :hosting-mode="selectedPlugin.hosting_mode || 'git'"
+            :plugin-id="String(selectedPlugin.id)"
+            :expected-name="selectedPlugin.name"
+            :expected-author="selectedPlugin.author"
+            :expected-repo="selectedPlugin.repo"
+            :max-plugin-tags="maxPluginTags"
+            :submitting="submitting"
+            :submit-label="isResubmission ? '重新提交 ZIP' : '提交 ZIP'"
+            @submit="submitUpload"
+          />
         </NTabPane>
-        <NTabPane name="github" tab="GitHub 引用">
+        <NTabPane v-if="!isZipHosted" name="github" tab="GitHub 引用">
           <div class="submission-panel__form submission-panel__form--github">
             <NInput
               v-model:value="sourceRef"
@@ -114,7 +132,7 @@ function submitGithub(): void {
             <NButton
               type="primary"
               :loading="submitting"
-              :disabled="!pluginId"
+              :disabled="!selectedPlugin"
               @click="submitGithub"
             >
               {{ isResubmission ? "重新提交 GitHub 引用" : "固定 commit 并提交" }}
@@ -148,32 +166,6 @@ function submitGithub(): void {
 
 .submission-panel__form--github :deep(.n-input) {
   flex: 1;
-}
-
-.file-picker {
-  display: flex;
-  flex: 1;
-  align-items: center;
-  min-height: 34px;
-  padding: 0 12px;
-  overflow: hidden;
-  border: 1px dashed var(--border-base);
-  border-radius: 6px;
-  color: var(--text-secondary);
-  cursor: pointer;
-}
-
-.file-picker span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.file-picker input {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  opacity: 0;
 }
 
 @media (max-width: 640px) {

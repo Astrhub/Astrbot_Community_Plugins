@@ -105,7 +105,7 @@ const upcomingPlugins = computed(() =>
       )
     : [],
 );
-usePluginLogoPreload(upcomingPlugins);
+usePluginLogoPreload(upcomingPlugins, store.apiBaseUrl);
 let appendObserver: IntersectionObserver | undefined;
 let preloadObserver: IntersectionObserver | undefined;
 let appending = false;

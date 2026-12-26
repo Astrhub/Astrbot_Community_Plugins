@@ -58,6 +58,13 @@ import {
   PLUGIN_CATEGORY_VALUES,
 } from "@/schemas/plugin";
 import {
+  zipDiagnosticsSchema,
+  zipPrecheckReportSchema,
+  zipSubmissionResultSchema,
+  type ZipPrecheckIssue,
+  type ZipPrecheckStructure,
+} from "@/schemas/artifacts";
+import {
   announcementDeleteSchema,
   announcementImageSchema,
   announcementListSchema,
@@ -466,7 +473,7 @@ export const usePluginStore = defineStore("plugins", () => {
     const items: Plugin[] = [];
     const droppedPaths: string[] = [];
     for (const [index, rawItem] of rawItems.entries()) {
-      const parsed = parsePluginItem(rawItem, items.length);
+      const parsed = parsePluginItem(rawItem, items.length, true);
       if (parsed) items.push(parsed);
       else droppedPaths.push(`${field}.${index}`);
     }
@@ -1393,6 +1400,67 @@ export const usePluginStore = defineStore("plugins", () => {
     return requireGithubAppInstallation(data, installationId);
   }
 
+  async function precheckZipPackage(file: File, pluginId?: string) {
+    const body = new FormData();
+    body.set("file", file);
+    if (pluginId) body.set("plugin_id", pluginId);
+    const response = await fetch(`${apiBaseUrl}/v1/plugins/zip/precheck`, {
+      method: "POST",
+      credentials: "include",
+      cache: "no-store",
+      body,
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const detail = data && typeof data.detail === "object" ? data.detail : data;
+      const diagnostics = zipDiagnosticsSchema.safeParse(detail);
+      throw Object.assign(new Error(apiErrorMessage(data, "ZIP 预检失败")), {
+        code: String(detail?.code || data?.code || ""),
+        issues: diagnostics.data?.issues || ([] as ZipPrecheckIssue[]),
+        structure: diagnostics.data?.structure as ZipPrecheckStructure | undefined,
+      });
+    }
+    return requireMarketResponse(zipPrecheckReportSchema, data, "ZIP 预检响应异常");
+  }
+
+  async function submitZipPlugin(options: {
+    file: File;
+    category?: string;
+    idempotencyKey: string;
+  }) {
+    if (
+      !options.idempotencyKey ||
+      options.idempotencyKey.length > 128 ||
+      Array.from(options.idempotencyKey).some((character) => {
+        const code = character.charCodeAt(0);
+        return code < 32 || code === 127;
+      })
+    ) {
+      throw new Error("idempotency_key 必须不超过 128 个字符且不能包含控制字符");
+    }
+    const body = new FormData();
+    body.set("file", options.file);
+    if (options.category) body.set("category", options.category);
+    body.set("idempotency_key", options.idempotencyKey);
+    const response = await fetch(`${apiBaseUrl}/v1/plugins/zip/submissions`, {
+      method: "POST",
+      credentials: "include",
+      cache: "no-store",
+      body,
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const detail = data && typeof data.detail === "object" ? data.detail : data;
+      const diagnostics = zipDiagnosticsSchema.safeParse(detail);
+      throw Object.assign(new Error(apiErrorMessage(data, "ZIP 提交失败")), {
+        code: String(detail?.code || data?.code || ""),
+        issues: diagnostics.data?.issues || ([] as ZipPrecheckIssue[]),
+        structure: diagnostics.data?.structure as ZipPrecheckStructure | undefined,
+      });
+    }
+    return requireMarketResponse(zipSubmissionResultSchema, data, "ZIP 提交结果异常");
+  }
+
   async function submitPlugin(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
     const response = await fetch(`${apiBaseUrl}/v1/plugins/submissions`, {
       method: "POST",
@@ -1604,6 +1672,8 @@ export const usePluginStore = defineStore("plugins", () => {
     deleteAnnouncement,
     uploadAnnouncementImage,
     uploadCommentImage,
+    precheckZipPackage,
+    submitZipPlugin,
     submitPlugin,
     fetchPluginSubmissionMetadata,
     loadGithubRepositories,

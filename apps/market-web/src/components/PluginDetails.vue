@@ -44,7 +44,7 @@
             {{ liked ? "取消点赞" : "点赞" }} {{ detail?.likes ?? plugin?.likes ?? 0 }}
           </n-button>
           <n-button
-            v-if="canManagePlugin"
+            v-if="canManagePlugin && activePlugin.hosting_mode !== 'zip'"
             secondary
             :loading="refreshing"
             @click="openRefreshModal"
@@ -83,7 +83,13 @@
                 {{ formatReadmeTime(readmeSource.fetched_at) }}
               </span>
             </div>
-            <n-button size="small" tertiary :loading="loading" @click="refreshReadmeCache">
+            <n-button
+              v-if="activePlugin.hosting_mode !== 'zip'"
+              size="small"
+              tertiary
+              :loading="loading"
+              @click="refreshReadmeCache"
+            >
               <template #icon
                 ><n-icon><refresh-outline /></n-icon
               ></template>
@@ -135,7 +141,12 @@
     <template v-if="!embedded" #footer>
       <div class="plugin-details__footer">
         <n-space justify="end" :size="12">
-          <n-button secondary type="primary" @click="openUrl(plugin?.repo)">
+          <n-button
+            v-if="plugin?.repo && plugin?.hosting_mode !== 'zip'"
+            secondary
+            type="primary"
+            @click="openUrl(plugin?.repo)"
+          >
             <template #icon>
               <git-provider-icon :provider="repoProvider" :size="16" />
             </template>
@@ -352,6 +363,7 @@ const readmeViewTitle = computed(() => {
   return "README";
 });
 const readmeSourceLabel = computed(() => {
+  if (activePlugin.value?.hosting_mode === "zip") return "ZIP 插件包";
   const source = readmeSource.value?.source_url;
   if (!source) return repoProviderLabel.value;
   try {
@@ -441,7 +453,7 @@ const openUrl = (url) => {
 };
 
 async function fetchReadme(options: { refresh?: boolean } = {}) {
-  if (!props.plugin?.repo) return;
+  if (!props.plugin?.repo && props.plugin?.hosting_mode !== "zip") return;
 
   loading.value = true;
   error.value = false;
@@ -474,6 +486,7 @@ async function fetchReadme(options: { refresh?: boolean } = {}) {
 }
 
 async function refreshReadmeCache(): Promise<void> {
+  if (props.plugin?.hosting_mode === "zip") return;
   await fetchReadme({ refresh: true });
   if (!error.value) message.success("README 缓存已刷新");
 }
@@ -513,6 +526,7 @@ async function toggleLike() {
 }
 
 function openRefreshModal() {
+  if (activePlugin.value?.hosting_mode === "zip") return;
   refreshForm.value = {
     github_token: "",
     save_token: false,
@@ -644,12 +658,74 @@ function currentReadmeSnapshot() {
   };
 }
 
-function sanitizeRenderedHtml(html) {
-  return DOMPurify.sanitize(String(html || ""), {
-    USE_PROFILES: { html: true },
-    ADD_ATTR: ["target"],
+const readmeTags = [
+  "p",
+  "br",
+  "hr",
+  "blockquote",
+  "pre",
+  "code",
+  "kbd",
+  "samp",
+  "strong",
+  "em",
+  "b",
+  "i",
+  "s",
+  "del",
+  "sup",
+  "sub",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "ul",
+  "ol",
+  "li",
+  "dl",
+  "dt",
+  "dd",
+  "table",
+  "thead",
+  "tbody",
+  "tfoot",
+  "tr",
+  "th",
+  "td",
+  "a",
+  "img",
+  "div",
+  "span",
+  "details",
+  "summary",
+];
+const readmeAttributes = ["href", "src", "title", "alt", "id", "start", "colspan", "rowspan"];
+const readmePolicy = { ALLOW_DATA_ATTR: false, ALLOW_ARIA_ATTR: false, FORBID_ATTR: ["style"] };
+
+function sanitizeRenderedHtml(html: string) {
+  return DOMPurify.sanitize(html, {
+    ...readmePolicy,
+    ALLOWED_TAGS: readmeTags,
+    ALLOWED_ATTR: [...readmeAttributes, "class", "target", "rel", "referrerpolicy", "loading"],
   });
 }
+
+// 复制按钮只由页面在清洗完成后创建。
+watch(
+  [markdownContentRef, readmeHtml],
+  ([container]) => {
+    container?.querySelectorAll(".markdown-code-block").forEach((block) => {
+      if (block.querySelector("button")) return;
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "markdown-copy-code";
+      button.textContent = "复制";
+      block.prepend(button);
+    });
+  },
+  { flush: "post" },
+);
 
 function setReadmeDocument(snapshot) {
   readmeHtml.value = sanitizeRenderedHtml(snapshot.html || "");
@@ -848,9 +924,11 @@ async function readGithubFileText(data, target) {
 }
 
 function renderReadmeHtml(markdown, context) {
-  const container = document.createElement("div");
-  container.innerHTML = DOMPurify.sanitize(marked(markdown), {
-    USE_PROFILES: { html: true },
+  const container = DOMPurify.sanitize(marked.parse(markdown, { async: false }), {
+    ...readmePolicy,
+    ALLOWED_TAGS: [...readmeTags, "h1"],
+    ALLOWED_ATTR: readmeAttributes,
+    RETURN_DOM: true,
   });
   const basePath = context.path.split("/").slice(0, -1).join("/");
 
@@ -859,28 +937,38 @@ function renderReadmeHtml(markdown, context) {
     Array.from(heading.attributes).forEach((attribute) => {
       replacement.setAttribute(attribute.name, attribute.value);
     });
-    replacement.innerHTML = heading.innerHTML;
+    replacement.append(...heading.childNodes);
     heading.replaceWith(replacement);
   });
 
-  container.querySelectorAll("img[src]").forEach((image) => {
-    image.src = resolveReadmeUrl(image.getAttribute("src"), context, basePath, true);
+  container.querySelectorAll("img").forEach((image) => {
+    const src = resolveReadmeUrl(image.getAttribute("src")?.trim(), context, basePath, true);
+    if (!src) {
+      image.replaceWith(document.createTextNode(image.alt));
+      return;
+    }
+    image.src = src;
+    image.alt ||= "README 插图";
     image.loading = "lazy";
     image.referrerPolicy = "no-referrer";
   });
 
   container.querySelectorAll("a[href]").forEach((link) => {
-    const cleanHref = normalizeRenderedHref(link);
+    const cleanHref = normalizeRenderedHref(link).trim();
     const target = buildReadmeLinkTarget(cleanHref, context, basePath);
     if (target?.kind === "anchor") {
       link.href = target.hash;
       return;
     }
     if (target) {
-      applyInternalReadmeLink(link, target);
+      applyInternalReadmeLink(link, target, context);
       return;
     }
     const href = resolveReadmeUrl(cleanHref, context, basePath, false);
+    if (!href) {
+      link.removeAttribute("href");
+      return;
+    }
     link.href = href;
     if (!href.startsWith("#")) {
       link.target = "_blank";
@@ -897,13 +985,8 @@ function renderReadmeHtml(markdown, context) {
     }
     const wrapper = document.createElement("div");
     wrapper.className = "markdown-code-block";
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "markdown-copy-code";
-    button.dataset.copyCode = "true";
-    button.textContent = "复制";
     pre.replaceWith(wrapper);
-    wrapper.append(button, pre);
+    wrapper.append(pre);
   });
 
   return container.innerHTML;
@@ -933,7 +1016,7 @@ function renderDirectoryListingHtml(entries, target) {
         kind: entry.type === "dir" ? "directory" : "file",
       });
       link.textContent = `${entry.type === "dir" ? "目录" : "文件"} ${entry.name}`;
-      applyInternalReadmeLink(link, childTarget);
+      applyInternalReadmeLink(link, childTarget, target);
       item.append(link);
       list.append(item);
     });
@@ -948,17 +1031,12 @@ function renderTextFileHtml(text, path) {
   note.textContent = "文件预览";
   const block = document.createElement("div");
   block.className = "markdown-code-block";
-  const button = document.createElement("button");
-  button.type = "button";
-  button.className = "markdown-copy-code";
-  button.dataset.copyCode = "true";
-  button.textContent = "复制";
   const pre = document.createElement("pre");
   const code = document.createElement("code");
   code.className = languageClassFromPath(path);
   code.textContent = text || " ";
   pre.append(code);
-  block.append(button, pre);
+  block.append(pre);
   wrapper.append(note, block);
   return wrapper.innerHTML;
 }
@@ -1068,17 +1146,8 @@ function createRepositoryTarget({ owner, repo, branch, path, hash = "", kind = "
   };
 }
 
-function applyInternalReadmeLink(link, target) {
-  link.href = target.browserUrl || "#";
-  link.dataset.readmeInternal = "true";
-  link.dataset.readmeKind = target.kind;
-  link.dataset.readmeOwner = target.owner || "";
-  link.dataset.readmeRepo = target.repo || "";
-  link.dataset.readmeBranch = target.branch || "";
-  link.dataset.readmePath = target.path || "";
-  link.dataset.readmeHash = target.hash || "";
-  link.dataset.readmeBrowserUrl = target.browserUrl || "";
-  link.dataset.readmeRawUrl = target.rawUrl || "";
+function applyInternalReadmeLink(link, target, context) {
+  link.href = target.browserUrl || `https://github.com/${context.owner}/${context.repo}`;
   link.classList.add("markdown-internal-link");
   link.removeAttribute("target");
   link.removeAttribute("rel");
@@ -1169,7 +1238,8 @@ function buildOverseasAssetProxyUrl(assetPath) {
 }
 
 function resolveReadmeUrl(url, context, basePath, raw) {
-  if (!url || /^(mailto:|#)/i.test(url)) return url;
+  if (!url) return "";
+  if (/^(mailto:|#)/i.test(url)) return raw ? "" : url;
   const absoluteUrl = normalizeAbsoluteReadmeUrl(url, raw);
   if (absoluteUrl) {
     if (raw && isOverseasProxyProvider(repoProvider.value)) {
@@ -1179,6 +1249,7 @@ function resolveReadmeUrl(url, context, basePath, raw) {
     }
     return absoluteUrl;
   }
+  if (!activePlugin.value?.repo || activePlugin.value.hosting_mode === "zip") return "";
   if (!context?.owner || !context?.repo) {
     const [path] = splitReadmeUrl(url);
     if (raw && path && isOverseasProxyProvider(repoProvider.value)) {
@@ -1187,7 +1258,7 @@ function resolveReadmeUrl(url, context, basePath, raw) {
       if (proxied) return proxied;
     }
     const fallbackBase = readmeSource.value?.source_url || activePlugin.value?.repo || "";
-    if (!fallbackBase) return url;
+    if (!fallbackBase) return "";
     try {
       return new URL(
         url,
@@ -1208,7 +1279,7 @@ function resolveReadmeUrl(url, context, basePath, raw) {
 
 function normalizeAbsoluteReadmeUrl(url, raw) {
   if (url.startsWith("//")) return `https:${url}`;
-  if (!/^https?:/i.test(url)) return "";
+  if (!/^https?:\/\//i.test(url)) return "";
   return raw ? githubBlobUrlToRaw(url) || url : url;
 }
 
@@ -1247,20 +1318,6 @@ function normalizeReadmePath(basePath, url) {
     }
   }
   return normalized.join("/");
-}
-
-function readmeTargetFromLink(link) {
-  if (link.dataset.readmeInternal !== "true") return null;
-  return {
-    kind: link.dataset.readmeKind || "file",
-    owner: link.dataset.readmeOwner || "",
-    repo: link.dataset.readmeRepo || "",
-    branch: link.dataset.readmeBranch || "main",
-    path: link.dataset.readmePath || "",
-    hash: link.dataset.readmeHash || "",
-    browserUrl: link.dataset.readmeBrowserUrl || link.href,
-    rawUrl: link.dataset.readmeRawUrl || "",
-  };
 }
 
 function encodeGithubPath(path) {
@@ -1356,7 +1413,7 @@ function decodeHash(hash) {
 function handleMarkdownClick(event) {
   const target = event.target instanceof Element ? event.target : event.target?.parentElement;
   if (!target) return;
-  const copyButton = target.closest("[data-copy-code]");
+  const copyButton = target.closest("button.markdown-copy-code");
   if (copyButton) {
     event.preventDefault();
     copyMarkdownCode(copyButton);
@@ -1364,7 +1421,11 @@ function handleMarkdownClick(event) {
   }
   const link = target.closest("a[href]");
   if (!link) return;
-  const internalTarget = readmeTargetFromLink(link);
+  const context = readmeContext.value;
+  const internalTarget =
+    context?.owner && context.repo && activePlugin.value?.hosting_mode !== "zip"
+      ? githubUrlToReadmeTarget(link.getAttribute("href"), context)
+      : null;
   if (internalTarget) {
     event.preventDefault();
     openReadmeTarget(internalTarget);

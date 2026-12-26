@@ -22,6 +22,7 @@ import type { OAuthProviderKey, PublicOAuthProviderInfo } from "../types";
 
 const props = defineProps<{
   show: boolean;
+  destination?: string;
 }>();
 
 const emit = defineEmits<{
@@ -189,10 +190,10 @@ watch(
 function handleOAuthLogin(provider: OAuthProviderKey): void {
   const options = trustDevice.value ? { trustDevice: true } : undefined;
   if (provider === "github") {
-    loginWithGithub(undefined, options);
+    loginWithGithub(props.destination, options);
     return;
   }
-  loginWithOAuth(provider, undefined, options);
+  loginWithOAuth(provider, props.destination, options);
 }
 
 async function handlePasswordLogin(): Promise<void> {

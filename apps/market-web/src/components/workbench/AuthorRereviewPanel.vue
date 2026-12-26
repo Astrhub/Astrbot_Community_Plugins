@@ -1,11 +1,16 @@
 <script setup lang="ts">
 import { computed, shallowRef, watch } from "vue";
 import { NAlert, NButton, NCard, NTag } from "naive-ui";
-import { useArtifactStore } from "@/stores/artifacts";
+import { ArtifactApiError, generateIdempotencyUuid, useArtifactStore } from "@/stores/artifacts";
+import { DEFAULT_MAX_PLUGIN_TAGS } from "@/schemas/site";
+import type { Plugin } from "@/types";
 import type { AuthorRereviewResult, PluginArtifact } from "@/types/artifacts";
+import ZipPackageUploadCard from "@/components/zip/ZipPackageUploadCard.vue";
 
 const props = defineProps<{
   artifact: PluginArtifact | null;
+  plugin?: Plugin | null;
+  maxPluginTags?: number;
   userId?: string | number;
   managedPluginIds?: string[];
   busy: boolean;
@@ -13,8 +18,8 @@ const props = defineProps<{
 const emit = defineEmits<{ completed: [result: AuthorRereviewResult] }>();
 const store = useArtifactStore();
 const pending = shallowRef(false);
-const selectedFile = shallowRef<File | null>(null);
-const fileInputKey = shallowRef(0);
+const idempotencyKey = shallowRef(generateIdempotencyUuid());
+const uploadError = shallowRef<unknown>(null);
 const feedback = shallowRef<{ ids: string[]; text: string; error: boolean } | null>(null);
 
 const isOwner = computed(() =>
@@ -30,6 +35,15 @@ const isCollaborator = computed(() =>
 );
 const owned = computed(() => isOwner.value || isCollaborator.value);
 const isUploadTarget = computed(() => props.artifact?.source_type === "upload");
+const targetReady = computed(() =>
+  Boolean(props.plugin && String(props.plugin.id) === String(props.artifact?.plugin_id)),
+);
+const isZipHosted = computed(
+  () =>
+    (targetReady.value && props.plugin?.hosting_mode === "zip") ||
+    (isUploadTarget.value && props.artifact?.source_repo === ""),
+);
+const showUploadModes = computed(() => isUploadTarget.value || isZipHosted.value);
 const eligible = computed(
   () =>
     owned.value &&
@@ -41,17 +55,14 @@ const notice = computed(() =>
   props.artifact && feedback.value?.ids.includes(props.artifact.id) ? feedback.value : null,
 );
 
-watch(
-  () => props.artifact?.id,
-  () => {
-    selectedFile.value = null;
-    fileInputKey.value += 1;
-  },
-);
+watch([() => props.artifact?.id, () => props.userId], ([id, user], [, previousUser]) => {
+  if (user !== previousUser || (id && !feedback.value?.ids.includes(id))) feedback.value = null;
+  resetIdempotencyKey();
+});
 
-function handleFileChange(event: Event): void {
-  const input = event.target as HTMLInputElement;
-  selectedFile.value = input.files?.[0] ?? null;
+function resetIdempotencyKey(): void {
+  idempotencyKey.value = generateIdempotencyUuid();
+  uploadError.value = null;
 }
 
 function formatSuccessText(
@@ -90,7 +101,16 @@ function formatSuccessText(
 
 async function rereviewGit(): Promise<void> {
   const id = props.artifact?.id;
-  if (!id || !eligible.value || isUploadTarget.value || pending.value || props.busy) return;
+  if (
+    !id ||
+    !eligible.value ||
+    isZipHosted.value ||
+    showUploadModes.value ||
+    pending.value ||
+    props.busy
+  ) {
+    return;
+  }
   pending.value = true;
   feedback.value = null;
   try {
@@ -114,7 +134,7 @@ async function rereviewGit(): Promise<void> {
 
 async function rereviewReuseExisting(): Promise<void> {
   const id = props.artifact?.id;
-  if (!id || !eligible.value || !isUploadTarget.value || pending.value || props.busy) return;
+  if (!id || !eligible.value || !showUploadModes.value || pending.value || props.busy) return;
   pending.value = true;
   feedback.value = null;
   try {
@@ -136,14 +156,14 @@ async function rereviewReuseExisting(): Promise<void> {
   }
 }
 
-async function rereviewUploadNew(): Promise<void> {
+async function rereviewUploadNew(file: File): Promise<void> {
   const artifact = props.artifact;
-  const file = selectedFile.value;
   if (
     !artifact ||
     !file ||
     !eligible.value ||
-    !isUploadTarget.value ||
+    !targetReady.value ||
+    !showUploadModes.value ||
     pending.value ||
     props.busy
   ) {
@@ -151,10 +171,12 @@ async function rereviewUploadNew(): Promise<void> {
   }
   pending.value = true;
   feedback.value = null;
+  uploadError.value = null;
+  const key = idempotencyKey.value;
   try {
-    const result = await store.authorUploadRereview(artifact.plugin_id, artifact.id, file);
-    selectedFile.value = null;
-    fileInputKey.value += 1;
+    const result = await store.authorUploadRereview(artifact.plugin_id, artifact.id, file, key);
+    if (key !== idempotencyKey.value) return;
+    resetIdempotencyKey();
     feedback.value = {
       ids: [artifact.id, result.artifact_id],
       text: formatSuccessText(result, "upload_new"),
@@ -162,6 +184,16 @@ async function rereviewUploadNew(): Promise<void> {
     };
     emit("completed", result);
   } catch (error) {
+    if (key !== idempotencyKey.value) return;
+    if (
+      error instanceof ArtifactApiError &&
+      error.status >= 400 &&
+      error.status < 500 &&
+      error.status !== 408
+    ) {
+      resetIdempotencyKey();
+    }
+    uploadError.value = error;
     feedback.value = {
       ids: [artifact.id],
       text: error instanceof Error ? error.message : "上传新 ZIP 重审失败",
@@ -176,45 +208,40 @@ async function rereviewUploadNew(): Promise<void> {
 <template>
   <NCard
     v-if="owned && (eligible || notice)"
-    :title="isUploadTarget ? '作者 ZIP 重审' : '作者源码重审'"
+    :title="showUploadModes ? '作者 ZIP 重审' : '作者源码重审'"
     size="small"
   >
     <template v-if="isCollaborator" #header-extra>
       <NTag size="small" type="info" :bordered="false">协管权限</NTag>
     </template>
-    <p v-if="isUploadTarget">
-      作者重审会创建新的审查批次（不同于管理员的“重跑当前提交包”），不会隐式拉取仓库。所有插件合计每
-      3600 秒最多 5 次，上传或核验失败也计一次。
+    <p v-if="showUploadModes">
+      作者重审会创建新的审查批次，不会隐式拉取仓库。所有插件合计每 3600 秒最多 5
+      次，上传或核验失败也计一次。
     </p>
     <p v-else>
-      作者重审会创建新的审查批次（不同于管理员的“重跑当前提交包”），从登记仓库默认分支的最新提交重新取包，以包内版本为准。所有插件合计每
+      作者重审会创建新的审查批次，从登记仓库默认分支的最新提交重新取包，以包内版本为准。所有插件合计每
       3600 秒最多 5 次，取包失败也计一次。
     </p>
-    <div v-if="eligible && isUploadTarget" class="rereview-actions">
+    <div v-if="eligible && showUploadModes" class="rereview-actions">
       <NButton :loading="pending" :disabled="busy || pending" @click="rereviewReuseExisting">
         复用当前原包重审
       </NButton>
-      <div class="rereview-upload">
-        <label class="rereview-upload__picker">
-          <span>{{ selectedFile?.name || "选择新 .zip 插件包" }}</span>
-          <input
-            :key="fileInputKey"
-            type="file"
-            accept=".zip,application/zip"
-            :disabled="busy || pending"
-            aria-label="选择新 ZIP 重审包"
-            @change="handleFileChange"
-          />
-        </label>
-        <NButton
-          type="primary"
-          :loading="pending"
-          :disabled="busy || pending || !selectedFile"
-          @click="rereviewUploadNew"
-        >
-          上传新 ZIP 重审
-        </NButton>
-      </div>
+      <ZipPackageUploadCard
+        :key="artifact?.id"
+        :max-plugin-tags="maxPluginTags ?? DEFAULT_MAX_PLUGIN_TAGS"
+        :server-error="uploadError"
+        mode="rereview-upload"
+        :hosting-mode="isZipHosted ? 'zip' : 'git'"
+        :plugin-id="artifact?.plugin_id"
+        :expected-name="plugin?.name"
+        :expected-author="plugin?.author"
+        :expected-repo="isZipHosted ? undefined : plugin?.repo"
+        :submitting="pending"
+        :disabled="!targetReady || busy || pending"
+        submit-label="上传新 ZIP 重审"
+        @reset-idempotency-key="resetIdempotencyKey"
+        @submit="rereviewUploadNew"
+      />
     </div>
     <NButton
       v-else-if="eligible"
@@ -240,37 +267,6 @@ async function rereviewUploadNew(): Promise<void> {
 .rereview-actions {
   display: grid;
   gap: 10px;
-}
-
-.rereview-upload {
-  display: grid;
-  gap: 8px;
-}
-
-.rereview-upload__picker {
-  position: relative;
-  display: flex;
-  align-items: center;
-  min-height: 34px;
-  padding: 0 12px;
-  overflow: hidden;
-  border: 1px dashed var(--border-base);
-  border-radius: 6px;
-  color: var(--text-secondary);
-  cursor: pointer;
-}
-
-.rereview-upload__picker span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.rereview-upload__picker input {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  opacity: 0;
 }
 
 .rereview-notice {

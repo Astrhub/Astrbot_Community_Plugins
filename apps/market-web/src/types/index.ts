@@ -145,6 +145,7 @@ export interface Plugin {
   short_desc?: string;
   author?: string;
   repo?: string;
+  hosting_mode?: "git" | "zip";
   repo_provider?: string;
   repo_external_id?: string;
   normalized_repo?: string;

@@ -149,6 +149,49 @@ export const pluginArtifactSchema = z
   })
   .loose();
 
+export const zipPrecheckIssueSchema = z.object({
+  code: z.string(),
+  severity: z.enum(["error", "warning"]),
+  category: z.enum(["archive", "structure", "metadata"]),
+  message: z.string(),
+  path: z.string(),
+  field: z.string(),
+  hint: z.string(),
+});
+export const zipPrecheckStructureSchema = z.object({
+  has_root_main_py: z.boolean(),
+  metadata_file: z.enum(["metadata.yaml", "metadata.yml"]).nullable(),
+  detected_wrapper_dir: z.string().nullable(),
+  file_count: z.int().nonnegative(),
+  unpacked_bytes: z.int().nonnegative(),
+  redundant_entries: z.array(z.string()),
+});
+export const zipDiagnosticsSchema = z.object({
+  issues: z.array(zipPrecheckIssueSchema),
+  structure: zipPrecheckStructureSchema,
+});
+export const zipPrecheckReportSchema = zipDiagnosticsSchema.extend({
+  valid: z.boolean(),
+  metadata: z.record(z.string(), z.unknown()).nullable(),
+  metadata_raw_text: z.string().nullable(),
+});
+export const zipSubmissionResultSchema = z
+  .object({
+    plugin: z.looseObject({
+      id: z.union([z.string().min(1), z.int().positive()]),
+      name: z.string().min(1),
+      hosting_mode: z.literal("zip"),
+    }),
+    artifact: pluginArtifactSchema,
+    precheck: zipPrecheckReportSchema,
+  })
+  .refine(({ plugin, artifact }) => String(plugin.id) === artifact.plugin_id);
+
+export type ZipPrecheckIssue = z.output<typeof zipPrecheckIssueSchema>;
+export type ZipPrecheckStructure = z.output<typeof zipPrecheckStructureSchema>;
+export type ZipPrecheckReport = z.output<typeof zipPrecheckReportSchema>;
+export type ZipSubmissionResult = z.output<typeof zipSubmissionResultSchema>;
+
 export type PluginArtifact = z.output<typeof pluginArtifactSchema>;
 
 /** 按插件聚合的队列条目。 */

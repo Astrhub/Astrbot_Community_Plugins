@@ -7,38 +7,51 @@
     <div class="text-container">
       <div class="tip-text" :class="{ 'tip-text--show': showTipText }">来提交你的插件吧！</div>
     </div>
-    <button
-      type="button"
-      class="float-button submit-plugin"
-      @click="navigateToSubmit"
-      aria-label="提交插件"
-    >
+    <router-link :to="submitPath" class="float-button submit-plugin" aria-label="提交插件">
       <div class="float-button__inner submit-plugin__inner">
         <n-icon size="22" class="float-button__icon">
           <add-circle />
         </n-icon>
         <div class="float-button__ripple"></div>
       </div>
-    </button>
+    </router-link>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref } from "vue";
+import { computed, ref } from "vue";
 import { NIcon } from "naive-ui";
 import { AddCircle } from "@vicons/ionicons5";
-import { useRouter } from "vue-router";
+import { useAuthStore } from "../stores/auth";
 
-const router = useRouter();
+const authStore = useAuthStore();
+const zipSubmitAllowed = computed(() => {
+  const user = authStore.currentUser;
+  if (!user) return false;
+  if (typeof user.can_submit_zip_plugin === "boolean") return user.can_submit_zip_plugin;
+  return Boolean(
+    user.email_verified ||
+    user.is_developer ||
+    ["core_admin", "admin"].includes(String(user.role || "")),
+  );
+});
+const gitSubmitAllowed = computed(() => {
+  const user = authStore.currentUser;
+  if (!user) return false;
+  if (typeof user.can_submit_plugin === "boolean") return user.can_submit_plugin;
+  return Boolean(user.is_developer || ["core_admin", "admin"].includes(String(user.role || "")));
+});
 const showTipText = ref(false);
 
-const navigateToSubmit = () => {
-  router.push("/submit");
-};
+const submitPath = computed(() =>
+  zipSubmitAllowed.value && !gitSubmitAllowed.value ? "/submit?mode=zip" : "/submit?mode=git",
+);
 </script>
 
 <style scoped>
 .float-button {
+  display: block;
+  text-decoration: none;
   width: 56px;
   height: 56px;
   padding: 0;

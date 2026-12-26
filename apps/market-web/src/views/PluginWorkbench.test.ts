@@ -6,6 +6,11 @@ import { NMessageProvider } from "naive-ui";
 import { createMemoryHistory, createRouter, RouterView } from "vue-router";
 import { watch } from "vue";
 import ArtifactSubmissionPanel from "@/components/workbench/ArtifactSubmissionPanel.vue";
+import { useSiteStore } from "@/stores/site";
+import { chooseZip, clickUpload, diagnostics } from "@/components/zip/zipUploadFixtures";
+import ZipPackageUploadCard from "@/components/zip/ZipPackageUploadCard.vue";
+import AuthorRereviewPanel from "@/components/workbench/AuthorRereviewPanel.vue";
+import { NSelect } from "naive-ui";
 import ReviewCommentThread from "@/components/workbench/ReviewCommentThread.vue";
 import ReviewManualPanel from "@/components/workbench/ReviewManualPanel.vue";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
@@ -214,6 +219,60 @@ function artifactResponse(pathname: string): Response {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("workbench navigation", () => {
+  it("loads an admin's own ZIP target by ID and sends upload errors back to the real card", async () => {
+    const pinia = adminPinia();
+    useSiteStore(pinia).siteConfig.market.max_plugin_tags = 3;
+    const name = "astrbot_plugin_demo";
+    const row = { ...artifact("v1", name), owner_user_id: "reviewer", source_repo: "" };
+    const requests = serveQueue(
+      () => queuePage([queueGroup(1)]),
+      ({ pathname }) => {
+        if (pathname === "/v1/me/plugins")
+          return Promise.resolve(
+            Response.json({
+              items: [
+                { id: "other", name, hosting_mode: "git" },
+                { id: name, name, author: "Alice", hosting_mode: "zip" },
+              ],
+              delegated_items: [],
+            }),
+          );
+        if (pathname === "/v1/artifacts/v1" || pathname === "/v1/artifacts/v1/review-context")
+          return Promise.resolve(
+            Response.json({ artifact: row, runs: [], findings: [], decisions: [] }),
+          );
+        if (pathname.endsWith("/artifacts/upload"))
+          return Promise.resolve(
+            Response.json({ detail: { message: "上传失败", ...diagnostics } }, { status: 400 }),
+          );
+      },
+    );
+    const { wrapper, router } = await openWorkbench(pinia, "/plugin-workbench?artifact=v1", {
+      renderEvidence: true,
+    });
+    try {
+      const rereview = wrapper.getComponent(AuthorRereviewPanel);
+      expect(rereview.props("plugin")).toMatchObject({ id: name });
+      expect(rereview.getComponent(ZipPackageUploadCard).props()).toMatchObject({
+        hostingMode: "zip",
+        maxPluginTags: 3,
+        disabled: false,
+      });
+      const panel = wrapper.getComponent(ArtifactSubmissionPanel);
+      panel.getComponent(NSelect).vm.$emit("update:value", name);
+      await flushPromises();
+      expect(panel.getComponent(ZipPackageUploadCard).props("maxPluginTags")).toBe(3);
+      await chooseZip(panel);
+      await clickUpload(panel);
+      expect(
+        requests.some((url) => url.pathname === "/v1/plugins/astrbot_plugin_demo/artifacts/upload"),
+      ).toBe(true);
+      expect(panel.get(".zip-upload-card__issues").text()).toContain("请核对登记作者");
+    } finally {
+      wrapper.unmount();
+      router.options.history.destroy();
+    }
+  });
   it.each(["identity", "author plugins"])("stops after leaving during %s", async (phase) => {
     const pinia = createPinia();
     const plugins = usePluginStore(pinia);
@@ -798,7 +857,7 @@ describe("plugin report workbench", () => {
       await flushPromises();
       expect(router.currentRoute.value.fullPath).toBe(path);
       expect(wrapper.get("h1").text()).toBe("插件举报");
-      expect(requests.map((url) => url.pathname)).toEqual([groupsPath, endpoint]);
+      expect(requests.map((url) => url.pathname)).toEqual(["/v1/me/plugins", groupsPath, endpoint]);
     } finally {
       wrapper.unmount();
       router.options.history.destroy();

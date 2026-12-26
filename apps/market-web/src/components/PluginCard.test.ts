@@ -8,6 +8,7 @@ import { NConfigProvider, NDialogProvider, NMessageProvider } from "naive-ui";
 import { describe, expect, it } from "vite-plus/test";
 import PluginCard from "./PluginCard.vue";
 import type { Plugin } from "@/types";
+import { usePluginStore } from "@/stores/plugins";
 
 const plugin: Plugin = {
   id: "astrbot_plugin_new",
@@ -65,7 +66,9 @@ describe("PluginCard", () => {
         </n-config-provider>
       `,
     });
-    const wrapper = mount(Host, { global: { plugins: [createPinia(), router] } });
+    const pinia = createPinia();
+    usePluginStore(pinia).apiBaseUrl = "https://api.example/";
+    const wrapper = mount(Host, { global: { plugins: [pinia, router] } });
 
     expect(wrapper.find(".metric-item--star").text()).toContain("12");
     expect(wrapper.find(".metric-item--like").text()).toContain("7");
@@ -80,6 +83,19 @@ describe("PluginCard", () => {
     cardPlugin.value.desc = "";
     await nextTick();
     expect(wrapper.get(".description").text()).toBe("");
+    cardPlugin.value = {
+      ...plugin,
+      short_desc: "",
+      hosting_mode: "zip",
+      repo: "",
+      logo: "/v1/plugins/astrbot_plugin_new/logo",
+    };
+    await nextTick();
+    expect(wrapper.get(".zip-hosted-badge").text()).toBe("ZIP 托管");
+    expect(wrapper.get(".plugin-logo").attributes("src")).toBe(
+      "https://api.example/v1/plugins/astrbot_plugin_new/logo",
+    );
+    expect(wrapper.find('[aria-label="复制仓库链接"]').exists()).toBe(false);
     wrapper.unmount();
   });
 
