@@ -222,7 +222,7 @@
     },
     {
       "path": "schema/review-report.json",
-      "sha256": "985d124ac7d115286c1097957a634e306e9f2ccfb873032c4048702e0672cbe4"
+      "sha256": "1a0560a21f018c1da713df6f8cafb9ec4a9d5b0a83543717fa5f3baa8a8a2cfe"
     },
     {
       "path": "schema/review-request-accepted.json",

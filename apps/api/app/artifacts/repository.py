@@ -294,6 +294,7 @@ class ArtifactRepository(Protocol):
         body_sha256: str,
         report: Mapping[str, Any],
         evidence: Any = None,
+        category_minimum_confidence: float = 0.8,
         next_attempt_payload: Mapping[str, Any] | None = None,
         next_reconcile_at: datetime | None = None,
         now: datetime | None = None,

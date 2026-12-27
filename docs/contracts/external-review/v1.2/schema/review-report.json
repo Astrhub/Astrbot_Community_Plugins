@@ -1104,7 +1104,7 @@
           "items": {
             "$ref": "#/$defs/CheckId"
           },
-          "maxItems": 9,
+          "maxItems": 10,
           "title": "Blocked",
           "type": "array"
         },
@@ -1117,7 +1117,7 @@
           "items": {
             "$ref": "#/$defs/CheckId"
           },
-          "maxItems": 9,
+          "maxItems": 10,
           "title": "Completed",
           "type": "array"
         },
@@ -1126,7 +1126,7 @@
           "items": {
             "$ref": "#/$defs/CheckId"
           },
-          "maxItems": 9,
+          "maxItems": 10,
           "title": "Degraded",
           "type": "array"
         },
@@ -1135,7 +1135,7 @@
           "items": {
             "$ref": "#/$defs/CheckId"
           },
-          "maxItems": 9,
+          "maxItems": 10,
           "title": "Failed",
           "type": "array"
         },
@@ -1153,7 +1153,7 @@
           "items": {
             "$ref": "#/$defs/CheckId"
           },
-          "maxItems": 9,
+          "maxItems": 10,
           "title": "Skipped",
           "type": "array"
         },

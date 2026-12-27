@@ -287,7 +287,11 @@ def materialize_review_report(
     raw_category = str(report.suggested_category or "").strip()
     suggested_category = raw_category if raw_category in allowed_categories else ""
     category_confidence = report.category_confidence if suggested_category else None
-    category_reason = str(report.category_reason or "") if suggested_category else ""
+    category_reason = (
+        redact_llm_text(str(report.category_reason or ""), maximum=500)
+        if suggested_category
+        else ""
+    )
 
     reject_rank = risk_rank(policy.routing.deterministic_reject_at.value)
     shadow_run_ids = {str(run["id"]) for run in runs if _is_shadow_run_dict(run)}

@@ -776,30 +776,6 @@ async def handle_archive_download(
     )
 
 
-async def _apply_category_suggestion_from_review(
-    repository: Any,
-    *,
-    artifact_id: str,
-    evidence: MaterializedReviewEvidence | None,
-    policy: Any,
-) -> None:
-    if evidence is None or not evidence.suggested_category or evidence.category_confidence is None:
-        return
-    await repository.apply_category_suggestion(
-        artifact_id,
-        suggested_category=evidence.suggested_category,
-        confidence=evidence.category_confidence,
-        reason=evidence.category_reason,
-        minimum_confidence=policy.category.minimum_confidence,
-    )
-
-
-def _review_report_was_applied(result: Any) -> bool:
-    if isinstance(result, CallbackResult):
-        return result.applied
-    return isinstance(result, Mapping) and bool(result.get("applied"))
-
-
 async def handle_review_callback(
     request: Request,
     *,
@@ -919,6 +895,9 @@ async def handle_review_callback(
             body_sha256=body_sha256(raw_body),
             report=report.model_dump(mode="json"),
             evidence=evidence,
+            category_minimum_confidence=(
+                policy.category.minimum_confidence if evidence is not None else 0.8
+            ),
             next_attempt_payload=next_attempt_payload,
             now=moment,
         )
@@ -931,13 +910,6 @@ async def handle_review_callback(
                 404, code, "External review request not found"
             ) from exc
         raise
-    if evidence is not None and _review_report_was_applied(applied):
-        await _apply_category_suggestion_from_review(
-            repository,
-            artifact_id=report.artifact_id,
-            evidence=evidence,
-            policy=policy,
-        )
 
     if isinstance(applied, CallbackResult):
         result = applied

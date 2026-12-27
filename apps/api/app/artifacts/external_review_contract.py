@@ -1124,11 +1124,11 @@ class ReportCoverage(ContractModel):
     """The reviewer's own coverage summary; the market recomputes coverage and risk."""
 
     required_checks: tuple[CheckId, ...] = Field(min_length=1, max_length=9)
-    completed: tuple[CheckId, ...] = Field(default=(), max_length=9)
-    blocked: tuple[CheckId, ...] = Field(default=(), max_length=9)
-    skipped: tuple[CheckId, ...] = Field(default=(), max_length=9)
-    degraded: tuple[CheckId, ...] = Field(default=(), max_length=9)
-    failed: tuple[CheckId, ...] = Field(default=(), max_length=9)
+    completed: tuple[CheckId, ...] = Field(default=(), max_length=10)
+    blocked: tuple[CheckId, ...] = Field(default=(), max_length=10)
+    skipped: tuple[CheckId, ...] = Field(default=(), max_length=10)
+    degraded: tuple[CheckId, ...] = Field(default=(), max_length=10)
+    failed: tuple[CheckId, ...] = Field(default=(), max_length=10)
     complete: bool
     targets: tuple[TargetCoverage, ...] = Field(default=(), max_length=16)
 

@@ -39,8 +39,6 @@ from .external_review import (
     ExternalReviewProtocolError,
     ReconcileOutcome,
     build_retry_request,
-    _apply_category_suggestion_from_review,
-    _review_report_was_applied,
     materialize_review_report,
     verify_reconcile_report_response,
 )
@@ -1407,17 +1405,13 @@ class ArtifactJobRunner:
             body_sha256=body_sha256(outcome.raw_body),
             report=report.model_dump(mode="json"),
             evidence=evidence,
+            category_minimum_confidence=(
+                policy.category.minimum_confidence if evidence is not None else 0.8
+            ),
             next_attempt_payload=next_attempt_payload,
             next_reconcile_at=next_reconcile,
             now=now,
         )
-        if evidence is not None and _review_report_was_applied(applied):
-            await _apply_category_suggestion_from_review(
-                self.repository,
-                artifact_id=report.artifact_id,
-                evidence=evidence,
-                policy=policy,
-            )
         return applied
 
     async def _emit_review_stage_notification(
