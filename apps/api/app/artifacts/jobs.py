@@ -39,6 +39,8 @@ from .external_review import (
     ExternalReviewProtocolError,
     ReconcileOutcome,
     build_retry_request,
+    _apply_category_suggestion_from_review,
+    _review_report_was_applied,
     materialize_review_report,
     verify_reconcile_report_response,
 )
@@ -1396,7 +1398,7 @@ class ArtifactJobRunner:
             next_attempt_payload = build_retry_request(request_row, evidence, now)
 
         next_reconcile = now + timedelta(seconds=settings.reconcile_interval_seconds)
-        return await self.repository.apply_external_review_report(
+        applied = await self.repository.apply_external_review_report(
             request_id=report.request_id,
             attempt=report.attempt,
             sequence=report.sequence,
@@ -1409,6 +1411,14 @@ class ArtifactJobRunner:
             next_reconcile_at=next_reconcile,
             now=now,
         )
+        if evidence is not None and _review_report_was_applied(applied):
+            await _apply_category_suggestion_from_review(
+                self.repository,
+                artifact_id=report.artifact_id,
+                evidence=evidence,
+                policy=policy,
+            )
+        return applied
 
     async def _emit_review_stage_notification(
         self,

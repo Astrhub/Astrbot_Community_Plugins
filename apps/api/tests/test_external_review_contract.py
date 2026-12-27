@@ -387,7 +387,7 @@ def test_pyright_is_advisory_optional_and_not_default_required() -> None:
     assert contract.CheckId.PYRIGHT_TYPECHECK in contract.ADVISORY_OPTIONAL_CHECKS
     assert contract.ADVISORY_OPTIONAL_CHECKS == frozenset({contract.CheckId.PYRIGHT_TYPECHECK})
     required_schema = contract.TechnicalContext.model_json_schema()["properties"]["required_checks"]
-    assert required_schema["maxItems"] == 8
+    assert required_schema["maxItems"] == 9
 
 
 @pytest.mark.parametrize("status", ["completed", "skipped", "degraded", "failed", "blocked"])

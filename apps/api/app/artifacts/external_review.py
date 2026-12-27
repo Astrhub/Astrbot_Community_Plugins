@@ -326,6 +326,11 @@ def build_external_review_request_record(
 
     runtime_targets, runtime_selection = _build_runtime_context(policy, selection_raw)
     required_checks = _build_required_checks(policy, runtime_targets)
+    allowed_categories = tuple(cat.value for cat in policy.category.allowed_categories)
+    raw_category = str(raw_meta.get("category") or "").strip()
+    category_explicit = plugin.get("category_explicit") is True
+    if not raw_category and category_explicit:
+        raw_category = str(plugin.get("category") or "").strip()
 
     ocr_mode = policy.ocr.mode if policy.ocr is not None else "disabled"
     ocr_min_skip = policy.ocr.min_skip_confidence if policy.ocr is not None else 0.95
@@ -339,7 +344,7 @@ def build_external_review_request_record(
         runtime_selection=runtime_selection,
         required_checks=required_checks,
         full_review_required=full_review_required or base_source is None,
-        allowed_categories=tuple(cat.value for cat in policy.category.allowed_categories),
+        allowed_categories=allowed_categories,
         ocr_policy=OcrPolicy(
             mode=ocr_mode,
             max_tokens_budget=(
@@ -387,7 +392,7 @@ def build_external_review_request_record(
             else ""
         ),
         tags=_normalize_tags(raw_meta.get("tags") or plugin.get("tags")),
-        category=str(raw_meta.get("category") or plugin.get("category") or "")[:32],
+        category=raw_category[:32],
     )
 
     dispatch_model = ReviewRequest(
@@ -771,6 +776,30 @@ async def handle_archive_download(
     )
 
 
+async def _apply_category_suggestion_from_review(
+    repository: Any,
+    *,
+    artifact_id: str,
+    evidence: MaterializedReviewEvidence | None,
+    policy: Any,
+) -> None:
+    if evidence is None or not evidence.suggested_category or evidence.category_confidence is None:
+        return
+    await repository.apply_category_suggestion(
+        artifact_id,
+        suggested_category=evidence.suggested_category,
+        confidence=evidence.category_confidence,
+        reason=evidence.category_reason,
+        minimum_confidence=policy.category.minimum_confidence,
+    )
+
+
+def _review_report_was_applied(result: Any) -> bool:
+    if isinstance(result, CallbackResult):
+        return result.applied
+    return isinstance(result, Mapping) and bool(result.get("applied"))
+
+
 async def handle_review_callback(
     request: Request,
     *,
@@ -902,6 +931,13 @@ async def handle_review_callback(
                 404, code, "External review request not found"
             ) from exc
         raise
+    if evidence is not None and _review_report_was_applied(applied):
+        await _apply_category_suggestion_from_review(
+            repository,
+            artifact_id=report.artifact_id,
+            evidence=evidence,
+            policy=policy,
+        )
 
     if isinstance(applied, CallbackResult):
         result = applied

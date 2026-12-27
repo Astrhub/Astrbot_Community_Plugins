@@ -98,6 +98,7 @@
         "runtime",
         "osv_dependency",
         "egress_observation",
+        "decision_model",
         "triage_small_llm",
         "ocr_deep_review",
         "pyright_typecheck"
@@ -396,7 +397,7 @@
           "items": {
             "$ref": "#/$defs/CheckId"
           },
-          "maxItems": 8,
+          "maxItems": 9,
           "minItems": 1,
           "title": "Required Checks",
           "type": "array"
