@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Self
+from typing import Literal, Self
 
 from fastapi.exceptions import RequestValidationError
 from pydantic import (
@@ -491,7 +491,9 @@ class MarketSetupConfig(BaseModel):
     submissions_enabled: bool = True
     comments_enabled: bool = True
     likes_enabled: bool = True
-    plugin_auto_approve_enabled: bool = False
+    review_mode: Literal["off", "manual", "external"] | None = None
+    review_auto_approve_enabled: bool | None = None
+    plugin_auto_approve_enabled: bool | None = None
     max_plugin_tags: int = Field(default=8, ge=1, le=50)
     api_token: str = ""
     api_token_remove_indexes: list[int] = Field(default_factory=list)

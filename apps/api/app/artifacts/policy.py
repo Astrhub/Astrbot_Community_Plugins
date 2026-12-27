@@ -4,6 +4,8 @@ import hashlib
 import json
 import logging
 import re
+
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import PurePosixPath
 from typing import Any, Literal, Mapping, Self
@@ -12,6 +14,37 @@ from packaging.version import InvalidVersion, Version
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 POLICY_SCHEMA_VERSION = "1"
+SYSTEM_DISPATCH_POLICY_NAME = "system-dispatch-v1"
+SYSTEM_DISPATCH_POLICY_DOCUMENT: dict[str, Any] = {
+    "schema_version": POLICY_SCHEMA_VERSION,
+    "required_stages": ["archive_verify", "static", "diff", "import_graph"],
+    "runtime_targets": [],
+    "limits": {
+        "cpu": 1.0,
+        "memory_mb": 1024,
+        "pids": 128,
+        "timeout_seconds": 300,
+        "disk_mb": 2048,
+        "tmpfs_mb": 256,
+        "max_log_bytes": 1_048_576,
+    },
+    "network_profiles": {
+        "install": "pypi-only-v1",
+        "smoke": "none",
+        "on_unverified": "fail_closed",
+    },
+    "llm": {"enabled": False},
+    "malware": {"clamav": False, "yara_ruleset": None},
+    "dependency": {"enabled": False},
+    "category": {"enabled": False},
+    "routing": {
+        "auto_approve": False,
+        "manual_review_at": "low",
+        "deterministic_reject_at": "critical",
+        "degraded_action": "manual_review",
+        "require_complete_coverage": True,
+    },
+}
 
 _CONFIG_REFERENCE = re.compile(r"^(?:config|env|secret):[A-Za-z][A-Za-z0-9._/-]{0,127}$")
 _SAFE_IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
@@ -639,6 +672,148 @@ def parse_review_policy(payload: Mapping[str, Any] | ReviewPolicyV1) -> ReviewPo
     if isinstance(payload, ReviewPolicyV1):
         return payload
     return ReviewPolicyV1.model_validate(dict(payload))
+
+
+def is_declaration_free_policy(payload: Mapping[str, Any] | ReviewPolicyV1) -> bool:
+    """Return True only for the canonical system dispatch policy."""
+    policy = parse_review_policy(payload)
+    return review_policy_sha256(policy) == review_policy_sha256(SYSTEM_DISPATCH_POLICY_DOCUMENT)
+
+
+def is_declaration_free_policy_doc(policy_doc: Mapping[str, Any] | None) -> bool:
+    if not isinstance(policy_doc, Mapping) or not policy_doc:
+        return False
+    try:
+        return is_declaration_free_policy(policy_doc)
+    except Exception:
+        return False
+
+
+def review_mode_is_explicit(settings: Any) -> bool:
+    """Return whether the configured review mode was explicitly selected."""
+    return bool(getattr(settings, "explicit", False))
+
+
+def should_use_system_dispatch_policy(mode: str, *, explicit: bool) -> bool:
+    """Return whether a new artifact must use the canonical system policy."""
+    return mode in {"manual", "off"} or (mode == "external" and explicit)
+
+
+async def resolve_bound_review_mode(
+    repository: Any,
+    artifact: Mapping[str, Any],
+    configured_mode: str,
+) -> str:
+    """Keep a bound artifact on its recorded mode and default legacy snapshots to external."""
+    coverage = artifact.get("review_coverage")
+    if isinstance(coverage, Mapping):
+        bound_mode = str(coverage.get("review_mode") or "").strip().lower()
+        if bound_mode in {"off", "manual", "external"}:
+            return bound_mode
+
+    if artifact.get("policy_version_id"):
+        policy = await repository.get_review_policy(str(artifact["policy_version_id"]))
+        if policy is not None and not is_declaration_free_policy_doc(policy.get("policy")):
+            return "external"
+    return configured_mode if configured_mode in {"off", "manual", "external"} else "manual"
+
+
+async def ensure_system_dispatch_policy(
+    repository: Any,
+    *,
+    force_activate: bool = False,
+) -> dict[str, Any]:
+    """Ensure the canonical system policy exists and has a current validation snapshot."""
+    del force_activate
+    parsed = parse_review_policy(SYSTEM_DISPATCH_POLICY_DOCUMENT)
+    policy_payload = parsed.model_dump(mode="json")
+    sha = review_policy_sha256(parsed)
+    now = datetime.now(UTC)
+    validation_summary = {
+        "valid": True,
+        "policy_sha256": sha,
+        "schema_version": parsed.schema_version,
+        "issues": [],
+        "readiness_checked": False,
+    }
+
+    list_policies = getattr(repository, "list_review_policies", None)
+    if not callable(list_policies):
+        raise ValueError("review_policy_repository_unsupported")
+
+    async def find_existing() -> dict[str, Any] | None:
+        offset = 0
+        while True:
+            rows = await list_policies(limit=200, offset=offset)
+            existing = next(
+                (
+                    row
+                    for row in rows
+                    if str(row.get("version") or "") == SYSTEM_DISPATCH_POLICY_NAME
+                ),
+                None,
+            )
+            if existing is not None or len(rows) < 200:
+                return existing
+            offset += len(rows)
+
+    existing = await find_existing()
+    if existing is None:
+        try:
+            existing = await repository.create_review_policy(
+                {
+                    "version": SYSTEM_DISPATCH_POLICY_NAME,
+                    "schema_version": parsed.schema_version,
+                    "status": "draft",
+                    "is_default": True,
+                    "policy": policy_payload,
+                    "policy_sha256": sha,
+                    "created_by_user_id": None,
+                    "created_by_nickname": "system",
+                    "validation_summary": validation_summary,
+                    "validated_at": now,
+                }
+            )
+        except Exception:
+            existing = await find_existing()
+            if existing is None:
+                raise
+
+    if str(existing.get("policy_sha256") or "") != sha:
+        raise ValueError("review_policy_version_conflict")
+    if str(existing.get("status") or "") == "retired":
+        raise ValueError("system_dispatch_policy_retired")
+
+    if (
+        (existing.get("validation_summary") or {}).get("valid") is not True
+        or str((existing.get("validation_summary") or {}).get("policy_sha256") or "") != sha
+        or not existing.get("validated_at")
+    ):
+        await repository.transition_review_policy(
+            str(existing["id"]),
+            action="validate",
+            expected_policy_sha256=sha,
+            expected_active_policy_id=None,
+            validation_summary=validation_summary,
+            event={
+                "action": "validate",
+                "actor_user_id": None,
+                "actor_nickname": "system",
+                "reason": "system dispatch policy validation",
+                "request_id": f"sys-validate-{existing['id']}",
+                "idempotency_key": f"sys-validate:{existing['id']}:{sha[:16]}",
+                "base_version": "",
+                "diff": {},
+            },
+        )
+        refreshed = await repository.get_review_policy(str(existing["id"]))
+        if refreshed is None:
+            raise ValueError("review_policy_unavailable")
+        existing = refreshed
+
+    if (existing.get("validation_summary") or {}).get("valid") is not True:
+        raise ValueError("review_policy_invalid")
+    return existing
 
 
 def canonical_policy_json(payload: Mapping[str, Any] | ReviewPolicyV1) -> str:

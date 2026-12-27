@@ -86,6 +86,11 @@ describe("Setup wizard modes", () => {
 
     expect(siteStore.saveSetupConfig).toHaveBeenCalledWith({
       site: expect.objectContaining({ icon_url: "/logo.webp" }),
+      market: {
+        review_mode: "manual",
+        review_auto_approve_enabled: false,
+        plugin_auto_approve_enabled: false,
+      },
       admin: { username: "admin", password: "password123" },
     });
     wrapper.unmount();

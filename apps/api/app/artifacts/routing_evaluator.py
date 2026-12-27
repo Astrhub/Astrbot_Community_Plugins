@@ -21,7 +21,12 @@ from .models import (
     is_framework_baseline_dependency_finding,
     risk_rank,
 )
-from .policy import ReviewPolicyStage, ReviewPolicyV1, ToolFailureAction
+from .policy import (
+    ReviewPolicyStage,
+    ReviewPolicyV1,
+    ToolFailureAction,
+    is_declaration_free_policy,
+)
 from .publication import reviewed_package_version
 
 _DETERMINISTIC_GATE_TYPES = {
@@ -117,7 +122,10 @@ class RoutingEvaluator:
         ]
         current_run_ids = {str(item.get("id") or "") for item in current_runs}
         selection = precheck_selection(current_runs, policy_id)
-        units, missing = _required_unit_results(policy, current_runs, selection)
+        declaration_free = is_declaration_free_policy(policy)
+        units, missing = _required_unit_results(
+            policy, current_runs, selection, declaration_free=declaration_free
+        )
         open_findings = [
             item
             for item in findings
@@ -146,6 +154,7 @@ class RoutingEvaluator:
             missing=missing,
             current_runs=current_runs,
             open_findings=open_findings,
+            declaration_free=declaration_free,
         )
         effective_units = units
         if optional_ocr_unit is not None and not any(
@@ -269,7 +278,7 @@ class RoutingEvaluator:
                 "artifact_review_version_mismatch" if not version_match else "",
                 "finding_requires_manual_review" if manual_findings else "",
             )
-        elif not auto_approve_enabled or not policy.routing.auto_approve:
+        elif not auto_approve_enabled or (not declaration_free and not policy.routing.auto_approve):
             kind = RouteKind.MANUAL_REVIEW
             reasons = ("auto_approve_disabled",)
         else:
@@ -353,7 +362,11 @@ def _required_unit_results(
     policy: ReviewPolicyV1,
     runs: Sequence[Mapping[str, Any]],
     selection: Mapping[str, Any],
+    *,
+    declaration_free: bool = False,
 ) -> tuple[tuple[RoutingUnitResult, ...], tuple[str, ...]]:
+    if declaration_free:
+        return _declaration_free_unit_results(policy, runs)
     official_targets = runtime_units(policy, selection)
     expected: list[tuple[str, str, str, str, str]] = []
     for stage in policy.external_stages:
@@ -424,6 +437,64 @@ def _required_unit_results(
                 dep_run=run,
                 runtime_run=runtime_runs_by_target.get(target_stage),
             )
+        values.append(unit)
+
+    values.sort(key=lambda item: item.name)
+    return tuple(values), tuple(sorted(missing))
+
+
+def _declaration_free_unit_results(
+    policy: ReviewPolicyV1,
+    runs: Sequence[Mapping[str, Any]],
+) -> tuple[tuple[RoutingUnitResult, ...], tuple[str, ...]]:
+    """Collect baseline required units plus every non-shadow, non-pyright external check run."""
+    values: list[RoutingUnitResult] = []
+    missing: list[str] = []
+    seen_keys: set[tuple[str, str]] = set()
+
+    for stage in policy.external_stages:
+        stage_name = stage.value
+        run = _latest_unit_run(runs, stage_name, stage_name)
+        if run is None:
+            missing.append(stage_name)
+            continue
+        seen_keys.add((stage_name, stage_name))
+        values.append(_build_unit_result(stage_name, stage_name, run))
+
+    runtime_runs_by_target: dict[str, Mapping[str, Any]] = {}
+    latest_extra_by_key: dict[tuple[str, str], Mapping[str, Any]] = {}
+    for run in runs:
+        run_type = str(run.get("type") or "")
+        if run_type in {"precheck", "routing", "pyright_typecheck"}:
+            continue
+        coverage = run.get("coverage") if isinstance(run.get("coverage"), Mapping) else {}
+        stage_name = str(coverage.get("stage_name") or run_type)
+        key = (run_type, stage_name)
+        if key in seen_keys:
+            continue
+        latest_extra_by_key[key] = run
+
+    for (run_type, stage_name), run in latest_extra_by_key.items():
+        if run_type != ReviewPolicyStage.RUNTIME.value:
+            continue
+        coverage = run.get("coverage") if isinstance(run.get("coverage"), Mapping) else {}
+        target_stage = str(coverage.get("target_stage_name") or stage_name)
+        runtime_runs_by_target[target_stage] = run
+        values.append(_build_unit_result(stage_name, run_type, run))
+
+    for (run_type, stage_name), run in latest_extra_by_key.items():
+        if run_type == ReviewPolicyStage.RUNTIME.value:
+            continue
+        unit = _build_unit_result(stage_name, run_type, run)
+        if run_type == ReviewPolicyStage.DEPENDENCY.value:
+            coverage = run.get("coverage") if isinstance(run.get("coverage"), Mapping) else {}
+            target_stage = str(coverage.get("target_stage_name") or "")
+            if target_stage:
+                unit = _verify_paired_dependency_unit(
+                    unit,
+                    dep_run=run,
+                    runtime_run=runtime_runs_by_target.get(target_stage),
+                )
         values.append(unit)
 
     values.sort(key=lambda item: item.name)
@@ -633,8 +704,9 @@ def _evaluate_optional_ocr(
     missing: Sequence[str],
     current_runs: Sequence[Mapping[str, Any]],
     open_findings: Sequence[Mapping[str, Any]],
+    declaration_free: bool = False,
 ) -> tuple[bool, bool, RoutingUnitResult | None]:
-    if policy.ocr is None or policy.ocr.mode != "optional":
+    if not declaration_free and (policy.ocr is None or policy.ocr.mode != "optional"):
         return False, False, None
 
     ocr_run = _latest_unit_run(
@@ -652,6 +724,8 @@ def _evaluate_optional_ocr(
     )
     if ocr_unit.outcome != "skipped":
         return False, False, ocr_unit
+
+    min_skip_confidence = policy.ocr.min_skip_confidence if policy.ocr is not None else 0.95
 
     other_missing = [item for item in missing if item != ReviewPolicyStage.OCR_DEEP_REVIEW.value]
     other_units = [
@@ -706,7 +780,7 @@ def _evaluate_optional_ocr(
         and triage_complete
         and not triage_suspicious
         and triage_confidence is not None
-        and triage_confidence >= policy.ocr.min_skip_confidence
+        and triage_confidence >= min_skip_confidence
     )
     return authorized, not authorized, ocr_unit
 

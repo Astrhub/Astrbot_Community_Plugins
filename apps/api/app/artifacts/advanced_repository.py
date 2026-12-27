@@ -1047,6 +1047,8 @@ class PgAdvancedReviewRepositoryMixin:
         self,
         artifact_id: str,
         policy_id: str,
+        *,
+        review_mode: str | None = None,
     ) -> dict[str, Any] | None:
         pool = self._advanced_pool()
         async with pool.acquire() as connection:
@@ -1055,6 +1057,13 @@ class PgAdvancedReviewRepositoryMixin:
                     """
                     UPDATE plugin_artifacts
                        SET policy_version_id = $2,
+                           review_coverage = CASE
+                               WHEN $3::text IS NULL
+                                   OR COALESCE(review_coverage, '{}'::jsonb) ? 'review_mode'
+                               THEN COALESCE(review_coverage, '{}'::jsonb)
+                               ELSE COALESCE(review_coverage, '{}'::jsonb)
+                                   || jsonb_build_object('review_mode', $3::text)
+                           END,
                            updated_at = now()
                      WHERE id = $1
                        AND (policy_version_id IS NULL OR policy_version_id = $2)
@@ -1062,6 +1071,7 @@ class PgAdvancedReviewRepositoryMixin:
                     """,
                     artifact_id,
                     policy_id,
+                    review_mode,
                 )
                 if row:
                     return _record(row)
@@ -5395,6 +5405,8 @@ class InMemoryAdvancedReviewRepositoryMixin:
         self,
         artifact_id: str,
         policy_id: str,
+        *,
+        review_mode: str | None = None,
     ) -> dict[str, Any] | None:
         async with self._lock:
             artifact = self.artifacts.get(artifact_id)
@@ -5406,6 +5418,11 @@ class InMemoryAdvancedReviewRepositoryMixin:
             if current not in {None, policy_id}:
                 raise ValueError(ArtifactErrorCode.ARTIFACT_POLICY_SNAPSHOT_CONFLICT.value)
             artifact["policy_version_id"] = policy_id
+            if review_mode and not (artifact.get("review_coverage") or {}).get("review_mode"):
+                artifact["review_coverage"] = {
+                    **dict(artifact.get("review_coverage") or {}),
+                    "review_mode": review_mode,
+                }
             artifact["updated_at"] = _utc_now()
             return deepcopy(artifact)
 

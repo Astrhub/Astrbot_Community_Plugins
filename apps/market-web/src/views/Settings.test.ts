@@ -70,6 +70,8 @@ function createAdminSettings(): SetupConfig {
       submissions_enabled: true,
       comments_enabled: true,
       likes_enabled: true,
+      review_mode: "manual",
+      review_auto_approve_enabled: false,
       max_plugin_tags: 8,
       api_token: "",
       api_token_configured: false,
@@ -279,6 +281,25 @@ describe("Settings GitHub App configuration", () => {
 
     const payload = vi.mocked(siteStore.saveSystemSettings).mock.calls[0]![0];
     expect(payload.market?.max_plugin_tags).toBe(8);
+    wrapper.unmount();
+  });
+  it("shows automatic approval only for external review and normalizes compatibility fields", async () => {
+    const external = createAdminSettings();
+    external.market.review_mode = "external";
+    external.market.review_auto_approve_enabled = true;
+    const { wrapper, siteStore } = await mountSettings(external);
+
+    expect(wrapper.text()).toContain("自动过审");
+    const saveButton = wrapper.findAll("button").find((button) => button.text().trim() === "保存");
+    await saveButton!.trigger("click");
+    await flushPromises();
+
+    const payload = vi.mocked(siteStore.saveSystemSettings).mock.calls[0]![0];
+    expect(payload.market).toMatchObject({
+      review_mode: "external",
+      review_auto_approve_enabled: true,
+      plugin_auto_approve_enabled: false,
+    });
     wrapper.unmount();
   });
 });

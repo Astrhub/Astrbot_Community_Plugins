@@ -26,10 +26,15 @@ describe("extractNotificationActions", () => {
 
   it("maps policy and plugin detail paths", () => {
     const policy = extractNotificationActions(
-      `策略已启用\nhttps://plugins.eloina.cn/plugin-workbench?view=policy`,
+      `审查健康已启用\nhttps://plugins.eloina.cn/plugin-workbench?view=health`,
       ORIGIN,
     );
-    expect(policy.actions[0]?.label).toBe("审查策略");
+    expect(policy.actions[0]?.label).toBe("审查健康");
+    const legacyPolicy = extractNotificationActions(
+      "历史通知：https://plugins.eloina.cn/plugin-workbench?view=policy",
+      ORIGIN,
+    );
+    expect(legacyPolicy.actions[0]?.label).toBe("审查健康");
     const plugin = extractNotificationActions(
       `有新评论\n插件详情：https://plugins.eloina.cn/plugin/alice/astrbot_plugin_demo`,
       ORIGIN,

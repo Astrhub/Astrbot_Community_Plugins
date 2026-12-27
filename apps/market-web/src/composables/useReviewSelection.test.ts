@@ -53,7 +53,8 @@ describe("review workspace route selection", () => {
     expect(invalid.lineEnd).toBeNull();
     expect(invalid.status).toBe("");
     expect(invalid.risk).toBe("");
-    expect(parseReviewSelection({ view: "policy" }).view).toBe("policy");
+    expect(parseReviewSelection({ view: "health" }).view).toBe("health");
+    expect(parseReviewSelection({ view: "policy" }).view).toBe("health");
   });
 
   it("restores queue filters and pages without changing the selected version or evidence", async () => {

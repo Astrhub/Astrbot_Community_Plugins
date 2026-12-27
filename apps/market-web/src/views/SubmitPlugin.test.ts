@@ -218,29 +218,47 @@ it("starts batch whitelist off independently and shows each server result", asyn
     expect(payload).toMatchObject({ cdn_enabled: true, cdn_whitelist: true });
   }
   const results = wrapper.findAll(".batch-repo-item");
-  expect(results[0]!.text()).toContain("已开启 CDN，新版本通过审查后提供资源链接");
-  expect(results[1]!.text()).toContain("已开启 CDN 白名单直发");
+  expect(results[0]!.text()).toContain("插件已提交，CDN 发布按当前审查模式处理");
+  expect(results[1]!.text()).toContain("已提交 CDN 白名单发布配置");
   wrapper.unmount();
 });
 
 describe("SubmitPlugin repository selection", () => {
   afterEach(() => vi.restoreAllMocks());
   it.each([
-    { auto: true, cdn: false, status: "listed", label: "提交并上架", result: "插件已上架" },
-    { auto: false, cdn: false, status: "pending", label: "提交审核", result: "已提交上架审核" },
     {
-      auto: true,
+      mode: "off" as const,
+      cdn: false,
+      status: "listed",
+      label: "提交并上架",
+      result: "插件已上架",
+    },
+    {
+      mode: "manual" as const,
+      cdn: false,
+      status: "pending",
+      label: "提交审核",
+      result: "插件已提交，按当前审查模式处理",
+    },
+    {
+      mode: "manual" as const,
       cdn: true,
       status: "pending",
-      label: "提交 CDN 审查",
-      result: "已开启 CDN，新版本通过审查后提供资源链接",
+      label: "提交 CDN",
+      result: "插件已提交，CDN 发布按当前审查模式处理",
     },
-    { auto: true, cdn: false, status: "pending", label: "提交并上架", result: "已提交上架审核" },
+    {
+      mode: "off" as const,
+      cdn: false,
+      status: "pending",
+      label: "提交并上架",
+      result: "插件已提交，按当前审查模式处理",
+    },
   ])(
     "submits the selected CDN choice and reports the server outcome: $label / $status",
     async (scenario) => {
       const context = setup();
-      context.siteStore.siteConfig.market.plugin_auto_approve_enabled = scenario.auto;
+      context.siteStore.siteConfig.market.review_mode = scenario.mode;
       vi.mocked(context.store.fetchPluginSubmissionMetadata).mockResolvedValue({
         name: "astrbot_plugin_a",
         desc: "有效简介",
@@ -257,12 +275,10 @@ describe("SubmitPlugin repository selection", () => {
       await flushPromises();
       if (scenario.cdn) {
         await wrapper.get('.cdn-options [role="switch"]').trigger("click");
-        expect(wrapper.text()).toContain("每次版本更新都需要审查");
+        expect(wrapper.text()).toContain("每个版本会创建制品");
       } else {
-        expect(wrapper.text()).toContain("不使用 CDN");
-        expect(wrapper.text()).toContain(scenario.auto ? "可直接上架" : "进行上架审核");
-        expect(wrapper.text()).not.toContain(scenario.auto ? "进行上架审核" : "可直接上架");
-        expect(wrapper.text()).not.toContain("每次版本更新都需要审查");
+        expect(wrapper.text()).toContain("普通 Git 不创建制品");
+        expect(wrapper.text()).not.toContain("每个版本会创建制品");
       }
       const button = wrapper.findAll("button").find((item) => item.text() === scenario.label)!;
       await button.trigger("click");
@@ -511,7 +527,7 @@ describe("SubmitPlugin repository selection", () => {
   it("supports direct repository URL submission for admins in local storage mode", async () => {
     const context = setup();
     context.siteStore.siteConfig.storage_mode = "local";
-    context.siteStore.siteConfig.market.plugin_auto_approve_enabled = true;
+    context.siteStore.siteConfig.market.review_mode = "off";
     context.authStore.currentUser = {
       id: "admin-1",
       internal_username: "owner",
@@ -961,7 +977,7 @@ describe("SubmitPlugin repository selection", () => {
     await switches[1]!.trigger("click");
     await flushPromises();
     expect(wrapper.get("#submit-cdn-wl-state").text()).toBe("已开启");
-    expect(wrapper.text()).not.toContain("每次版本更新都需要审查");
+    expect(wrapper.text()).not.toContain("每个版本会创建制品");
 
     const submitButton = wrapper
       .findAll("button")
@@ -976,9 +992,7 @@ describe("SubmitPlugin repository selection", () => {
         cdn_whitelist: true,
       }),
     );
-    expect(messages.success).toHaveBeenCalledWith(
-      "已开启 CDN 白名单直发，符合条件的新包将在发布时验证",
-    );
+    expect(messages.success).toHaveBeenCalledWith("已提交 CDN 白名单发布配置");
     wrapper.unmount();
   });
 
@@ -1016,7 +1030,7 @@ describe("SubmitPlugin repository selection", () => {
 
   it("lets a pure email all_future collaborator pick owner repos and submits with owner_user_id", async () => {
     const context = setup();
-    context.siteStore.siteConfig.market.plugin_auto_approve_enabled = true;
+    context.siteStore.siteConfig.market.review_mode = "off";
     context.authStore.currentUser = {
       id: "email-bob",
       public_username: "bob",
@@ -1129,7 +1143,7 @@ describe("SubmitPlugin repository selection", () => {
 
   it("keeps owner GitHub App repositories when the collaborator personal OAuth request fails", async () => {
     const context = setup();
-    context.siteStore.siteConfig.market.plugin_auto_approve_enabled = true;
+    context.siteStore.siteConfig.market.review_mode = "off";
     context.authStore.currentUser = {
       id: "gitlab-bob",
       public_username: "bob",

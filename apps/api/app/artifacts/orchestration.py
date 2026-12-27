@@ -1,20 +1,26 @@
 from __future__ import annotations
 
+import hashlib
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Any
 
-from ..config import ExternalReviewSettings
+from ..config import ExternalReviewSettings, MarketReviewSettings
 from ..github_app_recheck import store_call
 from .diff import DIFF_TOOL_VERSION
 from .external_review import build_external_review_request_record
 from .external_review_contract import MAX_ATTEMPT
 from .models import JobStatus, JobType, ReviewStatus
-from .policy import ReviewPolicyStage, parse_review_policy, policy_is_external_compatible
+from .policy import (
+    ReviewPolicyStage,
+    parse_review_policy,
+    policy_is_external_compatible,
+    resolve_bound_review_mode,
+)
 from .repository import ArtifactRepository
 from .stages.diff_graph import diff_job_input_sha256
 
@@ -87,6 +93,7 @@ class ReviewOrchestrator:
         *,
         tool_snapshots: Mapping[ReviewPolicyStage | str, StageToolSnapshot] | None = None,
         external_review_settings: ExternalReviewSettings | None = None,
+        review_settings_loader: Callable[[], Awaitable[MarketReviewSettings]] | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.repository = repository
@@ -95,7 +102,13 @@ class ReviewOrchestrator:
             for stage, snapshot in (tool_snapshots or {}).items()
         }
         self.external_review_settings = external_review_settings
+        self.review_settings_loader = review_settings_loader
         self._clock = clock or (lambda: datetime.now(UTC))
+
+    async def _current_review_mode(self) -> str:
+        if self.review_settings_loader is not None:
+            return (await self.review_settings_loader()).mode
+        return "external"
 
     async def reconcile(self, artifact_id: str) -> OrchestrationResult:
         artifact = await self.repository.get_artifact(artifact_id)
@@ -143,21 +156,24 @@ class ReviewOrchestrator:
                 waiting_on=("review_policy_invalid",),
                 reason="review_policy_invalid",
             )
-        compatible, incompatible = policy_is_external_compatible(policy)
-        if not compatible:
-            LOGGER.warning(
-                "Artifact %s policy %s uses retired stages (%s); external review dispatch halted",
-                artifact_id,
-                policy_version_id,
-                ", ".join(incompatible),
-            )
-            return _blocked_result(
-                artifact_id,
-                policy_version_id=policy_version_id,
-                stage_states={"policy": StageState.BLOCKED},
-                waiting_on=("artifact_policy_incompatible",),
-                reason=f"artifact_policy_incompatible:{','.join(incompatible)}",
-            )
+        configured_mode = await self._current_review_mode()
+        review_mode = await resolve_bound_review_mode(self.repository, artifact, configured_mode)
+        if review_mode == "external":
+            compatible, incompatible = policy_is_external_compatible(policy)
+            if not compatible:
+                LOGGER.warning(
+                    "Artifact %s policy %s uses retired stages (%s); external review dispatch halted",
+                    artifact_id,
+                    policy_version_id,
+                    ", ".join(incompatible),
+                )
+                return _blocked_result(
+                    artifact_id,
+                    policy_version_id=policy_version_id,
+                    stage_states={"policy": StageState.BLOCKED},
+                    waiting_on=("artifact_policy_incompatible",),
+                    reason=f"artifact_policy_incompatible:{','.join(incompatible)}",
+                )
 
         runs = await self.repository.list_review_runs(artifact_id, include_shadow=True)
         jobs = await self.repository.list_artifact_jobs(artifact_id)
@@ -192,6 +208,94 @@ class ReviewOrchestrator:
                 existing_job_ids=existing_job_ids,
             )
 
+        if review_mode == "manual":
+            pending = (
+                artifact
+                if str(artifact.get("review_status") or "") == ReviewStatus.PENDING_REVIEW.value
+                else await self.repository.transition_review_status(
+                    artifact_id,
+                    ReviewStatus.PENDING_REVIEW.value,
+                    risk_level="none",
+                )
+            )
+            if pending is None:
+                return _blocked_result(
+                    artifact_id,
+                    policy_version_id=policy_version_id,
+                    stage_states={"manual_review": StageState.BLOCKED},
+                    waiting_on=("artifact_state_changed",),
+                    reason="artifact_state_changed",
+                )
+            await self.repository.update_artifact_review_coverage(
+                artifact_id,
+                {
+                    "policy_version_id": policy_version_id,
+                    "review_mode": "manual",
+                    "routing": {
+                        "route": "manual_review",
+                        "reason_codes": ["manual_review_mode"],
+                    },
+                },
+                automated_review_completed=False,
+            )
+            return OrchestrationResult(
+                artifact_id=artifact_id,
+                policy_version_id=policy_version_id,
+                stage_states=MappingProxyType(
+                    {"precheck": StageState.COMPLETED, "manual_review": StageState.COMPLETED}
+                ),
+                enqueued_job_ids=(),
+                recorded_run_ids=(),
+                route_job_id=None,
+                waiting_on=(),
+            )
+
+        if review_mode == "off":
+            precheck_run = _latest_precheck_run(runs, policy_version_id)
+            if precheck_run is None:
+                return _blocked_result(
+                    artifact_id,
+                    policy_version_id=policy_version_id,
+                    stage_states={"direct_publish": StageState.BLOCKED},
+                    waiting_on=("precheck",),
+                    reason="precheck_run_missing",
+                )
+            direct_sha = hashlib.sha256(
+                f"direct-publish:{artifact_id}:{artifact.get('tree_sha256') or ''}".encode()
+            ).hexdigest()
+            approved = await self.repository.auto_approve_artifact(
+                artifact_id,
+                reason="审查模式已关闭，基础校验通过后自动上架",
+                expected_archive_sha256=str(artifact["archive_sha256"]),
+                expected_version=str(artifact.get("version") or ""),
+                idempotency_key=f"direct-publish:{artifact_id}",
+                policy_version_id=policy_version_id,
+                input_run_ids=(str(precheck_run["id"]),),
+                input_fingerprints=(),
+                coverage_sha256=direct_sha,
+                metadata={"review_mode": "off", "direct_publish": True},
+                risk_level="none",
+            )
+            if approved is None:
+                return _blocked_result(
+                    artifact_id,
+                    policy_version_id=policy_version_id,
+                    stage_states={"direct_publish": StageState.BLOCKED},
+                    waiting_on=("artifact_not_found",),
+                    reason="artifact_not_found",
+                )
+            return OrchestrationResult(
+                artifact_id=artifact_id,
+                policy_version_id=policy_version_id,
+                stage_states=MappingProxyType(
+                    {"precheck": StageState.COMPLETED, "direct_publish": StageState.COMPLETED}
+                ),
+                enqueued_job_ids=(),
+                recorded_run_ids=(),
+                route_job_id=None,
+                waiting_on=(),
+            )
+
         diff_coverage = _current_diff_coverage(runs, artifact, policy_version_id)
         if diff_coverage is None:
             return await self._reconcile_diff(
@@ -201,7 +305,6 @@ class ReviewOrchestrator:
                 jobs=jobs,
                 existing_job_ids=existing_job_ids,
             )
-
         return await self._register_new_external_request(
             artifact=artifact,
             policy_record=policy_record,
@@ -663,23 +766,13 @@ def _latest_precheck_run(
     runs: list[dict[str, Any]],
     policy_version_id: str,
 ) -> Mapping[str, Any] | None:
-    preferred = next(
+    return next(
         (
             run
             for run in reversed(runs)
             if run.get("type") == "precheck"
             and run.get("status") == "succeeded"
             and str(run.get("policy_version_id") or "") == policy_version_id
-        ),
-        None,
-    )
-    if preferred is not None:
-        return preferred
-    return next(
-        (
-            run
-            for run in reversed(runs)
-            if run.get("type") == "precheck" and run.get("status") == "succeeded"
         ),
         None,
     )

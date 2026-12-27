@@ -160,7 +160,14 @@ def test_health_reports_redacted_artifact_readiness() -> None:
     assert artifacts["storage_ready"] is True
     assert artifacts["available"] is True
     assert artifacts["review"]["degraded"] is True
-    assert set(artifacts["review"]) == {"enabled", "configured", "ready", "degraded"}
+    assert set(artifacts["review"]) == {
+        "mode",
+        "enabled",
+        "configured",
+        "ready",
+        "degraded",
+        "auto_approve_enabled",
+    }
     rendered = str(artifacts)
     assert "private-storage" not in rendered
     assert "private-access-key" not in rendered

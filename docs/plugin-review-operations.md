@@ -14,7 +14,7 @@
 
 API 与 `artifact-worker` 必须使用各自独立的环境文件（模板见 `deploy/compose/` 与 `deploy/systemd/`），`EXTERNAL_REVIEW_SIGNING_PRIVATE_KEY*` 仅配置在 `artifact-worker` 侧用于签发派发与补查请求，真实密钥由部署平台的密钥管理机制注入，切勿提交到代码仓库。
 
-启用审查时两端都设置 `ARTIFACTS_ENABLED=true` 和 `ARTIFACT_ADVANCED_REVIEW_ENABLED=true`。Worker 在领取任务前检查开关和派发配置。两端的 `ARTIFACT_AUTO_APPROVE_ENABLED` 应保持一致，默认关闭；Worker 仅在该开关和绑定策略均允许、正式运行目标与 OSV 依赖检查成对通过且其他门槛满足时自动批准。旧本地 LLM、分类和 ClamAV 开关不能用于新策略。
+市场审查模式在后台“市场策略”中统一设置：`off` 只做 ZIP 目录和元数据基础预检，Git、Git+CDN 与纯 ZIP 通过后直接发布；`manual` 只做基础预检并进入人工队列；`external` 由独立审查端决定检查清单、运行版本和资源限额，主站只派发最小契约、验签物化证据并按“自动过审”开关决定是否放行。没有 `MARKET_REVIEW_MODE` 的旧配置会保留原有外部审查链路；旧 `PLUGIN_AUTO_APPROVE_ENABLED` 只兼容普通 Git 上架，不会把 ZIP 或 CDN 包变成免审。
 
 ### systemd 隔离基线
 
@@ -75,8 +75,7 @@ ARTIFACT_WORKER_ENV_FILE=/etc/astrbot-community-plugins/artifact-worker.env \
 - **升级与回滚前置条件**：升级至外部审查控制面前，先在所有 API 实例开启 `ARTIFACT_REVIEW_MAINTENANCE=true`，排空旧在途 `artifact_jobs` 与 `runtime_dispatches`，备份数据库后执行迁移 `027`/`028` 再统一启动新版 API 与 `artifact-worker`。若新版已运行但需回滚至旧执行器版本，必须先开启维护开关停止新审查接入、等在途请求终结并归档新增的 `external_review_requests` / `external_review_reports` 及新模式 `author_rereview_requests` 记录、核对所有 `plugin_artifacts` 的 `quarantine_key` 与 `archive_sha256` 完整无损、将数据库恢复到迁移 `027` 之前的备份点后，再启动旧版 API、worker 与旧 `runtime-runner`。
 
 ## 可选社区源 CDN
-
-插件提交默认不开启 CDN，不触发包审查，按站点自动通过开关直接上架或进入人工上架审核。勾选社区源 CDN 后，插件进入逐版本包审查流程；如果审查服务不可用，后端会明确拒绝开启，不会静默降级为免审。
+插件提交默认不开启 CDN。开启社区源 CDN 后，后台会为每个观测到的新版本创建制品；`off` 模式在基础预检通过后直接发布，`manual` 模式进入人工队列，`external` 模式派发给独立审查端并按自动过审设置处理。审查服务不可用时，后端仍会明确拒绝开启 CDN，不会静默绕过制品流程。
 
 - **暂停新增审查**：在所有 API 实例设置 `ARTIFACT_REVIEW_MAINTENANCE=true` 并重启 API。新送审（提交插件、手动上传 ZIP、GitHub 送审）、重跑（`retry_review`）、作者重审（Git 与 ZIP）、开启 CDN、手动刷新 CDN 插件以及后台 `cdn.py:process_cdn_reviews()` 同步领取均会被暂停，写入接口在扣额度、写对象或入队前返回 `503`（`artifact_review_maintenance`）及 `Retry-After: 300`。普通未开启 CDN 的插件同步、已经受理的在途作业、有效包下载、外部审查回调与补查、人工审批、策略管理、发布、撤回、通知及 `/v1/webhooks/github-app` 授权变更继续执行。检查在途作业、外部请求与租约后再停服务。将开关改回 `false` 并重启 API 后，后台按原身份继续处理待送审记录，不漏领、不重复派发。
 - **开关权限与影响**：插件所有者可在个人设置关闭自有插件的 CDN，核心管理员可管理任意插件的 CDN，普通管理员仅能管理自有插件。关闭 CDN 无需重新授权平台 OAuth，插件维持原有上架状态，历史包与审计记录保留；Feed 最多受 300 秒缓存影响，之后不再输出 CDN 链接，已有历史文件不会自动删除。重新开启 CDN 须再次验证对应平台仓库管理权限，并为当前未审版本创建送审请求。

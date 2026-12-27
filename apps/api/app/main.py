@@ -15,6 +15,7 @@ from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from email.utils import formataddr
+from types import SimpleNamespace
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -46,7 +47,10 @@ from .announcement_upload import (
 from .artifacts import build_artifact_runtime
 from .artifacts.archive import PrecheckError, parse_plugin_metadata_bytes, resolved_github_repo_url
 from .artifacts.maintenance import require_review_intake, review_maintenance_enabled
-from .artifacts.policy import PluginCategory, resolve_plugin_category
+from .artifacts.policy import (
+    PluginCategory,
+    resolve_plugin_category,
+)
 from .artifacts.routes import build_artifact_router
 from .downloads import normalize_publication_download_url
 from .cdn import (
@@ -83,6 +87,8 @@ from .config import (
     DEFAULT_EMAIL_FROM_NAME,
     Settings,
     load_settings,
+    normalize_review_mode,
+    resolve_market_review_settings,
     normalize_smtp_auth_method,
     normalize_smtp_encryption,
     plugin_tag_limit,
@@ -378,6 +384,8 @@ SYSTEM_OPTION_KEYS = {
     "LOGIN_AGREEMENT_TEXT",
     "MARKET_COMMENTS_ENABLED",
     "MARKET_LIKES_ENABLED",
+    "MARKET_REVIEW_AUTO_APPROVE_ENABLED",
+    "MARKET_REVIEW_MODE",
     "MARKET_SUBMISSIONS_ENABLED",
     "MAX_PLUGIN_TAGS",
     "PLUGIN_AUTO_APPROVE_ENABLED",
@@ -863,7 +871,7 @@ def register_routes(app: FastAPI) -> None:
         validate_system_settings_payload(payload, runtime_config, settings)
         await save_system_options(
             request,
-            runtime_values_from_system_settings(payload, runtime_config),
+            runtime_values_from_system_settings(payload, runtime_config, settings),
         )
         updated_runtime_config = await effective_runtime_config(request)
         updated = build_system_settings(settings, updated_runtime_config, include_secrets=False)
@@ -968,7 +976,7 @@ def register_routes(app: FastAPI) -> None:
             raise error(404, "Setup status is unavailable after initial setup")
         return build_setup_status_response(
             settings,
-            settings_config_values(settings),
+            await effective_runtime_config(request),
             include_saved_setup=True,
             redact_saved_setup=True,
         )
@@ -1002,6 +1010,7 @@ def register_routes(app: FastAPI) -> None:
             await save_system_options_to_store(
                 store,
                 {
+                    **_market_review_option_values(payload.market),
                     **github_app_options,
                     "SITE_ICON_URL": payload.site.icon_url,
                     "SITE_NAME": payload.site.name,
@@ -1019,6 +1028,10 @@ def register_routes(app: FastAPI) -> None:
                 site_icon_url=payload.site.icon_url,
                 site_name=payload.site.name,
                 web_url=payload.site.web_url,
+            )
+            request.app.state.settings = settings_with_runtime_config(
+                request.app.state.settings,
+                await load_system_options(store),
             )
             request.app.state.storage_manager.update_settings(request.app.state.settings)
             request.app.state.artifact_runtime.update_settings(request.app.state.settings)
@@ -1046,6 +1059,7 @@ def register_routes(app: FastAPI) -> None:
             await save_system_options_to_store(
                 new_store,
                 {
+                    **_market_review_option_values(payload.market),
                     **github_app_options,
                     "SITE_ICON_URL": payload.site.icon_url,
                     "SITE_NAME": payload.site.name,
@@ -1075,6 +1089,12 @@ def register_routes(app: FastAPI) -> None:
             web_url=payload.site.web_url,
         )
         await activate_setup_store(request.app, new_store)
+        request.app.state.settings = settings_with_runtime_config(
+            request.app.state.settings,
+            await load_system_options(request.app.state.store),
+        )
+        request.app.state.storage_manager.update_settings(request.app.state.settings)
+        request.app.state.artifact_runtime.update_settings(request.app.state.settings)
         return {
             "saved": True,
             "restart_required": False,
@@ -2027,6 +2047,11 @@ def register_routes(app: FastAPI) -> None:
             )
         validate_plugin_submission(data, settings)
         artifact_runtime = request.app.state.artifact_runtime
+        review_settings = resolve_market_review_settings(settings)
+        direct_cdn_release = review_settings.explicit and review_settings.mode == "off"
+        auto_publish_git = (review_settings.explicit and review_settings.mode == "off") or (
+            not review_settings.explicit and settings.plugin_auto_approve_enabled
+        )
         if data["cdn_enabled"]:
             require_review_intake(artifact_runtime)
         explicit_category_submitted = "category" in payload.model_fields_set and bool(
@@ -2100,10 +2125,12 @@ def register_routes(app: FastAPI) -> None:
             app=request.app,
             capture_source=data["cdn_enabled"],
             resolve_version_timestamp=True,
-            require_metadata_response=not data["cdn_enabled"],
+            require_metadata_response=(not data["cdn_enabled"] or direct_cdn_release),
         )
         has_root_main_py = fetched_metadata.pop("_has_root_main_py", None)
-        if not data["cdn_enabled"] and settings.github_metadata_sync_enabled:
+        if (
+            not data["cdn_enabled"] or direct_cdn_release
+        ) and settings.github_metadata_sync_enabled:
             try:
                 _require_root_main_py(has_root_main_py)
             except GithubMetadataError as exc:
@@ -2147,8 +2174,15 @@ def register_routes(app: FastAPI) -> None:
                 source_target=source_target,
                 observed_version=str(data.get("version") or ""),
                 whitelist=cdn_whitelist_flag,
+                queue_review=True,
             )
             queued = await CdnSubscriptions(request.app.state.store).get(plugin["id"])
+            if direct_cdn_release:
+                return {
+                    **plugin,
+                    "cdn_review_pending": False,
+                    "cdn_release_queued": bool(queued and queued.get("state") == "queued"),
+                }
             return {**plugin, "cdn_review_pending": queued["state"] != "submitted"}
         plugin = await call_store(
             request, "submit_plugin", target_owner, data, submitted_by=user["id"]
@@ -2159,7 +2193,7 @@ def register_routes(app: FastAPI) -> None:
             actor=user,
             whitelist=False,
         )
-        if settings.plugin_auto_approve_enabled:
+        if auto_publish_git:
             listed = await call_store(
                 request, "update_plugin_status", plugin["id"], "listed", user["id"]
             )
@@ -3736,6 +3770,19 @@ async def runtime_settings_for_app(app: FastAPI) -> Settings:
 def settings_with_runtime_config(settings: Settings, runtime_config: dict[str, str]) -> Settings:
     if not runtime_config:
         return settings
+    review_settings = resolve_market_review_settings(settings, runtime_config)
+    if review_settings.explicit:
+        plugin_auto = review_settings.mode == "off"
+    else:
+        plugin_auto = parse_bool(
+            runtime_config.get("PLUGIN_AUTO_APPROVE_ENABLED"),
+            settings.plugin_auto_approve_enabled,
+        )
+    review_mode = (
+        review_settings.mode
+        if review_settings.explicit or review_settings.mode == "external"
+        else settings.market_review_mode
+    )
     return settings.with_updates(
         web_url=runtime_config.get("WEB_URL", settings.web_url),
         site_name=runtime_config.get("SITE_NAME", settings.site_name),
@@ -3849,10 +3896,10 @@ def settings_with_runtime_config(settings: Settings, runtime_config: dict[str, s
             runtime_config.get("MARKET_LIKES_ENABLED"),
             settings.market_likes_enabled,
         ),
-        plugin_auto_approve_enabled=parse_bool(
-            runtime_config.get("PLUGIN_AUTO_APPROVE_ENABLED"),
-            settings.plugin_auto_approve_enabled,
-        ),
+        market_review_mode=review_mode,
+        market_review_mode_explicit=review_settings.explicit,
+        market_review_auto_approve_enabled=review_settings.auto_approve_enabled,
+        plugin_auto_approve_enabled=plugin_auto,
         max_plugin_tags=plugin_tag_limit(
             runtime_config.get("MAX_PLUGIN_TAGS"), settings.max_plugin_tags
         ),
@@ -7405,6 +7452,23 @@ def get_public_auth_config(
     }
 
 
+def resolve_market_review_config(
+    settings: Settings,
+    runtime_config: Mapping[str, str] | None = None,
+) -> tuple[str, bool, bool]:
+    """Resolve (review_mode, review_auto_approve_enabled, plugin_auto_approve_enabled)."""
+    config = runtime_config or {}
+    review = resolve_market_review_settings(settings, config)
+    if review.explicit:
+        plugin_auto = review.mode == "off"
+    else:
+        plugin_auto = parse_bool(
+            config.get("PLUGIN_AUTO_APPROVE_ENABLED"),
+            settings.plugin_auto_approve_enabled,
+        )
+    return review.mode, review.auto_approve_enabled, plugin_auto
+
+
 def get_public_market_config(
     settings: Settings,
     runtime_config: dict[str, str] | None = None,
@@ -7415,14 +7479,19 @@ def get_public_market_config(
             "submissions_enabled": market["submissions_enabled"],
             "comments_enabled": market["comments_enabled"],
             "likes_enabled": market["likes_enabled"],
+            "review_mode": market["review_mode"],
+            "review_auto_approve_enabled": market["review_auto_approve_enabled"],
             "plugin_auto_approve_enabled": market["plugin_auto_approve_enabled"],
             "max_plugin_tags": market["max_plugin_tags"],
         }
+    review_mode, review_auto, plugin_auto = resolve_market_review_config(settings, {})
     return {
         "submissions_enabled": settings.market_submissions_enabled,
         "comments_enabled": settings.market_comments_enabled,
         "likes_enabled": settings.market_likes_enabled,
-        "plugin_auto_approve_enabled": settings.plugin_auto_approve_enabled,
+        "review_mode": review_mode,
+        "review_auto_approve_enabled": review_auto,
+        "plugin_auto_approve_enabled": plugin_auto,
         "max_plugin_tags": settings.max_plugin_tags,
     }
 
@@ -7492,6 +7561,9 @@ def settings_config_values(settings: Settings) -> dict[str, str]:
         "LOGIN_AGREEMENT_TEXT": settings.login_agreement_text,
         "MARKET_COMMENTS_ENABLED": serialize_bool(settings.market_comments_enabled),
         "MARKET_LIKES_ENABLED": serialize_bool(settings.market_likes_enabled),
+        "MARKET_REVIEW_AUTO_APPROVE_ENABLED": serialize_bool(
+            settings.market_review_auto_approve_enabled
+        ),
         "MARKET_SUBMISSIONS_ENABLED": serialize_bool(settings.market_submissions_enabled),
         "MAX_PLUGIN_TAGS": str(settings.max_plugin_tags),
         "PLUGIN_AUTO_APPROVE_ENABLED": serialize_bool(settings.plugin_auto_approve_enabled),
@@ -7517,6 +7589,8 @@ def settings_config_values(settings: Settings) -> dict[str, str]:
         "SMTP_VALIDATE_CERTS": serialize_bool(settings.smtp_validate_certs),
         "WEB_URL": settings.web_url,
     }
+    if settings.market_review_mode_explicit:
+        values["MARKET_REVIEW_MODE"] = settings.market_review_mode
     if settings.database_url:
         postgres = parse_postgres_url(settings.database_url)
         values.update(
@@ -7809,6 +7883,9 @@ def build_github_settings(settings: Settings, runtime_config: dict[str, str]) ->
 
 
 def build_market_settings(settings: Settings, runtime_config: dict[str, str]) -> dict[str, Any]:
+    review_mode, review_auto_approve, plugin_auto = resolve_market_review_config(
+        settings, runtime_config
+    )
     return {
         "submissions_enabled": parse_bool(
             runtime_config.get("MARKET_SUBMISSIONS_ENABLED"),
@@ -7822,10 +7899,9 @@ def build_market_settings(settings: Settings, runtime_config: dict[str, str]) ->
             runtime_config.get("MARKET_LIKES_ENABLED"),
             settings.market_likes_enabled,
         ),
-        "plugin_auto_approve_enabled": parse_bool(
-            runtime_config.get("PLUGIN_AUTO_APPROVE_ENABLED"),
-            settings.plugin_auto_approve_enabled,
-        ),
+        "review_mode": review_mode,
+        "review_auto_approve_enabled": review_auto_approve,
+        "plugin_auto_approve_enabled": plugin_auto,
         "max_plugin_tags": plugin_tag_limit(
             runtime_config.get("MAX_PLUGIN_TAGS"), settings.max_plugin_tags
         ),
@@ -8033,6 +8109,7 @@ def github_api_token_public_status(status: dict[str, Any] | None) -> dict[str, A
 def runtime_values_from_system_settings(
     payload: SystemSettingsPayload,
     runtime_config: dict[str, str],
+    settings: Settings | None = None,
 ) -> dict[str, str]:
     values = {
         "SITE_CONTACT_EMAIL": payload.site.contact_email,
@@ -8076,9 +8153,80 @@ def runtime_values_from_system_settings(
             payload.market,
             runtime_config,
             legacy_api_token=payload.github.api_token,
+            settings=settings,
         ),
         **runtime_values_from_email_settings(payload.email, runtime_config),
     }
+    return values
+
+
+def _resolved_payload_review_values(
+    payload: Any,
+    runtime_config: Mapping[str, str] | None = None,
+    settings: Settings | None = None,
+) -> tuple[str, bool, bool, bool]:
+    config = runtime_config or {}
+    if settings is not None:
+        current = resolve_market_review_settings(settings, config)
+    else:
+        current_mode = normalize_review_mode(config.get("MARKET_REVIEW_MODE"), "manual")
+        current = SimpleNamespace(
+            mode=current_mode,
+            auto_approve_enabled=parse_bool(
+                config.get("MARKET_REVIEW_AUTO_APPROVE_ENABLED"), False
+            ),
+            explicit="MARKET_REVIEW_MODE" in config,
+        )
+
+    payload_mode = getattr(payload, "review_mode", None)
+    payload_auto = getattr(payload, "review_auto_approve_enabled", None)
+    payload_legacy_auto = getattr(payload, "plugin_auto_approve_enabled", None)
+
+    if payload_mode is not None:
+        review_mode = normalize_review_mode(payload_mode, current.mode)
+        review_explicit = True
+        plugin_auto = review_mode == "off"
+    elif current.explicit:
+        review_mode = current.mode
+        review_explicit = True
+        plugin_auto = review_mode == "off"
+    elif payload_legacy_auto is not None:
+        plugin_auto = bool(payload_legacy_auto)
+        review_mode = (
+            "off" if plugin_auto else ("external" if current.mode == "external" else "manual")
+        )
+        review_explicit = False
+    else:
+        review_mode = current.mode
+        review_explicit = False
+        plugin_auto = parse_bool(
+            config.get("PLUGIN_AUTO_APPROVE_ENABLED"),
+            False,
+        )
+
+    review_auto = current.auto_approve_enabled if payload_auto is None else bool(payload_auto)
+    return review_mode, review_auto, plugin_auto, review_explicit
+
+
+def _market_review_option_values(
+    payload: Any,
+    runtime_config: Mapping[str, str] | None = None,
+    settings: Settings | None = None,
+) -> dict[str, str]:
+    review_mode, review_auto, plugin_auto, _ = _resolved_payload_review_values(
+        payload, runtime_config, settings
+    )
+    values: dict[str, str] = {}
+    if getattr(payload, "review_mode", None) is not None:
+        values["MARKET_REVIEW_MODE"] = review_mode
+    if getattr(payload, "review_auto_approve_enabled", None) is not None:
+        values["MARKET_REVIEW_AUTO_APPROVE_ENABLED"] = serialize_bool(review_auto)
+    if (
+        getattr(payload, "review_mode", None) is not None
+        or getattr(payload, "plugin_auto_approve_enabled", None) is not None
+        or "PLUGIN_AUTO_APPROVE_ENABLED" in (runtime_config or {})
+    ):
+        values["PLUGIN_AUTO_APPROVE_ENABLED"] = serialize_bool(plugin_auto)
     return values
 
 
@@ -8086,7 +8234,9 @@ def runtime_values_from_market_settings(
     payload: Any,
     runtime_config: dict[str, str] | None = None,
     legacy_api_token: str = "",
+    settings: Settings | None = None,
 ) -> dict[str, str]:
+    runtime_config = runtime_config or {}
     values = {
         "GITHUB_METADATA_SYNC_ENABLED": serialize_bool(payload.metadata_sync_enabled),
         "GITHUB_METADATA_SYNC_INTERVAL_SECONDS": str(payload.metadata_sync_interval_seconds),
@@ -8094,9 +8244,9 @@ def runtime_values_from_market_settings(
         "MARKET_LIKES_ENABLED": serialize_bool(payload.likes_enabled),
         "MARKET_SUBMISSIONS_ENABLED": serialize_bool(payload.submissions_enabled),
         "MAX_PLUGIN_TAGS": str(payload.max_plugin_tags),
-        "PLUGIN_AUTO_APPROVE_ENABLED": serialize_bool(payload.plugin_auto_approve_enabled),
     }
-    runtime_config = runtime_config or {}
+    values.update(_market_review_option_values(payload, runtime_config, settings))
+
     api_token = system_github_api_token_payload(payload, legacy_api_token)
     remove_indexes = getattr(payload, "api_token_remove_indexes", []) or []
     if should_write_secret(api_token) or remove_indexes:
@@ -8197,6 +8347,14 @@ def settings_from_system_settings(
     smtp_encryption = normalize_smtp_encryption(
         payload.email.smtp.encryption,
     )
+    review_mode, review_auto, plugin_auto, review_explicit = _resolved_payload_review_values(
+        payload.market, runtime_config, current
+    )
+    stored_review_mode = (
+        review_mode
+        if review_explicit or review_mode == "external"
+        else ("external" if current.market_review_mode == "external" else "manual")
+    )
     return current.with_updates(
         site_name=payload.site.name,
         site_icon_url=payload.site.icon_url,
@@ -8253,7 +8411,10 @@ def settings_from_system_settings(
         market_submissions_enabled=payload.market.submissions_enabled,
         market_comments_enabled=payload.market.comments_enabled,
         market_likes_enabled=payload.market.likes_enabled,
-        plugin_auto_approve_enabled=payload.market.plugin_auto_approve_enabled,
+        market_review_mode=stored_review_mode,
+        market_review_mode_explicit=review_explicit,
+        market_review_auto_approve_enabled=review_auto,
+        plugin_auto_approve_enabled=plugin_auto,
         max_plugin_tags=payload.market.max_plugin_tags,
         email_provider=payload.email.provider,
         smtp_host=payload.email.smtp.host,

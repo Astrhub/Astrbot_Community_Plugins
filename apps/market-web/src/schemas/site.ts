@@ -70,11 +70,17 @@ const publicAuthSchema = authSettingsSchema.extend({
 /** 公开站点配置的 `auth` 区块，字段全部可缺省。 */
 export type AuthConfigPatch = z.output<typeof publicAuthSchema>;
 
+export const reviewModeSchema = z.enum(["off", "manual", "external"]);
+export type ReviewMode = z.output<typeof reviewModeSchema>;
+
 const publicMarketSchema = z.object({
   submissions_enabled: z.boolean().optional(),
   comments_enabled: z.boolean().optional(),
   likes_enabled: z.boolean().optional(),
   max_plugin_tags: z.number().int().min(1).max(50).optional(),
+  review_mode: reviewModeSchema.optional(),
+  review_auto_approve_enabled: z.boolean().optional(),
+  // 旧后端兼容字段；新界面不再把它作为独立开关展示。
   plugin_auto_approve_enabled: z.boolean().optional(),
 });
 
@@ -131,6 +137,8 @@ export const DEFAULT_SITE_CONFIG: SiteConfig = Object.freeze({
     comments_enabled: true,
     likes_enabled: true,
     max_plugin_tags: 8,
+    review_mode: "manual" as const,
+    review_auto_approve_enabled: false,
   },
 });
 
@@ -200,6 +208,8 @@ export const createDefaultSetupConfig = (): SetupConfig => ({
     submissions_enabled: true,
     comments_enabled: true,
     likes_enabled: true,
+    review_mode: "manual",
+    review_auto_approve_enabled: false,
     plugin_auto_approve_enabled: false,
     max_plugin_tags: 8,
     api_token: "",

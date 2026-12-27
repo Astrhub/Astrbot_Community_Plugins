@@ -120,6 +120,10 @@ describe("site schemas", () => {
     expect(
       parseSiteConfig({ market: { max_plugin_tags: 1, plugin_auto_approve_enabled: true } }),
     ).toEqual({ market: { max_plugin_tags: 1, plugin_auto_approve_enabled: true } });
+    expect(
+      parseSiteConfig({ market: { review_mode: "external", review_auto_approve_enabled: true } }),
+    ).toEqual({ market: { review_mode: "external", review_auto_approve_enabled: true } });
+    expect(parseSiteConfig({ market: { review_mode: "unknown" } })).toBeNull();
     expect(parseSiteConfig({ market: { max_plugin_tags: 50 } })).toEqual({
       market: { max_plugin_tags: 50 },
     });

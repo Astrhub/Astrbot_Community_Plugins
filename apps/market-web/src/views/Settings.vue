@@ -408,13 +408,26 @@
                       enabled="允许点赞"
                       disabled="关闭点赞"
                     />
+                  </div>
+                  <div class="form-grid compact-grid">
+                    <n-form-item label="审查模式" path="market.review_mode">
+                      <n-select
+                        v-model:value="formData.market.review_mode"
+                        :options="reviewModeOptions"
+                      />
+                      <p class="setting-hint">
+                        {{ reviewModeDescription(resolveReviewMode(formData.market)) }}
+                      </p>
+                    </n-form-item>
                     <setting-switch
-                      v-model="formData.market.plugin_auto_approve_enabled"
-                      label="自动上架"
-                      enabled="提交后上架"
-                      disabled="管理员审核"
+                      v-if="formData.market.review_mode === 'external'"
+                      v-model="formData.market.review_auto_approve_enabled"
+                      label="自动过审"
+                      enabled="外部通过后自动上架"
+                      disabled="外部通过后仍需人工审核"
                     />
                   </div>
+
                   <div class="form-grid compact-grid">
                     <n-form-item label="最多标签数" path="market.max_plugin_tags">
                       <n-input-number
@@ -834,7 +847,9 @@ import AdminUserManagement from "@/components/settings/AdminUserManagement.vue";
 import InfrastructureStoragePanel from "@/components/settings/InfrastructureStoragePanel.vue";
 import SiteAnnouncementPanel from "@/components/settings/SiteAnnouncementPanel.vue";
 import { AUTH_SETTINGS_KEYS } from "@/schemas/site";
+import { REVIEW_MODE_OPTIONS, resolveReviewMode, reviewModeDescription } from "@/utils/reviewMode";
 
+const reviewModeOptions = REVIEW_MODE_OPTIONS.map(({ value, label }) => ({ value, label }));
 const SettingSwitch = {
   props: {
     modelValue: Boolean,
@@ -1277,6 +1292,8 @@ function createSettingsForm() {
       submissions_enabled: true,
       comments_enabled: true,
       likes_enabled: true,
+      review_mode: "manual",
+      review_auto_approve_enabled: false,
       plugin_auto_approve_enabled: false,
       max_plugin_tags: 8,
       api_token: "",
@@ -1383,6 +1400,12 @@ function settingsPayload() {
     delete payload.github_app.private_key_configured;
     delete payload.github_app.webhook_secret_configured;
   }
+  payload.market.review_mode = resolveReviewMode(payload.market);
+  payload.market.review_auto_approve_enabled =
+    payload.market.review_mode === "external" &&
+    Boolean(payload.market.review_auto_approve_enabled);
+  // 仅为旧后端保留同值兼容字段，不作为新的前端设置入口。
+  payload.market.plugin_auto_approve_enabled = payload.market.review_mode === "off";
   payload.market.api_token = secretInputPayload(payload.market.api_token);
   delete payload.market.api_token_configured;
   delete payload.market.api_token_previews;
