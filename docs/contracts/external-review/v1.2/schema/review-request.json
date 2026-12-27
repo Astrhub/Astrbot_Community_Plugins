@@ -399,6 +399,20 @@
           },
           "maxItems": 9,
           "minItems": 1,
+          "not": {
+            "allOf": [
+              {
+                "contains": {
+                  "const": "decision_model"
+                }
+              },
+              {
+                "contains": {
+                  "const": "triage_small_llm"
+                }
+              }
+            ]
+          },
           "title": "Required Checks",
           "type": "array"
         },

@@ -435,7 +435,18 @@ class TechnicalContext(ContractModel):
     runtime_selection: RuntimeSelection | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
-    required_checks: tuple[CheckId, ...] = Field(min_length=1, max_length=9)
+    required_checks: tuple[CheckId, ...] = Field(
+        min_length=1,
+        max_length=9,
+        json_schema_extra={
+            "not": {
+                "allOf": [
+                    {"contains": {"const": "decision_model"}},
+                    {"contains": {"const": "triage_small_llm"}},
+                ]
+            }
+        },
+    )
     full_review_required: bool
     allowed_categories: tuple[str, ...] = Field(min_length=1, max_length=20)
     ocr_policy: OcrPolicy
@@ -446,6 +457,8 @@ class TechnicalContext(ContractModel):
     @field_validator("required_checks")
     @classmethod
     def validate_required_checks(cls, value: tuple[CheckId, ...]) -> tuple[CheckId, ...]:
+        if CheckId.DECISION_MODEL in value and CheckId.TRIAGE_SMALL_LLM in value:
+            raise ValueError("decision_model and triage_small_llm are mutually exclusive routers")
         if len(set(value)) != len(value):
             raise ValueError("required_checks cannot contain duplicates")
         if (set(value) & PER_TARGET_CHECKS) and not (PER_TARGET_CHECKS <= set(value)):
@@ -877,7 +890,9 @@ class DecisionModelEvidence(EvidenceBase):
     confidence: float | None = Field(default=None, ge=0, le=1)
     suggested_category: str | None = None
     category_confidence: float | None = Field(default=None, ge=0, le=1)
-    category_probabilities: dict[str, float] = Field(default_factory=dict)
+    category_probabilities: dict[str, Annotated[float, Field(ge=0, le=1)]] = Field(
+        default_factory=dict
+    )
 
     @model_validator(mode="after")
     def validate_decision(self) -> Self:

@@ -230,6 +230,8 @@
         },
         "category_probabilities": {
           "additionalProperties": {
+            "maximum": 1,
+            "minimum": 0,
             "type": "number"
           },
           "title": "Category Probabilities",
