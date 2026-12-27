@@ -628,6 +628,11 @@ async def _recover_completed_precheck(
                         "artifact_not_found",
                         "Artifact disappeared during direct publish recovery",
                     )
+                await context.emit_status(
+                    "artifact_approved",
+                    f"direct-approved:{artifact_id}",
+                    {"auto_approved": True, "review_mode": "off"},
+                )
             else:
                 has_completed_diff = any(
                     run.get("type") == "diff"

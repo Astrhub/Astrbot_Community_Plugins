@@ -678,7 +678,7 @@
                       : reviewMode === "off"
                         ? "提交并发布 CDN"
                         : "提交 CDN"
-                    : reviewMode === "off"
+                    : gitAutoPublish
                       ? "提交并上架"
                       : "提交审核"
                 }}
@@ -1007,9 +1007,12 @@ const { currentUser } = storeToRefs(authStore);
 const { siteConfig } = storeToRefs(siteStore);
 const reviewMode = computed(() => resolveReviewMode(siteConfig.value.market));
 const reviewModeLabel = computed(() => REVIEW_MODE_LABELS[reviewMode.value]);
+const gitAutoPublish = computed(
+  () => reviewMode.value === "off" || Boolean(siteConfig.value.market.plugin_auto_approve_enabled),
+);
 
 const gitSubmissionReviewText = computed(() =>
-  reviewMode.value === "off" ? "基础检查通过后直接上架。" : "提交后进入人工审核队列。",
+  gitAutoPublish.value ? "基础检查通过后直接上架。" : "提交后进入人工审核队列。",
 );
 const githubAppAvailable = computed(() =>
   Boolean(

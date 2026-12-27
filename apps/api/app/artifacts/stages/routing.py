@@ -698,6 +698,7 @@ async def _emit_route_status(
         event_type,
         suffix,
         {
+            "review_mode": (artifact.get("review_coverage") or {}).get("review_mode"),
             "reason_codes": list(evaluation.reason_codes),
             "risk_level": evaluation.risk_level,
             "critical": evaluation.risk_level == "critical",

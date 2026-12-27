@@ -1342,6 +1342,10 @@ function applySettings(config = {}) {
   Object.assign(formData.atomgit, config.atomgit || {});
   Object.assign(formData.gitea, config.gitea || {});
   Object.assign(formData.market, config.market || {});
+  const legacyMarket = config.market || {};
+  if (legacyMarket.review_mode === undefined && legacyMarket.plugin_auto_approve_enabled === true) {
+    formData.market.review_mode = "off";
+  }
   formData.market.api_token = "";
   formData.market.api_token_remove_indexes = [];
   if (!config.market?.api_token && config.github?.api_token) {

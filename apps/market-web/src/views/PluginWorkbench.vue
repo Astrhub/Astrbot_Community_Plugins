@@ -107,7 +107,12 @@ const myPlugins = shallowRef<Plugin[]>([]);
 const managedPluginIds = computed(() => myPlugins.value.map((plugin) => String(plugin.id)));
 const siteStore = useSiteStore();
 const maxPluginTags = computed(() => resolveMaxPluginTags(siteStore.siteConfig.market));
-const reviewMode = computed(() => resolveReviewMode(siteStore.siteConfig.market));
+const reviewMode = computed(() =>
+  resolveReviewMode({
+    review_mode:
+      reviewOperations.value?.health.review.mode || siteStore.siteConfig.market.review_mode,
+  }),
+);
 const uploadFailure = shallowRef<{ pluginId: string; error: unknown } | null>(null);
 const initialized = shallowRef(false);
 let disposed = false;

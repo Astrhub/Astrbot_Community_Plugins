@@ -245,6 +245,20 @@ class ArtifactNotificationDispatcher:
         event_type = str(event.get("event_type") or "")
         copy = STATUS_COPY.get(event_type, _DEFAULT_COPY)
         payload = event.get("payload") if isinstance(event.get("payload"), Mapping) else {}
+        if event_type == "artifact_pending_review" and payload.get("review_mode") == "manual":
+            copy = NotificationCopy(
+                "[自动审查] 插件等待人工复核",
+                "基础校验已完成，版本正在等待管理员人工复核。",
+                "等待人工复核",
+                "版本需要管理员人工复核",
+            )
+        elif event_type == "artifact_approved" and payload.get("review_mode") == "off":
+            copy = NotificationCopy(
+                "[审查结果] 插件版本已自动批准",
+                "基础校验已通过，版本已自动批准并正在排队发布不可变 CDN 插件包。",
+                "已自动批准",
+                "版本已通过基础校验并进入发布队列",
+            )
         recipient_id = str(event.get("recipient_user_id") or "")
         recipient = await self._call_store("get_user_by_id", recipient_id) if recipient_id else None
         subject = await self._notification_subject(event, payload, settings, recipient)

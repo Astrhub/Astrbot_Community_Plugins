@@ -296,7 +296,7 @@ const store = usePluginStore();
 const siteStore = useSiteStore();
 const authStore = useAuthStore();
 const { setupStatus, siteConfig } = storeToRefs(siteStore);
-const { loadSetupStatus, saveSetupConfig } = siteStore;
+const { loadSiteConfig, loadSetupStatus, saveSetupConfig } = siteStore;
 
 const isLocalMode = computed(() => setupStatus.value.storage_mode === "local");
 const steps = computed(() =>
@@ -503,6 +503,7 @@ async function save() {
 }
 
 onMounted(async () => {
+  await Promise.resolve(loadSiteConfig()).catch(() => null);
   await reloadStatus();
 });
 </script>

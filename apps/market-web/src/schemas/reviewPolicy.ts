@@ -281,6 +281,7 @@ export const reviewOperationsResponseSchema = z
       .object({
         review: z
           .object({
+            mode: z.enum(["off", "manual", "external"]).optional(),
             enabled: z.boolean(),
             configured: z.boolean(),
             ready: z.boolean(),

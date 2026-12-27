@@ -1292,7 +1292,11 @@ class PgAdvancedReviewRepositoryMixin:
         row = await self._advanced_pool().fetchrow(
             """
             UPDATE plugin_artifacts
-               SET review_coverage = $2::jsonb,
+               SET review_coverage = CASE
+                    WHEN review_coverage ? 'review_mode' AND NOT ($2::jsonb ? 'review_mode')
+                    THEN jsonb_set($2::jsonb, '{review_mode}', review_coverage->'review_mode')
+                    ELSE $2::jsonb
+                   END,
                    automated_review_completed_at = CASE
                        WHEN $3 THEN now()
                        ELSE automated_review_completed_at
@@ -5584,7 +5588,11 @@ class InMemoryAdvancedReviewRepositoryMixin:
             for d in self.decisions.values()
         ):
             return deepcopy(artifact)
-        artifact["review_coverage"] = dict(coverage)
+        existing_coverage = dict(artifact.get("review_coverage") or {})
+        next_coverage = dict(coverage)
+        if "review_mode" not in next_coverage and "review_mode" in existing_coverage:
+            next_coverage["review_mode"] = existing_coverage["review_mode"]
+        artifact["review_coverage"] = next_coverage
         if automated_review_completed:
             artifact["automated_review_completed_at"] = _utc_now()
         artifact["updated_at"] = _utc_now()

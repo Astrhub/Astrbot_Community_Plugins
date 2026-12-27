@@ -157,7 +157,7 @@ paths:
     post:
       tags: [Plugins]
       summary: 提交新插件
-      description: 按市场审查模式处理提交：off 模式在基础预检通过后直接上架，manual 模式进入人工审核，external 模式按外部托管结果处理；旧 PLUGIN_AUTO_APPROVE_ENABLED 仅兼容普通 Git 上架。传入他人 owner_user_id 时需持有该主号 active 且 scope=all_future 的协作授权，插件归属主号。
+      description: 按市场审查模式处理提交：off 模式在基础预检通过后直接上架，manual 模式进入人工审核；external 模式对 CDN/ZIP 制品按外部托管结果处理，普通 Git 进入人工审核；旧 PLUGIN_AUTO_APPROVE_ENABLED 仅兼容普通 Git 上架。传入他人 owner_user_id 时需持有该主号 active 且 scope=all_future 的协作授权，插件归属主号。
       security:
         - cookieAuth: []
       requestBody:
