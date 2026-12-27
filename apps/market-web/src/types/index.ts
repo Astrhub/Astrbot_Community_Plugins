@@ -254,7 +254,12 @@ export type AuthConfig = Required<Pick<AuthConfigPatch, DefaultedAuthFields>> &
 export type MarketConfig = Required<
   Pick<
     MarketConfigPatch,
-    "submissions_enabled" | "comments_enabled" | "likes_enabled" | "max_plugin_tags"
+    | "submissions_enabled"
+    | "comments_enabled"
+    | "likes_enabled"
+    | "max_plugin_tags"
+    | "review_mode"
+    | "review_auto_approve_enabled"
   >
 > &
   MarketConfigPatch;

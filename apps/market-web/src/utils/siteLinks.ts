@@ -7,7 +7,7 @@ export type SiteAction = {
 
 const URL_PATTERN = /https?:\/\/[^\s<>"']+/gi;
 const DANGLING_LABEL =
-  /^(?:查看详情|工作台|我的插件|插件详情|插件审查工作台|审查策略|账号设置|协同管理)[：:]\s*$/gm;
+  /^(?:查看详情|工作台|我的插件|插件详情|插件审查工作台|审查策略|审查健康|账号设置|协同管理)[：:]\s*$/gm;
 
 export function siteOrigin(webUrl: string): string {
   return String(webUrl || "")
@@ -46,9 +46,10 @@ export function describeSitePath(
   }
   const params = new URLSearchParams(search);
   if (pathname === "/plugin-workbench") {
-    if (params.get("view") === "policy") {
-      return { label: "审查策略", presentation: "button" };
+    if (["health", "policy"].includes(params.get("view") || "")) {
+      return { label: "审查健康", presentation: "button" };
     }
+
     return { label: "插件审查工作台", presentation: "button" };
   }
   const parts = pathname.split("/");

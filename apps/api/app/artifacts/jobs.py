@@ -14,7 +14,7 @@ from typing import Any
 
 from ..cdn import CdnPublicationError, check_publication_cdn
 from ..github_app_recheck import store_call
-from ..config import ExternalReviewSettings
+from ..config import ExternalReviewSettings, MarketReviewSettings
 from ..git_sources.base import (
     PLUGIN_I18N_LOCALE_PATTERN,
     PLUGIN_I18N_MAX_BYTES,
@@ -281,6 +281,7 @@ class ArtifactJobRunner:
         storage: ArtifactStorage,
         prechecker: ArchivePrechecker,
         max_plugin_tags_loader: Callable[[], Awaitable[int]] | None = None,
+        review_settings_loader: Callable[[], Awaitable[MarketReviewSettings]] | None = None,
         scanner: Any = None,
         worker_id: str,
         lease_seconds: int,
@@ -304,6 +305,7 @@ class ArtifactJobRunner:
         self.storage = storage
         self.prechecker = prechecker
         self.max_plugin_tags_loader = max_plugin_tags_loader
+        self.review_settings_loader = review_settings_loader
         self.scanner = scanner
         self.worker_id = worker_id
         self.lease_seconds = lease_seconds
@@ -343,6 +345,7 @@ class ArtifactJobRunner:
             repository,
             tool_snapshots=tool_snapshots,
             external_review_settings=external_review_settings,
+            review_settings_loader=review_settings_loader,
             clock=self._clock,
         )
         self._stopping = asyncio.Event()
@@ -351,9 +354,13 @@ class ArtifactJobRunner:
                 advanced_review_enabled=advanced_review_enabled,
                 image_digest=runtime_image_digest,
                 max_plugin_tags_loader=max_plugin_tags_loader,
+                review_settings_loader=review_settings_loader,
             ),
             DiffGraphStage(ArtifactDiffService()),
-            RoutingStage(auto_approve_enabled=auto_approve_enabled),
+            RoutingStage(
+                auto_approve_enabled=auto_approve_enabled,
+                review_settings_loader=review_settings_loader,
+            ),
         ]
         self._review_stages = (
             dict(review_stages)

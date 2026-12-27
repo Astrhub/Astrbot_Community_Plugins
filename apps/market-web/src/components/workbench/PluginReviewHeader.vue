@@ -5,20 +5,27 @@ import { ArrowBack, RefreshOutline } from "@vicons/ionicons5";
 import ThemeModeButton from "@/components/ThemeModeButton.vue";
 import type { PluginArtifact } from "@/types/artifacts";
 
+import type { ReviewMode } from "@/schemas/site";
+import { REVIEW_MODE_LABELS } from "@/utils/reviewMode";
 const props = defineProps<{
   isAdmin: boolean;
   itemCount: number | null;
   refreshing?: boolean;
   artifact: PluginArtifact | null;
-  policyMode?: boolean;
+  healthMode?: boolean;
+  reviewMode?: ReviewMode;
   reportsMode?: boolean;
 }>();
 
 const title = computed(() => {
   if (props.reportsMode) return "插件举报";
-  if (props.policyMode) return "审查策略与工具";
+  if (props.healthMode) return "审查健康";
   return props.isAdmin ? "版本审查队列" : "版本与发布";
 });
+
+const reviewModeLabel = computed(() =>
+  props.reviewMode ? `审查：${REVIEW_MODE_LABELS[props.reviewMode]}` : "审查模式未设置",
+);
 
 defineEmits<{
   back: [];
@@ -38,8 +45,11 @@ defineEmits<{
         <p class="workbench-header__eyebrow">插件工作台</p>
         <h1 class="workbench-header__title">{{ title }}</h1>
       </div>
+      <NTag v-if="reviewMode && !reportsMode" size="small" type="info" :bordered="false">
+        {{ reviewModeLabel }}
+      </NTag>
       <NTag
-        v-if="!policyMode && itemCount !== null"
+        v-if="!healthMode && itemCount !== null"
         class="workbench-header__count"
         size="small"
         round
@@ -53,7 +63,7 @@ defineEmits<{
               : `${itemCount} 个版本`
         }}
       </NTag>
-      <div v-if="artifact && !policyMode" class="workbench-header__context">
+      <div v-if="artifact && !healthMode" class="workbench-header__context">
         <NTag size="small" type="info">候选 {{ artifact.version || "待解析" }}</NTag>
         <span :title="artifact.source_commit_sha || artifact.source_ref || ''">
           {{ artifact.source_type }} ·

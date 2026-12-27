@@ -24,6 +24,8 @@ DEFAULT_SITE_DOCS_URL = "https://docs.astrbot.app/dev/star/plugin-new.html"
 DEFAULT_LOGIN_AGREEMENT_TEXT = ""
 DEFAULT_SERVICE_TERMS_TEXT = ""
 DEFAULT_EMAIL_PROVIDER = "disabled"
+DEFAULT_MARKET_REVIEW_MODE = "manual"
+MARKET_REVIEW_MODES = frozenset({"off", "manual", "external"})
 DEFAULT_EMAIL_FROM_NAME = "Astrhub Plugins Market"
 DEFAULT_SMTP_AUTH_METHOD = "auto"
 DEFAULT_SMTP_ENCRYPTION = "auto"
@@ -54,6 +56,13 @@ class ApiKey:
     name: str
     key: str
     scopes: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class MarketReviewSettings:
+    mode: str
+    auto_approve_enabled: bool
+    explicit: bool = True
 
 
 @dataclass(frozen=True)
@@ -505,6 +514,9 @@ class Settings:
     gitea_client_secret: str = field(default="", repr=False)
     gitea_callback_url: str = ""
     gitea_scope: str = "read:user read:repository read:organization"
+    market_review_mode: str = DEFAULT_MARKET_REVIEW_MODE
+    market_review_mode_explicit: bool = False
+    market_review_auto_approve_enabled: bool = False
 
     @property
     def github_app_configured(self) -> bool:
@@ -541,7 +553,29 @@ class Settings:
         return tuple(missing)
 
     def with_updates(self, **changes: object) -> "Settings":
-        return replace(self, **changes)
+        updated_changes = dict(changes)
+        if "market_review_mode" in updated_changes:
+            updated_changes["market_review_mode"] = normalize_review_mode(
+                str(updated_changes["market_review_mode"]), self.market_review_mode
+            )
+            if "market_review_mode_explicit" not in updated_changes:
+                updated_changes["market_review_mode_explicit"] = True
+            if "plugin_auto_approve_enabled" not in updated_changes:
+                updated_changes["plugin_auto_approve_enabled"] = (
+                    updated_changes["market_review_mode"] == "off"
+                )
+        elif "plugin_auto_approve_enabled" in updated_changes and self.market_review_mode_explicit:
+            updated_changes["plugin_auto_approve_enabled"] = self.market_review_mode == "off"
+        if (
+            "market_review_auto_approve_enabled" in updated_changes
+            and "artifacts" not in updated_changes
+        ):
+            auto_enabled = bool(updated_changes["market_review_auto_approve_enabled"])
+            updated_changes["artifacts"] = replace(
+                self.artifacts,
+                review=replace(self.artifacts.review, auto_approve_enabled=auto_enabled),
+            )
+        return replace(self, **updated_changes)
 
 
 def load_settings(env: Mapping[str, str] | None = None) -> Settings:
@@ -555,9 +589,35 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         local_data_path = str(
             Path(env_file_path).resolve().parent / "data" / DEFAULT_LOCAL_DATA_FILENAME
         )
+    external_review = _load_external_review_settings(merged)
+    legacy_plugin_auto = _bool(merged.get("PLUGIN_AUTO_APPROVE_ENABLED"))
+    market_review_mode_explicit = "MARKET_REVIEW_MODE" in merged
+    if market_review_mode_explicit:
+        market_review_mode = normalize_review_mode(
+            merged.get("MARKET_REVIEW_MODE"), DEFAULT_MARKET_REVIEW_MODE
+        )
+    elif external_review.configured or _bool(
+        merged.get("ARTIFACT_ADVANCED_REVIEW_ENABLED"),
+        default=_bool(merged.get("ARTIFACTS_ENABLED")),
+    ):
+        market_review_mode = "external"
+    else:
+        market_review_mode = DEFAULT_MARKET_REVIEW_MODE
+    if "MARKET_REVIEW_AUTO_APPROVE_ENABLED" in merged:
+        market_review_auto_approve_enabled = _bool(merged.get("MARKET_REVIEW_AUTO_APPROVE_ENABLED"))
+    elif "ARTIFACT_AUTO_APPROVE_ENABLED" in merged:
+        market_review_auto_approve_enabled = _bool(merged.get("ARTIFACT_AUTO_APPROVE_ENABLED"))
+    else:
+        market_review_auto_approve_enabled = False
+    plugin_auto_approve_enabled = (
+        market_review_mode == "off" if market_review_mode_explicit else legacy_plugin_auto
+    )
     return Settings(
         storage_mode=storage_mode,
         local_data_path=local_data_path,
+        market_review_mode=market_review_mode,
+        market_review_mode_explicit=market_review_mode_explicit,
+        market_review_auto_approve_enabled=market_review_auto_approve_enabled,
         core_admin_password=merged.get("CORE_ADMIN_PASSWORD", ""),
         oauth_credential_key=merged.get("OAUTH_CREDENTIAL_KEY", ""),
         github_app_enabled=_bool(merged.get("GITHUB_APP_ENABLED")),
@@ -647,7 +707,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         market_submissions_enabled=_bool(merged.get("MARKET_SUBMISSIONS_ENABLED"), default=True),
         market_comments_enabled=_bool(merged.get("MARKET_COMMENTS_ENABLED"), default=True),
         market_likes_enabled=_bool(merged.get("MARKET_LIKES_ENABLED"), default=True),
-        plugin_auto_approve_enabled=_bool(merged.get("PLUGIN_AUTO_APPROVE_ENABLED")),
+        plugin_auto_approve_enabled=plugin_auto_approve_enabled,
         max_plugin_tags=plugin_tag_limit(merged.get("MAX_PLUGIN_TAGS")),
         email_provider=_email_provider(merged.get("EMAIL_PROVIDER", DEFAULT_EMAIL_PROVIDER)),
         smtp_host=merged.get("SMTP_HOST", ""),
@@ -745,10 +805,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
                     merged.get("ARTIFACT_ADVANCED_REVIEW_ENABLED"),
                     default=_bool(merged.get("ARTIFACTS_ENABLED")),
                 ),
-                auto_approve_enabled=_bool(
-                    merged.get("ARTIFACT_AUTO_APPROVE_ENABLED"),
-                    default=False,
-                ),
+                auto_approve_enabled=market_review_auto_approve_enabled,
                 runtime_enabled=_bool(merged.get("ARTIFACT_RUNTIME_REVIEW_ENABLED")),
                 runtime_container_image=merged.get("ARTIFACT_RUNTIME_CONTAINER_IMAGE", ""),
                 runtime_result_root=merged.get(
@@ -790,7 +847,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
                 dependency_api_token=merged.get("ARTIFACT_DEPENDENCY_API_TOKEN", ""),
             ),
             review_maintenance=_bool(merged.get("ARTIFACT_REVIEW_MAINTENANCE")),
-            external_review=_load_external_review_settings(merged),
+            external_review=external_review,
         ),
     )
 
@@ -1246,6 +1303,43 @@ def _email_provider(value: str) -> str:
 def _storage_mode(value: str | None) -> str:
     mode = str(value or "").strip().lower()
     return mode if mode in {"postgres", "local"} else DEFAULT_STORAGE_MODE
+
+
+def normalize_review_mode(value: str | None, default: str = DEFAULT_MARKET_REVIEW_MODE) -> str:
+    mode = str(value or "").strip().lower()
+    if mode in MARKET_REVIEW_MODES:
+        return mode
+    return default if default in MARKET_REVIEW_MODES else DEFAULT_MARKET_REVIEW_MODE
+
+
+def resolve_market_review_settings(
+    settings: Settings, options: Mapping[str, object] | None = None
+) -> MarketReviewSettings:
+    """Resolve explicit and legacy market review settings from process and stored options."""
+    options = options or {}
+    if "MARKET_REVIEW_MODE" in options:
+        mode = normalize_review_mode(
+            str(options.get("MARKET_REVIEW_MODE")), DEFAULT_MARKET_REVIEW_MODE
+        )
+        explicit = True
+    elif settings.market_review_mode_explicit:
+        mode = normalize_review_mode(settings.market_review_mode, DEFAULT_MARKET_REVIEW_MODE)
+        explicit = True
+    else:
+        mode = normalize_review_mode(settings.market_review_mode, DEFAULT_MARKET_REVIEW_MODE)
+        explicit = False
+
+    if "MARKET_REVIEW_AUTO_APPROVE_ENABLED" in options:
+        auto_approve_enabled = _bool(str(options.get("MARKET_REVIEW_AUTO_APPROVE_ENABLED")))
+    elif "ARTIFACT_AUTO_APPROVE_ENABLED" in options:
+        auto_approve_enabled = _bool(str(options.get("ARTIFACT_AUTO_APPROVE_ENABLED")))
+    else:
+        auto_approve_enabled = settings.market_review_auto_approve_enabled
+    return MarketReviewSettings(
+        mode=mode,
+        auto_approve_enabled=auto_approve_enabled,
+        explicit=explicit,
+    )
 
 
 def normalize_smtp_encryption(value: str | None) -> str:

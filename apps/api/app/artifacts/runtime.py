@@ -8,7 +8,13 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from ..config import ArtifactSettings, Settings, plugin_tag_limit
+from ..config import (
+    ArtifactSettings,
+    MarketReviewSettings,
+    Settings,
+    resolve_market_review_settings,
+    plugin_tag_limit,
+)
 from ..github_app_recheck import store_call
 from ..object_storage.models import StoragePurpose
 from .archive import ArchivePrechecker
@@ -20,6 +26,7 @@ from .policy import (
     RETIRED_POLICY_STAGES,
     ReviewPolicyStage,
     ReviewPolicyV1,
+    is_declaration_free_policy,
     parse_review_policy,
     policy_matches_sha256,
 )
@@ -132,11 +139,14 @@ class ArtifactRuntime:
                     storage=storage,
                     prechecker=ArchivePrechecker(self.config),
                     max_plugin_tags_loader=self._max_plugin_tags,
+                    review_settings_loader=self._review_settings,
                     worker_id=identity,
                     lease_seconds=self.config.job_lease_seconds,
                     poll_seconds=self.config.worker_poll_seconds,
                     notification_dispatcher=notifications,
-                    advanced_review_enabled=self.config.review.enabled,
+                    advanced_review_enabled=(
+                        self.config.review.enabled or self.settings.market_review_mode == "external"
+                    ),
                     auto_approve_enabled=self.config.review.auto_approve_enabled,
                     runtime_image_digest=self.config.external_review.runtime_image_digest,
                     publication_authorizer=PublicationAuthorizationClient(
@@ -162,6 +172,35 @@ class ArtifactRuntime:
     async def _max_plugin_tags(self) -> int:
         options = await store_call(self.store, "list_options")
         return plugin_tag_limit(options.get("MAX_PLUGIN_TAGS"), self.settings.max_plugin_tags)
+
+    async def _review_settings(self) -> MarketReviewSettings:
+        options: Mapping[str, Any] = {}
+        options_failed = False
+        if self.store is not None and hasattr(self.store, "list_options"):
+            try:
+                raw = await store_call(self.store, "list_options")
+                if isinstance(raw, Mapping):
+                    options = raw
+            except Exception:
+                options_failed = True
+        if self.settings is None:
+            return MarketReviewSettings(
+                mode="external",
+                auto_approve_enabled=bool(
+                    getattr(self.config.review, "auto_approve_enabled", False)
+                ),
+                explicit=False,
+            )
+        resolved = resolve_market_review_settings(self.settings, options)
+        if options_failed and resolved.mode == "off":
+            return MarketReviewSettings(mode="manual", auto_approve_enabled=False, explicit=True)
+        if options_failed and resolved.auto_approve_enabled:
+            return MarketReviewSettings(
+                mode=resolved.mode,
+                auto_approve_enabled=False,
+                explicit=resolved.explicit,
+            )
+        return resolved
 
     async def close(self) -> None:
         self.started = False
@@ -192,7 +231,7 @@ class ArtifactRuntime:
             dispatcher.settings = settings
         if self.job_runner is not None:
             self.job_runner.configure_advanced_review(
-                self.config.review.enabled,
+                self.config.review.enabled or self.settings.market_review_mode == "external",
                 auto_approve_enabled=self.config.review.auto_approve_enabled,
             )
             update_ext = getattr(self.job_runner, "update_external_review_settings", None)
@@ -252,10 +291,14 @@ class ArtifactRuntime:
             heartbeat_error=heartbeat_error,
         )
         status["review"] = {
+            "mode": str(
+                review.get("mode") or getattr(self.settings, "market_review_mode", "external")
+            ),
             "enabled": bool(review.get("enabled")),
             "configured": bool(review.get("configured")),
             "ready": bool(review.get("ready")),
             "degraded": bool(review.get("degraded")),
+            "auto_approve_enabled": bool(review.get("auto_approve_enabled")),
         }
         return status
 
@@ -265,8 +308,34 @@ class ArtifactRuntime:
         heartbeats: list[dict[str, Any]] | None = None,
         heartbeat_error: bool = False,
     ) -> dict[str, object]:
+        review_settings = await self._review_settings()
         review = self.config.review.public_status()
-        if not self.config.review.enabled:
+        review["mode"] = review_settings.mode
+        review["auto_approve_enabled"] = review_settings.auto_approve_enabled
+
+        if review_settings.mode == "off":
+            components = {
+                name: _health_component(enabled=False, configured=False, ready=False, reasons=[])
+                for name in ("runtime", "llm", "clamav", "yara", "dependency")
+            }
+            components["policy"] = _health_component(
+                enabled=False, configured=True, ready=True, reasons=[]
+            )
+            review.update(
+                {
+                    "enabled": False,
+                    "configured": True,
+                    "ready": True,
+                    "degraded": False,
+                    "auto_approve_enabled": False,
+                    "policy_auto_approve_enabled": False,
+                    "auto_approve_effective": True,
+                    "components": components,
+                }
+            )
+            return review
+
+        if not self.config.review.enabled and review_settings.mode != "external":
             return review
         if self.repository is None:
             return _finalize_review_status(
@@ -296,6 +365,82 @@ class ArtifactRuntime:
                 tool_health={},
                 config=self.config,
             )
+
+        if review_settings.mode == "manual":
+            components = {
+                name: _health_component(enabled=False, configured=False, ready=False, reasons=[])
+                for name in ("runtime", "llm", "clamav", "yara", "dependency")
+            }
+            components["policy"] = _health_component(
+                enabled=True, configured=True, ready=True, reasons=[]
+            )
+            review.update(
+                {
+                    "enabled": True,
+                    "configured": True,
+                    "ready": True,
+                    "degraded": False,
+                    "auto_approve_enabled": False,
+                    "policy_auto_approve_enabled": False,
+                    "auto_approve_effective": False,
+                    "components": components,
+                }
+            )
+            return review
+
+        declaration_free_policy = False
+        if active is not None:
+            try:
+                declaration_free_policy = is_declaration_free_policy(active.get("policy") or {})
+            except (TypeError, ValueError, ValidationError):
+                declaration_free_policy = False
+        if review_settings.mode == "external" and (active is None or declaration_free_policy):
+            resolved_heartbeats = heartbeats
+            if resolved_heartbeats is None:
+                resolved_heartbeats, heartbeat_error = await self._review_heartbeats()
+            ext_configured = self.config.external_review.configured
+            ext_reasons = (
+                [] if ext_configured else list(self.config.external_review.validation_errors())
+            )
+            workers = _worker_health_projection(
+                resolved_heartbeats,
+                heartbeat_error=heartbeat_error,
+                reviewer_id=self.config.external_review.reviewer_id,
+            )
+            ext_worker = next(
+                (item for item in workers if item.get("kind") == "external_reviewer"),
+                None,
+            )
+            ext_ready = bool(ext_configured and ext_worker and ext_worker.get("ready"))
+            policy_reasons = list(ext_reasons)
+            if ext_configured and not ext_ready and ext_worker:
+                policy_reasons.extend(str(item) for item in ext_worker.get("reasons") or [])
+            components = {
+                name: _health_component(enabled=False, configured=False, ready=False, reasons=[])
+                for name in ("runtime", "llm", "clamav", "yara", "dependency")
+            }
+            components["policy"] = _health_component(
+                enabled=True,
+                configured=ext_configured,
+                ready=ext_ready,
+                reasons=policy_reasons,
+            )
+            review.update(
+                {
+                    "enabled": True,
+                    "configured": ext_configured,
+                    "ready": ext_ready,
+                    "degraded": not ext_ready,
+                    "auto_approve_enabled": review_settings.auto_approve_enabled,
+                    "policy_auto_approve_enabled": review_settings.auto_approve_enabled,
+                    "auto_approve_effective": bool(
+                        review_settings.auto_approve_enabled and ext_ready
+                    ),
+                    "components": components,
+                }
+            )
+            return review
+
         if not active:
             return _finalize_review_status(
                 review,
@@ -361,6 +506,9 @@ class ArtifactRuntime:
         self,
         policy: ReviewPolicyV1,
     ) -> list[dict[str, str]]:
+        review_settings = await self._review_settings()
+        if review_settings.mode != "external":
+            return []
         if self.repository is None:
             return [
                 {
@@ -620,7 +768,7 @@ def _finalize_review_status(
             "auto_approve_effective": bool(
                 policy_model
                 and policy_model.routing.auto_approve
-                and config.review.auto_approve_enabled
+                and bool(review.get("auto_approve_enabled", config.review.auto_approve_enabled))
                 and ready_all
             ),
         }

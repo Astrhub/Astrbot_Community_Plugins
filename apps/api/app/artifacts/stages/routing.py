@@ -2,18 +2,23 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
+from ...config import MarketReviewSettings
 from ..models import JobType, ReviewStatus, TERMINAL_REVIEW_STATUSES
-from ..policy import parse_review_policy, policy_is_external_compatible
+from ..policy import (
+    parse_review_policy,
+    policy_is_external_compatible,
+    resolve_bound_review_mode,
+)
 from ..routing_evaluator import RouteKind, RoutingEvaluation, RoutingEvaluator
 from .base import StageContext, StageOutcome
 
 ROUTING_STAGE_NAME = "routing"
 _TERMINAL_STATUS_VALUES = frozenset(status.value for status in TERMINAL_REVIEW_STATUSES)
 _EXTERNAL_REVIEW_FAILURE_TERMINAL_CODES = frozenset(
-    {"failed", "queue_timeout", "execution_timeout", "external_review_timeout"}
+    {"failed", "degraded", "queue_timeout", "execution_timeout", "external_review_timeout"}
 )
 
 
@@ -21,10 +26,15 @@ class RoutingStage:
     job_type = JobType.ROUTE_REVIEW.value
 
     def __init__(
-        self, evaluator: RoutingEvaluator | None = None, *, auto_approve_enabled: bool = False
+        self,
+        evaluator: RoutingEvaluator | None = None,
+        *,
+        auto_approve_enabled: bool = False,
+        review_settings_loader: Callable[[], Awaitable[MarketReviewSettings]] | None = None,
     ) -> None:
         self.evaluator = evaluator or RoutingEvaluator()
         self.auto_approve_enabled = auto_approve_enabled
+        self.review_settings_loader = review_settings_loader
 
     async def execute(self, context: StageContext) -> StageOutcome:
         artifact_id = str(context.artifact["id"])
@@ -39,7 +49,52 @@ class RoutingStage:
         invalid = _validate_snapshot(context)
         if invalid is not None:
             return invalid
-        recovered = await _recovered_outcome(context, self.evaluator, self.auto_approve_enabled)
+        review_settings = (
+            await self.review_settings_loader() if self.review_settings_loader is not None else None
+        )
+        configured_mode = str(review_settings.mode) if review_settings is not None else "external"
+        review_mode = await resolve_bound_review_mode(
+            context.repository, context.artifact, configured_mode
+        )
+        current_status = str(context.artifact.get("review_status") or "")
+        if review_mode == "manual" and current_status not in _TERMINAL_STATUS_VALUES:
+            if current_status == ReviewStatus.SCANNING.value:
+                pending = await context.repository.transition_review_status(
+                    artifact_id,
+                    ReviewStatus.PENDING_REVIEW.value,
+                    risk_level="none",
+                )
+                if pending is None:
+                    return StageOutcome.terminal_failure(
+                        "artifact_state_changed",
+                        "Artifact could not enter manual review",
+                    )
+            await context.repository.update_artifact_review_coverage(
+                artifact_id,
+                {
+                    "review_mode": "manual",
+                    "routing": {
+                        "route": "manual_review",
+                        "reason_codes": ["manual_review_mode"],
+                    },
+                },
+                automated_review_completed=False,
+            )
+            return StageOutcome.completed(
+                "Manual review mode does not dispatch automated routing",
+                coverage={"stage_name": ROUTING_STAGE_NAME, "review_mode": "manual"},
+            )
+        if review_mode == "off" and current_status not in _TERMINAL_STATUS_VALUES:
+            return StageOutcome.terminal_failure(
+                "review_mode_changed",
+                "Off review mode must publish after precheck and cannot run routing",
+            )
+        effective_auto_approve = (
+            bool(getattr(review_settings, "auto_approve_enabled", self.auto_approve_enabled))
+            if review_settings is not None
+            else self.auto_approve_enabled
+        )
+        recovered = await _recovered_outcome(context, self.evaluator, effective_auto_approve)
         if recovered is not None:
             return recovered
 
@@ -82,7 +137,7 @@ class RoutingStage:
                 policy=policy,
                 runs=runs,
                 findings=findings,
-                auto_approve_enabled=self.auto_approve_enabled,
+                auto_approve_enabled=effective_auto_approve,
             ),
             policy,
             artifact_id=artifact_id,
@@ -104,7 +159,7 @@ class RoutingStage:
                 "idempotency_key": f"routing-run:{context.job['id']}:attempt-{context.attempt}",
                 "coverage": {
                     "stage_name": ROUTING_STAGE_NAME,
-                    "auto_approve_enabled": self.auto_approve_enabled,
+                    "auto_approve_enabled": effective_auto_approve,
                 },
             }
         )
@@ -643,6 +698,7 @@ async def _emit_route_status(
         event_type,
         suffix,
         {
+            "review_mode": (artifact.get("review_coverage") or {}).get("review_mode"),
             "reason_codes": list(evaluation.reason_codes),
             "risk_level": evaluation.risk_level,
             "critical": evaluation.risk_level == "critical",

@@ -7,9 +7,9 @@ withDefaults(
   defineProps<{
     activeView: ReviewWorkspaceView;
     drawerOpen: boolean;
-    policyMode?: boolean;
+    healthMode?: boolean;
   }>(),
-  { policyMode: false },
+  { healthMode: false },
 );
 
 defineEmits<{
@@ -31,7 +31,7 @@ defineSlots<{
     <header class="review-workspace__header">
       <slot name="header" />
     </header>
-    <div v-if="!policyMode" class="review-workspace__mobile-toolbar">
+    <div v-if="!healthMode" class="review-workspace__mobile-toolbar">
       <NButton quaternary aria-label="打开版本队列" @click="$emit('update:drawerOpen', true)">
         <template #icon
           ><NIcon><MenuOutline /></NIcon
@@ -39,7 +39,7 @@ defineSlots<{
         版本队列
       </NButton>
     </div>
-    <div class="review-workspace__body" :class="{ 'review-workspace__body--policy': policyMode }">
+    <div class="review-workspace__body" :class="{ 'review-workspace__body--health': healthMode }">
       <aside class="review-workspace__sidebar">
         <slot name="sidebar" />
       </aside>
@@ -135,16 +135,16 @@ defineSlots<{
   display: none;
 }
 
-.review-workspace__body--policy {
+.review-workspace__body--health {
   grid-template-columns: minmax(0, 1fr);
 }
 
-.review-workspace__body--policy .review-workspace__sidebar,
-.review-workspace__body--policy .review-workspace__rail {
+.review-workspace__body--health .review-workspace__sidebar,
+.review-workspace__body--health .review-workspace__rail {
   display: none;
 }
 
-.review-workspace__body--policy .review-workspace__main {
+.review-workspace__body--health .review-workspace__main {
   box-sizing: border-box;
   width: min(1500px, 100%);
   margin: 0 auto;

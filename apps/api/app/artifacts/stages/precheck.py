@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from ...config import MarketReviewSettings
 from ..archive import (
     PRECHECK_RULESET_VERSION,
     ArchivePrechecker,
@@ -17,7 +18,14 @@ from ..archive import (
 from ..diff import DIFF_TOOL_VERSION
 from ..metadata_runtime import ReleaseDirectory, precheck_selection, select_runtime
 from ..models import JobStatus, JobType, ReviewStatus
-from ..policy import parse_review_policy, policy_is_external_compatible
+from ..policy import (
+    ensure_system_dispatch_policy,
+    parse_review_policy,
+    policy_is_external_compatible,
+    resolve_bound_review_mode,
+    review_mode_is_explicit,
+    should_use_system_dispatch_policy,
+)
 from ..storage import build_content_key
 from ..zip_precheck import _enforce_zip_author_limit, build_upload_precheck_options
 from .base import StageContext, StageOutcome
@@ -35,15 +43,28 @@ class PrecheckStage:
         advanced_review_enabled: bool = True,
         image_digest: str = "",
         max_plugin_tags_loader: Callable[[], Awaitable[int]] | None = None,
+        review_settings_loader: Callable[[], Awaitable[MarketReviewSettings]] | None = None,
     ) -> None:
         self.max_plugin_tags_loader = max_plugin_tags_loader
+        self.review_settings_loader = review_settings_loader
         self.advanced_review_enabled = advanced_review_enabled
         self.image_digest = image_digest
         self.directory = ReleaseDirectory()
 
+    async def _current_review_settings(self) -> MarketReviewSettings | None:
+        if self.review_settings_loader is not None:
+            return await self.review_settings_loader()
+        return None
+
     async def execute(self, context: StageContext) -> StageOutcome:
         # Status transitions return artifact columns without the joined plugin identity.
         plugin = context.artifact
+        review_settings = await self._current_review_settings()
+        configured_mode = str(review_settings.mode) if review_settings is not None else "external"
+        review_mode = await resolve_bound_review_mode(
+            context.repository, context.artifact, configured_mode
+        )
+        review_mode_explicit = review_mode_is_explicit(review_settings)
         current_status = str(context.artifact["review_status"])
         if current_status == ReviewStatus.PRECHECKING.value:
             transitioned = context.artifact
@@ -60,16 +81,24 @@ class PrecheckStage:
                     "Artifact left precheck state",
                 )
         else:
-            return await _recover_completed_precheck(context)
+            return await _recover_completed_precheck(context, review_mode=review_mode)
 
         context = context.with_snapshots(artifact=transitioned)
-        bound = await _ensure_compatible_policy(context)
+        review_mode = await resolve_bound_review_mode(
+            context.repository, context.artifact, configured_mode
+        )
+        bound = await _ensure_compatible_policy(
+            context,
+            review_mode=review_mode,
+            review_mode_explicit=review_mode_explicit,
+            auto_provision_policy=self.review_settings_loader is not None,
+        )
         if isinstance(bound, StageOutcome):
             return bound
         context, parsed_policy = bound
 
         prechecker = context.require_tool("prechecker", ArchivePrechecker)
-        metadata_policy = parsed_policy.metadata_runtime
+        metadata_policy = parsed_policy.metadata_runtime if review_mode == "external" else None
         if metadata_policy and not self.image_digest:
             return StageOutcome.terminal_failure(
                 "runtime_image_digest_missing",
@@ -207,7 +236,7 @@ class PrecheckStage:
                 tree_sha256=result.tree_sha256,
             )
             if not updated:
-                return await _recover_completed_precheck(context)
+                return await _recover_completed_precheck(context, review_mode=review_mode)
             context = context.with_snapshots(artifact=updated)
             await context.repository.replace_artifact_files(
                 str(context.artifact["id"]), manifests, result.tree_sha256
@@ -261,16 +290,18 @@ class PrecheckStage:
                         str(version) for version in release_index.versions
                     ]
                 # Insert the completed snapshot atomically; concurrent prechecks keep the first.
-                await context.repository.create_review_run(
+                completed_run = await context.repository.create_review_run(
                     {
                         **run_fields,
                         **report,
                         "idempotency_key": f"precheck-runtime:{context.artifact['id']}:{policy_version_id}",
                     }
                 )
+                precheck_run_id = str(completed_run["id"])
             else:
                 assert run is not None
                 await context.repository.complete_review_run(run["id"], report)
+                precheck_run_id = str(run["id"])
 
         scanning = await context.repository.transition_review_status(
             str(context.artifact["id"]), ReviewStatus.SCANNING.value
@@ -281,6 +312,86 @@ class PrecheckStage:
                 "Artifact could not transition to scanning after precheck",
             )
         context = context.with_snapshots(artifact=scanning)
+        if review_mode == "manual":
+            pending = await context.repository.transition_review_status(
+                str(context.artifact["id"]),
+                ReviewStatus.PENDING_REVIEW.value,
+                risk_level="none",
+            )
+            if not pending:
+                return StageOutcome.terminal_failure(
+                    "artifact_state_changed",
+                    "Artifact could not enter manual review after precheck",
+                )
+            await context.repository.update_artifact_review_coverage(
+                str(context.artifact["id"]),
+                {
+                    "policy_version_id": policy_version_id,
+                    "review_mode": "manual",
+                    "precheck": {
+                        "file_count": len(result.members),
+                        "tree_sha256": result.tree_sha256,
+                        "ruleset_version": PRECHECK_RULESET_VERSION,
+                    },
+                    "routing": {
+                        "route": "manual_review",
+                        "reason_codes": ["manual_review_mode"],
+                    },
+                },
+            )
+            await context.emit_status(
+                "artifact_pending_review",
+                f"manual-review:{context.artifact['id']}",
+                {"review_mode": "manual"},
+            )
+            return StageOutcome.completed(
+                "基础校验通过，等待人工复核",
+                coverage={
+                    "file_count": len(result.members),
+                    "tree_sha256": result.tree_sha256,
+                    "review_mode": "manual",
+                },
+            )
+        if review_mode == "off":
+            direct_sha = hashlib.sha256(
+                f"direct-publish:{context.artifact['id']}:{result.tree_sha256}".encode()
+            ).hexdigest()
+            approved = await context.repository.auto_approve_artifact(
+                str(context.artifact["id"]),
+                reason="审查模式已关闭，基础校验通过后自动上架",
+                expected_archive_sha256=str(scanning["archive_sha256"]),
+                expected_version=str(scanning.get("version") or ""),
+                idempotency_key=f"direct-publish:{context.artifact['id']}",
+                policy_version_id=policy_version_id,
+                input_run_ids=(precheck_run_id,),
+                input_fingerprints=(),
+                coverage_sha256=direct_sha,
+                metadata={
+                    "review_mode": "off",
+                    "direct_publish": True,
+                    "precheck_run_id": precheck_run_id,
+                },
+                risk_level="none",
+            )
+            if approved is None:
+                return StageOutcome.terminal_failure(
+                    "artifact_not_found",
+                    "Artifact disappeared during direct publish approval",
+                )
+            await context.emit_status(
+                "artifact_approved",
+                f"direct-approved:{context.artifact['id']}",
+                {"auto_approved": True, "review_mode": "off"},
+            )
+            return StageOutcome.completed(
+                "基础校验通过，已自动批准发布",
+                coverage={
+                    "file_count": len(result.members),
+                    "tree_sha256": result.tree_sha256,
+                    "review_mode": "off",
+                    "direct_publish": True,
+                },
+            )
         await _ensure_diff_job_enqueued(context)
         return StageOutcome.completed(
             "基础校验通过",
@@ -298,6 +409,10 @@ def _file_id(artifact_id: str, path: str) -> str:
 
 async def _ensure_compatible_policy(
     context: StageContext,
+    *,
+    review_mode: str = "external",
+    review_mode_explicit: bool = False,
+    auto_provision_policy: bool = False,
 ) -> tuple[StageContext, Any] | StageOutcome:
     artifact_id = str(context.artifact["id"])
     if context.artifact.get("policy_version_id"):
@@ -310,7 +425,30 @@ async def _ensure_compatible_policy(
         ReviewStatus.PRECHECKING.value,
         ReviewStatus.PROCESSING_FAILED.value,
     }:
-        snapshot = await context.repository.snapshot_active_review_policy(artifact_id)
+        use_system_policy = should_use_system_dispatch_policy(
+            review_mode, explicit=review_mode_explicit
+        )
+        if use_system_policy:
+            if not auto_provision_policy:
+                return StageOutcome.terminal_failure(
+                    "review_policy_unavailable",
+                    "A system review policy is required for the selected review mode",
+                )
+            system_policy = await ensure_system_dispatch_policy(context.repository)
+            snapshot = await context.repository.bind_artifact_policy(
+                artifact_id,
+                str(system_policy["id"]),
+                review_mode=review_mode,
+            )
+        else:
+            snapshot = await context.repository.snapshot_active_review_policy(artifact_id)
+            if (not snapshot or not snapshot.get("policy_version_id")) and auto_provision_policy:
+                system_policy = await ensure_system_dispatch_policy(context.repository)
+                snapshot = await context.repository.bind_artifact_policy(
+                    artifact_id,
+                    str(system_policy["id"]),
+                    review_mode=review_mode,
+                )
         policy = (
             await context.repository.get_review_policy(str(snapshot["policy_version_id"]))
             if snapshot and snapshot.get("policy_version_id")
@@ -322,7 +460,7 @@ async def _ensure_compatible_policy(
     if not snapshot or not snapshot.get("policy_version_id") or policy is None:
         return StageOutcome.terminal_failure(
             "review_policy_unavailable",
-            "No validated active review policy is available",
+            "No validated review policy is available",
         )
     try:
         parsed_policy = parse_review_policy(policy.get("policy") or {})
@@ -331,12 +469,13 @@ async def _ensure_compatible_policy(
             "review_policy_unavailable",
             "The fixed review policy snapshot is invalid",
         )
-    compatible, incompatible = policy_is_external_compatible(parsed_policy)
-    if not compatible:
-        return StageOutcome.terminal_failure(
-            "artifact_policy_incompatible",
-            f"Review policy uses retired stages: {', '.join(incompatible)}",
-        )
+    if review_mode == "external":
+        compatible, incompatible = policy_is_external_compatible(parsed_policy)
+        if not compatible:
+            return StageOutcome.terminal_failure(
+                "artifact_policy_incompatible",
+                f"Review policy uses retired stages: {', '.join(incompatible)}",
+            )
     return context.with_snapshots(artifact=snapshot, policy=policy), parsed_policy
 
 
@@ -370,7 +509,11 @@ def _is_diff_stage_job(job: Mapping[str, Any]) -> bool:
     return stage == "diff"
 
 
-async def _recover_completed_precheck(context: StageContext) -> StageOutcome:
+async def _recover_completed_precheck(
+    context: StageContext,
+    *,
+    review_mode: str,
+) -> StageOutcome:
     artifact_id = str(context.artifact["id"])
     latest = await context.repository.get_artifact(artifact_id)
     if latest is None:
@@ -398,38 +541,125 @@ async def _recover_completed_precheck(context: StageContext) -> StageOutcome:
         run["status"] == "succeeded" and run.get("ruleset_version") == PRECHECK_RULESET_VERSION
         for run in matching
     ):
+        if review_mode == "manual" and latest["review_status"] == ReviewStatus.PENDING_REVIEW.value:
+            await context.repository.update_artifact_review_coverage(
+                artifact_id,
+                {
+                    "policy_version_id": policy_version_id,
+                    "review_mode": "manual",
+                    "routing": {
+                        "route": "manual_review",
+                        "reason_codes": ["manual_review_mode"],
+                    },
+                },
+                automated_review_completed=False,
+            )
+            await context.emit_status(
+                "artifact_pending_review",
+                f"manual-review:{artifact_id}",
+                {"review_mode": "manual"},
+            )
+            return StageOutcome.completed(
+                "基础校验通过，等待人工复核",
+                coverage={"recovered": True, "review_mode": "manual"},
+            )
         if latest["review_status"] == ReviewStatus.SCANNING.value:
-            bound = await _ensure_compatible_policy(context)
+            bound = await _ensure_compatible_policy(context, review_mode=review_mode)
             if isinstance(bound, StageOutcome):
                 return bound
             context, _ = bound
             policy_id = str(context.artifact["policy_version_id"])
-            has_completed_diff = any(
-                run.get("type") == "diff"
-                and run.get("status") == "succeeded"
-                and str(run.get("policy_version_id") or "") == policy_id
-                for run in runs
+            precheck_run = next(
+                run
+                for run in reversed(matching)
+                if run["status"] == "succeeded"
+                and run.get("ruleset_version") == PRECHECK_RULESET_VERSION
             )
-            jobs = await context.repository.list_artifact_jobs(artifact_id)
-            has_diff_job = any(
-                _is_diff_stage_job(job)
-                and str(job.get("policy_version_id") or "") == policy_id
-                and (
-                    job.get("status")
-                    in {
-                        JobStatus.QUEUED.value,
-                        JobStatus.RUNNING.value,
-                        JobStatus.SUCCEEDED.value,
-                    }
-                    or job.get("idempotency_key") == f"diff:{artifact_id}:{policy_id}"
+            if review_mode == "manual":
+                pending = await context.repository.transition_review_status(
+                    artifact_id,
+                    ReviewStatus.PENDING_REVIEW.value,
+                    risk_level="none",
                 )
-                for job in jobs
-            )
-            if not has_completed_diff and not has_diff_job:
-                await _ensure_diff_job_enqueued(context)
+                if not pending:
+                    return StageOutcome.terminal_failure(
+                        "artifact_state_changed",
+                        "Artifact could not enter manual review during recovery",
+                    )
+                await context.repository.update_artifact_review_coverage(
+                    artifact_id,
+                    {
+                        "policy_version_id": policy_id,
+                        "review_mode": "manual",
+                        "routing": {
+                            "route": "manual_review",
+                            "reason_codes": ["manual_review_mode"],
+                        },
+                    },
+                )
+                await context.emit_status(
+                    "artifact_pending_review",
+                    f"manual-review:{artifact_id}",
+                    {"review_mode": "manual"},
+                )
+            elif review_mode == "off":
+                direct_sha = hashlib.sha256(
+                    f"direct-publish:{artifact_id}:{latest.get('tree_sha256') or ''}".encode()
+                ).hexdigest()
+                approved = await context.repository.auto_approve_artifact(
+                    artifact_id,
+                    reason="审查模式已关闭，基础校验通过后自动上架",
+                    expected_archive_sha256=str(latest["archive_sha256"]),
+                    expected_version=str(latest.get("version") or ""),
+                    idempotency_key=f"direct-publish:{artifact_id}",
+                    policy_version_id=policy_id,
+                    input_run_ids=(str(precheck_run["id"]),),
+                    input_fingerprints=(),
+                    coverage_sha256=direct_sha,
+                    metadata={
+                        "review_mode": "off",
+                        "direct_publish": True,
+                        "precheck_run_id": str(precheck_run["id"]),
+                    },
+                    risk_level="none",
+                )
+                if approved is None:
+                    return StageOutcome.terminal_failure(
+                        "artifact_not_found",
+                        "Artifact disappeared during direct publish recovery",
+                    )
+                await context.emit_status(
+                    "artifact_approved",
+                    f"direct-approved:{artifact_id}",
+                    {"auto_approved": True, "review_mode": "off"},
+                )
+            else:
+                has_completed_diff = any(
+                    run.get("type") == "diff"
+                    and run.get("status") == "succeeded"
+                    and str(run.get("policy_version_id") or "") == policy_id
+                    for run in runs
+                )
+                jobs = await context.repository.list_artifact_jobs(artifact_id)
+                has_diff_job = any(
+                    _is_diff_stage_job(job)
+                    and str(job.get("policy_version_id") or "") == policy_id
+                    and (
+                        job.get("status")
+                        in {
+                            JobStatus.QUEUED.value,
+                            JobStatus.RUNNING.value,
+                            JobStatus.SUCCEEDED.value,
+                        }
+                        or job.get("idempotency_key") == f"diff:{artifact_id}:{policy_id}"
+                    )
+                    for job in jobs
+                )
+                if not has_completed_diff and not has_diff_job:
+                    await _ensure_diff_job_enqueued(context)
         return StageOutcome.completed(
             "Precheck side effects were already completed",
-            coverage={"recovered": True},
+            coverage={"recovered": True, "review_mode": review_mode},
         )
     return StageOutcome.terminal_failure(
         "artifact_state_changed",

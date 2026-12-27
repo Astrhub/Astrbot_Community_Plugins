@@ -542,15 +542,12 @@
                             仅限管理员自有插件。符合条件的新包直接排队发布，发布时验证插件包、版本和仓库权限。
                           </template>
                           <template v-else-if="formData.cdn_enabled">
-                            开启 CDN 后自动跟踪新版本，每次版本更新都需要审查。通过前仍可通过原 Git
-                            仓库安装。
+                            开启 CDN 后自动跟踪新版本，每个版本会创建制品并按当前站点的{{
+                              reviewModeLabel
+                            }}处理。通过前仍可通过原 Git 仓库安装。
                           </template>
                           <template v-else>
-                            {{
-                              siteConfig.market.plugin_auto_approve_enabled
-                                ? "当前站点已开启自动通过，不使用 CDN 可直接上架。"
-                                : "不使用 CDN，仅按站点规则进行上架审核，不进入包审查。"
-                            }}
+                            普通 Git 不创建制品，不走外部包扫描。{{ gitSubmissionReviewText }}
                           </template>
                         </p>
                       </section>
@@ -641,7 +638,7 @@
                 />
                 <n-card v-if="zipSubmission" class="zip-submission-result" size="small">
                   <n-alert type="success" :bordered="false">
-                    ZIP 插件已提交，插件包正在进入审查队列。
+                    ZIP 插件提交成功，后续按当前审查模式处理。
                   </n-alert>
                   <div class="zip-submission-links">
                     <router-link :to="zipAuthorPath">查看我的插件</router-link>
@@ -678,8 +675,10 @@
                   formData.cdn_enabled
                     ? isAdminUser && !selectedDelegatedGrant && formData.cdn_whitelist
                       ? "白名单直发 CDN"
-                      : "提交 CDN 审查"
-                    : siteConfig.market.plugin_auto_approve_enabled
+                      : reviewMode === "off"
+                        ? "提交并发布 CDN"
+                        : "提交 CDN"
+                    : gitAutoPublish
                       ? "提交并上架"
                       : "提交审核"
                 }}
@@ -864,10 +863,12 @@
               {{
                 isAdminUser && batchCdnWhitelist
                   ? "符合白名单条件的新包在发布时验证。"
-                  : "新版本通过审查后提供 CDN 下载。"
+                  : `新版本会创建制品并按当前站点的${reviewModeLabel}处理，通过后提供 CDN 下载。`
               }}
             </template>
-            <template v-else> 不使用 CDN，按站点默认规则提交。 </template>
+            <template v-else
+              >普通 Git 不创建制品，不走外部包扫描。{{ gitSubmissionReviewText }}</template
+            >
           </p>
         </section>
       </div>
@@ -955,6 +956,7 @@ import { useSiteStore } from "@/stores/site";
 import { resolveMaxPluginTags } from "@/schemas/site";
 import GitProviderIcon from "@/components/GitProviderIcon.vue";
 import ThemeModeButton from "@/components/ThemeModeButton.vue";
+import { REVIEW_MODE_LABELS, resolveReviewMode } from "@/utils/reviewMode";
 import { useGithubAppCallback } from "@/composables/useGithubAppCallback";
 import { getGitProviderLabel, isGithubRepoUrl, isSupportedGitRepoUrl } from "@/utils/github";
 import type {
@@ -1003,6 +1005,15 @@ const authStore = useAuthStore();
 const { handleGithubAppCallback } = useGithubAppCallback();
 const { currentUser } = storeToRefs(authStore);
 const { siteConfig } = storeToRefs(siteStore);
+const reviewMode = computed(() => resolveReviewMode(siteConfig.value.market));
+const reviewModeLabel = computed(() => REVIEW_MODE_LABELS[reviewMode.value]);
+const gitAutoPublish = computed(
+  () => reviewMode.value === "off" || Boolean(siteConfig.value.market.plugin_auto_approve_enabled),
+);
+
+const gitSubmissionReviewText = computed(() =>
+  gitAutoPublish.value ? "基础检查通过后直接上架。" : "提交后进入人工审核队列。",
+);
 const githubAppAvailable = computed(() =>
   Boolean(
     siteConfig.value.auth?.github_app_enabled && siteConfig.value.auth?.github_app_configured,
@@ -1164,7 +1175,7 @@ async function handleZipSubmit(file: File): Promise<void> {
         ).artifact;
     if (!isCurrent()) return;
     zipSubmission.value = artifact;
-    message.success("ZIP 插件已提交，正在进入审查队列");
+    message.success("ZIP 插件提交成功，后续按当前审查模式处理");
     if (!snapshot.pluginId) await authStore.loadCurrentUser({ force: true });
   } catch (error) {
     if (!isCurrent()) return;
@@ -2096,10 +2107,12 @@ async function fetchMetadataFromRepo(strict = false) {
 function submissionMessage(result: Record<string, unknown>): string {
   if (result.cdn_enabled === true) {
     return result.cdn_whitelist === true
-      ? "已开启 CDN 白名单直发，符合条件的新包将在发布时验证"
-      : "已开启 CDN，新版本通过审查后提供资源链接";
+      ? "已提交 CDN 白名单发布配置"
+      : result.status === "listed"
+        ? "插件已上架，CDN 发布配置已提交"
+        : "插件已提交，CDN 发布按当前审查模式处理";
   }
-  return result.status === "listed" ? "插件已上架" : "已提交上架审核";
+  return result.status === "listed" ? "插件已上架" : "插件已提交，按当前审查模式处理";
 }
 
 const handleSubmit = async () => {

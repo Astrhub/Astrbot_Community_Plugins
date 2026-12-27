@@ -190,6 +190,10 @@ GitHub App 的 Client Secret、RSA 私钥和 Webhook Secret 只从部署环境�
 
 基础设施连接参数（`DATABASE_URL`、`REDIS_URL`、`MARKET_STORAGE_MODE`、`LOCAL_DATA_PATH`）仅从环境层读取，不通过 Web 后台暴露或修改。
 
+## 依赖审查例外
+
+`CVE-2026-137940`（`GHSA-rr9w-vmjp-9cg9`，Pillow 13.0.0）当前不影响市场 API 的可达代码路径。API 只使用 `PIL.Image` 与 `PIL.ImageOps` 处理 PNG、JPEG 和 WebP，未调用 `ImageMath`，上传格式校验也拒绝 TIFF。`pip-audit` 仍须保留该 finding；发布门禁可按此证据将它标记为当前路径不适用。若代码引入 `ImageMath`、TIFF 或其他 32 位 mode-I 输入，必须重新评估并移除该例外。
+
 ## 安全测试覆盖
 
 `apps/api/tests/` 中的安全测试（涵盖 `test_market.py`、`test_github_authorization.py`、`test_local_market_store.py`、`test_external_review_requests.py`、`test_review_maintenance.py`、`test_manual_publication_authorization.py` 等）基于内存或临时本地存储与 `TestClient` 覆盖以下关键边界：

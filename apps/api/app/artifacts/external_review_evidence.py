@@ -37,7 +37,7 @@ from .external_review_contract import (
 )
 from .metadata_runtime import MINIMUM_STAGE, SHADOW_STAGE, SHADOW_TOOL
 from .models import is_framework_baseline_dependency_finding, risk_rank
-from .policy import ReviewPolicyV1, policy_is_external_compatible
+from .policy import ReviewPolicyV1, is_declaration_free_policy, policy_is_external_compatible
 from .redaction import redact_llm_text
 
 _SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
@@ -977,8 +977,10 @@ def _verify_runtime_evidence(
             errors.append("runtime_resolved_python_mismatch")
     if ev.sbom_sha256 is None or not _SHA256_RE.fullmatch(ev.sbom_sha256):
         errors.append("runtime_sbom_sha256_invalid")
+    declaration_free = is_declaration_free_policy(policy)
     if (
-        policy.network_profiles.install
+        not declaration_free
+        and policy.network_profiles.install
         and ev.install_profile
         and ev.install_profile != policy.network_profiles.install
     ):
@@ -987,6 +989,9 @@ def _verify_runtime_evidence(
     cleanup_flag = meta_dict.get("cleanup")
     if cleanup_flag in {False, "failed", "timed_out"}:
         errors.append("runtime_cleanup_failed")
+
+    if declaration_free:
+        return errors
 
     if target.role in {"minimum", "shadow"} or target.name in {MINIMUM_STAGE, SHADOW_STAGE}:
         if not policy.metadata_runtime:

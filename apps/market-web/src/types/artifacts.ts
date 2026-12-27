@@ -80,7 +80,7 @@ export interface ArtifactGroupBoundary {
   before?: string;
 }
 
-export type ReviewWorkspaceView = "summary" | "files" | "diff" | "comments" | "history" | "policy";
+export type ReviewWorkspaceView = "summary" | "files" | "diff" | "comments" | "history" | "health";
 
 /** 工作台里定位一条评论的锚点。 */
 export interface ReviewAnchor {

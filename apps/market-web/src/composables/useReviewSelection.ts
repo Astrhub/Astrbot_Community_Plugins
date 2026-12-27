@@ -20,7 +20,7 @@ const VIEWS = new Set<ReviewWorkspaceView>([
   "diff",
   "comments",
   "history",
-  "policy",
+  "health",
 ]);
 const SIDES = new Set<ReviewCommentSide>(["base", "current"]);
 const STATUSES = new Set<ArtifactQueueStatus>([
@@ -90,6 +90,7 @@ function positiveInteger(value: LocationQuery[string]): number | null {
 
 export function parseReviewSelection(query: LocationQuery): ReviewSelection {
   const view = stringValue(query.view) as ReviewWorkspaceView;
+  const normalizedView = view === ("policy" as ReviewWorkspaceView) ? "health" : view;
   const side = stringValue(query.side) as ReviewCommentSide;
   const status = stringValue(query.status) as ArtifactQueueStatus;
   const risk = stringValue(query.risk) as ArtifactRiskLevel;
@@ -99,7 +100,7 @@ export function parseReviewSelection(query: LocationQuery): ReviewSelection {
   const before = groupBoundary(query.before);
   return {
     artifactId: stringValue(query.artifact),
-    view: VIEWS.has(view) ? view : "summary",
+    view: VIEWS.has(normalizedView) ? normalizedView : "summary",
     fileId: stringValue(query.file),
     diffId: stringValue(query.diff),
     hunkId: stringValue(query.hunk),

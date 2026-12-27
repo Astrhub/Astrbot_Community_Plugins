@@ -72,6 +72,33 @@
                   />
                 </n-form-item>
               </div>
+              <div class="form-grid">
+                <n-form-item label="市场审查模式" path="site.market.review_mode">
+                  <n-select
+                    v-model:value="formData.market.review_mode"
+                    :options="reviewModeOptions"
+                  />
+                  <p class="setting-hint">
+                    {{ reviewModeDescription(formData.market.review_mode) }}
+                  </p>
+                </n-form-item>
+                <n-form-item
+                  v-if="formData.market.review_mode === 'external'"
+                  label="自动过审"
+                  path="site.market.review_auto_approve_enabled"
+                >
+                  <div class="switch-row">
+                    <n-switch v-model:value="formData.market.review_auto_approve_enabled" />
+                    <span>
+                      {{
+                        formData.market.review_auto_approve_enabled
+                          ? "外部通过后自动上架"
+                          : "外部通过后仍需人工审核"
+                      }}
+                    </span>
+                  </div>
+                </n-form-item>
+              </div>
             </section>
 
             <section v-if="currentStep.id === 'admin'" class="form-section">
@@ -245,6 +272,7 @@ import {
   NForm,
   NFormItem,
   NInput,
+  NSelect,
   NInputNumber,
   NLayout,
   NStep,
@@ -254,18 +282,21 @@ import {
   useMessage,
 } from "naive-ui";
 import type { SetupSavedConfig } from "@/types";
+import type { ReviewMode } from "@/schemas/site";
 import { usePluginStore } from "@/stores/plugins";
 import { useAuthStore } from "@/stores/auth";
 import { useSiteStore } from "../stores/site";
 import ThemeModeButton from "@/components/ThemeModeButton.vue";
 
+import { REVIEW_MODE_OPTIONS, reviewModeDescription } from "@/utils/reviewMode";
+const reviewModeOptions = REVIEW_MODE_OPTIONS.map(({ value, label }) => ({ value, label }));
 const message = useMessage();
 const router = useRouter();
 const store = usePluginStore();
 const siteStore = useSiteStore();
 const authStore = useAuthStore();
 const { setupStatus, siteConfig } = storeToRefs(siteStore);
-const { loadSetupStatus, saveSetupConfig } = siteStore;
+const { loadSiteConfig, loadSetupStatus, saveSetupConfig } = siteStore;
 
 const isLocalMode = computed(() => setupStatus.value.storage_mode === "local");
 const steps = computed(() =>
@@ -294,6 +325,10 @@ const formData = reactive({
   site: {
     name: "AstrBot Community Plugins",
     icon_url: "/logo.webp",
+  },
+  market: {
+    review_mode: "manual" as ReviewMode,
+    review_auto_approve_enabled: false,
   },
   admin: {
     username: "admin",
@@ -333,6 +368,8 @@ function applySetupConfig(config: SetupSavedConfig) {
   Object.assign(formData.site, config.site);
   Object.assign(formData.postgres, config.postgres);
   Object.assign(formData.redis, config.redis);
+  formData.market.review_mode = siteConfig.value.market.review_mode;
+  formData.market.review_auto_approve_enabled = siteConfig.value.market.review_auto_approve_enabled;
   if (config.admin.username) formData.admin.username = config.admin.username;
 }
 
@@ -354,16 +391,29 @@ async function reloadStatus() {
   }
 }
 
+function normalizedMarket() {
+  return {
+    ...formData.market,
+    plugin_auto_approve_enabled: formData.market.review_mode === "off",
+    review_auto_approve_enabled:
+      formData.market.review_mode === "external" &&
+      Boolean(formData.market.review_auto_approve_enabled),
+  };
+}
+
 function setupPayload() {
+  const market = normalizedMarket();
   if (isLocalMode.value) {
     return {
       site: { ...formData.site },
+      market,
       admin: { ...formData.admin },
     };
   }
   normalizeNumberFields();
   return {
     site: { ...formData.site },
+    market,
     admin: { ...formData.admin },
     postgres: { ...formData.postgres },
     redis: { ...formData.redis },
@@ -453,6 +503,7 @@ async function save() {
 }
 
 onMounted(async () => {
+  await Promise.resolve(loadSiteConfig()).catch(() => null);
   await reloadStatus();
 });
 </script>

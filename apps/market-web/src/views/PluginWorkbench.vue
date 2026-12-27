@@ -14,7 +14,7 @@ import ReviewManualPanel from "@/components/workbench/ReviewManualPanel.vue";
 import ReviewDiffViewer from "@/components/workbench/ReviewDiffViewer.vue";
 import ReviewFileBrowser from "@/components/workbench/ReviewFileBrowser.vue";
 import ReviewHistoryTimeline from "@/components/workbench/ReviewHistoryTimeline.vue";
-import ReviewPolicyPanel from "@/components/workbench/ReviewPolicyPanel.vue";
+import ReviewHealthPanel from "@/components/workbench/ReviewHealthPanel.vue";
 import ReviewSummaryPanel from "@/components/workbench/ReviewSummaryPanel.vue";
 import {
   useReviewSelection,
@@ -32,6 +32,7 @@ import {
 import { usePluginStore } from "@/stores/plugins";
 import { useSiteStore } from "@/stores/site";
 import { resolveMaxPluginTags } from "@/schemas/site";
+import { resolveReviewMode } from "@/utils/reviewMode";
 import { useAuthStore } from "@/stores/auth";
 import { useReviewPolicyStore } from "@/stores/reviewPolicy";
 import type { Plugin } from "@/types";
@@ -43,7 +44,6 @@ import type {
   ReviewAnchor,
   ReviewCommentCreateInput,
   ReviewCommentSide,
-  ReviewPolicyDocument,
   ReviewWorkspaceView,
 } from "@/types/artifacts";
 
@@ -97,19 +97,22 @@ const {
   historyError,
 } = storeToRefs(workspaceStore);
 const {
-  policies,
-  operations: policyOperations,
-  lastDiff: policyDiff,
+  operations: reviewOperations,
   activePolicy,
-  loading: loadingPolicy,
-  mutating: mutatingPolicy,
-  error: policyError,
+  loading: loadingReview,
+  error: reviewError,
 } = storeToRefs(policyStore);
 
 const myPlugins = shallowRef<Plugin[]>([]);
 const managedPluginIds = computed(() => myPlugins.value.map((plugin) => String(plugin.id)));
 const siteStore = useSiteStore();
 const maxPluginTags = computed(() => resolveMaxPluginTags(siteStore.siteConfig.market));
+const reviewMode = computed(() =>
+  resolveReviewMode({
+    review_mode:
+      reviewOperations.value?.health.review.mode || siteStore.siteConfig.market.review_mode,
+  }),
+);
 const uploadFailure = shallowRef<{ pluginId: string; error: unknown } | null>(null);
 const initialized = shallowRef(false);
 let disposed = false;
@@ -133,7 +136,7 @@ const currentNickname = computed(
         "",
     ) || "当前用户",
 );
-const policyMode = computed(() => selection.value.view === "policy");
+const healthMode = computed(() => selection.value.view === "health");
 const queueStatus = computed(() => selection.value.status || "pending_review");
 const expandedGroup = computed(() =>
   groups.value?.items.find((group) => group.plugin_id === selection.value.groupId),
@@ -162,7 +165,7 @@ const {
   notifyError: notifyReviewProgressError,
 } = useArtifactReviewProgress({
   artifactId: () =>
-    !initialized.value || policyMode.value || !currentUser.value ? "" : selectedId.value,
+    !initialized.value || healthMode.value || !currentUser.value ? "" : selectedId.value,
   enabled: () => Boolean(currentUser.value),
   accountKey: () => `${currentUser.value?.id ?? ""}:${authStore.authEpoch}`,
   getIntervalMs: (artifactId) => {
@@ -220,7 +223,7 @@ const selectedAnchor = computed<ReviewAnchor | null>(() => {
 });
 
 async function refreshList({ selectFirst = true }: { selectFirst?: boolean } = {}): Promise<void> {
-  if (disposed || !currentUser.value || policyMode.value) return;
+  if (disposed || !currentUser.value || healthMode.value) return;
   const epoch = authStore.authEpoch;
   try {
     if (isAdmin.value) {
@@ -233,7 +236,7 @@ async function refreshList({ selectFirst = true }: { selectFirst?: boolean } = {
           disposed ||
           epoch !== authStore.authEpoch ||
           !isAdmin.value ||
-          policyMode.value
+          healthMode.value
         ) {
           return;
         }
@@ -245,9 +248,9 @@ async function refreshList({ selectFirst = true }: { selectFirst?: boolean } = {
       return;
     }
     await artifactStore.loadMine();
-    if (disposed || epoch !== authStore.authEpoch || !currentUser.value || policyMode.value) return;
+    if (disposed || epoch !== authStore.authEpoch || !currentUser.value || healthMode.value) return;
     const firstId = visibleItems.value[0]?.id;
-    if (selectFirst && firstId && initialized.value && !policyMode.value && !selectedId.value) {
+    if (selectFirst && firstId && initialized.value && !healthMode.value && !selectedId.value) {
       await reviewRoute.replace({ artifact: firstId });
     }
   } catch (error) {
@@ -259,7 +262,7 @@ async function refreshList({ selectFirst = true }: { selectFirst?: boolean } = {
 
 function syncQueueUrl(): void {
   const result = groups.value;
-  if (!result || !initialized.value || !isAdmin.value || policyMode.value) return;
+  if (!result || !initialized.value || !isAdmin.value || healthMode.value) return;
   const state = selection.value;
   if (!result.items.length && (state.page > 1 || state.after || state.before)) {
     void reviewRoute.setQueuePage(1);
@@ -311,8 +314,8 @@ function changeQueuePage(page: number): void {
 }
 
 async function refreshAll({ progress = true }: { progress?: boolean } = {}): Promise<void> {
-  if (selection.value.view === "policy" && isAdmin.value) {
-    await loadPolicyWorkspace();
+  if (selection.value.view === "health" && isAdmin.value) {
+    await loadReviewHealth();
     return;
   }
   const tasks: Promise<unknown>[] = [refreshList()];
@@ -346,7 +349,7 @@ async function loadSelected(artifactId: string): Promise<void> {
     disposed ||
     !initialized.value ||
     !currentUser.value ||
-    policyMode.value ||
+    healthMode.value ||
     selectedId.value !== artifactId
   ) {
     return;
@@ -372,7 +375,7 @@ async function retryReviewProgress(): Promise<void> {
   if (
     !artifactId ||
     disposed ||
-    policyMode.value ||
+    healthMode.value ||
     selectedId.value !== artifactId ||
     reviewProgressFatal.value ||
     reviewProgressError.value
@@ -422,8 +425,8 @@ function stillViewing(state: ReviewSelection): boolean {
 
 async function ensureViewData(): Promise<void> {
   const state = selection.value;
-  if (state.view === "policy") {
-    if (isAdmin.value) await loadPolicyWorkspace();
+  if (state.view === "health") {
+    if (isAdmin.value) await loadReviewHealth();
     return;
   }
   const artifactId = state.artifactId;
@@ -469,11 +472,11 @@ async function ensureViewData(): Promise<void> {
   }
 }
 
-async function loadPolicyWorkspace(): Promise<void> {
+async function loadReviewHealth(): Promise<void> {
   try {
     await policyStore.load(isCoreAdmin.value);
   } catch (error) {
-    message.error(errorMessage(error, "策略工作台加载失败"));
+    message.error(errorMessage(error, "审查健康加载失败"));
   }
 }
 
@@ -876,47 +879,6 @@ async function stableRisk(payload: {
   }
 }
 
-async function createPolicy(input: {
-  version: string;
-  policy: ReviewPolicyDocument;
-  reason: string;
-  basePolicyId?: string;
-}): Promise<void> {
-  try {
-    await policyStore.createDraft(input);
-    message.success("策略草稿已创建");
-    await policyStore.load(true);
-  } catch (error) {
-    message.error(errorMessage(error, "策略草稿创建失败"));
-  }
-}
-
-async function validatePolicy(input: { policyId: string; reason: string }): Promise<void> {
-  try {
-    const policy = await policyStore.validatePolicy(input.policyId, input.reason);
-    if (policy.validation_summary.valid) message.success("策略校验通过");
-    else message.warning("策略校验未通过");
-    await policyStore.load(true);
-  } catch (error) {
-    message.error(errorMessage(error, "策略校验失败"));
-  }
-}
-
-async function transitionPolicy(
-  action: "activate" | "retire" | "rollback",
-  input: { policyId: string; reason: string },
-): Promise<void> {
-  try {
-    await policyStore.transitionPolicy(input.policyId, action, input.reason);
-    message.success(
-      { activate: "策略已激活", retire: "策略已退役", rollback: "策略已回滚" }[action],
-    );
-    await policyStore.load(true);
-  } catch (error) {
-    message.error(errorMessage(error, "策略状态变更失败"));
-  }
-}
-
 async function focusResubmission(): Promise<void> {
   await reviewRoute.setView("summary");
   await nextTick();
@@ -942,14 +904,14 @@ watch(
       artifactId &&
       incompatible &&
       !activePolicy.value &&
-      !loadingPolicy.value
+      !loadingReview.value
     ) {
       void policyStore.load(true).catch(() => null);
     }
   },
 );
 watch(
-  [policyMode, selectedId],
+  [healthMode, selectedId],
   ([policy, artifactId], [prevPolicy]) => {
     if (policy !== prevPolicy) {
       selectedLoadSeq += 1;
@@ -969,10 +931,10 @@ watch(
     () => selection.value.before,
     () => (selection.value.after || selection.value.before ? 0 : selection.value.page),
     isAdmin,
-    policyMode,
+    healthMode,
   ],
   () => {
-    if (!initialized.value || policyMode.value) return;
+    if (!initialized.value || healthMode.value) return;
     void refreshList();
   },
 );
@@ -989,7 +951,7 @@ watch(
   () => {
     if (
       initialized.value &&
-      (selection.value.view === "policy" || activeArtifactId.value === selectedId.value)
+      (selection.value.view === "health" || activeArtifactId.value === selectedId.value)
     ) {
       void ensureViewData();
     }
@@ -1028,13 +990,13 @@ watch([() => currentUser.value?.id, () => authStore.authEpoch], () => {
   if (!initialized.value || !currentUser.value) return;
   void loadManagedPlugins();
   void refreshList();
-  if (!policyMode.value && selectedId.value) void loadSelected(selectedId.value);
+  if (!healthMode.value && selectedId.value) void loadSelected(selectedId.value);
 });
 
 onMounted(async () => {
   await authStore.loadCurrentUser();
   if (disposed || !currentUser.value) return;
-  if (selection.value.view === "policy" && !isAdmin.value) {
+  if (selection.value.view === "health" && !isCoreAdmin.value) {
     await reviewRoute.setView("summary");
     if (disposed) return;
   }
@@ -1059,15 +1021,16 @@ onBeforeUnmount(() => {
   <PluginReviewWorkspace
     v-model:drawer-open="drawerOpen"
     :active-view="selection.view"
-    :policy-mode="selection.view === 'policy'"
+    :health-mode="selection.view === 'health'"
   >
     <template #header>
       <PluginReviewHeader
         :is-admin="isAdmin"
         :item-count="isAdmin ? (groups?.items.length ?? null) : visibleItems.length"
-        :refreshing="loadingList || loadingDetail || loadingPolicy"
+        :refreshing="loadingList || loadingDetail || loadingReview"
         :artifact="selectedArtifact?.id === selectedId ? selectedArtifact : null"
-        :policy-mode="selection.view === 'policy'"
+        :health-mode="selection.view === 'health'"
+        :review-mode="reviewMode"
         @back="reviewRoute.goBack"
         @refresh="refreshAll"
       />
@@ -1172,26 +1135,17 @@ onBeforeUnmount(() => {
           @retry="retryHistory"
         />
       </NTabPane>
-      <NTabPane v-if="isAdmin" name="policy" tab="策略">
-        <ReviewPolicyPanel
-          :policies="policies"
-          :operations="policyOperations"
-          :last-diff="policyDiff"
-          :loading="loadingPolicy"
-          :busy="mutatingPolicy"
-          :is-core-admin="isCoreAdmin"
-          :error="policyError"
-          @refresh="loadPolicyWorkspace"
-          @create="createPolicy"
-          @validate="validatePolicy"
-          @activate="transitionPolicy('activate', $event)"
-          @retire="transitionPolicy('retire', $event)"
-          @rollback="transitionPolicy('rollback', $event)"
+      <NTabPane v-if="isCoreAdmin" name="health" tab="健康">
+        <ReviewHealthPanel
+          :operations="reviewOperations"
+          :loading="loadingReview"
+          :error="reviewError"
+          @refresh="loadReviewHealth"
         />
       </NTabPane>
     </NTabs>
 
-    <template v-if="selection.view !== 'policy'" #thread>
+    <template v-if="selection.view !== 'health'" #thread>
       <AuthorRereviewPanel
         :artifact="selectedArtifact?.id === selectedId ? selectedArtifact : null"
         :plugin="selectedRereviewPlugin"
@@ -1247,7 +1201,7 @@ onBeforeUnmount(() => {
       />
     </template>
 
-    <template v-if="selection.view !== 'policy'" #decision>
+    <template v-if="selection.view !== 'health'" #decision>
       <ReviewDecisionPanel
         :key="selectedId"
         :artifact="selectedArtifact?.id === selectedId ? selectedArtifact : null"

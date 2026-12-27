@@ -86,6 +86,11 @@ describe("Setup wizard modes", () => {
 
     expect(siteStore.saveSetupConfig).toHaveBeenCalledWith({
       site: expect.objectContaining({ icon_url: "/logo.webp" }),
+      market: {
+        review_mode: "manual",
+        review_auto_approve_enabled: false,
+        plugin_auto_approve_enabled: false,
+      },
       admin: { username: "admin", password: "password123" },
     });
     wrapper.unmount();
@@ -102,9 +107,13 @@ describe("Setup wizard modes", () => {
 
   it("shows a retryable error when setup status fails and recovers to unfinished actions", async () => {
     messages.error.mockClear();
-    routerReplace.mockClear();
     const fetchMock = vi
       .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 500,
+        json: async () => ({ error: "内部错误" }),
+      })
       .mockResolvedValueOnce({
         ok: false,
         status: 500,
@@ -124,6 +133,7 @@ describe("Setup wizard modes", () => {
           restart_required: false,
         }),
       });
+
     vi.stubGlobal("fetch", fetchMock);
     const pinia = createPinia();
     setActivePinia(pinia);
@@ -139,7 +149,7 @@ describe("Setup wizard modes", () => {
     await refreshButton!.trigger("click");
     await flushPromises();
 
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
     expect(wrapper.text()).not.toContain("状态加载失败");
     expect(wrapper.text()).toContain("未完成");
     expect((wrapper.get("input").element as HTMLInputElement).value).toBe("恢复站点");
@@ -180,6 +190,11 @@ describe("Setup wizard modes", () => {
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce({
+        ok: false,
+        status: 500,
+        json: async () => ({ error: "站点配置不可用" }),
+      })
+      .mockResolvedValueOnce({
         ok: true,
         json: async () => ({
           required: true,
@@ -215,8 +230,8 @@ describe("Setup wizard modes", () => {
     await saveButton!.trigger("click");
     await flushPromises();
 
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(fetchMock.mock.calls[1][1]).toMatchObject({ method: "POST" });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock.mock.calls[2][1]).toMatchObject({ method: "POST" });
     expect(messages.error).toHaveBeenCalledWith("安装结果无法确认，请刷新页面核对");
     expect(messages.success).not.toHaveBeenCalled();
     expect(siteStore.setupStatus.required).toBe(true);

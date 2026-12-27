@@ -2219,6 +2219,8 @@ def test_public_site_config_uses_settings() -> None:
             "submissions_enabled": False,
             "comments_enabled": False,
             "likes_enabled": False,
+            "review_mode": "manual",
+            "review_auto_approve_enabled": False,
             "plugin_auto_approve_enabled": False,
             "max_plugin_tags": 3,
         },

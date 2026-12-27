@@ -41,6 +41,7 @@ from .manual_review import (
     _pg_has_collaborator_grant,
 )
 from .metadata_runtime import is_shadow_collect
+from .policy import is_declaration_free_policy_doc
 from .publication import (
     approved_publish_payload,
     check_package_generation,
@@ -342,7 +343,13 @@ class ArtifactRepository(Protocol):
     ) -> dict[str, Any] | None:
         """Apply a policy lifecycle action against the expected state and record its event."""
 
-    async def bind_artifact_policy(self, artifact_id: str, policy_id: str) -> dict[str, Any] | None:
+    async def bind_artifact_policy(
+        self,
+        artifact_id: str,
+        policy_id: str,
+        *,
+        review_mode: str | None = None,
+    ) -> dict[str, Any] | None:
         """Bind a policy to the artifact without replacing a different policy snapshot."""
 
     async def snapshot_active_review_policy(
@@ -2431,7 +2438,11 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                     effective_policy_id,
                 )
                 succeeded = {str(run["type"]) for run in run_rows if bool(run["succeeded"])}
-                if succeeded != {"precheck", "static"}:
+                manual_mode = (
+                    str((current["review_coverage"] or {}).get("review_mode") or "") == "manual"
+                )
+                required_runs = {"precheck"} if manual_mode else {"precheck", "static"}
+                if not required_runs.issubset(succeeded):
                     raise ValueError("required_review_runs_missing")
 
                 await connection.execute(
@@ -2572,7 +2583,9 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                 ocr_cfg = (
                     policy_doc.get("ocr") if isinstance(policy_doc.get("ocr"), Mapping) else {}
                 )
-                optional_ocr_allowed = str(ocr_cfg.get("mode") or "") == "optional"
+                optional_ocr_allowed = str(ocr_cfg.get("mode") or "") == "optional" or (
+                    is_declaration_free_policy_doc(policy_doc)
+                )
                 if (current["version"], current["archive_sha256"]) != (
                     expected_version,
                     expected_archive_sha256,
@@ -4641,7 +4654,11 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
                 and run["status"] == "succeeded"
                 and run.get("policy_version_id") == effective_policy_id
             }
-            if not {"precheck", "static"}.issubset(succeeded):
+            manual_mode = (
+                str((artifact.get("review_coverage") or {}).get("review_mode") or "") == "manual"
+            )
+            required_runs = {"precheck"} if manual_mode else {"precheck", "static"}
+            if not required_runs.issubset(succeeded):
                 raise ValueError("required_review_runs_missing")
             publish_key = f"publish:{artifact_id}"
             existing_publish = next(
@@ -4759,7 +4776,9 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
             self._check_version_slot(current)
             policy_doc = policy.get("policy") if isinstance(policy.get("policy"), Mapping) else {}
             ocr_cfg = policy_doc.get("ocr") if isinstance(policy_doc.get("ocr"), Mapping) else {}
-            optional_ocr_allowed = str(ocr_cfg.get("mode") or "") == "optional"
+            optional_ocr_allowed = str(ocr_cfg.get("mode") or "") == "optional" or (
+                is_declaration_free_policy_doc(policy_doc)
+            )
             unique_run_ids = sorted(set(input_run_ids))
             matching_runs = [self.runs.get(run_id) for run_id in unique_run_ids]
             if any(

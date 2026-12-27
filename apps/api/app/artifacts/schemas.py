@@ -856,6 +856,7 @@ class ReviewHealthComponents(PublicResponseModel):
 
 
 class ReviewAggregateHealth(PublicResponseModel):
+    mode: Literal["off", "manual", "external"] = "manual"
     enabled: bool
     configured: bool
     ready: bool
