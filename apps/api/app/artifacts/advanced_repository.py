@@ -3838,6 +3838,60 @@ class PgAdvancedReviewRepositoryMixin:
                 now_dt,
             )
 
+    @staticmethod
+    async def _pg_apply_category_suggestion(
+        connection: Any,
+        *,
+        artifact_id: str,
+        evidence: Any,
+        minimum_confidence: float,
+    ) -> None:
+        suggested_category = str(_evidence_attr(evidence, "suggested_category", "") or "").strip()
+        confidence = _evidence_attr(evidence, "category_confidence", None)
+        if not suggested_category or confidence is None:
+            return
+        category_reason = str(_evidence_attr(evidence, "category_reason", "") or "")
+        await connection.execute(
+            """
+            WITH target AS (
+                SELECT p.id,
+                       (
+                           $2 <> 'other'
+                           AND $3::numeric >= $5::numeric
+                           AND (
+                               p.category_source = 'ai'
+                               OR (
+                                   p.category = 'other'
+                                   AND p.category_source = 'user'
+                                   AND COALESCE(p.metadata->>'category_explicit', 'true') = 'false'
+                               )
+                           )
+                       ) AS should_apply
+                  FROM market_plugins p
+                  JOIN plugin_artifacts a ON a.plugin_id = p.id
+                 WHERE a.id = $1
+                 FOR UPDATE OF p
+            )
+            UPDATE market_plugins p
+               SET suggested_category = $2,
+                   category_confidence = $3::numeric,
+                   category_reason = $4,
+                   category = CASE WHEN target.should_apply THEN $2 ELSE p.category END,
+                   category_source = CASE
+                       WHEN target.should_apply THEN 'ai'
+                       ELSE p.category_source
+                   END,
+                   updated_at = now()
+              FROM target
+             WHERE p.id = target.id
+            """,
+            artifact_id,
+            suggested_category,
+            confidence,
+            category_reason,
+            minimum_confidence,
+        )
+
     def _advanced_pool(self) -> asyncpg.Pool:
         return self.store._pool()
 
@@ -3902,74 +3956,6 @@ async def _upsert_runtime_finding(
         bool(finding.get("affects_current_release")),
         dict(finding.get("correlation") or {}),
     )
-
-    async def _pg_apply_category_suggestion(
-        self,
-        connection: Any,
-        *,
-        artifact_id: str,
-        evidence: Any,
-        minimum_confidence: float,
-    ) -> None:
-        suggested_category = str(_evidence_attr(evidence, "suggested_category", "") or "").strip()
-        confidence = _evidence_attr(evidence, "category_confidence", None)
-        if not suggested_category or confidence is None:
-            return
-        category_reason = str(_evidence_attr(evidence, "category_reason", "") or "")
-        await connection.execute(
-            """
-            UPDATE plugin_artifacts
-               SET suggested_category = $2,
-                   category_confidence = $3::numeric,
-                   category_reason = $4,
-                   updated_at = now()
-             WHERE id = $1
-            """,
-            artifact_id,
-            suggested_category,
-            confidence,
-            category_reason,
-        )
-        await connection.execute(
-            """
-            WITH target AS (
-                SELECT p.id,
-                       (
-                           $2 <> 'other'
-                           AND $3::numeric >= $5::numeric
-                           AND (
-                               p.category_source = 'ai'
-                               OR (
-                                   p.category = 'other'
-                                   AND p.category_source = 'user'
-                                   AND COALESCE(p.metadata->>'category_explicit', 'true') = 'false'
-                               )
-                           )
-                       ) AS should_apply
-                  FROM market_plugins p
-                  JOIN plugin_artifacts a ON a.plugin_id = p.id
-                 WHERE a.id = $1
-                 FOR UPDATE OF p
-            )
-            UPDATE market_plugins p
-               SET suggested_category = $2,
-                   category_confidence = $3::numeric,
-                   category_reason = $4,
-                   category = CASE WHEN target.should_apply THEN $2 ELSE p.category END,
-                   category_source = CASE
-                       WHEN target.should_apply THEN 'ai'
-                       ELSE p.category_source
-                   END,
-                   updated_at = now()
-              FROM target
-             WHERE p.id = target.id
-            """,
-            artifact_id,
-            suggested_category,
-            confidence,
-            category_reason,
-            minimum_confidence,
-        )
 
 
 class InMemoryAdvancedReviewRepositoryMixin:
