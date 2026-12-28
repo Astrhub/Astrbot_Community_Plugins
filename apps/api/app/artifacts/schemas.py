@@ -915,7 +915,7 @@ class ReviewToolHealth(PublicResponseModel):
 class ReviewOperationsHealth(PublicResponseModel):
     review: ReviewAggregateHealth
     workers: list[ReviewWorkerHealth] = Field(max_length=3)
-    tools: list[ReviewToolHealth] = Field(max_length=14)
+    tools: list[ReviewToolHealth] = Field(max_length=15)
 
 
 class ReviewQueueMetric(PublicResponseModel):

@@ -843,6 +843,7 @@ _TOOL_HEARTBEAT_SOURCE = {
     "yara_offline": (("external_reviewer", "yara_offline"),),
     "osv_dependency": (("external_reviewer", "osv_dependency"),),
     "egress_observation": (("external_reviewer", "egress_observation"),),
+    "decision_model": (("external_reviewer", "decision_model"),),
     "triage_small_llm": (("external_reviewer", "triage_small_llm"),),
     "ocr_deep_review": (("external_reviewer", "ocr_deep_review"),),
     "pyright_typecheck": (("external_reviewer", "pyright_typecheck"),),
@@ -853,6 +854,7 @@ _REMOTE_TOOL_NAMES = (
     "yara_offline",
     "osv_dependency",
     "egress_observation",
+    "decision_model",
     "triage_small_llm",
     "ocr_deep_review",
     "pyright_typecheck",
@@ -866,6 +868,7 @@ _REMOTE_TOOL_RUN_TYPES = {
     "osv_dependency": {"dependency"},
     "dependency": {"dependency"},
     "egress_observation": {"egress_observation"},
+    "decision_model": {"decision_model"},
     "triage_small_llm": {"triage_small_llm"},
     "ocr_deep_review": {"ocr_deep_review"},
     "pyright_typecheck": {"pyright_typecheck"},
@@ -950,6 +953,7 @@ def _resolved_tool_health(
             or (policy.egress_observation is not None and policy.egress_observation.enabled)
         ),
         "triage_small_llm": ReviewPolicyStage.TRIAGE_SMALL_LLM in required,
+        "decision_model": ReviewPolicyStage.DECISION_MODEL in required,
         "ocr_deep_review": (
             ReviewPolicyStage.OCR_DEEP_REVIEW in required
             or (policy.ocr is not None and policy.ocr.mode != "disabled")

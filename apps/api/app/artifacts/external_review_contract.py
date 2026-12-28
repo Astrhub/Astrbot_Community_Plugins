@@ -894,6 +894,20 @@ class DecisionModelEvidence(EvidenceBase):
         default_factory=dict
     )
 
+    @field_validator("needs_ocr_probability", "confidence", "category_confidence", mode="before")
+    @classmethod
+    def reject_boolean_probability(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("probabilities cannot be boolean")
+        return value
+
+    @field_validator("category_probabilities", mode="before")
+    @classmethod
+    def reject_boolean_category_probabilities(cls, value: Any) -> Any:
+        if isinstance(value, Mapping) and any(isinstance(item, bool) for item in value.values()):
+            raise ValueError("category probabilities cannot be boolean")
+        return value
+
     @model_validator(mode="after")
     def validate_decision(self) -> Self:
         if (self.needs_ocr is None) != (self.needs_ocr_probability is None):
@@ -1229,6 +1243,13 @@ class ReviewReport(ContractModel):
             raise ValueError("suggested_category uses policy category IDs")
         return value
 
+    @field_validator("category_confidence", mode="before")
+    @classmethod
+    def reject_boolean_category_confidence(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("category_confidence cannot be boolean")
+        return value
+
     @field_validator("summary")
     @classmethod
     def validate_summary(cls, value: str | None) -> str | None:
@@ -1307,6 +1328,43 @@ class ReviewReport(ContractModel):
         if self.started_at is not None and self.completed_at < self.started_at:
             raise ValueError("completed_at cannot precede started_at")
         checks = self.checks or ()
+        completed_routers = {
+            check.id
+            for check in checks
+            if check.id in {CheckId.DECISION_MODEL, CheckId.TRIAGE_SMALL_LLM}
+            and check.status is CheckStatus.COMPLETED
+        }
+        if len(completed_routers) > 1:
+            raise ValueError("decision_model and triage_small_llm cannot both complete")
+        decision_checks = [check for check in checks if isinstance(check, DecisionModelCheck)]
+        has_category_suggestion = (
+            self.suggested_category is not None or self.category_confidence is not None
+        )
+        decision_category_suggestion = (
+            len(decision_checks) == 1
+            and decision_checks[0].status is CheckStatus.COMPLETED
+            and (
+                decision_checks[0].evidence.suggested_category is not None
+                or decision_checks[0].evidence.category_confidence is not None
+            )
+        )
+        if (
+            (has_category_suggestion or decision_category_suggestion)
+            and len(decision_checks) == 1
+            and decision_checks[0].status is CheckStatus.COMPLETED
+            and self.source_verification is not None
+            and self.source_verification.scope != "unverified"
+        ):
+            decision = decision_checks[0].evidence
+            if (
+                self.suggested_category is None
+                or self.category_confidence is None
+                or decision.suggested_category != self.suggested_category
+                or decision.category_confidence is None
+                or not math.isclose(decision.category_confidence, self.category_confidence)
+            ):
+                raise ValueError("category suggestion must match decision model evidence")
+
         if self.status is ReportStatus.FAILED and not self.error_code:
             raise ValueError("failed reports carry an error code")
         if self.status is ReportStatus.COMPLETED and self.error_code:

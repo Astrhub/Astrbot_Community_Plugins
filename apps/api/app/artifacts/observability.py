@@ -16,6 +16,7 @@ EXTERNAL_REVIEW_COMPONENTS = frozenset(
         "runtime",
         "osv_dependency",
         "egress_observation",
+        "decision_model",
         "triage_small_llm",
         "ocr_deep_review",
         "pyright_typecheck",

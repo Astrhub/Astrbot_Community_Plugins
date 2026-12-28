@@ -740,47 +740,93 @@ def _evaluate_optional_ocr(
         for item in other_units
     )
 
+    decision_run = _latest_unit_run(
+        current_runs,
+        ReviewPolicyStage.DECISION_MODEL.value,
+        ReviewPolicyStage.DECISION_MODEL.value,
+    )
     triage_run = _latest_unit_run(
         current_runs,
         ReviewPolicyStage.TRIAGE_SMALL_LLM.value,
         ReviewPolicyStage.TRIAGE_SMALL_LLM.value,
     )
-    triage_run_id = str((triage_run or {}).get("id") or "")
-    triage_complete = False
-    triage_confidence: float | None = None
-    triage_suspicious = False
-    if triage_run is not None:
+    router_run = decision_run or triage_run
+    router_run_id = str((router_run or {}).get("id") or "")
+    router_complete = False
+    router_confidence: float | None = None
+    router_suspicious = False
+    router_needs_ocr: bool | None = None
+    router_probability: float | None = None
+    if decision_run is not None:
+        decision_unit = _build_unit_result(
+            ReviewPolicyStage.DECISION_MODEL.value,
+            ReviewPolicyStage.DECISION_MODEL.value,
+            decision_run,
+        )
+        router_complete = (
+            decision_unit.status == "succeeded"
+            and decision_unit.outcome == "completed"
+            and decision_unit.complete
+        )
+        coverage = (
+            decision_run.get("coverage")
+            if isinstance(decision_run.get("coverage"), Mapping)
+            else {}
+        )
+        raw_result = (
+            decision_run.get("raw_result")
+            if isinstance(decision_run.get("raw_result"), Mapping)
+            else {}
+        )
+        router_needs_ocr = raw_result.get("needs_ocr", coverage.get("needs_ocr"))
+        raw_probability = raw_result.get(
+            "needs_ocr_probability", coverage.get("needs_ocr_probability")
+        )
+        raw_confidence = raw_result.get("confidence", coverage.get("confidence"))
+        if isinstance(raw_probability, (int, float)) and not isinstance(raw_probability, bool):
+            router_probability = float(raw_probability) if math.isfinite(raw_probability) else None
+        if isinstance(raw_confidence, (int, float)) and not isinstance(raw_confidence, bool):
+            router_confidence = float(raw_confidence) if math.isfinite(raw_confidence) else None
+        router_suspicious = router_needs_ocr is True or bool(raw_result.get("suspicious"))
+    elif triage_run is not None:
         triage_unit = _build_unit_result(
             ReviewPolicyStage.TRIAGE_SMALL_LLM.value,
             ReviewPolicyStage.TRIAGE_SMALL_LLM.value,
             triage_run,
         )
-        triage_complete = (
+        router_complete = (
             triage_unit.status == "succeeded"
             and triage_unit.outcome == "completed"
             and triage_unit.complete
         )
-        triage_confidence, triage_suspicious = _triage_confidence(
-            triage_run,
-            open_findings,
-        )
+        router_confidence, router_suspicious = _triage_confidence(triage_run, open_findings)
 
     has_blocking_or_risk_findings = any(
         not is_framework_baseline_dependency_finding(item)
         and (
-            str(item.get("run_id") or "") != triage_run_id
+            str(item.get("run_id") or "") != router_run_id
             or str(item.get("severity") or FindingSeverity.INFO.value) != FindingSeverity.INFO.value
         )
         for item in open_findings
     )
 
+    if decision_run is not None:
+        route_authorized = (
+            router_needs_ocr is False
+            and router_probability is not None
+            and router_probability < 0.5
+            and 1.0 - router_probability >= min_skip_confidence
+        )
+    else:
+        route_authorized = not router_suspicious
+
     authorized = (
         other_complete
         and not has_blocking_or_risk_findings
-        and triage_complete
-        and not triage_suspicious
-        and triage_confidence is not None
-        and triage_confidence >= min_skip_confidence
+        and router_complete
+        and route_authorized
+        and router_confidence is not None
+        and router_confidence >= min_skip_confidence
     )
     return authorized, not authorized, ocr_unit
 

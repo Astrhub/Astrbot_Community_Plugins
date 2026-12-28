@@ -5783,7 +5783,12 @@ def _published_plugin_patch(
         if "category_explicit" in plugin
         else plugin_meta.get("category_explicit", False)
     )
-    if str(plugin.get("category_source") or "") != "reviewer" and not category_explicit:
+    category_source = str(plugin.get("category_source") or "")
+    if category_source == "ai":
+        patch["category"] = str(plugin.get("category") or source.get("category") or "other")
+        patch["category_source"] = "ai"
+        patch["category_explicit"] = False
+    elif category_source != "reviewer" and not category_explicit:
         patch["category"] = str(source.get("category") or "other")
         patch["category_source"] = "user"
         patch["category_explicit"] = False

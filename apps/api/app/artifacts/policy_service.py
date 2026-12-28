@@ -528,6 +528,8 @@ def _required_external_components(policy: ReviewPolicyV1) -> tuple[str, ...]:
         policy.egress_observation is not None and policy.egress_observation.enabled
     ):
         components.append("egress_observation")
+    if ReviewPolicyStage.DECISION_MODEL in required:
+        components.append("decision_model")
     if ReviewPolicyStage.TRIAGE_SMALL_LLM in required:
         components.append("triage_small_llm")
     if ReviewPolicyStage.OCR_DEEP_REVIEW in required or (

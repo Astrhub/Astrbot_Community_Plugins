@@ -5,6 +5,7 @@ from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import math
 import asyncpg
 
 from .manual_review import REVIEW_JOB_TYPES
@@ -3848,7 +3849,11 @@ class PgAdvancedReviewRepositoryMixin:
     ) -> None:
         suggested_category = str(_evidence_attr(evidence, "suggested_category", "") or "").strip()
         confidence = _evidence_attr(evidence, "category_confidence", None)
-        if not suggested_category or confidence is None:
+        if (
+            not suggested_category
+            or confidence is None
+            or not _verified_category_suggestion(evidence, suggested_category, confidence)
+        ):
             return
         category_reason = str(_evidence_attr(evidence, "category_reason", "") or "")
         await connection.execute(
@@ -3958,6 +3963,42 @@ async def _upsert_runtime_finding(
     )
 
 
+def _verified_category_suggestion(evidence: Any, suggested_category: str, confidence: Any) -> bool:
+    if bool(_evidence_attr(evidence, "has_deterministic_blocker", False)):
+        return False
+    if str(_evidence_attr(evidence, "source_verification_scope", "") or "") == "unverified":
+        return False
+    dispatched_category = str(_evidence_attr(evidence, "dispatched_category", "") or "").strip()
+    if dispatched_category and dispatched_category != "other":
+        return False
+    runs = _evidence_attr(evidence, "runs", ())
+    if not isinstance(runs, Sequence):
+        return False
+    decision_run = next(
+        (run for run in runs if isinstance(run, Mapping) and run.get("type") == "decision_model"),
+        None,
+    )
+    if decision_run is None or str(decision_run.get("status") or "") != "succeeded":
+        return False
+    coverage = decision_run.get("coverage")
+    if not isinstance(coverage, Mapping) or coverage.get("outcome") != "completed":
+        return False
+    raw_result = decision_run.get("raw_result")
+    if not isinstance(raw_result, Mapping):
+        return False
+    raw_category = str(raw_result.get("suggested_category") or "").strip()
+    raw_confidence = raw_result.get("category_confidence")
+    return (
+        suggested_category != "other"
+        and raw_category == suggested_category
+        and isinstance(raw_confidence, (int, float))
+        and not isinstance(raw_confidence, bool)
+        and isinstance(confidence, (int, float))
+        and not isinstance(confidence, bool)
+        and math.isclose(float(raw_confidence), float(confidence))
+    )
+
+
 class InMemoryAdvancedReviewRepositoryMixin:
     def _memory_apply_category_suggestion(
         self,
@@ -3968,7 +4009,11 @@ class InMemoryAdvancedReviewRepositoryMixin:
     ) -> None:
         suggested_category = str(_evidence_attr(evidence, "suggested_category", "") or "").strip()
         confidence = _evidence_attr(evidence, "category_confidence", None)
-        if not suggested_category or confidence is None:
+        if (
+            not suggested_category
+            or confidence is None
+            or not _verified_category_suggestion(evidence, suggested_category, confidence)
+        ):
             return
         artifact = self.artifacts.get(artifact_id)
         if artifact is None or artifact["review_status"] != ReviewStatus.SCANNING.value:
@@ -4690,17 +4735,35 @@ class InMemoryAdvancedReviewRepositoryMixin:
                 }
 
             if evidence is not None:
-                self._memory_persist_external_evidence(
-                    artifact=artifact,
-                    policy_version_id=str(request_row["policy_version_id"]),
-                    evidence=evidence,
-                    now_dt=now_dt,
-                )
-                self._memory_apply_category_suggestion(
-                    artifact_id=artifact_id,
-                    evidence=evidence,
-                    minimum_confidence=category_minimum_confidence,
-                )
+                artifact_snapshot = deepcopy(artifact)
+                runs_snapshot = deepcopy(self.runs)
+                findings_snapshot = deepcopy(self.findings)
+                plugin = self._plugin(str(artifact["plugin_id"]))
+                plugin_snapshot = deepcopy(plugin) if isinstance(plugin, dict) else None
+                try:
+                    self._memory_persist_external_evidence(
+                        artifact=artifact,
+                        policy_version_id=str(request_row["policy_version_id"]),
+                        evidence=evidence,
+                        now_dt=now_dt,
+                    )
+                    self._memory_apply_category_suggestion(
+                        artifact_id=artifact_id,
+                        evidence=evidence,
+                        minimum_confidence=category_minimum_confidence,
+                    )
+                except Exception:
+                    artifact.clear()
+                    artifact.update(artifact_snapshot)
+                    self.runs.clear()
+                    self.runs.update(runs_snapshot)
+                    self.findings.clear()
+                    self.findings.update(findings_snapshot)
+                    if isinstance(plugin, dict) and plugin_snapshot is not None:
+                        plugin.clear()
+                        plugin.update(plugin_snapshot)
+                    self.external_review_reports.pop(report_key, None)
+                    raise
 
             request_row.update(
                 {

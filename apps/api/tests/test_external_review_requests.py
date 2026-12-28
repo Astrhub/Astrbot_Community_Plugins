@@ -75,9 +75,13 @@ def test_external_review_enum_values_are_exposed() -> None:
     assert {"external_review_dispatch", "external_review_reconcile"} <= {
         item.value for item in JobType
     }
-    assert {"archive_verify", "egress_observation", "triage_small_llm", "ocr_deep_review"} <= {
-        item.value for item in ReviewRunType
-    }
+    assert {
+        "archive_verify",
+        "egress_observation",
+        "decision_model",
+        "triage_small_llm",
+        "ocr_deep_review",
+    } <= {item.value for item in ReviewRunType}
     assert "pending_dispatch" in {item.value for item in ExternalReviewPhase}
     assert "superseded" in {item.value for item in ExternalReviewRequestState}
     assert "external_review_timeout" in {item.value for item in ExternalReviewTerminalStatus}
@@ -294,6 +298,7 @@ def test_tool_projection_lists_remote_tools_without_worker_identity() -> None:
         "yara_offline",
         "osv_dependency",
         "egress_observation",
+        "decision_model",
         "triage_small_llm",
         "ocr_deep_review",
         "pyright_typecheck",

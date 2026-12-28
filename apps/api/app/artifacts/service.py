@@ -1316,6 +1316,7 @@ _PRIVATE_REPORT_SUFFIXES = (
     "_url",
 )
 _ADVISORY_RUN_TYPES = {
+    "decision_model",
     "category",
     "llm_package",
     "llm_file",
@@ -1363,6 +1364,23 @@ def _review_plugin_metadata(value: object, *, source: str) -> dict[str, str] | N
 
 def public_review_run(run: Mapping[str, Any]) -> dict[str, Any]:
     result = _pick_fields(run, _PUBLIC_RUN_FIELDS)
+    for key in (
+        "summary",
+        "error_code",
+        "model",
+        "ruleset_version",
+        "tool_name",
+        "tool_version",
+        "input_sha256",
+        "output_sha256",
+        "prompt_version",
+        "result_schema_version",
+        "astrbot_version",
+        "python_version",
+        "platform",
+        "dependency_snapshot_sha256",
+    ):
+        result[key] = str(result.get(key) or "")
     coverage = _public_report_value(result.get("coverage") or {})
     result["coverage"] = coverage
     advisory = str(run.get("type") or "") in _ADVISORY_RUN_TYPES
