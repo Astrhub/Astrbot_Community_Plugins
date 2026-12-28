@@ -921,7 +921,7 @@ def test_cdn_blocked_notification_and_mixed_case_recovery(tmp_path, monkeypatch)
             await h.worker_runner.run_once()
             notices = (await client.get("/v1/me/notifications")).json()["items"]
             (notice,) = [item for item in notices if item["type"] == "plugin_cdn"]
-            assert name in notice["body"] and "plugin_name_invalid" in notice["body"]
+            assert name in notice["body"] and "插件名称不符合规范" in notice["body"]
             assert notice["metadata"]["action_path"].startswith("/author/")
 
             await queue("v1.1.0", "2" * 40, name)
