@@ -329,8 +329,9 @@ def build_external_review_request_record(
     allowed_categories = tuple(cat.value for cat in policy.category.allowed_categories)
     raw_category = str(raw_meta.get("category") or "").strip()
     category_explicit = plugin.get("category_explicit") is True
-    if not raw_category and category_explicit:
-        raw_category = str(plugin.get("category") or "").strip()
+    if raw_category not in allowed_categories:
+        fallback_category = str(plugin.get("category") or "").strip() if category_explicit else ""
+        raw_category = fallback_category if fallback_category in allowed_categories else ""
 
     ocr_mode = policy.ocr.mode if policy.ocr is not None else "disabled"
     ocr_min_skip = policy.ocr.min_skip_confidence if policy.ocr is not None else 0.95
@@ -1291,6 +1292,8 @@ def _build_required_checks(
         policy.egress_observation is not None and policy.egress_observation.enabled
     ):
         _add(CheckId.EGRESS_OBSERVATION)
+    if ReviewPolicyStage.DECISION_MODEL in required:
+        _add(CheckId.DECISION_MODEL)
     if ReviewPolicyStage.TRIAGE_SMALL_LLM in required:
         _add(CheckId.TRIAGE_SMALL_LLM)
     if (policy.ocr is not None and policy.ocr.mode == "required") or (

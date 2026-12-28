@@ -303,6 +303,7 @@ def test_core_health_and_metrics_are_typed_bounded_and_redacted() -> None:
         "yara_offline",
         "osv_dependency",
         "egress_observation",
+        "decision_model",
         "triage_small_llm",
         "ocr_deep_review",
         "pyright_typecheck",

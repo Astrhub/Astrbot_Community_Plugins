@@ -67,6 +67,7 @@ class ReviewPolicyStage(StrEnum):
     ARCHIVE_VERIFY = "archive_verify"
     EGRESS_OBSERVATION = "egress_observation"
     TRIAGE_SMALL_LLM = "triage_small_llm"
+    DECISION_MODEL = "decision_model"
     OCR_DEEP_REVIEW = "ocr_deep_review"
 
 
@@ -544,6 +545,11 @@ class ReviewPolicyV1(FrozenPolicyModel):
     @model_validator(mode="after")
     def validate_stage_configuration(self) -> Self:
         required = set(self.required_stages)
+        if (
+            ReviewPolicyStage.DECISION_MODEL in required
+            and ReviewPolicyStage.TRIAGE_SMALL_LLM in required
+        ):
+            raise ValueError("decision_model and triage_small_llm are mutually exclusive routers")
         if ReviewPolicyStage.STATIC not in required:
             raise ValueError("static must be a required stage")
         if self.metadata_runtime and ReviewPolicyStage.RUNTIME not in required:
@@ -615,6 +621,7 @@ class ReviewPolicyV1(FrozenPolicyModel):
         if required & {
             ReviewPolicyStage.EGRESS_OBSERVATION,
             ReviewPolicyStage.TRIAGE_SMALL_LLM,
+            ReviewPolicyStage.DECISION_MODEL,
             ReviewPolicyStage.OCR_DEEP_REVIEW,
         }:
             enabled_gates.add(ReviewPolicyStage.ARCHIVE_VERIFY)

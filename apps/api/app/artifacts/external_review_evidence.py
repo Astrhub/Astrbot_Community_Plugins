@@ -96,6 +96,7 @@ _TOOL_TO_COMPONENT: dict[str, str] = {
     "egress": "egress_observation",
     "egress_observation": "egress_observation",
     "triage": "triage_small_llm",
+    "decision_model": "decision_model",
     "triage_small_llm": "triage_small_llm",
     "ocr": "ocr_deep_review",
     "ocr_deep_review": "ocr_deep_review",
@@ -111,10 +112,12 @@ class MaterializedReviewEvidence:
     suggested_category: str = ""
     category_confidence: float | None = None
     category_reason: str = ""
+    dispatched_category: str = ""
     retryable_failure: bool = False
     retry_reason: str = ""
     has_deterministic_blocker: bool = False
     verification_issues: list[str] = field(default_factory=list)
+    source_verification_scope: str = ""
 
 
 def materialize_review_report(
@@ -131,6 +134,10 @@ def materialize_review_report(
         raise ValueError("external_review_report_not_terminal")
 
     _verify_report_identity(report=report, request_row=request_row, artifact=artifact)
+    dispatched_category = ""
+    if request_row.get("request_body"):
+        dispatched_request = ReviewRequest.model_validate_json(request_row["request_body"])
+        dispatched_category = str(dispatched_request.metadata.category or "").strip()
 
     verification_issues: list[str] = []
     runs: list[dict[str, Any]] = []
@@ -244,6 +251,19 @@ def materialize_review_report(
             run_lookup[(CheckId.PYRIGHT_TYPECHECK, "")] = run
             continue
 
+    decision_check = next(
+        (check for check in report.checks if isinstance(check, DecisionModelCheck)), None
+    )
+    if (
+        report.status in TERMINAL_REPORT_STATUSES
+        and decision_check is not None
+        and decision_check.status is CheckStatus.COMPLETED
+        and decision_check.evidence.needs_ocr is True
+    ):
+        ocr_run = run_lookup.get((CheckId.OCR_DEEP_REVIEW, ""))
+        if ocr_run is None:
+            raise ValueError("decision_model_requires_ocr")
+
     files_by_path = {str(item["path"]): item for item in artifact_files if item.get("path")}
     findings: list[dict[str, Any]] = []
     findings_by_fp: dict[str, dict[str, Any]] = {}
@@ -336,10 +356,14 @@ def materialize_review_report(
         suggested_category=suggested_category,
         category_confidence=category_confidence,
         category_reason=category_reason,
+        dispatched_category=dispatched_category,
         retryable_failure=retryable_failure,
         retry_reason=retry_reason,
         has_deterministic_blocker=has_deterministic_blocker,
         verification_issues=verification_issues,
+        source_verification_scope=(
+            report.source_verification.scope if report.source_verification is not None else ""
+        ),
     )
 
 
@@ -748,6 +772,15 @@ def _materialize_static_ast_graph(
         static_raw = static_ev.model_dump(mode="json")
         static_ruleset = static_ev.ruleset_version
 
+    diagnostic_reasons: list[str] = []
+    static_meta = _meta_dict(ev)
+    if isinstance(static_meta, Mapping):
+        raw_reasons = static_meta.get("import_graph_reasons")
+        if isinstance(raw_reasons, str):
+            diagnostic_reasons = [item[:256] for item in raw_reasons.splitlines() if item][:200]
+        elif isinstance(raw_reasons, (list, tuple)):
+            diagnostic_reasons = [str(item)[:256] for item in raw_reasons[:200]]
+
     static_coverage = {
         "outcome": static_outcome,
         "complete": static_complete,
@@ -756,6 +789,7 @@ def _materialize_static_ast_graph(
         "scanned_file_count": getattr(static_ev, "scanned_file_count", 0),
         "finding_count": getattr(static_ev, "finding_count", 0),
         "entrypoints": list(getattr(static_ev, "entrypoints", ())),
+        "diagnostic_reasons": diagnostic_reasons,
         "error_code": static_error,
     }
     static_run = _base_run_dict(
@@ -801,6 +835,17 @@ def _materialize_static_ast_graph(
             base_error,
         )
 
+    graph_diagnostic_reasons: list[str] = []
+    graph_meta = static_meta
+    if isinstance(graph_meta, Mapping):
+        raw_reasons = graph_meta.get("import_graph_reasons")
+        if isinstance(raw_reasons, str):
+            graph_diagnostic_reasons = [item[:256] for item in raw_reasons.splitlines() if item][
+                :200
+            ]
+        elif isinstance(raw_reasons, (list, tuple)):
+            graph_diagnostic_reasons = [str(item)[:256] for item in raw_reasons[:200]]
+
     ig_coverage = {
         "outcome": ig_outcome,
         "complete": ig_complete,
@@ -810,6 +855,7 @@ def _materialize_static_ast_graph(
         "reachable_path_count": getattr(ig_ev, "reachable_path_count", 0),
         "unreachable_path_count": getattr(ig_ev, "unreachable_path_count", 0),
         "entrypoints": list(getattr(ig_ev, "entrypoints", ())),
+        "diagnostic_reasons": graph_diagnostic_reasons,
         "error_code": ig_error,
     }
     ig_run = _base_run_dict(

@@ -1682,7 +1682,7 @@ def test_p2_03_review_operations_pyright_projection_is_non_gating() -> None:
         assert len(py_tools) == 1
         assert py_tools[0].enabled is True
         assert py_tools[0].ready is False
-        assert len(model.health.tools) <= 14
+        assert len(model.health.tools) <= 15
 
 
 def test_p2_04_and_p2_05_pyright_degradation_scope_and_config_warning_redaction() -> None:

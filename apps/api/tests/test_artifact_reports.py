@@ -141,6 +141,38 @@ def test_public_report_projections_are_allowlists_and_strip_nested_private_data(
     assert json.loads(serialized)["runs"][0]["coverage"]["coverage_count"] == 3
 
 
+def test_public_review_run_normalizes_nullable_storage_fields() -> None:
+    run = public_review_run(
+        {
+            "id": "run-null-fields",
+            "artifact_id": "artifact-null-fields",
+            "type": "static",
+            "status": "failed",
+            "summary": None,
+            "error_code": None,
+            "model": None,
+            "ruleset_version": None,
+            "tool_name": None,
+            "tool_version": None,
+            "input_sha256": None,
+            "output_sha256": None,
+            "prompt_version": None,
+            "result_schema_version": None,
+            "astrbot_version": None,
+            "python_version": None,
+            "platform": None,
+            "dependency_snapshot_sha256": None,
+            "coverage": None,
+            "created_at": datetime.now(UTC),
+        }
+    )
+
+    validated = PublicReviewRun.model_validate(run)
+    assert validated.summary == ""
+    assert validated.error_code == ""
+    assert validated.coverage == {}
+
+
 def test_public_report_models_reject_unprojected_extra_fields() -> None:
     now = datetime.now(UTC)
     base_run = {
