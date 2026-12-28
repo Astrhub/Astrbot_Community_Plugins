@@ -336,12 +336,12 @@ def test_cdn_blocked_notifies_author_and_exposes_error_code(market, monkeypatch)
     assert asyncio.run(dispatcher.run_once()) == 1
     assert len(sent_emails) == 1
     assert sent_emails[0]["receiver"] == "owner@example.com"
-    assert "plugin_name_invalid" in sent_emails[0]["content"]
+    assert "插件名称不符合规范" in sent_emails[0]["content"]
     assert "https://plugins.example.test/author/alice" in sent_emails[0]["content"]
 
     notices = store.list_notifications(owner_id, limit=10)
     assert len(notices) == 1
-    assert "plugin_name_invalid" in notices[0]["body"]
+    assert "插件名称不符合规范" in notices[0]["body"]
     assert "astrbot_plugin_demo" in notices[0]["body"]
     assert "4.0.0" in notices[0]["body"]
     assert notices[0]["metadata"]["action_path"] == "/author/alice"

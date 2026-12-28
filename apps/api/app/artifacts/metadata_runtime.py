@@ -137,10 +137,16 @@ def select_runtime(
     except InvalidSpecifier:
         return {**snapshot, "error": "invalid_astrbot_specifier"}
     minimum = any(s.operator in {">", ">=", "==", "~=", "==="} for s in requirement)
-    snapshot["reason"] = "minimum" if minimum else "baseline"
+    latest = "astrbot_version" not in metadata or isinstance(raw, str) and not spec
+    snapshot["reason"] = "latest" if latest else "minimum" if minimum else "baseline"
     if index is None:
         return {**snapshot, "error": "pypi_directory_unavailable"}
-    candidates = (v for v in index.versions if minimum or v == Version(config.astrbot))
+    if latest:
+        if not index.versions:
+            return {**snapshot, "error": "no_stable_release"}
+        candidates = iter((index.versions[-1],))
+    else:
+        candidates = (v for v in index.versions if minimum or v == Version(config.astrbot))
     selected = next((v for v in candidates if requirement.contains(v, prereleases=False)), None)
     if selected is None:
         return {**snapshot, "error": "no_matching_release" if minimum else "baseline_unavailable"}

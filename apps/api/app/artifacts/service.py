@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import hashlib
 import json
 import secrets
@@ -49,6 +50,7 @@ from .models import (
 from .policy import PluginCategory, parse_review_policy, policy_is_external_compatible
 from .publication import matches_latest_version
 from .quarantine_cleanup import cleanup_failed_quarantine_object
+from .redaction import redact_llm_text
 from .repository import ArtifactRepository, PgArtifactRepository, artifact_status_event
 from .review_source import ReviewSource
 from .storage import ArtifactStorage, ArtifactStorageError, build_quarantine_key
@@ -467,7 +469,9 @@ class ArtifactService:
             supersedes_artifact_id=supersedes_artifact_id,
         )
 
-    async def artifact_detail(self, artifact: Mapping[str, Any]) -> dict[str, Any]:
+    async def artifact_detail(
+        self, artifact: Mapping[str, Any], *, include_diagnostics: bool = False
+    ) -> dict[str, Any]:
         artifact_id = str(artifact["id"])
         runs = await self.repository.list_review_runs(artifact_id, include_shadow=True)
         plugin_metadata = None
@@ -530,7 +534,9 @@ class ArtifactService:
             "external_review": external_review_status,
             "policy_compatible": policy_compatible,
             "incompatible_stages": list(incompatible_stages),
-            "runs": [public_review_run(run) for run in runs],
+            "runs": [
+                public_review_run(run, include_diagnostics=include_diagnostics) for run in runs
+            ],
             "findings": [
                 public_review_finding(finding)
                 for finding in await self.repository.list_findings(artifact_id)
@@ -1277,6 +1283,10 @@ _PUBLIC_DECISION_FIELDS = {
     "created_at",
 }
 _PRIVATE_REPORT_KEYS = {
+    "diagnostic_reasons",
+    "verification_errors",
+    "install_message",
+    "smoke_message",
     "api_key",
     "authorization",
     "content_key",
@@ -1362,7 +1372,57 @@ def _review_plugin_metadata(value: object, *, source: str) -> dict[str, str] | N
     return {"source": source, **fields} if any(fields.values()) else None
 
 
-def public_review_run(run: Mapping[str, Any]) -> dict[str, Any]:
+def _diagnostic_text(value: str) -> str:
+    text = redact_llm_text(value, maximum=1000)
+    return re.sub(r"(?i)\b\w+://\S+|(?<![\w./])/(?:[\w.-]+/)+\S*", "[已隐藏]", text)
+
+
+def _review_run_diagnostics(run: Mapping[str, Any]) -> dict[str, Any]:
+    """Only expose selected runtime evidence in the administrator's detail view."""
+    raw = run.get("raw_result")
+    if not isinstance(raw, Mapping):
+        return {}
+    evidence = raw.get("evidence", raw)
+    if not isinstance(evidence, Mapping):
+        return {}
+    meta = evidence.get("meta")
+    coverage = run.get("coverage") or {}
+    diagnostics: dict[str, Any] = {}
+    for source, keys in (
+        (raw, ("verification_errors", "reason_codes")),
+        (coverage, ("diagnostic_reasons", "config_warnings")),
+        (evidence, ("install_message", "smoke_message", "resolved_python_version")),
+        (
+            meta,
+            (
+                "error_type",
+                "config_state",
+                "route",
+                "cleanup",
+                "resolution_error",
+                "max_tokens_budget",
+                "plugin_dependencies",
+                "dependency_changes",
+                "http_status",
+            ),
+        ),
+    ):
+        if not isinstance(source, Mapping):
+            continue
+        for key in keys:
+            value = source.get(key)
+            if isinstance(value, str) and value:
+                diagnostics[key] = _diagnostic_text(value)
+            elif isinstance(value, int):
+                diagnostics[key] = value
+            elif isinstance(value, (list, tuple)) and value:
+                diagnostics[key] = [_diagnostic_text(v) for v in value[:50] if isinstance(v, str)]
+    return diagnostics
+
+
+def public_review_run(
+    run: Mapping[str, Any], *, include_diagnostics: bool = False
+) -> dict[str, Any]:
     result = _pick_fields(run, _PUBLIC_RUN_FIELDS)
     for key in (
         "summary",
@@ -1383,6 +1443,8 @@ def public_review_run(run: Mapping[str, Any]) -> dict[str, Any]:
         result[key] = str(result.get(key) or "")
     coverage = _public_report_value(result.get("coverage") or {})
     result["coverage"] = coverage
+    if include_diagnostics:
+        result["diagnostics"] = _review_run_diagnostics(run)
     advisory = str(run.get("type") or "") in _ADVISORY_RUN_TYPES
     result["advisory"] = advisory
     result["label"] = "自动审查建议" if advisory else "确定性检查"

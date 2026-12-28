@@ -165,6 +165,7 @@ class PublicReviewRun(PublicResponseModel):
     input_sha256: str = ""
     output_sha256: str = ""
     coverage: dict[str, Any] = Field(default_factory=dict)
+    diagnostics: dict[str, Any] = Field(default_factory=dict)
     prompt_version: str = ""
     result_schema_version: str = ""
     astrbot_version: str = ""

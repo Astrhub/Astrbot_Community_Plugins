@@ -58,7 +58,7 @@ STATUS_COPY: dict[str, NotificationCopy] = {
     ),
     "artifact_pending_review": NotificationCopy(
         "[自动审查] 插件等待人工复核",
-        "基础校验和静态扫描已完成，版本正在等待管理员人工复核。",
+        "版本正在等待管理员人工复核，具体原因请在审查工作台查看。",
         "等待人工复核",
         "版本需要管理员人工复核",
     ),
@@ -76,7 +76,7 @@ STATUS_COPY: dict[str, NotificationCopy] = {
     ),
     "artifact_approved": NotificationCopy(
         "[审查结果] 插件版本已批准",
-        "该版本已通过人工复核，正在排队发布不可变 CDN 插件包。",
+        "该版本已通过审查，正在排队发布不可变 CDN 插件包。",
         "已批准",
         "版本已通过审查并进入发布队列",
     ),
@@ -279,8 +279,9 @@ class ArtifactNotificationDispatcher:
         )
         if event_type == "cdn_review_blocked":
             code = subject["metadata"]["error_code"]
-            reason = f"{subject['name']} {subject['version']}：{code}"
-            email_body += f"\n错误代码：{code}"
+            explanation = _REVIEW_REASONS.get(code, "未能送审，请查看工作台详情")
+            reason = f"{subject['name']} {subject['version']}：{explanation}"
+            email_body += f"\n送审结果：{explanation}"
             if code == "plugin_name_invalid":
                 reason += f"。{PLUGIN_NAME_INVALID_MESSAGE}"
                 email_body += f"\n{PLUGIN_NAME_INVALID_MESSAGE}"
@@ -515,8 +516,39 @@ def _mail_field(value: Any, fallback: str) -> str:
     return normalized or fallback
 
 
+_REVIEW_REASONS = {
+    "malware_infected": "恶意软件扫描命中高危规则",
+    "plugin_name_invalid": "插件名称不符合规范",
+    "plugin_import_failed": "插件在目标版本中加载失败",
+    "plugin_initialize_failed": "插件初始化失败",
+    "plugin_dependency_missing": "未找到已声明的前置插件",
+    "runtime_platform_unverified": "审查环境未能验证运行结果",
+    "runtime_target_incomplete": "运行环境检查未完成",
+    "static_analysis_incomplete": "静态分析未覆盖全部文件",
+    "import_graph_incomplete": "部分导入关系未能静态确认",
+    "llm_unavailable": "模型检查未完成",
+    "sandbox_timeout": "沙盒检查超时",
+    "required_stage_missing": "缺少必要的检查记录",
+    "required_stage_degraded": "部分必要检查未完成",
+    "required_stage_blocked": "必要检查发现阻断问题",
+    "external_review_terminal_failed": "托管审查未完成",
+    "finding_requires_manual_review": "有待管理员核实的风险",
+    "deterministic_finding_reject": "检查确认存在严重风险",
+    "auto_approve_disabled": "该版本需要人工批准",
+    "all_auto_approve_gates_passed": "已满足自动批准条件",
+}
+
+
 def _site_reason(payload: Mapping[str, Any]) -> str:
-    value: Any = payload.get("reason") or payload.get("code")
-    if not value and isinstance(payload.get("reason_codes"), (list, tuple)):
-        value = ", ".join(str(item) for item in payload["reason_codes"][:10])
-    return " ".join(str(value or "").split())[:500]
+    codes = payload.get("reason_codes")
+    if isinstance(codes, (list, tuple)) and codes:
+        reasons = [_REVIEW_REASONS.get(str(code)) for code in codes[:10]]
+        return "；".join(dict.fromkeys(r for r in reasons if r)) or "请查看审查工作台"
+    reason = str(payload.get("reason") or payload.get("code") or "").strip()
+    if not reason:
+        return ""
+    if reason in _REVIEW_REASONS:
+        return _REVIEW_REASONS[reason]
+    if re.fullmatch(r"[a-z][a-z0-9_]+", reason) or not payload.get("reason"):
+        return "请查看审查工作台"
+    return _email_evaluation(reason)[:500]

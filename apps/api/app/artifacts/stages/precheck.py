@@ -229,6 +229,13 @@ class PrecheckStage:
                     }
                 )
                 manifests.append(manifest)
+            # Keep review comments attached when a retry refreshes only the runtime selection.
+            reuse_files = False
+            if context.artifact.get("tree_sha256") == result.tree_sha256:
+                existing = await context.repository.list_artifact_files(str(context.artifact["id"]))
+                reuse_files = {f["id"]: f["sha256"] for f in existing} == {
+                    f["id"]: f["sha256"] for f in manifests
+                }
             updated = await context.repository.update_artifact_manifest(
                 str(context.artifact["id"]),
                 version=result.version,
@@ -238,9 +245,10 @@ class PrecheckStage:
             if not updated:
                 return await _recover_completed_precheck(context, review_mode=review_mode)
             context = context.with_snapshots(artifact=updated)
-            await context.repository.replace_artifact_files(
-                str(context.artifact["id"]), manifests, result.tree_sha256
-            )
+            if not reuse_files:
+                await context.repository.replace_artifact_files(
+                    str(context.artifact["id"]), manifests, result.tree_sha256
+                )
             report = {
                 "status": "succeeded",
                 "summary": "基础校验通过",

@@ -149,7 +149,11 @@ def test_artifact_routes_enforce_ownership_and_publish_feed(tmp_path: Path) -> N
                     "type": "category",
                     "status": "failed",
                     "summary": "AI 分类建议不可用",
-                    "raw_result": {"provider_response": {"hidden": "private"}},
+                    "raw_result": {
+                        "provider_response": {"hidden": "private"},
+                        "meta": {"error_type": "invalid_response", "prompt": "sensitive"},
+                        "smoke_message": "缺少模块 /runtime/workspace/venv/a.py https://internal.test token=secret",
+                    },
                     "raw_result_key": "private/category-result.json",
                     "error_code": "category_result_invalid",
                 }
@@ -168,6 +172,24 @@ def test_artifact_routes_enforce_ownership_and_publish_feed(tmp_path: Path) -> N
         assert all("raw_result" not in run for run in public_runs.json()["items"])
         assert all("raw_result_key" not in run for run in public_runs.json()["items"])
         assert all("raw_result" not in run for run in public_detail.json()["runs"])
+        assert all(not run["diagnostics"] for run in public_detail.json()["runs"])
+        store.upsert_github_user({"id": "209", "login": "diagnostician"})
+        admin = store.get_user_by_github_login("diagnostician")
+        store.update_user_role(admin["id"], "admin")
+        headers = {"x-dev-github-login": "diagnostician"}
+        admin_detail = client.get(f"/v1/artifacts/{artifact_id}", headers=headers).json()
+        diagnostics = next(
+            r["diagnostics"] for r in admin_detail["runs"] if r["type"] == "category"
+        )
+        assert diagnostics["error_type"] == "invalid_response"
+        assert "缺少模块" in diagnostics["smoke_message"]
+        for private in ("sensitive", "private", "internal.test", "secret", "/runtime/"):
+            assert private not in str(diagnostics)
+        runs = client.get(f"/v1/artifacts/{artifact_id}/runs", headers=headers).json()
+        assert (
+            next(r["diagnostics"] for r in runs["items"] if r["type"] == "category")["error_type"]
+            == "invalid_response"
+        )
 
         first_page = client.get(
             "/v1/me/artifacts?limit=1&offset=0",

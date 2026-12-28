@@ -76,6 +76,27 @@ const sortedFindings = computed(() => {
 
 const runById = computed(() => new Map((props.detail?.runs || []).map((run) => [run.id, run])));
 
+const findingGroups = computed(() => {
+  const blocking: ArtifactFinding[] = [];
+  const suggestions: ArtifactFinding[] = [];
+  for (const finding of sortedFindings.value) {
+    const run = runById.value.get(finding.run_id);
+    const important =
+      finding.status === "open" &&
+      ["high", "critical"].includes(finding.severity) &&
+      (finding.deterministic || run?.type === "ocr_deep_review") &&
+      !isFrameworkBaselineFinding(finding) &&
+      !isPyrightFinding(finding, run) &&
+      !(run && isAdvisorySideRun(run));
+    if (important) blocking.push(finding);
+    else suggestions.push(finding);
+  }
+  return [
+    { collapsed: false, items: blocking },
+    { collapsed: true, items: suggestions },
+  ].filter((group) => group.items.length);
+});
+
 const externalReview = computed(() => props.detail?.external_review ?? null);
 const policyIncompatible = computed(
   () =>
@@ -97,6 +118,82 @@ function pollingHint(intervalMs: number | null): string {
   if (intervalMs === null) return "已停止自动更新";
   return `每 ${Math.round(intervalMs / 1000)} 秒自动更新`;
 }
+
+function findingSummary(finding: ArtifactFinding): string {
+  if (isPyrightFinding(finding, runById.value.get(finding.run_id))) return "类型检查建议";
+  const code = finding.rule_id || "";
+  const label = externalReviewReasonLabel(code);
+  return label && label !== code ? label : "查看检查说明";
+}
+function explain(value: string): string {
+  const [code, ...location] = value.split(":");
+  return [externalReviewReasonLabel(code || ""), ...location].join(":");
+}
+
+function runSummary(run: ArtifactDetail["runs"][number]): string {
+  if (run.error_code) {
+    const label = externalReviewReasonLabel(run.error_code);
+    if (label !== run.error_code) return label;
+  }
+  if (run.type === "routing" && run.coverage.route)
+    return externalReviewReasonLabel(String(run.coverage.route));
+  if (run.type === "runtime") {
+    const { install, smoke, network } = run.coverage;
+    if (install && smoke && network)
+      return [
+        "安装：" + explain(String(install)),
+        "加载：" + explain(String(smoke)),
+        "网络：" + explain(String(network)),
+      ].join(" · ");
+  }
+  if (run.summary && !run.summary.startsWith("外部审查阶段") && /[一-龥]/.test(run.summary))
+    return run.summary;
+  return reviewRunTypeLabel(run.type) + runStatusLabel(run.status);
+}
+
+function diagnosticLines(run: ArtifactDetail["runs"][number]): string[] {
+  const d = asRecord(run.diagnostics);
+  const coverage = run.coverage;
+  const lines: string[] = [];
+  for (const [label, value] of [
+    ["安装信息", d.install_message],
+    ["冒烟加载", d.smoke_message],
+    ["验证错误", d.verification_errors],
+    ["分析原因", d.diagnostic_reasons],
+    ["模型错误", d.error_type],
+    ["接口状态", d.http_status],
+    ["模型配置", d.config_state],
+    ["模型路由", d.route],
+    ["运行目标解析", d.resolution_error],
+    ["清理状态", d.cleanup],
+    ["前置插件", d.plugin_dependencies],
+    ["依赖变更", d.dependency_changes],
+    ["实际 Python 版本", d.resolved_python_version],
+    ["配置警告", d.config_warnings],
+    ["扫描文件数", coverage.scanned_file_count],
+    ["导入图节点数", coverage.node_count],
+    ["导入关系数", coverage.edge_count],
+    ["深审预算", d.max_tokens_budget],
+    ["输入词元", coverage.input_tokens],
+    ["输出词元", coverage.output_tokens],
+  ] as const) {
+    if (Array.isArray(value) && value.length)
+      lines.push(label + "：" + value.map((v) => explain(String(v))).join("、"));
+    else if (typeof value === "string" && value.trim()) lines.push(label + "：" + explain(value));
+    else if (typeof value === "number") lines.push(label + "：" + value);
+  }
+  if (typeof coverage.expected_files === "number") {
+    lines.push(
+      `深审覆盖：${Number(coverage.reviewed_files || 0)} / ${coverage.expected_files} 个文件`,
+    );
+  }
+  if (run.error_code) lines.push("错误码：" + run.error_code);
+  return lines;
+}
+
+const runRows = computed(() =>
+  (props.detail?.runs || []).map((run) => ({ run, diagnostics: diagnosticLines(run) })),
+);
 
 const externalExecutionDuration = computed(() => {
   const review = externalReview.value;
@@ -133,7 +230,12 @@ function runTarget(run: ArtifactDetail["runs"][number]): string {
     if (selection.error === "invalid_astrbot_specifier") {
       return `${mode}astrbot_version 格式无效，请使用 >=4.16 等 PEP 440 范围`;
     }
-    const target = selection.reason === "baseline" ? "回退基线（非最低版）" : "最低匹配稳定版";
+    const target =
+      selection.reason === "latest"
+        ? "最新稳定版"
+        : selection.reason === "baseline"
+          ? "回退基线（非最低版）"
+          : "最低匹配稳定版";
     const state = coverage.outcome === "degraded" ? " · 平台未能验证" : "";
     const diagnostic =
       selection.diagnostic === "non_string_ignored" ? " · 声明不是字符串，按未声明处理" : "";
@@ -379,9 +481,10 @@ function dependencyOriginSummary(run: ArtifactDetail["runs"][number]): string {
           :type="routingCoverage.route === 'auto_reject' ? 'error' : 'info'"
           :bordered="false"
         >
-          路由结果：{{ routingCoverage.route }} →
-          {{ routingCoverage.target_status || detail.artifact.review_status }}
-          <template v-if="routeReasons.length"> · {{ routeReasons.join("、") }}</template>
+          审查结论：{{ externalReviewReasonLabel(String(routingCoverage.route)) }}
+          <template v-if="routeReasons.length">
+            · {{ routeReasons.map(explain).join("、") }}</template
+          >
         </NAlert>
         <NAlert
           v-if="!externalReview && policyIncompatible"
@@ -486,10 +589,9 @@ function dependencyOriginSummary(run: ArtifactDetail["runs"][number]): string {
 
       <NCard title="自动审查运行" size="small">
         <div v-if="detail.runs.length" class="run-list">
-          <article v-for="run in detail.runs" :key="run.id" class="run-item">
+          <article v-for="{ run, diagnostics } in runRows" :key="run.id" class="run-item">
             <div class="run-item__title">
               <strong>{{ reviewRunTypeLabel(run.type) }}</strong>
-              <code class="run-item__type">{{ run.type }}</code>
               <NTag v-if="isLegacyReviewRunType(run.type)" size="small" :bordered="false">
                 历史执行器
               </NTag>
@@ -512,7 +614,7 @@ function dependencyOriginSummary(run: ArtifactDetail["runs"][number]): string {
                 {{ runStatusLabel(run.status) }}
               </NTag>
             </div>
-            <p>{{ run.summary || "暂无摘要" }}</p>
+            <p>{{ runSummary(run) }}</p>
             <div class="run-item__metadata">
               <span>{{ runTool(run) }}</span>
               <span>{{ runTarget(run) }}</span>
@@ -522,7 +624,6 @@ function dependencyOriginSummary(run: ArtifactDetail["runs"][number]): string {
               </span>
               <span v-if="showRunAstrbotVersion(run)">AstrBot {{ run.astrbot_version }}</span>
               <span v-if="run.python_version">Python {{ run.python_version }}</span>
-              <span v-if="run.error_code">错误码 {{ run.error_code }}</span>
             </div>
             <NAlert
               v-if="pyrightNotice(run)"
@@ -533,6 +634,12 @@ function dependencyOriginSummary(run: ArtifactDetail["runs"][number]): string {
             >
               {{ pyrightNotice(run) }}
             </NAlert>
+            <details v-if="diagnostics.length" class="run-diagnostics">
+              <summary>查看审查诊断</summary>
+              <ul>
+                <li v-for="line in diagnostics" :key="line">{{ line }}</li>
+              </ul>
+            </details>
             <small>
               {{ formatArtifactTime(run.completed_at || run.created_at) }}
               <template v-if="run.started_at && run.completed_at">
@@ -552,63 +659,78 @@ function dependencyOriginSummary(run: ArtifactDetail["runs"][number]): string {
             <small v-if="pluginInfo.source" class="plugin-source">{{ pluginInfo.source }}</small>
           </p>
         </details>
-        <div v-if="sortedFindings.length" class="finding-list">
-          <article v-for="finding in sortedFindings" :key="finding.id" class="finding-item">
-            <div class="finding-item__title">
-              <NTag
-                size="small"
-                :type="riskTagType(finding.severity === 'info' ? 'none' : finding.severity)"
-              >
-                {{ finding.severity }}
-              </NTag>
-              <NTag size="small" :type="finding.advisory ? 'warning' : 'default'">
-                {{ finding.label }}
-              </NTag>
-              <NTag
-                v-if="isFrameworkBaselineFinding(finding)"
-                size="small"
-                type="info"
-                :bordered="false"
-              >
-                框架自带依赖 · 不参与阻断
-              </NTag>
-              <NTag
-                v-if="isPyrightFinding(finding, runById.get(finding.run_id))"
-                size="small"
-                type="info"
-                :bordered="false"
-              >
-                Pyright 侧照
-              </NTag>
-              <code>{{ finding.rule_id || finding.category || "RULE" }}</code>
-              <span
-                >{{ finding.file_path || "包级发现"
-                }}<template v-if="finding.line_start">:{{ finding.line_start }}</template></span
-              >
-              <NButton
-                v-if="finding.file_path"
-                class="finding-item__locate"
-                quaternary
-                size="tiny"
-                aria-label="在文件浏览器中定位风险发现"
-                @click="$emit('openFinding', finding)"
-              >
-                <template #icon
-                  ><NIcon><CodeSlashOutline /></NIcon
-                ></template>
-                定位
-              </NButton>
-            </div>
-            <p>{{ finding.message }}</p>
-            <p v-if="finding.suggestion" class="finding-item__suggestion">
-              建议：{{ finding.suggestion }}
-            </p>
-            <code v-if="finding.evidence_excerpt" class="finding-item__evidence">
-              {{ finding.evidence_excerpt }}
-            </code>
-          </article>
-        </div>
-        <NEmpty v-else description="当前没有结构化风险命中；此结果不构成安全背书" />
+        <component
+          v-for="group in findingGroups"
+          :is="group.collapsed ? 'details' : 'div'"
+          :key="detail.artifact.id + ':' + group.collapsed"
+          :class="{ 'advisory-findings': group.collapsed }"
+        >
+          <summary v-if="group.collapsed">非阻断建议（{{ group.items.length }} 条）</summary>
+          <div class="finding-list">
+            <article v-for="finding in group.items" :key="finding.id" class="finding-item">
+              <div class="finding-item__title">
+                <NTag
+                  size="small"
+                  :type="riskTagType(finding.severity === 'info' ? 'none' : finding.severity)"
+                >
+                  {{ finding.severity === "info" ? "提示" : RISK_LABELS[finding.severity] }}
+                </NTag>
+                <NTag size="small" :type="finding.advisory ? 'warning' : 'default'">
+                  {{ finding.label }}
+                </NTag>
+                <NTag
+                  v-if="isFrameworkBaselineFinding(finding)"
+                  size="small"
+                  type="info"
+                  :bordered="false"
+                >
+                  框架自带依赖 · 不参与阻断
+                </NTag>
+                <NTag
+                  v-if="isPyrightFinding(finding, runById.get(finding.run_id))"
+                  size="small"
+                  type="info"
+                  :bordered="false"
+                >
+                  Pyright 侧照
+                </NTag>
+                <code>{{ finding.rule_id || finding.category || "RULE" }}</code>
+                <span
+                  >{{ finding.file_path || "包级发现"
+                  }}<template v-if="finding.line_start">:{{ finding.line_start }}</template></span
+                >
+                <NButton
+                  v-if="finding.file_path"
+                  class="finding-item__locate"
+                  quaternary
+                  size="tiny"
+                  aria-label="在文件浏览器中定位风险发现"
+                  @click="$emit('openFinding', finding)"
+                >
+                  <template #icon
+                    ><NIcon><CodeSlashOutline /></NIcon
+                  ></template>
+                  定位
+                </NButton>
+              </div>
+              <p v-if="/[一-龥]/.test(finding.message)">{{ finding.message }}</p>
+              <details v-else>
+                <summary>{{ findingSummary(finding) }}</summary>
+                <p>{{ finding.message }}</p>
+              </details>
+              <p v-if="finding.suggestion" class="finding-item__suggestion">
+                建议：{{ finding.suggestion }}
+              </p>
+              <code v-if="finding.evidence_excerpt" class="finding-item__evidence">
+                {{ finding.evidence_excerpt }}
+              </code>
+            </article>
+          </div>
+        </component>
+        <NEmpty
+          v-if="!findingGroups.length"
+          description="当前没有结构化风险命中；此结果不构成安全背书"
+        />
       </NCard>
     </div>
   </NSpin>
@@ -617,6 +739,28 @@ function dependencyOriginSummary(run: ArtifactDetail["runs"][number]): string {
 <style scoped>
 .summary-empty {
   padding: 88px 16px;
+}
+.run-diagnostics,
+.advisory-findings {
+  margin: 10px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--n-border-color, #e5e7eb);
+  border-radius: 6px;
+}
+
+.run-diagnostics summary,
+.advisory-findings summary {
+  cursor: pointer;
+  font-weight: 500;
+}
+
+.run-diagnostics li {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.advisory-findings .finding-list {
+  margin-top: 12px;
 }
 
 .summary-grid {
