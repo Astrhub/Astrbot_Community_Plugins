@@ -150,6 +150,7 @@
         "runtime",
         "osv_dependency",
         "egress_observation",
+        "decision_model",
         "triage_small_llm",
         "ocr_deep_review",
         "pyright_typecheck"
@@ -167,6 +168,157 @@
       ],
       "title": "CheckStatus",
       "type": "string"
+    },
+    "DecisionModelCheck": {
+      "additionalProperties": false,
+      "properties": {
+        "duration_ms": {
+          "default": 0,
+          "maximum": 7200000,
+          "minimum": 0,
+          "title": "Duration Ms",
+          "type": "integer"
+        },
+        "evidence": {
+          "$ref": "#/$defs/DecisionModelEvidence"
+        },
+        "id": {
+          "const": "decision_model",
+          "title": "Id",
+          "type": "string"
+        },
+        "reason": {
+          "default": "",
+          "title": "Reason",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/CheckStatus"
+        },
+        "version": {
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "status",
+        "version",
+        "evidence"
+      ],
+      "title": "DecisionModelCheck",
+      "type": "object"
+    },
+    "DecisionModelEvidence": {
+      "additionalProperties": false,
+      "properties": {
+        "category_confidence": {
+          "anyOf": [
+            {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Category Confidence"
+        },
+        "category_probabilities": {
+          "additionalProperties": {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "title": "Category Probabilities",
+          "type": "object"
+        },
+        "confidence": {
+          "anyOf": [
+            {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Confidence"
+        },
+        "deterministic": {
+          "const": false,
+          "default": false,
+          "title": "Deterministic",
+          "type": "boolean"
+        },
+        "input_tokens": {
+          "default": 0,
+          "maximum": 10000000,
+          "minimum": 0,
+          "title": "Input Tokens",
+          "type": "integer"
+        },
+        "meta": {
+          "$ref": "#/$defs/Meta"
+        },
+        "model": {
+          "default": "",
+          "maxLength": 128,
+          "title": "Model",
+          "type": "string"
+        },
+        "needs_ocr": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Needs Ocr"
+        },
+        "needs_ocr_probability": {
+          "anyOf": [
+            {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Needs Ocr Probability"
+        },
+        "suggested_category": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Suggested Category"
+        },
+        "truncated": {
+          "default": false,
+          "title": "Truncated",
+          "type": "boolean"
+        }
+      },
+      "title": "DecisionModelEvidence",
+      "type": "object"
     },
     "EgressEvent": {
       "additionalProperties": false,
@@ -954,7 +1106,7 @@
           "items": {
             "$ref": "#/$defs/CheckId"
           },
-          "maxItems": 9,
+          "maxItems": 10,
           "title": "Blocked",
           "type": "array"
         },
@@ -967,7 +1119,7 @@
           "items": {
             "$ref": "#/$defs/CheckId"
           },
-          "maxItems": 9,
+          "maxItems": 10,
           "title": "Completed",
           "type": "array"
         },
@@ -976,7 +1128,7 @@
           "items": {
             "$ref": "#/$defs/CheckId"
           },
-          "maxItems": 9,
+          "maxItems": 10,
           "title": "Degraded",
           "type": "array"
         },
@@ -985,7 +1137,7 @@
           "items": {
             "$ref": "#/$defs/CheckId"
           },
-          "maxItems": 9,
+          "maxItems": 10,
           "title": "Failed",
           "type": "array"
         },
@@ -1003,7 +1155,7 @@
           "items": {
             "$ref": "#/$defs/CheckId"
           },
-          "maxItems": 9,
+          "maxItems": 10,
           "title": "Skipped",
           "type": "array"
         },
@@ -1879,6 +2031,33 @@
       "title": "Attempt",
       "type": "integer"
     },
+    "category_confidence": {
+      "anyOf": [
+        {
+          "maximum": 1,
+          "minimum": 0,
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Category Confidence"
+    },
+    "category_reason": {
+      "anyOf": [
+        {
+          "maxLength": 500,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Category Reason"
+    },
     "checks": {
       "anyOf": [
         {
@@ -1886,6 +2065,7 @@
             "discriminator": {
               "mapping": {
                 "archive_verify": "#/$defs/ArchiveVerifyCheck",
+                "decision_model": "#/$defs/DecisionModelCheck",
                 "egress_observation": "#/$defs/EgressObservationCheck",
                 "ocr_deep_review": "#/$defs/OcrDeepReviewCheck",
                 "osv_dependency": "#/$defs/OsvDependencyCheck",
@@ -1915,6 +2095,9 @@
               },
               {
                 "$ref": "#/$defs/EgressObservationCheck"
+              },
+              {
+                "$ref": "#/$defs/DecisionModelCheck"
               },
               {
                 "$ref": "#/$defs/TriageSmallLlmCheck"

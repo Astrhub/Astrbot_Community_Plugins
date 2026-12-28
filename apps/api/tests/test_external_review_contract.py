@@ -387,7 +387,7 @@ def test_pyright_is_advisory_optional_and_not_default_required() -> None:
     assert contract.CheckId.PYRIGHT_TYPECHECK in contract.ADVISORY_OPTIONAL_CHECKS
     assert contract.ADVISORY_OPTIONAL_CHECKS == frozenset({contract.CheckId.PYRIGHT_TYPECHECK})
     required_schema = contract.TechnicalContext.model_json_schema()["properties"]["required_checks"]
-    assert required_schema["maxItems"] == 8
+    assert required_schema["maxItems"] == 9
 
 
 @pytest.mark.parametrize("status", ["completed", "skipped", "degraded", "failed", "blocked"])
@@ -416,7 +416,7 @@ def test_required_pyright_must_still_complete_for_completed_report(status: str) 
         contract.ReviewReport.model_validate(report)
 
 
-def test_report_coverage_bucket_max_length_nine() -> None:
+def test_report_coverage_bucket_max_length_ten() -> None:
     all_ids = [
         "archive_verify",
         "static_ast_graph",
@@ -424,13 +424,14 @@ def test_report_coverage_bucket_max_length_nine() -> None:
         "runtime",
         "osv_dependency",
         "egress_observation",
+        "decision_model",
         "triage_small_llm",
         "ocr_deep_review",
         "pyright_typecheck",
     ]
     contract.ReportCoverage.model_validate(
         {
-            "required_checks": all_ids,
+            "required_checks": all_ids[:-1],
             "completed": all_ids,
             "complete": True,
         }
@@ -455,8 +456,8 @@ def test_report_coverage_bucket_max_length_nine() -> None:
         with pytest.raises(ValidationError) as excinfo:
             contract.ReportCoverage.model_validate(
                 {
-                    "required_checks": all_ids,
-                    field: [all_ids[0]] * 10,
+                    "required_checks": all_ids[:-1],
+                    field: [all_ids[0]] * (10 if field == "required_checks" else 11),
                     "complete": False,
                 }
             )

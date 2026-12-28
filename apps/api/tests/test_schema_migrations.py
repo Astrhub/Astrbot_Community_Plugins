@@ -176,6 +176,7 @@ def test_artifact_foundation_migration_declares_required_schema() -> None:
         "20261225_029_pyright_and_review_extensions",
         "20261226_030_worker_idle_perf_and_storage_revision",
         "20261226_031_zip_plugin_hosting",
+        "20261227_032_decision_model_category_backfill",
     ]
     sql = migrations[0].sql
     for table in (
@@ -195,7 +196,11 @@ def test_artifact_foundation_migration_declares_required_schema() -> None:
 
 
 def test_zip_plugin_hosting_migration_declares_conditional_git_identity() -> None:
-    migration = discover_schema_migrations()[-1]
+    migration = next(
+        item
+        for item in discover_schema_migrations()
+        if item.version == "20261226_031_zip_plugin_hosting"
+    )
     assert migration.version == "20261226_031_zip_plugin_hosting"
     sql = migration.sql
     assert "ADD COLUMN IF NOT EXISTS hosting_mode" in sql
@@ -367,6 +372,7 @@ async def run_artifact_migrations(database_url: str) -> None:
             "20261225_029_pyright_and_review_extensions",
             "20261226_030_worker_idle_perf_and_storage_revision",
             "20261226_031_zip_plugin_hosting",
+            "20261227_032_decision_model_category_backfill",
         ]
         assert second == []
         table_names = await connection.fetch(
@@ -699,7 +705,11 @@ def test_pyright_review_extensions_migration_029_widens_only_run_types() -> None
 
 def test_worker_idle_perf_migration_030_declares_revision_trigger_and_indexes() -> None:
     migrations = discover_schema_migrations()
-    migration = migrations[-2]
+    migration = next(
+        item
+        for item in migrations
+        if item.version == "20261226_030_worker_idle_perf_and_storage_revision"
+    )
 
     assert migration.version == "20261226_030_worker_idle_perf_and_storage_revision"
     sql = migration.sql

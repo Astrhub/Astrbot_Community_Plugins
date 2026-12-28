@@ -17,6 +17,7 @@ from .external_review_contract import (
     ADVISORY_OPTIONAL_CHECKS,
     ArchiveVerifyCheck,
     CheckId,
+    DecisionModelCheck,
     CheckStatus,
     EgressObservationCheck,
     OcrDeepReviewCheck,
@@ -70,12 +71,15 @@ _CHECK_TO_FINDING_SOURCE: dict[CheckId, str] = {
     CheckId.RUNTIME: "runtime",
     CheckId.OSV_DEPENDENCY: "dependency",
     CheckId.EGRESS_OBSERVATION: "runtime",
+    CheckId.DECISION_MODEL: "llm",
     CheckId.TRIAGE_SMALL_LLM: "llm",
     CheckId.OCR_DEEP_REVIEW: "llm",
     CheckId.PYRIGHT_TYPECHECK: "static",
 }
 
-_MODEL_CHECK_IDS = frozenset({CheckId.TRIAGE_SMALL_LLM, CheckId.OCR_DEEP_REVIEW})
+_MODEL_CHECK_IDS = frozenset(
+    {CheckId.DECISION_MODEL, CheckId.TRIAGE_SMALL_LLM, CheckId.OCR_DEEP_REVIEW}
+)
 
 _TOOL_TO_COMPONENT: dict[str, str] = {
     "reviewer": "reviewer",
@@ -177,6 +181,12 @@ def materialize_review_report(
             run_lookup[(CheckId.OSV_DEPENDENCY, check.target.name)] = run
             continue
 
+        if isinstance(check, DecisionModelCheck):
+            run = _materialize_decision_check(check=check, report=report)
+            runs.append(run)
+            run_lookup[(CheckId.DECISION_MODEL, "")] = run
+            continue
+
         if isinstance(check, OcrDeepReviewCheck):
             run = _materialize_ocr_check(
                 check=check,
@@ -276,6 +286,12 @@ def materialize_review_report(
     allowed_categories = {cat.value for cat in policy.category.allowed_categories}
     raw_category = str(report.suggested_category or "").strip()
     suggested_category = raw_category if raw_category in allowed_categories else ""
+    category_confidence = report.category_confidence if suggested_category else None
+    category_reason = (
+        redact_llm_text(str(report.category_reason or ""), maximum=500)
+        if suggested_category
+        else ""
+    )
 
     reject_rank = risk_rank(policy.routing.deterministic_reject_at.value)
     shadow_run_ids = {str(run["id"]) for run in runs if _is_shadow_run_dict(run)}
@@ -318,8 +334,8 @@ def materialize_review_report(
         runs=runs,
         findings=findings,
         suggested_category=suggested_category,
-        category_confidence=None,
-        category_reason="",
+        category_confidence=category_confidence,
+        category_reason=category_reason,
         retryable_failure=retryable_failure,
         retry_reason=retry_reason,
         has_deterministic_blocker=has_deterministic_blocker,
@@ -1165,6 +1181,47 @@ def _materialize_egress_check(
         output_sha256=_canonical_sha256(ev.model_dump(mode="json")),
         coverage=coverage,
         raw_result=ev.model_dump(mode="json"),
+    )
+
+
+def _materialize_decision_check(
+    *,
+    check: DecisionModelCheck,
+    report: ReviewReport,
+) -> dict[str, Any]:
+    ev = check.evidence
+    status, outcome, complete, error_code = _map_check_status(check.status, check.reason)
+    coverage = {
+        "outcome": outcome,
+        "complete": complete,
+        "stage_name": "decision_model",
+        "model": ev.model,
+        "needs_ocr": ev.needs_ocr,
+        "needs_ocr_probability": ev.needs_ocr_probability,
+        "confidence": ev.confidence,
+        "suggested_category": ev.suggested_category,
+        "category_confidence": ev.category_confidence,
+        "category_probabilities": dict(ev.category_probabilities),
+        "input_tokens": ev.input_tokens,
+        "truncated": ev.truncated,
+        "error_code": error_code,
+    }
+    raw_result = ev.model_dump(mode="json")
+    return _base_run_dict(
+        report=report,
+        run_type="decision_model",
+        stage_key="decision_model",
+        status=status,
+        summary=_check_summary("decision_model", outcome, error_code),
+        error_code=error_code,
+        model=ev.model,
+        prompt_version="decision-v1",
+        tool_name="decision_model",
+        tool_version=check.version,
+        input_sha256=report.archive_sha256,
+        output_sha256=_canonical_sha256(raw_result),
+        coverage=coverage,
+        raw_result=raw_result,
     )
 
 

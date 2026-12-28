@@ -1396,7 +1396,7 @@ class ArtifactJobRunner:
             next_attempt_payload = build_retry_request(request_row, evidence, now)
 
         next_reconcile = now + timedelta(seconds=settings.reconcile_interval_seconds)
-        return await self.repository.apply_external_review_report(
+        applied = await self.repository.apply_external_review_report(
             request_id=report.request_id,
             attempt=report.attempt,
             sequence=report.sequence,
@@ -1405,10 +1405,14 @@ class ArtifactJobRunner:
             body_sha256=body_sha256(outcome.raw_body),
             report=report.model_dump(mode="json"),
             evidence=evidence,
+            category_minimum_confidence=(
+                policy.category.minimum_confidence if evidence is not None else 0.8
+            ),
             next_attempt_payload=next_attempt_payload,
             next_reconcile_at=next_reconcile,
             now=now,
         )
+        return applied
 
     async def _emit_review_stage_notification(
         self,

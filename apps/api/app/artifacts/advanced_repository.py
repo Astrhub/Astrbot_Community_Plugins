@@ -598,7 +598,7 @@ class PgAdvancedReviewRepositoryMixin:
              WHERE type IN ('runtime', 'llm_package', 'llm_file', 'llm_summary',
                             'clamav', 'yara', 'dependency',
                             'archive_verify', 'egress_observation',
-                            'triage_small_llm', 'ocr_deep_review', 'pyright_typecheck')
+                            'decision_model', 'triage_small_llm', 'ocr_deep_review', 'pyright_typecheck')
           ORDER BY type, COALESCE(completed_at, created_at) DESC, id DESC
             """
         )
@@ -3081,6 +3081,7 @@ class PgAdvancedReviewRepositoryMixin:
         body_sha256: str,
         report: Mapping[str, Any],
         evidence: Any = None,
+        category_minimum_confidence: float = 0.8,
         next_attempt_payload: Mapping[str, Any] | None = None,
         next_reconcile_at: datetime | None = None,
         now: datetime | None = None,
@@ -3352,6 +3353,12 @@ class PgAdvancedReviewRepositoryMixin:
                         policy_version_id=str(request_row["policy_version_id"]),
                         evidence=evidence,
                         now_dt=now_dt,
+                    )
+                    await self._pg_apply_category_suggestion(
+                        connection,
+                        artifact_id=artifact_id,
+                        evidence=evidence,
+                        minimum_confidence=category_minimum_confidence,
                     )
 
                 await connection.execute(
@@ -3831,6 +3838,60 @@ class PgAdvancedReviewRepositoryMixin:
                 now_dt,
             )
 
+    @staticmethod
+    async def _pg_apply_category_suggestion(
+        connection: Any,
+        *,
+        artifact_id: str,
+        evidence: Any,
+        minimum_confidence: float,
+    ) -> None:
+        suggested_category = str(_evidence_attr(evidence, "suggested_category", "") or "").strip()
+        confidence = _evidence_attr(evidence, "category_confidence", None)
+        if not suggested_category or confidence is None:
+            return
+        category_reason = str(_evidence_attr(evidence, "category_reason", "") or "")
+        await connection.execute(
+            """
+            WITH target AS (
+                SELECT p.id,
+                       (
+                           $2 <> 'other'
+                           AND $3::numeric >= $5::numeric
+                           AND (
+                               p.category_source = 'ai'
+                               OR (
+                                   p.category = 'other'
+                                   AND p.category_source = 'user'
+                                   AND COALESCE(p.metadata->>'category_explicit', 'true') = 'false'
+                               )
+                           )
+                       ) AS should_apply
+                  FROM market_plugins p
+                  JOIN plugin_artifacts a ON a.plugin_id = p.id
+                 WHERE a.id = $1
+                 FOR UPDATE OF p
+            )
+            UPDATE market_plugins p
+               SET suggested_category = $2,
+                   category_confidence = $3::numeric,
+                   category_reason = $4,
+                   category = CASE WHEN target.should_apply THEN $2 ELSE p.category END,
+                   category_source = CASE
+                       WHEN target.should_apply THEN 'ai'
+                       ELSE p.category_source
+                   END,
+                   updated_at = now()
+              FROM target
+             WHERE p.id = target.id
+            """,
+            artifact_id,
+            suggested_category,
+            confidence,
+            category_reason,
+            minimum_confidence,
+        )
+
     def _advanced_pool(self) -> asyncpg.Pool:
         return self.store._pool()
 
@@ -3898,6 +3959,48 @@ async def _upsert_runtime_finding(
 
 
 class InMemoryAdvancedReviewRepositoryMixin:
+    def _memory_apply_category_suggestion(
+        self,
+        *,
+        artifact_id: str,
+        evidence: Any,
+        minimum_confidence: float,
+    ) -> None:
+        suggested_category = str(_evidence_attr(evidence, "suggested_category", "") or "").strip()
+        confidence = _evidence_attr(evidence, "category_confidence", None)
+        if not suggested_category or confidence is None:
+            return
+        artifact = self.artifacts.get(artifact_id)
+        if artifact is None or artifact["review_status"] != ReviewStatus.SCANNING.value:
+            return
+        plugin = self._plugin(str(artifact["plugin_id"]))
+        if plugin is None:
+            raise RuntimeError("artifact_plugin_missing")
+        should_apply = (
+            suggested_category != "other"
+            and confidence >= minimum_confidence
+            and (
+                plugin.get("category_source") == "ai"
+                or (
+                    plugin.get("category", "other") == "other"
+                    and plugin.get("category_source", "user") == "user"
+                    and plugin.get("category_explicit") is False
+                )
+            )
+        )
+        category_reason = str(_evidence_attr(evidence, "category_reason", "") or "")
+        patch = {
+            "suggested_category": suggested_category,
+            "category_confidence": confidence,
+            "category_reason": category_reason,
+        }
+        if should_apply:
+            patch.update({"category": suggested_category, "category_source": "ai"})
+        updater = getattr(self.store, "update_plugin_metadata", None)
+        if updater is None or updater(str(artifact["plugin_id"]), patch) is None:
+            raise RuntimeError("artifact_plugin_store_unavailable")
+        artifact.update(patch)
+
     async def create_review_policy(
         self,
         payload: Mapping[str, Any],
@@ -4381,6 +4484,7 @@ class InMemoryAdvancedReviewRepositoryMixin:
         body_sha256: str,
         report: Mapping[str, Any],
         evidence: Any = None,
+        category_minimum_confidence: float = 0.8,
         next_attempt_payload: Mapping[str, Any] | None = None,
         next_reconcile_at: datetime | None = None,
         now: datetime | None = None,
@@ -4591,6 +4695,11 @@ class InMemoryAdvancedReviewRepositoryMixin:
                     policy_version_id=str(request_row["policy_version_id"]),
                     evidence=evidence,
                     now_dt=now_dt,
+                )
+                self._memory_apply_category_suggestion(
+                    artifact_id=artifact_id,
+                    evidence=evidence,
+                    minimum_confidence=category_minimum_confidence,
                 )
 
             request_row.update(
@@ -4994,6 +5103,7 @@ class InMemoryAdvancedReviewRepositoryMixin:
             "dependency",
             "archive_verify",
             "egress_observation",
+            "decision_model",
             "triage_small_llm",
             "ocr_deep_review",
             "pyright_typecheck",

@@ -326,6 +326,11 @@ def build_external_review_request_record(
 
     runtime_targets, runtime_selection = _build_runtime_context(policy, selection_raw)
     required_checks = _build_required_checks(policy, runtime_targets)
+    allowed_categories = tuple(cat.value for cat in policy.category.allowed_categories)
+    raw_category = str(raw_meta.get("category") or "").strip()
+    category_explicit = plugin.get("category_explicit") is True
+    if not raw_category and category_explicit:
+        raw_category = str(plugin.get("category") or "").strip()
 
     ocr_mode = policy.ocr.mode if policy.ocr is not None else "disabled"
     ocr_min_skip = policy.ocr.min_skip_confidence if policy.ocr is not None else 0.95
@@ -339,7 +344,7 @@ def build_external_review_request_record(
         runtime_selection=runtime_selection,
         required_checks=required_checks,
         full_review_required=full_review_required or base_source is None,
-        allowed_categories=tuple(cat.value for cat in policy.category.allowed_categories),
+        allowed_categories=allowed_categories,
         ocr_policy=OcrPolicy(
             mode=ocr_mode,
             max_tokens_budget=(
@@ -387,7 +392,7 @@ def build_external_review_request_record(
             else ""
         ),
         tags=_normalize_tags(raw_meta.get("tags") or plugin.get("tags")),
-        category=str(raw_meta.get("category") or plugin.get("category") or "")[:32],
+        category=raw_category[:32],
     )
 
     dispatch_model = ReviewRequest(
@@ -890,6 +895,9 @@ async def handle_review_callback(
             body_sha256=body_sha256(raw_body),
             report=report.model_dump(mode="json"),
             evidence=evidence,
+            category_minimum_confidence=(
+                policy.category.minimum_confidence if evidence is not None else 0.8
+            ),
             next_attempt_payload=next_attempt_payload,
             now=moment,
         )

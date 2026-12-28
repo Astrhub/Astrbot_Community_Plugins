@@ -55,6 +55,7 @@ class ReviewRunType(StrEnum):
     TRIAGE_SMALL_LLM = "triage_small_llm"
     OCR_DEEP_REVIEW = "ocr_deep_review"
     PYRIGHT_TYPECHECK = "pyright_typecheck"
+    DECISION_MODEL = "decision_model"
 
 
 class ReviewRunStatus(StrEnum):

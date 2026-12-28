@@ -99,6 +99,7 @@ class CheckId(StrEnum):
     RUNTIME = "runtime"
     OSV_DEPENDENCY = "osv_dependency"
     EGRESS_OBSERVATION = "egress_observation"
+    DECISION_MODEL = "decision_model"
     TRIAGE_SMALL_LLM = "triage_small_llm"
     OCR_DEEP_REVIEW = "ocr_deep_review"
     PYRIGHT_TYPECHECK = "pyright_typecheck"
@@ -138,7 +139,9 @@ TERMINAL_REPORT_STATUSES = frozenset(
     {ReportStatus.COMPLETED, ReportStatus.DEGRADED, ReportStatus.FAILED}
 )
 PER_TARGET_CHECKS = frozenset({CheckId.RUNTIME, CheckId.OSV_DEPENDENCY})
-MODEL_CHECKS = frozenset({CheckId.TRIAGE_SMALL_LLM, CheckId.OCR_DEEP_REVIEW})
+MODEL_CHECKS = frozenset(
+    {CheckId.DECISION_MODEL, CheckId.TRIAGE_SMALL_LLM, CheckId.OCR_DEEP_REVIEW}
+)
 ADVISORY_OPTIONAL_CHECKS = frozenset({CheckId.PYRIGHT_TYPECHECK})
 # Worst status first; a per-target check takes the worst status of its target results.
 _CHECK_STATUS_ORDER = (
@@ -432,7 +435,18 @@ class TechnicalContext(ContractModel):
     runtime_selection: RuntimeSelection | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
-    required_checks: tuple[CheckId, ...] = Field(min_length=1, max_length=8)
+    required_checks: tuple[CheckId, ...] = Field(
+        min_length=1,
+        max_length=9,
+        json_schema_extra={
+            "not": {
+                "allOf": [
+                    {"contains": {"const": "decision_model"}},
+                    {"contains": {"const": "triage_small_llm"}},
+                ]
+            }
+        },
+    )
     full_review_required: bool
     allowed_categories: tuple[str, ...] = Field(min_length=1, max_length=20)
     ocr_policy: OcrPolicy
@@ -443,6 +457,8 @@ class TechnicalContext(ContractModel):
     @field_validator("required_checks")
     @classmethod
     def validate_required_checks(cls, value: tuple[CheckId, ...]) -> tuple[CheckId, ...]:
+        if CheckId.DECISION_MODEL in value and CheckId.TRIAGE_SMALL_LLM in value:
+            raise ValueError("decision_model and triage_small_llm are mutually exclusive routers")
         if len(set(value)) != len(value):
             raise ValueError("required_checks cannot contain duplicates")
         if (set(value) & PER_TARGET_CHECKS) and not (PER_TARGET_CHECKS <= set(value)):
@@ -864,6 +880,56 @@ class TriageSmallLlmEvidence(EvidenceBase):
     truncated: bool = False
 
 
+class DecisionModelEvidence(EvidenceBase):
+    model: str = Field(default="", max_length=128)
+    deterministic: Literal[False] = False
+    input_tokens: int = Field(default=0, ge=0, le=10_000_000)
+    truncated: bool = False
+    needs_ocr: bool | None = None
+    needs_ocr_probability: float | None = Field(default=None, ge=0, le=1)
+    confidence: float | None = Field(default=None, ge=0, le=1)
+    suggested_category: str | None = None
+    category_confidence: float | None = Field(default=None, ge=0, le=1)
+    category_probabilities: dict[str, Annotated[float, Field(ge=0, le=1)]] = Field(
+        default_factory=dict
+    )
+
+    @model_validator(mode="after")
+    def validate_decision(self) -> Self:
+        if (self.needs_ocr is None) != (self.needs_ocr_probability is None):
+            raise ValueError("decision OCR answer and probability must be paired")
+        if self.needs_ocr is not None and self.needs_ocr != (self.needs_ocr_probability >= 0.5):
+            raise ValueError("decision OCR answer does not match probability")
+        if (self.needs_ocr is None) != (self.confidence is None):
+            raise ValueError("decision OCR confidence must match its answer")
+        if (self.suggested_category is None) != (self.category_confidence is None):
+            raise ValueError("decision category and confidence must be paired")
+        if self.suggested_category is None:
+            if self.category_probabilities:
+                raise ValueError("category probabilities require a category")
+        else:
+            if not _CATEGORY_ID.fullmatch(self.suggested_category):
+                raise ValueError("decision category uses a policy category ID")
+            if (
+                "other" not in self.category_probabilities
+                or self.suggested_category not in self.category_probabilities
+            ):
+                raise ValueError(
+                    "decision category probabilities must include the selected category and other"
+                )
+            if abs(sum(self.category_probabilities.values()) - 1.0) > 0.01:
+                raise ValueError("decision category probabilities must sum to one")
+            if any(
+                not 0 <= probability <= 1 for probability in self.category_probabilities.values()
+            ):
+                raise ValueError("decision category probabilities must be bounded")
+            if self.category_probabilities[self.suggested_category] < max(
+                self.category_probabilities.values()
+            ):
+                raise ValueError("decision category must have the highest probability")
+        return self
+
+
 class OcrDeepReviewEvidence(EvidenceBase):
     model: str = Field(default="", max_length=128)
     prompt_version: str = Field(default="", max_length=64)
@@ -1005,6 +1071,22 @@ class EgressObservationCheck(CheckResultBase):
     evidence: EgressObservationEvidence
 
 
+class DecisionModelCheck(CheckResultBase):
+    id: Literal[CheckId.DECISION_MODEL]
+    evidence: DecisionModelEvidence
+
+    @model_validator(mode="after")
+    def verify_completed(self) -> Self:
+        if self.status is CheckStatus.COMPLETED and self.evidence.needs_ocr is None:
+            raise ValueError("completed decision evidence requires an OCR route")
+        if (
+            self.status is not CheckStatus.COMPLETED
+            and self.evidence.suggested_category is not None
+        ):
+            raise ValueError("uncompleted decision evidence cannot suggest a category")
+        return self
+
+
 class TriageSmallLlmCheck(CheckResultBase):
     id: Literal[CheckId.TRIAGE_SMALL_LLM]
     evidence: TriageSmallLlmEvidence
@@ -1040,6 +1122,7 @@ CheckResult = Annotated[
     | RuntimeCheck
     | OsvDependencyCheck
     | EgressObservationCheck
+    | DecisionModelCheck
     | TriageSmallLlmCheck
     | OcrDeepReviewCheck
     | PyrightTypecheckCheck,
@@ -1056,11 +1139,11 @@ class ReportCoverage(ContractModel):
     """The reviewer's own coverage summary; the market recomputes coverage and risk."""
 
     required_checks: tuple[CheckId, ...] = Field(min_length=1, max_length=9)
-    completed: tuple[CheckId, ...] = Field(default=(), max_length=9)
-    blocked: tuple[CheckId, ...] = Field(default=(), max_length=9)
-    skipped: tuple[CheckId, ...] = Field(default=(), max_length=9)
-    degraded: tuple[CheckId, ...] = Field(default=(), max_length=9)
-    failed: tuple[CheckId, ...] = Field(default=(), max_length=9)
+    completed: tuple[CheckId, ...] = Field(default=(), max_length=10)
+    blocked: tuple[CheckId, ...] = Field(default=(), max_length=10)
+    skipped: tuple[CheckId, ...] = Field(default=(), max_length=10)
+    degraded: tuple[CheckId, ...] = Field(default=(), max_length=10)
+    failed: tuple[CheckId, ...] = Field(default=(), max_length=10)
     complete: bool
     targets: tuple[TargetCoverage, ...] = Field(default=(), max_length=16)
 
@@ -1124,6 +1207,12 @@ class ReviewReport(ContractModel):
         default=None, exclude_if=lambda value: value is None, max_length=2000
     )
     suggested_category: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    category_confidence: float | None = Field(
+        default=None, ge=0, le=1, exclude_if=lambda value: value is None
+    )
+    category_reason: str | None = Field(
+        default=None, max_length=500, exclude_if=lambda value: value is None
+    )
     risk_level: Severity | None = Field(default=None, exclude_if=lambda value: value is None)
     recommendation: Recommendation | None = Field(
         default=None, exclude_if=lambda value: value is None
@@ -1169,6 +1258,8 @@ class ReviewReport(ContractModel):
             self.coverage,
             self.findings,
             self.suggested_category,
+            self.category_confidence,
+            self.category_reason,
             self.risk_level,
             self.recommendation,
             self.summary,
@@ -1335,6 +1426,14 @@ class ReviewReport(ContractModel):
                     and ev.violation_count == 0
                     and ev.event_count == 0
                     and not ev.events
+                )
+            elif isinstance(ev, DecisionModelEvidence):
+                unexecuted = (
+                    ev.input_tokens == 0
+                    and ev.needs_ocr is None
+                    and ev.suggested_category is None
+                    and not ev.category_probabilities
+                    and ev.truncated is False
                 )
             elif isinstance(ev, TriageSmallLlmEvidence):
                 unexecuted = (
@@ -1688,6 +1787,8 @@ __all__ = [
     "StaticAstGraphCheck",
     "StaticAstGraphEvidence",
     "StaticEvidence",
+    "DecisionModelCheck",
+    "DecisionModelEvidence",
     "TriageSmallLlmCheck",
     "YaraOfflineCheck",
     "archive_download_path",

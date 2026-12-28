@@ -222,7 +222,7 @@
     },
     {
       "path": "schema/review-report.json",
-      "sha256": "c1d545cbc0635ae0ee4839abdf1e4f16a3e8f03e17db3b979bf872e1f6fb0abd"
+      "sha256": "7033479160aa2553cfcaf92d8a7b7e5a241db743ef4880c9d00f68d871f17c4a"
     },
     {
       "path": "schema/review-request-accepted.json",
@@ -230,7 +230,7 @@
     },
     {
       "path": "schema/review-request.json",
-      "sha256": "5ce0f52766fae7f27f48e85244369cbc3e51580c6063a9a22d7c8ff9f30a3138"
+      "sha256": "d8c32bd64a046fc9b3a44e6cccd138717e3cdc1442217f9562b39eb6ae9a0389"
     },
     {
       "path": "schema/reviewer-heartbeat-result.json",
