@@ -31,8 +31,7 @@ Docker Compose 中 `app` 与 `artifact-worker` 默认使用非 root UID `10001:1
 
 ## 版本与 Feed 语义
 
-> [!WARNING]
-> 未声明 `astrbot_version` 时，预检从 PyPI 选择最新未撤回的稳定版本；声明下限时选择最低匹配稳定版。原请求固定选版快照，管理员重审会重新选版。目录不可用时记录原因，不使用旧版本代替。
+> 未声明 `astrbot_version` 时，启用了 `metadata_runtime` 的 external 预检会从 PyPI 选择最新未撤回的稳定版本；声明下限时选择最低匹配稳定版。原请求固定选版快照，管理员重审会重新选版。未启用 `metadata_runtime` 时不会生成运行版本选版快照。目录不可用时记录原因，不使用旧版本代替。
 
 市场插件源（`/plugins.json`）始终保留规范化仓库地址 `repo`，`version` 跟随仓库 `metadata.yaml` 更新；仅当仓库版本与当前已发布 artifact 的规范化版本一致时，Feed 才输出 HTTPS CDN `download_url`。当仓库出现尚未过审的新版本时，旧 CDN 对象保持不动但不会冒充新版本，此时省略 `download_url`，用户仍可通过原仓库直连安装（非 GitHub 仓库在关闭 CDN 时需 AstrBot `v4.27.0` 及以上版本）。
 

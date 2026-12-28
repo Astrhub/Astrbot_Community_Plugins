@@ -106,14 +106,35 @@ describe("ReviewSummaryPanel", () => {
     run.diagnostics = {
       max_tokens_budget: 100000,
       diagnostic_reasons: ["dynamic_import:main.py:42"],
+      cleanup: false,
     };
     detail.findings.push({ ...detail.findings[0]!, id: "medium", severity: "medium" });
     const wrapper = mount(ReviewSummaryPanel, { props: { detail, loading: false } });
     expect(wrapper.get(".advisory-findings").findAll("article")).toHaveLength(1);
     expect(wrapper.get(".findings-card .finding-item").text()).toContain("高风险");
     expect(wrapper.get(".run-diagnostics").text()).toContain("动态导入:main.py:42");
+    expect(wrapper.get(".run-diagnostics").text()).toContain("清理状态：失败");
     expect(wrapper.get(".run-diagnostics").text()).toContain("7 / 8");
   });
+  it("keeps manual findings expanded even when the finding is advisory", () => {
+    const detail = detailFixture();
+    detail.artifact.review_coverage = {
+      routing: {
+        route: "manual_review",
+        finding_summary: { manual_count: 1 },
+      },
+    };
+    detail.runs[0]!.type = "static";
+    detail.runs[0]!.label = "确定性检查";
+    detail.findings[0]!.severity = "medium";
+    detail.findings[0]!.source = "static";
+    detail.findings[0]!.deterministic = false;
+    detail.findings[0]!.advisory = true;
+    const wrapper = mount(ReviewSummaryPanel, { props: { detail, loading: false } });
+    expect(wrapper.find(".advisory-findings").exists()).toBe(false);
+    expect(wrapper.get(".finding-item").text()).toContain("中风险");
+  });
+
   it("places description and author last and shows one purpose above all findings", async () => {
     const detail = detailFixture();
     const description = "把群日程同步到日历";

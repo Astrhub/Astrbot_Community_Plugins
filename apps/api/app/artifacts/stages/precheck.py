@@ -182,8 +182,17 @@ class PrecheckStage:
 
             selection = None
             release_index = None
+            runs = await context.repository.list_review_runs(str(context.artifact["id"]))
+            previous_precheck_ruleset = next(
+                (
+                    str(run.get("ruleset_version") or "")
+                    for run in reversed(runs)
+                    if run.get("type") == "precheck" and run.get("status") == "succeeded"
+                ),
+                "",
+            )
             if metadata_policy:
-                runs = await context.repository.list_review_runs(str(context.artifact["id"]))
+                selection = precheck_selection(runs, policy_version_id)
                 selection = precheck_selection(runs, policy_version_id)
                 if selection.get("error") == "runtime_selection_missing":
                     release_index = await self.directory.get()
@@ -231,7 +240,10 @@ class PrecheckStage:
                 manifests.append(manifest)
             # Keep review comments attached when a retry refreshes only the runtime selection.
             reuse_files = False
-            if context.artifact.get("tree_sha256") == result.tree_sha256:
+            if (
+                previous_precheck_ruleset == PRECHECK_RULESET_VERSION
+                and context.artifact.get("tree_sha256") == result.tree_sha256
+            ):
                 existing = await context.repository.list_artifact_files(str(context.artifact["id"]))
                 reuse_files = {f["id"]: f["sha256"] for f in existing} == {
                     f["id"]: f["sha256"] for f in manifests

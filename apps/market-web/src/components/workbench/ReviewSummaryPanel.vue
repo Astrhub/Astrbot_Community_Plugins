@@ -75,16 +75,27 @@ const sortedFindings = computed(() => {
 });
 
 const runById = computed(() => new Map((props.detail?.runs || []).map((run) => [run.id, run])));
+const manualFindingCount = computed(() => {
+  const reviewCoverage = asRecord(props.detail?.artifact.review_coverage);
+  const routing = asRecord(reviewCoverage.routing);
+  const summary = asRecord(routing.finding_summary);
+  const count = summary.manual_count;
+  return typeof count === "number" && Number.isFinite(count) ? count : 0;
+});
 
 const findingGroups = computed(() => {
   const blocking: ArtifactFinding[] = [];
   const suggestions: ArtifactFinding[] = [];
   for (const finding of sortedFindings.value) {
     const run = runById.value.get(finding.run_id);
+    const actionableSeverity = ["low", "medium", "high", "critical"].includes(finding.severity);
+    const highRiskFinding =
+      ["high", "critical"].includes(finding.severity) &&
+      (finding.deterministic || run?.type === "ocr_deep_review");
+    const manualFinding = manualFindingCount.value > 0 && actionableSeverity;
     const important =
       finding.status === "open" &&
-      ["high", "critical"].includes(finding.severity) &&
-      (finding.deterministic || run?.type === "ocr_deep_review") &&
+      (highRiskFinding || manualFinding) &&
       !isFrameworkBaselineFinding(finding) &&
       !isPyrightFinding(finding, run) &&
       !(run && isAdvisorySideRun(run));
@@ -181,6 +192,7 @@ function diagnosticLines(run: ArtifactDetail["runs"][number]): string[] {
       lines.push(label + "：" + value.map((v) => explain(String(v))).join("、"));
     else if (typeof value === "string" && value.trim()) lines.push(label + "：" + explain(value));
     else if (typeof value === "number") lines.push(label + "：" + value);
+    else if (typeof value === "boolean") lines.push(label + "：" + (value ? "成功" : "失败"));
   }
   if (typeof coverage.expected_files === "number") {
     lines.push(
