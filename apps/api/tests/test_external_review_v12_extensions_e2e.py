@@ -904,7 +904,7 @@ def test_e2e_signed_heartbeats_single_instance_readiness_in_postgres(
             assert health.status_code == 200, health.text
             health_model = ReviewOperationsResponse.model_validate(health.json())
             tools = health_model.health.tools
-            assert len(tools) <= 14
+            assert len(tools) <= 15
             py_tools = [t for t in tools if t.name == "pyright_typecheck"]
             assert len(py_tools) == 1
             assert py_tools[0].enabled is True

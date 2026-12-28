@@ -112,7 +112,8 @@ def test_artifact_email_omits_free_text_reason_but_in_app_notification_keeps_it(
     )
 
     assert len(notifications) == 1
-    assert reason in notifications[0]["body"]
+    assert "评价含敏感内容" in notifications[0]["body"]
+    assert "secret-value" not in notifications[0]["body"]
     assert "查看详情：" not in notifications[0]["body"]
     assert notifications[0]["metadata"]["action_path"] == ("/plugin-workbench?artifact=artifact-1")
     assert notifications[0]["metadata"]["action_label"] == "插件审查工作台"
@@ -218,7 +219,8 @@ def test_malware_alert_notifies_author_and_admin_without_putting_scan_code_in_em
     )
 
     assert {item["user_id"] for item in notifications} == {"owner-1", "admin-1"}
-    assert all("malware_infected" in item["body"] for item in notifications)
+    assert all("恶意软件扫描命中高危规则" in item["body"] for item in notifications)
+    assert all("malware_infected" not in item["body"] for item in notifications)
     assert len(sent) == 2
     assert all("malware_infected" not in message["content"] for message in sent)
     assert all("main.py" not in message["content"] for message in sent)

@@ -169,6 +169,9 @@ def _retry_needs_precheck(
     if not succeeded_prechecks:
         return True
     latest_precheck = succeeded_prechecks[-1]
+    if (latest_precheck.get("raw_result") or {}).get("runtime_selection"):
+        # A new manual attempt must bind the current probe image and release index.
+        return True
     if str(latest_precheck.get("ruleset_version") or "") != PRECHECK_RULESET_VERSION:
         return True
     if str(latest_precheck.get("policy_version_id") or "") != str(

@@ -93,9 +93,46 @@ describe("ReviewSummaryPanel", () => {
 
     expect(wrapper.text()).toContain("自动审查建议");
     expect(wrapper.text()).toContain("structured-llm llm-v1");
-    expect(wrapper.text()).toContain("manual_review");
-    expect(wrapper.text()).toContain("finding_requires_manual_review");
+    expect(wrapper.text()).toContain("转人工复核");
+    expect(wrapper.text()).toContain("有待核实的风险");
     expect(wrapper.text()).not.toContain("绝对安全");
+  });
+
+  it("keeps high OCR findings visible and separates review diagnostics from suggestions", () => {
+    const detail = detailFixture();
+    const run = detail.runs[0]!;
+    run.type = "ocr_deep_review";
+    run.coverage = { reviewed_files: 7, expected_files: 8 };
+    run.diagnostics = {
+      max_tokens_budget: 100000,
+      diagnostic_reasons: ["dynamic_import:main.py:42"],
+      cleanup: false,
+    };
+    detail.findings.push({ ...detail.findings[0]!, id: "medium", severity: "medium" });
+    const wrapper = mount(ReviewSummaryPanel, { props: { detail, loading: false } });
+    expect(wrapper.get(".advisory-findings").findAll("article")).toHaveLength(1);
+    expect(wrapper.get(".findings-card .finding-item").text()).toContain("高风险");
+    expect(wrapper.get(".run-diagnostics").text()).toContain("动态导入:main.py:42");
+    expect(wrapper.get(".run-diagnostics").text()).toContain("清理状态：失败");
+    expect(wrapper.get(".run-diagnostics").text()).toContain("7 / 8");
+  });
+  it("keeps manual findings expanded even when the finding is advisory", () => {
+    const detail = detailFixture();
+    detail.artifact.review_coverage = {
+      routing: {
+        route: "manual_review",
+        finding_summary: { manual_count: 1 },
+      },
+    };
+    detail.runs[0]!.type = "static";
+    detail.runs[0]!.label = "确定性检查";
+    detail.findings[0]!.severity = "medium";
+    detail.findings[0]!.source = "static";
+    detail.findings[0]!.deterministic = false;
+    detail.findings[0]!.advisory = true;
+    const wrapper = mount(ReviewSummaryPanel, { props: { detail, loading: false } });
+    expect(wrapper.find(".advisory-findings").exists()).toBe(false);
+    expect(wrapper.get(".finding-item").text()).toContain("中风险");
   });
 
   it("places description and author last and shows one purpose above all findings", async () => {
@@ -122,9 +159,18 @@ describe("ReviewSummaryPanel", () => {
     const card = wrapper.get(".findings-card");
     expect(card.findAll("details, article").map((item) => item.element.tagName)).toEqual([
       "DETAILS",
+      "DETAILS",
       "ARTICLE",
       "ARTICLE",
     ]);
+    const advisory = card.get(".advisory-findings");
+    expect(advisory.get("summary").text()).toContain("非阻断建议（2 条");
+    expect(advisory.attributes("open")).toBeUndefined();
+    await advisory.get("summary").trigger("click");
+    expect(advisory.attributes("open")).toBeDefined();
+    expect(advisory.findAll("article")).toHaveLength(2);
+    await advisory.get("summary").trigger("click");
+    expect(advisory.attributes("open")).toBeUndefined();
     const purpose = card.get("details");
     const toggle = purpose.get("summary");
     expect(toggle.text()).toBe("插件用途");

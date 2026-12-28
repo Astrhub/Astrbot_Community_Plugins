@@ -88,11 +88,25 @@ describe("artifact schemas", () => {
         policy_compatible: true,
         incompatible_stages: [],
       },
-      runs: [],
+      runs: [
+        {
+          id: "run-decision",
+          artifact_id: "artifact-1",
+          type: "decision_model",
+          status: "failed",
+          attempt: 1,
+          advisory: true,
+          label: "自动审查建议",
+          coverage: { outcome: "degraded" },
+          diagnostics: { error_type: "invalid_response" },
+          created_at: "2026-07-10T00:01:00Z",
+        },
+      ],
       findings: [],
       decisions: [],
     };
     expect(parseArtifactDetail(detail)?.external_review?.queue_position).toBe(2);
+    expect(parseArtifactDetail(detail)?.runs[0]?.diagnostics?.error_type).toBe("invalid_response");
 
     const rereview = parseAuthorRereviewResult({
       outcome: "new_candidate",

@@ -107,7 +107,12 @@ def test_unavailable_lowest_is_not_replaced_by_a_supported_release():
         == "4.0.post1"
     )
     assert select_runtime(CONFIG, {}, DIGEST, None)["error"] == "pypi_directory_unavailable"
-    assert select_runtime(CONFIG, {}, DIGEST, INDEX)["reason"] == "baseline"
+    newer = ReleaseIndex((*INDEX.versions, Version("4.30.5")), "2", "d" * 64)
+    selected = select_runtime(CONFIG, {}, DIGEST, newer)
+    assert selected["reason"] == "latest"
+    assert selected["target"]["astrbot_version"] == "4.30.5"
+    empty = ReleaseIndex((), "3", "e" * 64)
+    assert select_runtime(CONFIG, {}, DIGEST, empty)["error"] == "no_stable_release"
 
 
 def test_pypi_directory_coalesces_requests_and_filters_files(monkeypatch):

@@ -355,6 +355,14 @@ def test_retry_rejects_active_external_request_and_incompatible_policy_and_enque
         assert active_jobs[0]["payload"]["tool_version"] == DIFF_TOOL_VERSION
         assert repo.artifacts[aid]["review_status"] == "scanning"
 
+        repo.runs[current_precheck["id"]]["raw_result"] = {
+            "runtime_selection": {"image_digest": "sha256:" + "a" * 64}
+        }
+        repo.artifacts[aid]["review_status"] = "pending_review"
+        await repo.review_action(aid, **args, idempotency_key="retry-refresh-runtime")
+        assert repo.runs[current_precheck["id"]]["superseded_at"]
+        assert [j["type"] for j in await repo.list_artifact_jobs(aid)] == ["precheck"]
+
     asyncio.run(scenario())
 
 

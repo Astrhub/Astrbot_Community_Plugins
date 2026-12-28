@@ -1199,7 +1199,7 @@ paths:
       security: [{ cookieAuth: [] }]
       parameters: [{ $ref: "#/components/parameters/ArtifactId" }]
       responses:
-        "200": { description: 结构化审查详情（不含完整源码） }
+        "200": { description: "结构化审查详情；仅管理员可见 runs[].diagnostics 中的脱敏诊断，不含完整源码或模型原文" }
         "403": { description: 非主号、非管理员且无覆盖该插件的有效协作授权 }
   /v1/artifacts/{artifact_id}/runs:
     get:

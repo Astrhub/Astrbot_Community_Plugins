@@ -580,7 +580,7 @@ def build_artifact_router(
         service = _require_service(request)
         user = await _require_user(request)
         artifact = await _visible_artifact(service, artifact_id, user)
-        return await service.artifact_detail(artifact)
+        return await service.artifact_detail(artifact, include_diagnostics=is_admin(user))
 
     @router.get(
         "/v1/artifacts/{artifact_id}/runs",
@@ -594,7 +594,7 @@ def build_artifact_router(
         await _visible_artifact(service, artifact_id, user)
         return {
             "items": [
-                public_review_run(run)
+                public_review_run(run, include_diagnostics=is_admin(user))
                 for run in await service.repository.list_review_runs(
                     artifact_id, include_shadow=True
                 )
