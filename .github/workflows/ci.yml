@@ -256,6 +256,7 @@ jobs:
           PORT: "8787"
           WEB_URL: http://127.0.0.1:4174
           CORS_ORIGIN: http://127.0.0.1:4174
+        working-directory: apps/api
         run: |
           set -euo pipefail
           state_dir="$RUNNER_TEMP/market-browser-state"
