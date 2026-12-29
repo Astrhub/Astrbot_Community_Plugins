@@ -7,26 +7,30 @@ import base64
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 
 from app import github_app as github
 from app import main
+from app.artifacts.author_rereview_store import Consent, _locked_target
+from app.artifacts.github_source import GithubSourceClient
 from app.artifacts.models import ArtifactStateError
 from app.artifacts.review_source import ReviewSource
 from app.artifacts.service import ArtifactService
+from app.artifacts.storage import LocalArtifactStorage
 from app.auth import (
     PluginManagementAccess,
     has_active_plugin_management_grant,
     resolve_plugin_management_access,
 )
 from app.cdn import CdnSubscriptions, process_cdn_reviews, verify_subscription
-from app.config import load_settings
+from app.config import Settings, load_settings
 from app.github_authorization import (
     GithubRepositoryAccess,
     require_plugin_repository_access,
@@ -39,15 +43,14 @@ from app.plugin_grant_store import MemoryPluginGrantStore
 from app.store import InMemoryMarketStore, LocalFileMarketStore, PgRedisMarketStore
 from github_access_helpers import install_github_access_double
 from test_artifact_pipeline import plugin_zip
+from test_author_rereview_postgres import market
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from test_github_app_authorization import app_settings, install, request_for
+from test_github_app_authorization import app_settings, install
 from test_github_app_authorization import Github as AppGithub
 from test_github_authorization import repo as github_repo
 from test_github_authorization import settings as oauth_settings
 from tests.support.http import mock_http
-
-pytestmark = pytest.mark.unit
 
 GRANTS = "/v1/me/plugin-grants"
 
@@ -60,6 +63,13 @@ def private_key() -> str:
         serialization.PrivateFormat.PKCS8,
         serialization.NoEncryption(),
     ).decode()
+
+
+def _error_code(detail: object) -> str:
+    assert isinstance(detail, dict)
+    code = detail["code"]
+    assert isinstance(code, str)
+    return code
 
 
 def _make_store(kind: str, tmp_path, name: str = "market.json"):
@@ -83,6 +93,7 @@ def _register(owner: dict, store, name: str = "astrbot_plugin_demo", login: str 
     )
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("kind", ["memory", "local"])
 def test_store_grant_lifecycle_persistence_rollback_and_transfer(tmp_path, kind):
     store = _make_store(kind, tmp_path)
@@ -96,15 +107,15 @@ def test_store_grant_lifecycle_persistence_rollback_and_transfer(tmp_path, kind)
     with pytest.raises(HTTPException) as self_invite:
         store.create_plugin_management_grant(alice["id"], alice["id"], "all_future", [])
     assert self_invite.value.status_code == 400
-    assert self_invite.value.detail["code"] == "plugin_grant_self_invite"
+    assert _error_code(self_invite.value.detail) == "plugin_grant_self_invite"
 
     with pytest.raises(HTTPException) as empty_selected:
         store.create_plugin_management_grant(alice["id"], bob["id"], "selected", [])
-    assert empty_selected.value.detail["code"] == "plugin_grant_plugins_required"
+    assert _error_code(empty_selected.value.detail) == "plugin_grant_plugins_required"
 
     with pytest.raises(HTTPException) as foreign_plugin:
         store.create_plugin_management_grant(alice["id"], bob["id"], "selected", [p3["id"]])
-    assert foreign_plugin.value.detail["code"] == "plugin_grant_invalid_plugins"
+    assert _error_code(foreign_plugin.value.detail) == "plugin_grant_invalid_plugins"
 
     grant = store.create_plugin_management_grant(
         alice["id"], bob["id"], "selected", [p1["id"]], note="帮忙维护"
@@ -120,7 +131,7 @@ def test_store_grant_lifecycle_persistence_rollback_and_transfer(tmp_path, kind)
     with pytest.raises(HTTPException) as duplicate:
         store.create_plugin_management_grant(alice["id"], bob["id"], "all_future", [])
     assert duplicate.value.status_code == 409
-    assert duplicate.value.detail["code"] == "plugin_grant_conflict"
+    assert _error_code(duplicate.value.detail) == "plugin_grant_conflict"
 
     updated = store.update_plugin_management_grant(
         grant["id"], alice["id"], scope="selected", plugin_ids=[p1["id"], p2["id"], p1["id"]]
@@ -144,13 +155,13 @@ def test_store_grant_lifecycle_persistence_rollback_and_transfer(tmp_path, kind)
     assert all(item["management_role"] == "collaborator" for item in delegated)
 
     if kind == "local":
+        assert isinstance(store, LocalFileMarketStore)
         store.close()
         reloaded = LocalFileMarketStore(tmp_path / "market.json")
         reloaded.connect()
         persisted = reloaded.get_plugin_management_grant(grant["id"])
         assert persisted is not None and persisted["status"] == "active"
         assert persisted["plugin_ids"] == [p1["id"], p2["id"]]
-        original_save = reloaded._save_locked
         pending = reloaded.create_plugin_management_grant(
             alice["id"], carol["id"], "all_future", []
         )
@@ -158,11 +169,12 @@ def test_store_grant_lifecycle_persistence_rollback_and_transfer(tmp_path, kind)
         def failing_save() -> None:
             raise OSError("disk full")
 
-        reloaded._save_locked = failing_save  # type: ignore[method-assign]
-        with pytest.raises(OSError, match="disk full"):
-            reloaded.revoke_plugin_management_grant(pending["id"], alice["id"])
-        reloaded._save_locked = original_save
-        assert reloaded.get_plugin_management_grant(pending["id"])["status"] == "pending"
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(reloaded, "_save_locked", failing_save)
+            with pytest.raises(OSError, match="disk full"):
+                reloaded.revoke_plugin_management_grant(pending["id"], alice["id"])
+        rolled_back = reloaded.get_plugin_management_grant(pending["id"])
+        assert rolled_back is not None and rolled_back["status"] == "pending"
         reloaded.close()
 
     future_plugin = _register(alice, store, "astrbot_plugin_future")
@@ -196,17 +208,20 @@ def test_store_grant_lifecycle_persistence_rollback_and_transfer(tmp_path, kind)
     expired = store.create_plugin_management_grant(
         alice["id"], bob["id"], "all_future", [], expires_at=expired_at
     )
-    assert store.get_plugin_management_grant(expired["id"])["status"] == "expired"
+    expired_grant = store.get_plugin_management_grant(expired["id"])
+    assert expired_grant is not None and expired_grant["status"] == "expired"
     with pytest.raises(HTTPException) as accept_expired:
         store.accept_plugin_management_grant(expired["id"], bob["id"])
     assert accept_expired.value.status_code == 409
-    assert accept_expired.value.detail["code"] == "plugin_grant_expired"
+    assert _error_code(accept_expired.value.detail) == "plugin_grant_expired"
 
     replacement = store.create_plugin_management_grant(
         alice["id"], bob["id"], "selected", [p1["id"]]
     )
     store.accept_plugin_management_grant(replacement["id"], bob["id"])
-    store.get_plugin(p1["id"])["owner_user_id"] = carol["id"]
+    transferred = store.get_plugin(p1["id"])
+    assert transferred is not None
+    transferred["owner_user_id"] = carol["id"]
     assert store.find_active_plugin_management_grant(bob["id"], plugin_id=p1["id"]) is None
     assert store.list_delegated_plugins_for_user(bob["id"]) == []
 
@@ -216,6 +231,7 @@ def test_store_grant_lifecycle_persistence_rollback_and_transfer(tmp_path, kind)
     assert store.get_plugin_management_grant(replacement["id"]) is None
 
 
+@pytest.mark.unit
 def test_postgres_grant_helpers_do_not_shadow_memory_store_methods() -> None:
     private_pg = {
         name
@@ -249,6 +265,25 @@ def _route_app(tmp_path, store=None, **overrides):
     market_store = store or InMemoryMarketStore()
     app = create_app(cfg, market_store)
     return app, market_store
+
+
+def _github_request(
+    store: InMemoryMarketStore,
+    cfg: Settings,
+    *,
+    transport: httpx.MockTransport | None = None,
+    repository: SimpleNamespace | None = None,
+    session_token: str = "",
+) -> Request:
+    app = FastAPI()
+    app.state.store = store
+    app.state.settings = cfg
+    app.state.github_app_transport = transport
+    app.state.artifact_runtime = SimpleNamespace(repository=repository, config=cfg.artifacts)
+    headers: list[tuple[bytes, bytes]] = []
+    if session_token:
+        headers.append((b"cookie", f"{cfg.session_cookie_name}={session_token}".encode()))
+    return Request({"type": "http", "app": app, "headers": headers})
 
 
 def _headers(login: str) -> dict[str, str]:
@@ -285,6 +320,7 @@ def _notifications(store, user_id: str) -> list[dict]:
     return store.list_notifications(user_id)
 
 
+@pytest.mark.unit
 def test_invitation_routes_lifecycle_notifications_and_openapi(tmp_path):
     app, store = _route_app(tmp_path)
     alice = store.upsert_github_user({"id": "alice", "login": "alice", "name": "Alice"})
@@ -430,6 +466,7 @@ def test_invitation_routes_lifecycle_notifications_and_openapi(tmp_path):
         assert client.get(GRANTS, headers=_headers("alice")).json()["outgoing"]
 
 
+@pytest.mark.unit
 def test_selected_grant_permission_matrix(tmp_path, monkeypatch):
     app, store = _route_app(tmp_path)
     _install_write_access_double(app, {"alice", "bob"})
@@ -548,6 +585,7 @@ def _app_transport_repos(*repos):
     return httpx.MockTransport(Remote())
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("use_app", [True, False])
 def test_pure_email_collaborator_all_future_submit_and_cdn_sources(tmp_path, private_key, use_app):
     base_cfg = oauth_settings(tmp_path)
@@ -582,20 +620,6 @@ def test_pure_email_collaborator_all_future_submit_and_cdn_sources(tmp_path, pri
         asyncio.run(install(store, alice, raw, [extra]))
         app.state.github_app_transport = _app_transport_repos(raw, extra)
     else:
-
-        async def seed_oauth() -> dict:
-            store.upsert_oauth_identity(
-                user_id=bob["id"],
-                provider="github",
-                instance_url="https://github.com",
-                provider_user_id="22",
-                provider_login="bob",
-            )
-            session = store.create_session(bob["id"])
-            await save_authorization(
-                store, cfg, session["token"], bob["id"], "22", "bob", "bob-oauth-token"
-            )
-            return session
 
         def oauth_handler(request: httpx.Request) -> httpx.Response:
             assert request.headers["authorization"] == "Bearer bob-oauth-token"
@@ -640,9 +664,29 @@ def test_pure_email_collaborator_all_future_submit_and_cdn_sources(tmp_path, pri
         }
     )
 
-    bob_session = asyncio.run(seed_oauth()) if not use_app else None
+    bob_session = None
+    if not use_app:
+        store.upsert_oauth_identity(
+            user_id=bob["id"],
+            provider="github",
+            instance_url="https://github.com",
+            provider_user_id="22",
+            provider_login="bob",
+        )
+        bob_session = store.create_session(bob["id"])
+        asyncio.run(
+            save_authorization(
+                store, cfg, bob_session["token"], bob["id"], "22", "bob", "bob-oauth-token"
+            )
+        )
+
     with TestClient(app) as client:
-        token = store.create_session(bob["id"])["token"] if use_app else bob_session["token"]
+        assert client.portal is not None
+        if use_app:
+            token = store.create_session(bob["id"])["token"]
+        else:
+            assert bob_session is not None
+            token = bob_session["token"]
         client.cookies.set(cfg.session_cookie_name, token)
         accepted = client.post(f"{GRANTS}/{grant['id']}/accept")
         assert accepted.status_code == 200
@@ -718,6 +762,7 @@ def test_pure_email_collaborator_all_future_submit_and_cdn_sources(tmp_path, pri
             assert whitelist.json()["code"] == "cdn_whitelist_admin_only"
 
         subscription = client.portal.call(CdnSubscriptions(store).get, plugin["id"])
+        assert subscription is not None
         proof = subscription["authorization"]
         assert proof["plugin_owner_user_id"] == alice["id"]
         if use_app:
@@ -725,6 +770,7 @@ def test_pure_email_collaborator_all_future_submit_and_cdn_sources(tmp_path, pri
             assert proof["acting_user_id"] == bob["id"]
             assert proof["verification_method"] == "github_app"
             binding = store.get_active_git_repository_binding(proof["repo"])
+            assert binding is not None
             assert binding["user_id"] == alice["id"]
         else:
             assert proof["user_id"] == bob["id"]
@@ -734,6 +780,7 @@ def test_pure_email_collaborator_all_future_submit_and_cdn_sources(tmp_path, pri
         assert [item["id"] for item in mine_after["delegated_items"]] == [plugin["id"]]
 
 
+@pytest.mark.unit
 def test_cdn_collaborator_oauth_revocation_blocks_review_and_publication(tmp_path):
     cfg = oauth_settings(tmp_path).with_updates(
         enable_dev_auth=True,
@@ -785,6 +832,7 @@ def test_cdn_collaborator_oauth_revocation_blocks_review_and_publication(tmp_pat
     )
 
     with TestClient(app) as client:
+        assert client.portal is not None
         service = app.state.artifact_runtime.service
         service.submit_review_source = AsyncMock(
             side_effect=AssertionError("Revoked grant must block CDN review")
@@ -811,6 +859,7 @@ def test_cdn_collaborator_oauth_revocation_blocks_review_and_publication(tmp_pat
 
         subscriptions = CdnSubscriptions(store)
         sub = client.portal.call(subscriptions.get, p1["id"])
+        assert sub is not None
         proof = sub["authorization"]
         assert proof["user_id"] == bob["id"]
         assert proof["management_grant_id"] == grant["id"]
@@ -825,15 +874,12 @@ def test_cdn_collaborator_oauth_revocation_blocks_review_and_publication(tmp_pat
         assert narrowed.status_code == 200
 
         async def checks() -> None:
+            plugin = store.get_plugin(p1["id"])
+            assert plugin is not None
             with pytest.raises(HTTPException) as denied_sub:
-                await verify_subscription(
-                    store,
-                    store.get_plugin(p1["id"]),
-                    sub,
-                    AsyncMock(),
-                )
+                await verify_subscription(store, plugin, sub, AsyncMock())
             assert denied_sub.value.status_code == 403
-            assert denied_sub.value.detail["code"] == "plugin_management_grant_revoked"
+            assert _error_code(denied_sub.value.detail) == "plugin_management_grant_revoked"
 
             artifact = {
                 "id": "artifact-revoked",
@@ -850,14 +896,15 @@ def test_cdn_collaborator_oauth_revocation_blocks_review_and_publication(tmp_pat
                 get_artifact=AsyncMock(return_value=artifact),
                 list_review_decisions=AsyncMock(return_value=[]),
             )
-            req = request_for(store, cfg, SimpleNamespace(transport=None), repository)
+            req = _github_request(store, cfg, repository=repository)
             with pytest.raises(HTTPException) as denied_pub:
                 await verify_publication_access(req, "artifact-revoked")
-            assert denied_pub.value.detail["code"] == "plugin_management_grant_revoked"
+            assert _error_code(denied_pub.value.detail) == "plugin_management_grant_revoked"
 
             count = await process_cdn_reviews(app, repository_loader=AsyncMock())
             assert count == 1
             blocked = await subscriptions.get(p1["id"])
+            assert blocked is not None
             assert blocked["state"] == "blocked"
             assert blocked["last_error_code"] == "plugin_management_grant_revoked"
 
@@ -870,6 +917,7 @@ def test_cdn_collaborator_oauth_revocation_blocks_review_and_publication(tmp_pat
         assert cdn_notice["metadata"]["plugin_ids"] == [p1["id"]]
 
 
+@pytest.mark.unit
 def test_cdn_owner_github_app_survives_collaborator_leave(tmp_path, private_key):
     cfg = app_settings(oauth_settings(tmp_path), private_key)
     store = InMemoryMarketStore()
@@ -882,10 +930,11 @@ def test_cdn_owner_github_app_survives_collaborator_leave(tmp_path, private_key)
     grant = store.create_plugin_management_grant(alice["id"], bob["id"], "all_future", [])
     store.accept_plugin_management_grant(grant["id"], bob["id"])
 
-    req = request_for(store, cfg, AppGithub(raw))
+    req = _github_request(store, cfg, transport=AppGithub(raw).transport)
 
     async def scenario() -> None:
         plugin = store.get_plugin(p1["id"])
+        assert plugin is not None
         proof = await require_plugin_repository_access(
             req, bob, plugin, PluginManagementAccess("collaborator", grant)
         )
@@ -896,12 +945,15 @@ def test_cdn_owner_github_app_survives_collaborator_leave(tmp_path, private_key)
         store.leave_plugin_management_grant(grant["id"], bob["id"])
 
         sub = await CdnSubscriptions(store).get(p1["id"])
+        assert sub is not None
+        plugin = store.get_plugin(p1["id"])
+        assert plugin is not None
         loader = AsyncMock(return_value=raw)
         actor, _ = await verify_subscription(
             store,
-            store.get_plugin(p1["id"]),
+            plugin,
             sub,
-            None,
+            loader,
             settings=cfg,
             github_app_transport=req.app.state.github_app_transport,
         )
@@ -942,7 +994,9 @@ def test_cdn_owner_github_app_survives_collaborator_leave(tmp_path, private_key)
             get_artifact=AsyncMock(return_value=artifact),
             list_review_decisions=AsyncMock(return_value=[decision]),
         )
-        pub_req = request_for(store, cfg, AppGithub(raw), repository)
+        pub_req = _github_request(
+            store, cfg, transport=AppGithub(raw).transport, repository=repository
+        )
         receipt = await verify_publication_access(
             pub_req, "a-delegated-app", site_repository_loader=AsyncMock(return_value=raw)
         )
@@ -951,6 +1005,7 @@ def test_cdn_owner_github_app_survives_collaborator_leave(tmp_path, private_key)
     asyncio.run(scenario())
 
 
+@pytest.mark.unit
 def test_collaborator_workbench_comments_supersedes_and_admin_self_approval(tmp_path):
     cfg = load_settings(
         {
@@ -970,6 +1025,7 @@ def test_collaborator_workbench_comments_supersedes_and_admin_self_approval(tmp_
     bob = store.upsert_github_user({"id": "bob", "login": "bob"})
     reviewer = store.upsert_github_user({"id": "reviewer", "login": "reviewer"})
     reviewer = store.update_user_role(reviewer["id"], "admin")
+    assert reviewer is not None
     p1 = _register(alice, store, "astrbot_plugin_demo")
     store.update_plugin_metadata(p1["id"], {"repo_version": "v1.0.0"})
     app = create_app(cfg, store)
@@ -978,6 +1034,7 @@ def test_collaborator_workbench_comments_supersedes_and_admin_self_approval(tmp_
     store.accept_plugin_management_grant(grant["id"], bob["id"])
 
     with TestClient(app) as client:
+        assert client.portal is not None
         repository = app.state.artifact_runtime.repository
         artifact = client.portal.call(
             repository.create_artifact,
@@ -1020,9 +1077,9 @@ def test_collaborator_workbench_comments_supersedes_and_admin_self_approval(tmp_
         )
         repository.artifacts[changed["id"]]["review_status"] = "changes_requested"
         service: ArtifactService = app.state.artifact_runtime.service
-        superseded = client.portal.call(
-            service._validated_supersedes, store.get_plugin(p1["id"]), bob, changed["id"]
-        )
+        plugin = store.get_plugin(p1["id"])
+        assert plugin is not None
+        superseded = client.portal.call(service._validated_supersedes, plugin, bob, changed["id"])
         assert superseded == changed["id"]
 
         # An admin who also collaborates on the plugin cannot approve it.
@@ -1132,6 +1189,7 @@ def test_collaborator_workbench_comments_supersedes_and_admin_self_approval(tmp_
         assert client.get("/v1/me/artifacts", headers=_headers("bob")).json()["items"] == []
 
 
+@pytest.mark.unit
 def test_collaborator_can_reply_to_review_comments_and_upload_versions(tmp_path):
     cfg = load_settings(
         {
@@ -1159,6 +1217,7 @@ def test_collaborator_can_reply_to_review_comments_and_upload_versions(tmp_path)
     store.accept_plugin_management_grant(grant["id"], bob["id"])
 
     with TestClient(app) as client:
+        assert client.portal is not None
         repository = app.state.artifact_runtime.repository
         storage = app.state.artifact_runtime.storage
         artifact = client.portal.call(
@@ -1249,10 +1308,9 @@ def test_collaborator_can_reply_to_review_comments_and_upload_versions(tmp_path)
         assert snapshot["repository_authorization"]["plugin_owner_user_id"] == alice["id"]
 
 
+@pytest.mark.unit
 def test_collaborator_media_proxy_rereview_consent_and_account_merge(tmp_path, private_key):
     from app.artifacts.author_rereview import _authorize
-    from app.artifacts.author_rereview_store import Consent
-    from test_github_app_authorization import Github as AppGithub
 
     cfg = load_settings(
         {
@@ -1338,8 +1396,7 @@ def test_collaborator_media_proxy_rereview_consent_and_account_merge(tmp_path, p
     )
     remote = AppGithub(raw)
     cfg_app = app_settings(cfg, private_key)
-    req = request_for(store, cfg_app, remote)
-    req.app.state.github_app_transport = remote.transport
+    req = _github_request(store, cfg_app, transport=remote.transport)
     snapshot, _ = asyncio.run(
         _authorize(
             req,
@@ -1358,6 +1415,7 @@ def test_collaborator_media_proxy_rereview_consent_and_account_merge(tmp_path, p
     assert store.get_plugin_management_grant(grant["id"]) is None
 
 
+@pytest.mark.unit
 def test_admin_collaborator_can_toggle_cdn_but_not_whitelist(tmp_path):
     from app.auth import can_configure_plugin_cdn_async
 
@@ -1366,6 +1424,7 @@ def test_admin_collaborator_can_toggle_cdn_but_not_whitelist(tmp_path):
     alice = store.upsert_github_user({"id": "alice", "login": "alice"})
     bob = store.upsert_github_user({"id": "bob", "login": "bob"})
     bob = store.update_user_role(bob["id"], "admin")
+    assert bob is not None
     plugin = _register(alice, store, "astrbot_plugin_demo")
     grant = store.create_plugin_management_grant(alice["id"], bob["id"], "selected", [plugin["id"]])
     store.accept_plugin_management_grant(grant["id"], bob["id"])
@@ -1389,7 +1448,10 @@ def test_admin_collaborator_can_toggle_cdn_but_not_whitelist(tmp_path):
         assert whitelist.json()["code"] == "cdn_whitelist_admin_only"
 
 
-def test_revoked_collaborator_artifacts_hidden_and_legacy_submitter_fallback():
+@pytest.mark.unit
+def test_revoked_collaborator_artifacts_hidden_and_legacy_submitter_fallback(
+    tmp_path: Path,
+) -> None:
     from app.artifacts.comments import _is_author
     from app.artifacts.repository import InMemoryArtifactRepository
     from app.artifacts.service import ArtifactServiceError
@@ -1401,9 +1463,6 @@ def test_revoked_collaborator_artifacts_hidden_and_legacy_submitter_fallback():
     grant = store.create_plugin_management_grant(alice["id"], bob["id"], "selected", [plugin["id"]])
     store.accept_plugin_management_grant(grant["id"], bob["id"])
     repository = InMemoryArtifactRepository(store)
-    service = ArtifactService(
-        repository=repository, storage=None, github=None, max_upload_bytes=100
-    )
 
     async def scenario() -> None:
         delegated = await repository.create_artifact(
@@ -1425,27 +1484,40 @@ def test_revoked_collaborator_artifacts_hidden_and_legacy_submitter_fallback():
         ]
         assert _is_author(bob, {"owner_user_id": alice["id"], "submitted_by": bob["id"]}) is False
         assert _is_author(bob, {"owner_user_id": "", "submitted_by": bob["id"]}) is True
-        store.get_plugin(plugin["id"])["owner_user_id"] = ""
-        legacy_plugin = {**plugin, "owner_user_id": ""}
-        assert (
-            await service._validated_supersedes(legacy_plugin, bob, delegated["id"])
-            == delegated["id"]
+        stored_plugin = store.get_plugin(plugin["id"])
+        assert stored_plugin is not None
+        service = ArtifactService(
+            repository=repository,
+            storage=LocalArtifactStorage(tmp_path, "https://cdn.example.test"),
+            github=GithubSourceClient(),
+            max_upload_bytes=100,
         )
-        store.get_plugin(plugin["id"])["owner_user_id"] = alice["id"]
+        try:
+            stored_plugin["owner_user_id"] = ""
+            legacy_plugin = {**plugin, "owner_user_id": ""}
+            assert (
+                await service._validated_supersedes(legacy_plugin, bob, delegated["id"])
+                == delegated["id"]
+            )
+            stored_plugin["owner_user_id"] = alice["id"]
 
-        store.revoke_plugin_management_grant(grant["id"], alice["id"])
-        assert await repository.list_user_artifacts(bob["id"], 50, 0) == []
-        assert _is_author(bob, {"owner_user_id": alice["id"], "submitted_by": bob["id"]}) is False
-        with pytest.raises(ArtifactServiceError) as forbidden:
-            await service._validated_supersedes(plugin, bob, delegated["id"])
-        assert forbidden.value.status_code == 403
+            store.revoke_plugin_management_grant(grant["id"], alice["id"])
+            assert await repository.list_user_artifacts(bob["id"], 50, 0) == []
+            assert (
+                _is_author(bob, {"owner_user_id": alice["id"], "submitted_by": bob["id"]}) is False
+            )
+            with pytest.raises(ArtifactServiceError) as forbidden:
+                await service._validated_supersedes(plugin, bob, delegated["id"])
+            assert forbidden.value.status_code == 403
+        finally:
+            await service.close()
 
     asyncio.run(scenario())
 
 
+@pytest.mark.unit
 def test_author_rereview_keeps_fresh_collaborator_binding_generation(tmp_path):
     from app.artifacts.author_rereview import _authorize
-    from app.artifacts.author_rereview_store import Consent
 
     cfg = oauth_settings(tmp_path)
     store = InMemoryMarketStore()
@@ -1505,8 +1577,7 @@ def test_author_rereview_keeps_fresh_collaborator_binding_generation(tmp_path):
             owner_user_id=alice["id"],
             grant_id=grant["id"],
         )
-        req = request_for(store, cfg, SimpleNamespace(transport=None))
-        req.cookies[cfg.session_cookie_name] = session["token"]
+        req = _github_request(store, cfg, session_token=session["token"])
         req.app.state.github_access_factory = lambda s, c, u, r: GithubRepositoryAccess(
             s,
             c,
@@ -1537,7 +1608,10 @@ def test_author_rereview_keeps_fresh_collaborator_binding_generation(tmp_path):
     asyncio.run(seed())
 
 
-def test_local_store_reads_skip_disk_write_unless_expired(tmp_path):
+@pytest.mark.unit
+def test_local_store_reads_skip_disk_write_unless_expired(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     path = tmp_path / "market.json"
     store = LocalFileMarketStore(path)
     store.connect()
@@ -1546,38 +1620,40 @@ def test_local_store_reads_skip_disk_write_unless_expired(tmp_path):
     store.create_plugin_management_grant(alice["id"], bob["id"], "all_future", [])
 
     writes = 0
-    original_save = store._save_locked
 
-    def counting_save() -> None:
+    def counting_save(target: LocalFileMarketStore) -> None:
         nonlocal writes
         writes += 1
-        original_save()
+        LocalFileMarketStore._save_locked(target)
 
-    store._save_locked = counting_save  # type: ignore[method-assign]
+    monkeypatch.setattr(store, "_save_locked", partial(counting_save, store))
     store.list_plugin_management_grants(bob["id"])
     assert writes == 0
     store.close()
     assert writes == 1
 
-    store._save_locked = original_save
     reloaded = LocalFileMarketStore(path)
     reloaded.connect()
     grant_id = next(iter(reloaded.state["pluginManagementGrants"]))
     reloaded.state["pluginManagementGrants"][grant_id]["expires_at"] = (
         (datetime.now(UTC) - timedelta(minutes=1)).isoformat().replace("+00:00", "Z")
     )
-    reloaded._save_locked = counting_save  # type: ignore[method-assign]
-    assert reloaded.get_plugin_management_grant(grant_id)["status"] == "expired"
+    monkeypatch.setattr(reloaded, "_save_locked", partial(counting_save, reloaded))
+    expired = reloaded.get_plugin_management_grant(grant_id)
+    assert expired is not None and expired["status"] == "expired"
     assert writes == 2
 
 
+@pytest.mark.unit
 def test_email_notification_names_admin_emergency_revoke_and_private_user_flags(tmp_path):
     app, store = _route_app(tmp_path)
     alice = store.upsert_github_user({"id": "alice", "login": "alice", "name": "Alice"})
     bob = store.create_email_user(username="bob", email="bob@example.test", password_hash="hash")
     bob = store.update_user_profile(bob["id"], {"github_name": "Bob Mail"})
+    assert bob is not None
     admin = store.upsert_github_user({"id": "admin", "login": "siteadmin", "name": "Site Admin"})
     admin = store.update_user_role(admin["id"], "admin")
+    assert admin is not None
 
     with TestClient(app) as client:
         created = client.post(
@@ -1616,6 +1692,7 @@ def test_email_notification_names_admin_emergency_revoke_and_private_user_flags(
         assert admin["role"] == "admin"
 
 
+@pytest.mark.unit
 def test_collaborator_with_own_github_app_falls_back_to_personal_oauth(tmp_path, private_key):
     cfg = app_settings(oauth_settings(tmp_path), private_key).with_updates(
         enable_dev_auth=True,
@@ -1672,6 +1749,7 @@ def test_collaborator_with_own_github_app_falls_back_to_personal_oauth(tmp_path,
     )
 
     with TestClient(app) as client:
+        assert client.portal is not None
         client.cookies.set(cfg.session_cookie_name, bob_session["token"])
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(
@@ -1692,6 +1770,7 @@ def test_collaborator_with_own_github_app_falls_back_to_personal_oauth(tmp_path,
             cdn_on = client.patch(f"/v1/plugins/{plugin['id']}/cdn", json={"enabled": True})
             assert cdn_on.status_code == 200, cdn_on.text
             sub = client.portal.call(CdnSubscriptions(store).get, plugin["id"])
+            assert sub is not None
             assert sub["authorization"]["auth_source"] == "oauth"
             assert sub["authorization"]["management_grant_id"] == grant["id"]
 
@@ -1710,13 +1789,14 @@ def test_collaborator_with_own_github_app_falls_back_to_personal_oauth(tmp_path,
             created = submitted.json()
             assert created["owner_user_id"] == alice["id"]
             created_sub = client.portal.call(CdnSubscriptions(store).get, created["id"])
+            assert created_sub is not None
             assert created_sub["authorization"]["auth_source"] == "oauth"
             assert created_sub["authorization"]["verification_method"] == "oauth"
             assert created_sub["authorization"]["management_grant_id"] == grant["id"]
 
 
+@pytest.mark.unit
 def test_rereview_consent_supports_collaborator_oauth_subscription_and_revocation():
-    from app.artifacts.author_rereview_store import Consent, _locked_target
     from app.artifacts.whitelist import matches_authorized_repository
     from app.plugin_grant_store import require_active_delegated_grant
 
@@ -1733,6 +1813,7 @@ def test_rereview_consent_supports_collaborator_oauth_subscription_and_revocatio
         },
     )
     plugin = store.get_plugin(plugin["id"])
+    assert plugin is not None
     grant = store.create_plugin_management_grant(alice["id"], bob["id"], "all_future", [])
     store.accept_plugin_management_grant(grant["id"], bob["id"])
 
@@ -1779,74 +1860,93 @@ def test_rereview_consent_supports_collaborator_oauth_subscription_and_revocatio
             },
             owner_user_id=alice["id"],
         )
-    assert missing_grant.value.detail["code"] == "cdn_authorization_required"
-
-    class RereviewDb:
-        def __init__(self) -> None:
-            self.grant_active = True
-            self.identity_args = None
-
-        async def fetchrow(self, sql: str, *args):
-            if "FROM plugin_artifacts a JOIN market_plugins p" in sql:
-                return {
-                    "id": "a1",
-                    "plugin_id": plugin["id"],
-                    "owner_user_id": alice["id"],
-                    "source_repo": plugin["repo"],
-                    "repo": plugin["repo"],
-                    "repo_provider": "github",
-                    "normalized_repo": plugin["normalized_repo"],
-                    "repo_external_id": "21",
-                    "cdn": {"cdn_enabled": True, "cdn_generation": 1},
-                }
-            if "FROM plugin_cdn_subscriptions" in sql:
-                return {
-                    "generation": 1,
-                    "state": "submitted",
-                    "authorization": oauth_proof,
-                }
-            if "FROM market_git_repository_bindings" in sql:
-                return {
-                    "user_id": alice["id"],
-                    "binding_generation": 3,
-                    "repo_external_id": "21",
-                    "owner_id": "1",
-                    "provider": "github",
-                    "verification_method": "oauth",
-                    "installation_id": "",
-                    "revoked_at": None,
-                    "repo_url": plugin["repo"],
-                }
-            return None
-
-        async def fetchval(self, sql: str, *args):
-            if "FROM plugin_management_grants" in sql:
-                return True if self.grant_active else None
-            if "FROM market_oauth_identities" in sql:
-                self.identity_args = args
-                return "identity-1"
-            return None
-
-        async def execute(self, sql: str, *args):
-            return "OK"
-
-    owner_proof = {
-        **oauth_proof,
-        "user_id": alice["id"],
-        "github_user_id": "1",
-        "binding_generation": 3,
-    }
-    db = RereviewDb()
-    asyncio.run(_locked_target(db, "a1", owner_consent, actor_proof=owner_proof))
-    assert db.identity_args == (alice["id"], "github", "https://github.com", "1")
-
-    db.grant_active = False
-    with pytest.raises(HTTPException) as revoked_lock:
-        asyncio.run(_locked_target(db, "a1", owner_consent, actor_proof=owner_proof))
-    assert revoked_lock.value.status_code == 403
-    assert revoked_lock.value.detail["code"] == "plugin_management_grant_revoked"
+    assert _error_code(missing_grant.value.detail) == "cdn_authorization_required"
 
     store.revoke_plugin_management_grant(grant["id"], alice["id"])
     with pytest.raises(HTTPException) as revoked_guard:
         asyncio.run(require_active_delegated_grant(store, plugin, oauth_proof))
-    assert revoked_guard.value.detail["code"] == "plugin_management_grant_revoked"
+    assert _error_code(revoked_guard.value.detail) == "plugin_management_grant_revoked"
+
+
+@pytest.mark.integration
+def test_locked_rereview_checks_owner_oauth_and_collaborator_subscription_grant(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        async with market(tmp_path) as m:
+            origin, target = await m.add()
+            artifact = await m.require_artifact(target)
+            plugin = await m.require_plugin(artifact["plugin_id"])
+            owner_id = plugin["owner_user_id"]
+            bob = await m.store.upsert_github_user({"id": "300", "login": "bob"})
+            grant = await m.store.create_plugin_management_grant(
+                owner_id, bob["id"], "all_future", []
+            )
+            await m.store.accept_plugin_management_grant(grant["id"], bob["id"])
+
+            # The subscription predates the owner's current repository binding.
+            seeded = await CdnSubscriptions(m.store).get(plugin["id"])
+            assert seeded is not None
+            owner_proof = {**seeded["authorization"], "verification_method": "oauth"}
+            collaborator_proof = {
+                **owner_proof,
+                "user_id": bob["id"],
+                "github_user_id": bob["github_id"],
+                "management_grant_id": grant["id"],
+            }
+            subscription = await m.db.fetchrow(
+                '''UPDATE plugin_cdn_subscriptions SET "authorization"=$2::jsonb
+                    WHERE plugin_id=$1 RETURNING generation, state, "authorization"''',
+                plugin["id"],
+                collaborator_proof,
+            )
+            assert subscription is not None
+            owner_consent = Consent.from_plugin(
+                plugin, owner_id, subscription, owner_user_id=owner_id
+            )
+            assert owner_consent.provider_user_id == bob["github_id"]
+
+            owner_proof["binding_generation"] = 3
+            await m.db.execute(
+                """UPDATE market_git_repository_bindings SET binding_generation=$3
+                    WHERE normalized_repo=$1 AND user_id=$2""",
+                origin.repo,
+                owner_id,
+                owner_proof["binding_generation"],
+            )
+
+            async with m.db.transaction():
+                locked = await _locked_target(m.db, target, owner_consent, actor_proof=owner_proof)
+                assert locked["id"] == target
+                assert locked["owner_user_id"] == owner_id
+
+            wrong_identity = {**owner_proof, "github_user_id": owner_consent.provider_user_id}
+            with pytest.raises(HTTPException) as mismatched_oauth:
+                async with m.db.transaction():
+                    await _locked_target(m.db, target, owner_consent, actor_proof=wrong_identity)
+            assert mismatched_oauth.value.status_code == 403
+            assert _error_code(mismatched_oauth.value.detail) == "oauth_binding_required"
+
+            # Roll back only the owner's OAuth revocation, keeping Bob's identity active.
+            with pytest.raises(HTTPException) as missing_owner_oauth:
+                async with m.db.transaction():
+                    await m.db.execute(
+                        """UPDATE market_oauth_identities SET revoked_at=now()
+                            WHERE user_id=$1 AND provider='github'
+                              AND instance_url='https://github.com'
+                              AND provider_user_id=$2""",
+                        owner_id,
+                        owner_proof["github_user_id"],
+                    )
+                    await _locked_target(m.db, target, owner_consent, actor_proof=owner_proof)
+            assert missing_owner_oauth.value.status_code == 403
+            assert _error_code(missing_owner_oauth.value.detail) == "oauth_binding_required"
+
+            await m.store.revoke_plugin_management_grant(grant["id"], owner_id)
+            with pytest.raises(HTTPException) as revoked_lock:
+                async with m.db.transaction():
+                    await _locked_target(m.db, target, owner_consent, actor_proof=owner_proof)
+            assert revoked_lock.value.status_code == 403
+            assert _error_code(revoked_lock.value.detail) == "plugin_management_grant_revoked"
+
+    asyncio.run(scenario())
