@@ -4000,6 +4000,29 @@ def _verified_category_suggestion(evidence: Any, suggested_category: str, confid
 
 
 class InMemoryAdvancedReviewRepositoryMixin:
+    _lock: Any
+    store: Any
+    artifacts: dict[str, dict[str, Any]]
+    files: dict[str, list[dict[str, Any]]]
+    runs: dict[str, dict[str, Any]]
+    findings: dict[str, list[dict[str, Any]]]
+    jobs: dict[str, dict[str, Any]]
+    decisions: dict[str, dict[str, Any]]
+    outbox: dict[str, dict[str, Any]]
+    policies: dict[str, dict[str, Any]]
+    policy_events: dict[str, dict[str, Any]]
+    worker_heartbeats: dict[tuple[str, str], dict[str, Any]]
+    diffs: dict[str, list[dict[str, Any]]]
+    dependency_edges: dict[str, list[dict[str, Any]]]
+    dispatches: dict[str, dict[str, Any]]
+    review_comments: dict[str, dict[str, Any]]
+    comment_events: dict[str, dict[str, Any]]
+    finding_events: dict[str, dict[str, Any]]
+    sboms: dict[str, dict[str, Any]]
+    external_review_requests: dict[str, dict[str, Any]]
+    external_review_reports: dict[tuple[str, int], dict[str, Any]]
+    replace_findings: Any
+
     def _memory_apply_category_suggestion(
         self,
         *,
