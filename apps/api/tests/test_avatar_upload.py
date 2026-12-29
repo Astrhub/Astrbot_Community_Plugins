@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import asyncio
 import io
-from collections.abc import Iterator
+from collections.abc import AsyncIterable, Iterator
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
+from typing import Never
+from unittest.mock import patch
 
 import httpx
 import pytest
-from fastapi import Request
+from anyio.from_thread import BlockingPortal
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 from PIL import Image
 
@@ -17,10 +20,12 @@ from app.avatar_routes import AVATAR_UPLOADS_PER_HOUR
 from app.avatar_upload import MAX_AVATAR_SOURCE_BYTES, normalize_avatar
 from app.config import load_settings
 from app.main import create_app
+from app.object_storage import StorageManager
 from app.object_storage.models import (
     ObjectStorageError,
     StorageObjectStatus,
     StoragePurpose,
+    StoredObject,
 )
 from app.store import InMemoryMarketStore
 from tests.support.accounts import fixture_password_hash
@@ -44,7 +49,9 @@ def _webp(width: int, height: int) -> bytes:
     return buffer.getvalue()
 
 
-def _make_app(tmp_path: Path, *, avatar_upload_enabled: bool = True):
+def _make_app(
+    tmp_path: Path, *, avatar_upload_enabled: bool = True
+) -> tuple[FastAPI, InMemoryMarketStore]:
     store = InMemoryMarketStore()
     store.create_internal_admin("owner", fixture_password_hash("password123"))
     store.create_internal_user("alice", fixture_password_hash("password123"))
@@ -82,8 +89,44 @@ def _bind_avatar_profile(client: TestClient, tmp_path: Path, profile_id: str = "
 
 def _upload(
     client: TestClient, content: bytes, *, name: str = "avatar.png", mime: str = "image/png"
-):
+) -> httpx.Response:
     return client.post("/v1/me/avatar", files={"file": (name, content, mime)})
+
+
+def _json_object(value: object) -> dict[str, object]:
+    assert isinstance(value, dict)
+    return value
+
+
+def _user_id(response: httpx.Response) -> str:
+    user_id = _json_object(response.json())["id"]
+    assert isinstance(user_id, str)
+    return user_id
+
+
+def _app(client: TestClient) -> FastAPI:
+    app = client.app
+    assert isinstance(app, FastAPI)
+    return app
+
+
+def _storage_context(
+    client: TestClient,
+) -> tuple[InMemoryMarketStore, StorageManager, BlockingPortal]:
+    app = _app(client)
+    store = app.state.store
+    storage = app.state.storage_manager
+    portal = client.portal
+    assert isinstance(store, InMemoryMarketStore)
+    assert isinstance(storage, StorageManager)
+    assert portal is not None
+    return store, storage, portal
+
+
+def _pixel(image: Image.Image, position: tuple[int, int]) -> tuple[int, ...]:
+    pixel = image.getpixel(position)
+    assert isinstance(pixel, tuple)
+    return pixel
 
 
 def test_normalize_avatar_orients_crops_strips_metadata_and_reencodes() -> None:
@@ -112,10 +155,14 @@ def test_normalize_avatar_orients_crops_strips_metadata_and_reencodes() -> None:
     # right half lands at the bottom-right of the 200x200 center crop. Skipping the rotation
     # would sample the red/blue halves side by side instead, so these probes pin it down.
     pixels = decoded.convert("RGB")
-    assert pixels.getpixel((50, 50))[0] > 200 and pixels.getpixel((50, 50))[2] < 60
-    assert pixels.getpixel((150, 50))[0] > 200 and pixels.getpixel((150, 50))[2] < 60
-    assert pixels.getpixel((50, 150))[0] > 200 and pixels.getpixel((50, 150))[2] < 60
-    assert pixels.getpixel((150, 150))[2] > 200 and pixels.getpixel((150, 150))[0] < 60
+    top_left = _pixel(pixels, (50, 50))
+    top_right = _pixel(pixels, (150, 50))
+    bottom_left = _pixel(pixels, (50, 150))
+    bottom_right = _pixel(pixels, (150, 150))
+    assert top_left[0] > 200 and top_left[2] < 60
+    assert top_right[0] > 200 and top_right[2] < 60
+    assert bottom_left[0] > 200 and bottom_left[2] < 60
+    assert bottom_right[2] > 200 and bottom_right[0] < 60
 
     large = normalize_avatar(_png(1024, 768))
     assert (large.width, large.height) == (512, 512)
@@ -143,8 +190,8 @@ def test_normalize_avatar_preserves_palette_transparency() -> None:
     result = normalize_avatar(buf.getvalue())
     decoded = Image.open(io.BytesIO(result.content))
     assert decoded.mode == "RGBA"
-    upper = decoded.convert("RGBA").getpixel((32, 8))
-    lower = decoded.convert("RGBA").getpixel((32, 56))
+    upper = _pixel(decoded.convert("RGBA"), (32, 8))
+    lower = _pixel(decoded.convert("RGBA"), (32, 56))
     assert upper[3] == 0
     assert lower[3] == 255 and lower[:3] == (255, 1, 0)
 
@@ -222,7 +269,7 @@ def test_upload_requires_login_and_feature_flag(tmp_path: Path) -> None:
         _login(client, "alice")
         disabled = _upload(client, _png(8, 8))
         assert disabled.status_code == 403
-        assert disabled.json()["code"] == "avatar_upload_disabled"
+        assert _json_object(disabled.json())["code"] == "avatar_upload_disabled"
         assert disabled.headers["cache-control"] == "private, no-store"
 
 
@@ -230,13 +277,13 @@ def test_upload_rejects_before_multipart_parsing_when_gated_or_oversized(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, avatar_client: TestClient
 ) -> None:
     client = avatar_client
-    app = client.app
+    app = _app(client)
 
     schema = app.openapi()["paths"]["/v1/me/avatar"]["post"]["requestBody"]["content"]
     assert "multipart/form-data" in schema
     assert schema["multipart/form-data"]["schema"]["properties"]["file"]["format"] == "binary"
 
-    def fail_form(*_args, **_kwargs):
+    def fail_form(*_args: object, **_kwargs: object) -> Never:
         raise AssertionError("multipart body must not be parsed before auth and size gates")
 
     monkeypatch.setattr(Request, "form", fail_form)
@@ -251,19 +298,19 @@ def test_upload_rejects_before_multipart_parsing_when_gated_or_oversized(
         headers={"Content-Length": str(MAX_AVATAR_SOURCE_BYTES + 1024 * 1024)},
     )
     assert oversized_declared.status_code == 413
-    assert oversized_declared.json()["code"] == "avatar_too_large"
+    assert _json_object(oversized_declared.json())["code"] == "avatar_too_large"
 
     disabled_app, _ = _make_app(tmp_path, avatar_upload_enabled=False)
     with TestClient(disabled_app) as disabled_client:
         _login(disabled_client, "alice")
         disabled = _upload(disabled_client, _png(8, 8))
     assert disabled.status_code == 403
-    assert disabled.json()["code"] == "avatar_upload_disabled"
+    assert _json_object(disabled.json())["code"] == "avatar_upload_disabled"
 
     monkeypatch.undo()
     missing_file = client.post("/v1/me/avatar", data={"note": "no-file"})
     assert missing_file.status_code == 422
-    assert missing_file.json()["code"] == "avatar_file_required"
+    assert _json_object(missing_file.json())["code"] == "avatar_file_required"
 
 
 def test_upload_returns_503_when_avatar_purpose_is_unbound(tmp_path: Path) -> None:
@@ -272,25 +319,26 @@ def test_upload_returns_503_when_avatar_purpose_is_unbound(tmp_path: Path) -> No
         _login(client, "alice")
         response = _upload(client, _png(8, 8))
         assert response.status_code == 503
-        assert response.json()["code"] == "avatar_storage_unbound"
+        assert _json_object(response.json())["code"] == "avatar_storage_unbound"
 
 
 def test_upload_persists_avatar_and_public_read_serves_webp(alice_client: TestClient) -> None:
     client = alice_client
-    app = client.app
-    store = app.state.store
+    store, storage, portal = _storage_context(client)
 
     response = _upload(client, _png(300, 120))
     assert response.status_code == 201, response.text
     assert response.headers["cache-control"] == "private, no-store"
-    body = response.json()
-    avatar = body["avatar"]
+    body = _json_object(response.json())
+    avatar = _json_object(body["avatar"])
     assert avatar["width"] == 120 and avatar["height"] == 120
     assert avatar["content_type"] == "image/webp"
-    assert avatar["url"].startswith("/v1/storage/public/")
+    avatar_url = avatar["url"]
+    assert isinstance(avatar_url, str)
+    assert avatar_url.startswith("/v1/storage/public/")
 
-    user = body["user"]
-    assert user["effective_avatar_url"] == avatar["url"]
+    user = _json_object(body["user"])
+    assert user["effective_avatar_url"] == avatar_url
     assert user["avatar_backend"] == "uploaded"
     for internal in (
         "uploaded_avatar_object_id",
@@ -300,7 +348,7 @@ def test_upload_persists_avatar_and_public_read_serves_webp(alice_client: TestCl
     ):
         assert internal not in user
 
-    public_request = client.build_request("GET", avatar["url"])
+    public_request = client.build_request("GET", avatar_url)
     public_request.headers.pop("cookie", None)
     public = client.send(public_request)
     assert public.status_code == 200
@@ -309,21 +357,24 @@ def test_upload_persists_avatar_and_public_read_serves_webp(alice_client: TestCl
     public_image = Image.open(io.BytesIO(public.content))
     assert public_image.size == (120, 120)
 
-    stored = store.get_user_by_id(user["id"])
+    user_id = user["id"]
+    assert isinstance(user_id, str)
+    stored = store.get_user_by_id(user_id)
+    assert stored is not None
     assert stored["uploaded_avatar_sha256"] == avatar["sha256"]
     assert stored["uploaded_avatar_profile_id"] == "avatars"
-    record = client.portal.call(
+    record = portal.call(
         partial(
-            app.state.storage_manager.repository.find_active_object,
+            storage.repository.find_active_object,
             profile_id="avatars",
-            namespace=f"users/{user['id']}",
+            namespace=f"users/{user_id}",
             key=f"{avatar['sha256']}.webp",
         )
     )
     assert record is not None and record.owner_type == "user_avatar"
 
-    me = client.get("/v1/me").json()
-    assert me["effective_avatar_url"] == avatar["url"]
+    me = _json_object(client.get("/v1/me").json())
+    assert me["effective_avatar_url"] == avatar_url
 
 
 def test_reuploading_identical_image_reuses_object_and_delete_falls_back(
@@ -332,21 +383,28 @@ def test_reuploading_identical_image_reuses_object_and_delete_falls_back(
     client = alice_client
 
     content = _png(90, 90)
-    first = _upload(client, content).json()
+    first = _json_object(_upload(client, content).json())
     second = _upload(client, content)
     assert second.status_code == 201
-    assert second.json()["user"]["uploaded_avatar_url"] == first["user"]["uploaded_avatar_url"]
-    assert second.json()["avatar"]["sha256"] == first["avatar"]["sha256"]
+    second_body = _json_object(second.json())
+    first_user = _json_object(first["user"])
+    second_user = _json_object(second_body["user"])
+    assert second_user["uploaded_avatar_url"] == first_user["uploaded_avatar_url"]
+    first_avatar = _json_object(first["avatar"])
+    second_avatar = _json_object(second_body["avatar"])
+    assert second_avatar["sha256"] == first_avatar["sha256"]
 
     removed = client.delete("/v1/me/avatar")
     assert removed.status_code == 200, removed.text
     assert removed.headers["cache-control"] == "private, no-store"
-    assert removed.json()["user"]["effective_avatar_url"] == ""
-    assert removed.json()["user"]["avatar_backend"] == "oauth"
+    removed_body = _json_object(removed.json())
+    removed_user = _json_object(removed_body["user"])
+    assert removed_user["effective_avatar_url"] == ""
+    assert removed_user["avatar_backend"] == "oauth"
 
     again = client.delete("/v1/me/avatar")
     assert again.status_code == 404
-    assert again.json()["code"] == "avatar_not_uploaded"
+    assert _json_object(again.json())["code"] == "avatar_not_uploaded"
 
 
 def test_upload_rejects_invalid_files_through_http(alice_client: TestClient) -> None:
@@ -354,7 +412,7 @@ def test_upload_rejects_invalid_files_through_http(alice_client: TestClient) -> 
 
     oversized = _upload(client, b"\x89PNG\r\n\x1a\n" + b"0" * (MAX_AVATAR_SOURCE_BYTES + 1))
     assert oversized.status_code == 413
-    assert oversized.json()["code"] == "avatar_too_large"
+    assert _json_object(oversized.json())["code"] == "avatar_too_large"
 
     declared = client.post(
         "/v1/me/avatar",
@@ -365,12 +423,12 @@ def test_upload_rejects_invalid_files_through_http(alice_client: TestClient) -> 
 
     fake_png = _upload(client, b"\x89PNG\r\n\x1a\n" + b"garbage" * 8)
     assert fake_png.status_code == 415
-    assert fake_png.json()["code"] == "avatar_decode_failed"
+    assert _json_object(fake_png.json())["code"] == "avatar_decode_failed"
 
     gif = _upload(client, b"GIF89a" + b"0" * 32, name="a.gif", mime="image/gif")
     assert gif.status_code == 415
 
-    me_after = client.get("/v1/me").json()
+    me_after = _json_object(client.get("/v1/me").json())
     assert me_after["uploaded_avatar_url"] == ""
 
 
@@ -389,41 +447,40 @@ def test_upload_rate_limit_counts_rejected_requests_too(alice_client: TestClient
     assert statuses == [201] * (AVATAR_UPLOADS_PER_HOUR - 1)
     limited = _upload(client, _webp(64, 64), name="over.webp", mime="image/webp")
     assert limited.status_code == 429
-    assert limited.json()["code"] == "avatar_upload_rate_limited"
-    assert limited.json()["retry_after"] == 3600
+    error = _json_object(limited.json())
+    assert error["code"] == "avatar_upload_rate_limited"
+    assert error["retry_after"] == 3600
 
 
 def test_storage_failure_leaves_user_untouched_and_cleans_pending(alice_client: TestClient) -> None:
     client = alice_client
-    app = client.app
-    store = app.state.store
+    store, storage, portal = _storage_context(client)
     alice = next(user for user in store.list_users() if user["internal_username"] == "alice")
-    driver = app.state.storage_manager.service.driver_for_purpose(StoragePurpose.AVATAR)
+    driver = storage.service.driver_for_purpose(StoragePurpose.AVATAR)
     original_driver_put = driver.put_object
     written_target: dict[str, str] = {}
 
-    async def write_then_fail(key: str, data: bytes, *, namespace: str = "", **kwargs):
+    async def write_then_fail(
+        key: str, data: bytes | AsyncIterable[bytes], *, namespace: str = "", **kwargs
+    ) -> Never:
         await original_driver_put(key, data, namespace=namespace, **kwargs)
         written_target["namespace"] = namespace
         written_target["key"] = key
         raise ObjectStorageError("imgbed_capability_check_failed", "simulated")
 
-    driver.put_object = write_then_fail  # type: ignore[method-assign]
-    try:
+    with patch.object(driver, "put_object", write_then_fail):
         response = _upload(client, _png(50, 50))
-    finally:
-        driver.put_object = original_driver_put  # type: ignore[method-assign]
     assert response.status_code == 503
-    assert response.json()["code"] == "imgbed_capability_check_failed"
+    assert _json_object(response.json())["code"] == "imgbed_capability_check_failed"
     alice_after = store.get_user_by_id(alice["id"])
     assert alice_after is not None and alice_after["uploaded_avatar_url"] == ""
     assert written_target
 
     async def assert_cleaned() -> None:
-        active = await app.state.storage_manager.repository.list_objects(
+        active = await storage.repository.list_objects(
             status=StorageObjectStatus.ACTIVE, purpose=StoragePurpose.AVATAR
         )
-        pending = await app.state.storage_manager.repository.list_objects(
+        pending = await storage.repository.list_objects(
             status=StorageObjectStatus.PENDING, purpose=StoragePurpose.AVATAR
         )
         stat = await driver.stat_object(
@@ -433,47 +490,45 @@ def test_storage_failure_leaves_user_untouched_and_cleans_pending(alice_client: 
         assert pending == []
         assert stat is None
 
-    client.portal.call(assert_cleaned)
+    portal.call(assert_cleaned)
 
 
 def test_storage_failure_on_reupload_preserves_existing_active_avatar(
     alice_client: TestClient,
 ) -> None:
     client = alice_client
-    app = client.app
-    store = app.state.store
-    user_id = client.get("/v1/me").json()["id"]
+    store, storage, portal = _storage_context(client)
+    user_id = _user_id(client.get("/v1/me"))
 
     payload = _png(52, 52)
     first = _upload(client, payload)
     assert first.status_code == 201, first.text
-    first_url = first.json()["avatar"]["url"]
-    first_sha = first.json()["avatar"]["sha256"]
+    first_body = _json_object(first.json())
+    first_avatar = _json_object(first_body["avatar"])
+    first_url = first_avatar["url"]
+    assert isinstance(first_url, str)
+    first_sha = first_avatar["sha256"]
 
-    service = app.state.storage_manager.service
-    original_put = service.put_object
+    service = storage.service
 
-    async def failing_put(*_args, **_kwargs):
+    async def failing_put(*_args: object, **_kwargs: object) -> Never:
         raise ObjectStorageError("imgbed_capability_check_failed", "transient outage")
 
-    service.put_object = failing_put  # type: ignore[method-assign]
-    try:
+    with patch.object(service, "put_object", failing_put):
         second = _upload(client, payload)
-    finally:
-        service.put_object = original_put  # type: ignore[method-assign]
     assert second.status_code == 503
-    assert second.json()["code"] == "imgbed_capability_check_failed"
+    assert _json_object(second.json())["code"] == "imgbed_capability_check_failed"
 
     async def assert_existing_preserved() -> None:
         driver = service.driver_for_purpose(StoragePurpose.AVATAR)
-        active = await app.state.storage_manager.repository.list_objects(
+        active = await storage.repository.list_objects(
             status=StorageObjectStatus.ACTIVE, purpose=StoragePurpose.AVATAR
         )
         stat = await driver.stat_object(f"{first_sha}.webp", namespace=f"users/{user_id}")
         assert len(active) == 1
         assert stat is not None
 
-    client.portal.call(assert_existing_preserved)
+    portal.call(assert_existing_preserved)
     stored_user = store.get_user_by_id(user_id)
     assert stored_user is not None and stored_user["uploaded_avatar_url"] == first_url
     client.cookies.clear()
@@ -484,33 +539,31 @@ def test_storage_failure_on_reupload_preserves_existing_active_avatar(
 
 def test_verification_failure_cleans_newly_created_orphan_object(alice_client: TestClient) -> None:
     client = alice_client
-    app = client.app
-    store = app.state.store
-    user_id = client.get("/v1/me").json()["id"]
-    driver = app.state.storage_manager.service.driver_for_purpose(StoragePurpose.AVATAR)
+    store, storage, portal = _storage_context(client)
+    user_id = _user_id(client.get("/v1/me"))
+    driver = storage.service.driver_for_purpose(StoragePurpose.AVATAR)
     original_driver_put = driver.put_object
     written_target: dict[str, str] = {}
 
-    async def mismatched_put(key: str, data: bytes, *, namespace: str = "", **kwargs):
+    async def mismatched_put(
+        key: str, data: bytes | AsyncIterable[bytes], *, namespace: str = "", **kwargs
+    ) -> StoredObject:
         stored = await original_driver_put(key, data, namespace=namespace, **kwargs)
         written_target["namespace"] = namespace
         written_target["key"] = key
         return replace(stored, size_bytes=stored.size_bytes + 1)
 
-    driver.put_object = mismatched_put  # type: ignore[method-assign]
-    try:
+    with patch.object(driver, "put_object", mismatched_put):
         response = _upload(client, _png(56, 56))
-    finally:
-        driver.put_object = original_driver_put  # type: ignore[method-assign]
     assert response.status_code == 503
-    assert response.json()["code"] == "avatar_verification_failed"
+    assert _json_object(response.json())["code"] == "avatar_verification_failed"
     assert written_target
 
     async def assert_orphan_discarded() -> None:
-        active = await app.state.storage_manager.repository.list_objects(
+        active = await storage.repository.list_objects(
             status=StorageObjectStatus.ACTIVE, purpose=StoragePurpose.AVATAR
         )
-        pending = await app.state.storage_manager.repository.list_objects(
+        pending = await storage.repository.list_objects(
             status=StorageObjectStatus.PENDING, purpose=StoragePurpose.AVATAR
         )
         stat = await driver.stat_object(
@@ -520,80 +573,71 @@ def test_verification_failure_cleans_newly_created_orphan_object(alice_client: T
         assert pending == []
         assert stat is None
 
-    client.portal.call(assert_orphan_discarded)
+    portal.call(assert_orphan_discarded)
     stored_user = store.get_user_by_id(user_id)
     assert stored_user is not None and stored_user["uploaded_avatar_url"] == ""
 
 
 def test_database_failure_removes_uploaded_object(alice_client: TestClient) -> None:
     client = alice_client
-    app = client.app
-    store = app.state.store
+    store, storage, portal = _storage_context(client)
 
     alice = next(user for user in store.list_users() if user["internal_username"] == "alice")
 
-    def failing_set(*_args, **_kwargs):
+    def failing_set(*_args: object, **_kwargs: object) -> Never:
         raise RuntimeError("database down")
 
-    store.set_user_uploaded_avatar = failing_set  # type: ignore[method-assign]
-    try:
+    with patch.object(store, "set_user_uploaded_avatar", failing_set):
         response = _upload(client, _png(40, 40))
-    finally:
-        del store.set_user_uploaded_avatar
     assert response.status_code == 503
-    assert response.json()["code"] == "avatar_persist_failed"
+    assert _json_object(response.json())["code"] == "avatar_persist_failed"
 
     async def assert_orphan_removed() -> None:
-        active = await app.state.storage_manager.repository.list_objects(
+        active = await storage.repository.list_objects(
             status=StorageObjectStatus.ACTIVE, purpose=StoragePurpose.AVATAR
         )
         assert active == []
-        deleted = await app.state.storage_manager.repository.list_objects(
+        deleted = await storage.repository.list_objects(
             status=StorageObjectStatus.DELETED, purpose=StoragePurpose.AVATAR
         )
         assert [record.owner_type for record in deleted] == ["user_avatar"]
-        driver = app.state.storage_manager.service.driver_for_purpose(StoragePurpose.AVATAR)
+        driver = storage.service.driver_for_purpose(StoragePurpose.AVATAR)
         stat = await driver.stat_object(deleted[0].key, namespace=deleted[0].namespace)
         assert stat is None
 
-    client.portal.call(assert_orphan_removed)
+    portal.call(assert_orphan_removed)
     alice_after = store.get_user_by_id(alice["id"])
     assert alice_after is not None and alice_after["uploaded_avatar_url"] == ""
 
 
 def test_reuploaded_same_content_keeps_existing_object(alice_client: TestClient) -> None:
     client = alice_client
-    app = client.app
-    store = app.state.store
+    store, storage, portal = _storage_context(client)
 
     # The second upload carries the same content: the storage layer reuses the object and the
     # cleanup guard must not delete what the user row still points at.
     _upload(client, _png(50, 50))
-    stale = store.get_user_by_id(client.get("/v1/me").json()["id"])
+    stale = store.get_user_by_id(_user_id(client.get("/v1/me")))
+    assert stale is not None
 
-    original_set = store.set_user_uploaded_avatar
-
-    def failing_set(*_args, **_kwargs):
+    def failing_set(*_args: object, **_kwargs: object) -> Never:
         raise RuntimeError("connection dropped")
 
-    store.set_user_uploaded_avatar = failing_set  # type: ignore[method-assign]
-    try:
+    with patch.object(store, "set_user_uploaded_avatar", failing_set):
         second = _upload(client, _png(50, 50))
-    finally:
-        store.set_user_uploaded_avatar = original_set  # type: ignore[method-assign]
     assert second.status_code == 503
-    assert second.json()["code"] == "avatar_persist_failed"
+    assert _json_object(second.json())["code"] == "avatar_persist_failed"
 
     async def assert_object_alive() -> None:
-        driver = app.state.storage_manager.service.driver_for_purpose(StoragePurpose.AVATAR)
-        active = await app.state.storage_manager.repository.list_objects(
+        driver = storage.service.driver_for_purpose(StoragePurpose.AVATAR)
+        active = await storage.repository.list_objects(
             status=StorageObjectStatus.ACTIVE, purpose=StoragePurpose.AVATAR
         )
         assert len(active) == 1
         stat = await driver.stat_object(active[0].key, namespace=active[0].namespace)
         assert stat is not None
 
-    client.portal.call(assert_object_alive)
+    portal.call(assert_object_alive)
     # The first avatar is still fully intact on the user row.
     stored_after = store.get_user_by_id(stale["id"])
     assert stored_after is not None
@@ -602,35 +646,31 @@ def test_reuploaded_same_content_keeps_existing_object(alice_client: TestClient)
 
 def test_ambiguous_commit_keeps_object(alice_client: TestClient) -> None:
     client = alice_client
-    app = client.app
-    store = app.state.store
-    user_id = client.get("/v1/me").json()["id"]
+    store, storage, portal = _storage_context(client)
+    user_id = _user_id(client.get("/v1/me"))
 
     # The database commit lands but its response is lost: the user already points at the new
     # object, so the cleanup guard must keep the remote object instead of deleting it.
     original_set = store.set_user_uploaded_avatar
 
-    def committing_set(*args, **kwargs):
-        original_set(*args, **kwargs)
+    def committing_set(user_id: str, **fields: str) -> Never:
+        original_set(user_id, **fields)
         raise RuntimeError("response lost")
 
-    store.set_user_uploaded_avatar = committing_set  # type: ignore[method-assign]
-    try:
+    with patch.object(store, "set_user_uploaded_avatar", committing_set):
         response = _upload(client, _png(44, 44))
-    finally:
-        store.set_user_uploaded_avatar = original_set  # type: ignore[method-assign]
     assert response.status_code == 503
 
     async def assert_kept() -> None:
-        active = await app.state.storage_manager.repository.list_objects(
+        active = await storage.repository.list_objects(
             status=StorageObjectStatus.ACTIVE, purpose=StoragePurpose.AVATAR
         )
         assert len(active) == 1
-        driver = app.state.storage_manager.service.driver_for_purpose(StoragePurpose.AVATAR)
+        driver = storage.service.driver_for_purpose(StoragePurpose.AVATAR)
         stat = await driver.stat_object(active[0].key, namespace=active[0].namespace)
         assert stat is not None
 
-    client.portal.call(assert_kept)
+    portal.call(assert_kept)
     stored_user = store.get_user_by_id(user_id)
     assert stored_user is not None and stored_user["uploaded_avatar_url"]
 
@@ -639,8 +679,7 @@ def test_concurrent_uploads_only_one_lands_and_other_reports_conflict(
     avatar_client: TestClient,
 ) -> None:
     client = avatar_client
-    app = client.app
-    store = app.state.store
+    store, storage, portal = _storage_context(client)
 
     loser_image = _png(70, 70, color=(200, 10, 10))
     winner_image = _png(70, 70, color=(1, 2, 3))
@@ -648,21 +687,20 @@ def test_concurrent_uploads_only_one_lands_and_other_reports_conflict(
     winner_sha = normalize_avatar(winner_image).sha256
 
     async def run_concurrent() -> tuple[httpx.Response, httpx.Response, str]:
-        service = app.state.storage_manager.service
+        service = storage.service
         original_put = service.put_object
         loser_stored = asyncio.Event()
         winner_committed = asyncio.Event()
 
-        async def coordinated_put(*args, **kwargs):
-            stored = await original_put(*args, **kwargs)
-            if kwargs.get("key") == f"{loser_sha}.webp":
+        async def coordinated_put(*, key: str, **kwargs) -> StoredObject:
+            stored = await original_put(key=key, **kwargs)
+            if key == f"{loser_sha}.webp":
                 loser_stored.set()
                 await winner_committed.wait()
             return stored
 
-        service.put_object = coordinated_put  # type: ignore[method-assign]
-        transport = httpx.ASGITransport(app=app)
-        try:
+        transport = httpx.ASGITransport(app=_app(client))
+        with patch.object(service, "put_object", coordinated_put):
             async with httpx.AsyncClient(
                 transport=transport, base_url="http://testserver"
             ) as async_client:
@@ -672,7 +710,7 @@ def test_concurrent_uploads_only_one_lands_and_other_reports_conflict(
                 )
                 assert login.status_code == 200, login.text
                 me = await async_client.get("/v1/me")
-                user_id = me.json()["id"]
+                user_id = _user_id(me)
 
                 async def run_loser() -> httpx.Response:
                     return await async_client.post(
@@ -692,26 +730,27 @@ def test_concurrent_uploads_only_one_lands_and_other_reports_conflict(
 
                 loser_resp, winner_resp = await asyncio.gather(run_loser(), run_winner())
                 return loser_resp, winner_resp, user_id
-        finally:
-            service.put_object = original_put  # type: ignore[method-assign]
 
-    loser_resp, winner_resp, user_id = client.portal.call(run_concurrent)
+    loser_resp, winner_resp, user_id = portal.call(run_concurrent)
     assert winner_resp.status_code == 201, winner_resp.text
     assert loser_resp.status_code == 409, loser_resp.text
-    assert loser_resp.json()["code"] == "avatar_upload_conflict"
+    assert _json_object(loser_resp.json())["code"] == "avatar_upload_conflict"
 
-    winner_url = winner_resp.json()["avatar"]["url"]
+    winner_body = _json_object(winner_resp.json())
+    winner_avatar = _json_object(winner_body["avatar"])
+    winner_url = winner_avatar["url"]
+    assert isinstance(winner_url, str)
     stored_user = store.get_user_by_id(user_id)
     assert stored_user is not None
     assert stored_user["uploaded_avatar_url"] == winner_url
     assert stored_user["uploaded_avatar_sha256"] == winner_sha
 
     async def assert_winner_kept_and_loser_removed() -> None:
-        driver = app.state.storage_manager.service.driver_for_purpose(StoragePurpose.AVATAR)
-        active = await app.state.storage_manager.repository.list_objects(
+        driver = storage.service.driver_for_purpose(StoragePurpose.AVATAR)
+        active = await storage.repository.list_objects(
             status=StorageObjectStatus.ACTIVE, purpose=StoragePurpose.AVATAR
         )
-        deleted = await app.state.storage_manager.repository.list_objects(
+        deleted = await storage.repository.list_objects(
             status=StorageObjectStatus.DELETED, purpose=StoragePurpose.AVATAR
         )
         winner_stat = await driver.stat_object(f"{winner_sha}.webp", namespace=f"users/{user_id}")
@@ -721,7 +760,7 @@ def test_concurrent_uploads_only_one_lands_and_other_reports_conflict(
         assert winner_stat is not None
         assert loser_stat is None
 
-    client.portal.call(assert_winner_kept_and_loser_removed)
+    portal.call(assert_winner_kept_and_loser_removed)
     public = client.get(winner_url)
     assert public.status_code == 200
     assert public.headers["content-type"] == "image/webp"
@@ -733,19 +772,22 @@ def test_profile_patch_rejects_avatar_url(tmp_path: Path) -> None:
         _login(client, "alice")
         response = client.patch("/v1/me/profile", json={"avatar_url": "https://evil.example/x.png"})
         assert response.status_code == 400
-        assert "avatar_url" in response.json()["error"]
+        error = _json_object(response.json())["error"]
+        assert isinstance(error, str)
+        assert "avatar_url" in error
         ok = client.patch("/v1/me/profile", json={"github_name": "Alice"})
         assert ok.status_code == 200
-    assert ok.json()["github_name"] == "Alice"
+    assert _json_object(ok.json())["github_name"] == "Alice"
 
 
 def test_merge_transfers_uploaded_avatar_when_target_has_none(alice_client: TestClient) -> None:
     client = alice_client
-    store = client.app.state.store
-    alice_id = client.get("/v1/me").json()["id"]
+    store, _, _ = _storage_context(client)
+    alice_id = _user_id(client.get("/v1/me"))
 
-    uploaded = _upload(client, _png(60, 60)).json()
-    assert uploaded["user"]["uploaded_avatar_url"]
+    uploaded = _json_object(_upload(client, _png(60, 60)).json())
+    uploaded_user = _json_object(uploaded["user"])
+    assert uploaded_user["uploaded_avatar_url"]
 
     bob = store.upsert_github_user(
         {
@@ -758,7 +800,7 @@ def test_merge_transfers_uploaded_avatar_when_target_has_none(alice_client: Test
     )
     merged = store.merge_user_into_user(alice_id, bob["id"])
     assert merged is not None
-    assert merged["uploaded_avatar_url"] == uploaded["user"]["uploaded_avatar_url"]
+    assert merged["uploaded_avatar_url"] == uploaded_user["uploaded_avatar_url"]
     assert merged["uploaded_avatar_object_id"]
     assert merged["uploaded_avatar_object_id"] != ""
     alice_after_merge = store.get_user_by_id(alice_id)
