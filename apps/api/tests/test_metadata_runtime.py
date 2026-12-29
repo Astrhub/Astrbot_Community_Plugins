@@ -12,6 +12,7 @@ import httpx
 import pytest
 from packaging.version import Version
 
+from app.artifacts import metadata_runtime
 from app.artifacts.archive import ArchivePrechecker
 from app.artifacts.diff import DIFF_TOOL_VERSION
 from app.artifacts.external_review_contract import ReviewReport, ReviewRequest
@@ -37,6 +38,9 @@ from app.config import load_settings
 from app.store import InMemoryMarketStore
 from test_artifact_orchestration import _external_settings
 from test_artifact_pipeline import byte_stream, plugin_zip
+from tests.support.http import mock_http
+
+pytestmark = pytest.mark.unit
 
 DIGEST = "sha256:" + "d" * 64
 CONFIG = MetadataRuntimePolicy(mode="minimum", astrbot="4.30.3", python="3.12")
@@ -134,10 +138,7 @@ def test_pypi_directory_coalesces_requests_and_filters_files(monkeypatch):
             headers={"X-PyPI-Last-Serial": "91"},
         )
 
-    client = httpx.AsyncClient
-    monkeypatch.setattr(
-        httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(reply), **kw)
-    )
+    mock_http(monkeypatch, metadata_runtime, reply)
 
     async def scenario():
         directory = ReleaseDirectory()

@@ -18,6 +18,8 @@ from test_artifact_whitelist_postgres import (
 )
 from test_git_providers import _make_plugin_zip
 
+pytestmark = pytest.mark.integration
+
 REVIEWER = {"id": "reviewer-1", "role": "admin"}
 
 

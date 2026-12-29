@@ -1,16 +1,16 @@
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import base64
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 from test_market import make_client
 
 from app.announcement_upload import MAX_ANNOUNCEMENT_MULTIPART_BYTES
-from app.auth import Role, hash_password
+from app.auth import Role
 from app.config import load_settings
 from app.main import create_app
 from app.object_storage.models import (
@@ -19,6 +19,9 @@ from app.object_storage.models import (
     StoragePurpose,
 )
 from app.store import InMemoryMarketStore, LocalFileMarketStore
+from tests.support.accounts import fixture_password_hash
+
+pytestmark = pytest.mark.unit
 
 PNG_1X1 = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
@@ -33,13 +36,19 @@ def _login(client: TestClient, username: str, password: str = "password123") -> 
     assert response.status_code == 200, response.text
 
 
-def test_core_admin_can_publish_edit_and_delete_announcements() -> None:
-    client = make_client()
+@pytest.fixture
+def announcement_client():
+    with make_client() as client:
+        yield client
+
+
+def test_core_admin_can_publish_edit_and_delete_announcements(announcement_client) -> None:
+    client = announcement_client
     store = client.app.state.store
-    store.create_internal_admin("owner", hash_password("password123"))
+    store.create_internal_admin("owner", fixture_password_hash("password123"))
     store.create_internal_user(
         "ordinary_user",
-        hash_password("password123"),
+        fixture_password_hash("password123"),
         role=Role.USER.value,
     )
     _login(client, "owner")
@@ -70,19 +79,21 @@ def test_core_admin_can_publish_edit_and_delete_announcements() -> None:
     assert stale_response.status_code == 409
     assert stale_response.headers["cache-control"] == "private, no-store"
 
-    public_response = TestClient(client.app).get("/v1/announcements")
+    admin_cookies = client.cookies
+    client.cookies = {}
+    public_response = client.get("/v1/announcements")
     assert public_response.status_code == 200
     assert public_response.headers["cache-control"] == "private, no-store"
     assert public_response.json()["items"][0]["body"] == updated["body"]
 
-    ordinary_client = TestClient(client.app)
-    _login(ordinary_client, "ordinary_user")
-    forbidden_edit = ordinary_client.patch(
+    _login(client, "ordinary_user")
+    forbidden_edit = client.patch(
         f"/v1/core/announcements/{created['id']}", json={"title": "越权修改"}
     )
     assert forbidden_edit.status_code == 403
-    forbidden_delete = ordinary_client.delete(f"/v1/core/announcements/{created['id']}")
+    forbidden_delete = client.delete(f"/v1/core/announcements/{created['id']}")
     assert forbidden_delete.status_code == 403
+    client.cookies = admin_cookies
 
     empty_update = client.patch(f"/v1/core/announcements/{created['id']}", json={})
     assert empty_update.status_code == 400
@@ -99,7 +110,7 @@ def test_local_file_store_persists_announcement_changes(tmp_path: Path) -> None:
     data_path = tmp_path / "market-state.json"
     store = LocalFileMarketStore(data_path)
     store.connect()
-    author = store.create_internal_admin("owner", hash_password("password123"))
+    author = store.create_internal_admin("owner", fixture_password_hash("password123"))
     created = store.publish_announcement("标题", "正文", author["id"])
 
     updated = store.update_announcement(created["id"], title="新标题", body="新正文")
@@ -122,12 +133,13 @@ def test_local_file_store_persists_announcement_changes(tmp_path: Path) -> None:
     assert deleted_check.list_announcements() == []
 
 
-def test_announcement_image_upload_validation_and_public_read(tmp_path: Path) -> None:
+@pytest.fixture
+def image_client(tmp_path: Path):
     store = InMemoryMarketStore()
-    store.create_internal_admin("owner", hash_password("password123"))
+    store.create_internal_admin("owner", fixture_password_hash("password123"))
     store.create_internal_user(
         "ordinary_user",
-        hash_password("password123"),
+        fixture_password_hash("password123"),
         role=Role.USER.value,
     )
     base_settings = load_settings()
@@ -141,7 +153,14 @@ def test_announcement_image_upload_validation_and_public_read(tmp_path: Path) ->
         ),
     )
     app = create_app(settings=settings, store=store)
-    client = TestClient(app)
+    with TestClient(app) as client:
+        yield client
+
+
+def test_announcement_image_upload_validation_and_public_read(tmp_path: Path, image_client) -> None:
+    client = image_client
+    app = client.app
+    settings = app.state.settings
     _login(client, "owner")
 
     # Avatar no longer inherits the plugin published profile; bind a dedicated test profile.
@@ -182,7 +201,9 @@ def test_announcement_image_upload_validation_and_public_read(tmp_path: Path) ->
     )
     assert repeated.status_code == 201, repeated.text
     assert repeated.json()["url"] == payload["url"]
-    public_response = TestClient(app).get(payload["url"])
+    public_request = client.build_request("GET", payload["url"])
+    public_request.headers.pop("cookie", None)
+    public_response = client.send(public_request)
     assert public_response.status_code == 200, public_response.text
     assert public_response.content == PNG_1X1
     assert public_response.headers["content-type"] == "image/png"
@@ -227,7 +248,7 @@ def test_announcement_image_upload_validation_and_public_read(tmp_path: Path) ->
         driver = app.state.storage_manager.service.driver_for_purpose(StoragePurpose.AVATAR)
         assert await driver.stat_object(failed_key, namespace="announcements") is None
 
-    asyncio.run(assert_failed_upload_removed())
+    client.portal.call(assert_failed_upload_removed)
     invalid = client.post(
         "/v1/core/announcements/images",
         files={"image": ("fake.png", b"not an image", "image/png")},
@@ -261,15 +282,15 @@ def test_announcement_image_upload_validation_and_public_read(tmp_path: Path) ->
         headers={"Origin": "https://untrusted.example"},
     )
     assert untrusted_origin.status_code == 403
-    unauthenticated = TestClient(app).post(
+    client.cookies.clear()
+    unauthenticated = client.post(
         "/v1/core/announcements/images",
         headers={"Content-Length": str(MAX_ANNOUNCEMENT_MULTIPART_BYTES + 1)},
     )
     assert unauthenticated.status_code == 401
 
-    ordinary_client = TestClient(app)
-    _login(ordinary_client, "ordinary_user")
-    forbidden = ordinary_client.post(
+    _login(client, "ordinary_user")
+    forbidden = client.post(
         "/v1/core/announcements/images",
         files={"image": ("pixel.png", PNG_1X1, "image/png")},
     )

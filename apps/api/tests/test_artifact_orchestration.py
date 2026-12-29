@@ -9,6 +9,8 @@ from typing import Any, cast
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+import pytest
+
 from app.artifacts import jobs as jobs_module
 from app.artifacts.archive import ArchivePrechecker
 from app.artifacts.diff import DIFF_TOOL_VERSION
@@ -33,6 +35,8 @@ from app.artifacts.stages import (
 from app.artifacts.storage import ArtifactStorage
 from app.config import ExternalReviewSettings, load_settings
 from app.store import InMemoryMarketStore
+
+pytestmark = pytest.mark.unit
 
 
 def _compatible_policy_payload(

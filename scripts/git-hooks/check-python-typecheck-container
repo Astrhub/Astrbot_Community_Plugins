@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT=$(git rev-parse --show-toplevel)
+PYTHON=${PYTHON:-/root/work/.venv/bin/python}
+
+if [[ ! -x "$PYTHON" ]]; then
+  echo "[typecheck] Python 工具环境不存在：$PYTHON" >&2
+  exit 1
+fi
+
+python_version=$($PYTHON -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
+if [[ "$python_version" == "3.11" ]]; then
+  exec "$PYTHON" -m basedpyright \
+    --project "$ROOT/apps/api/pyrightconfig.json" \
+    --pythonpath "$PYTHON"
+fi
+
+if ! command -v docker >/dev/null 2>&1; then
+  echo "[typecheck] 宿主 Python 为 $python_version，需要 Docker 执行 Python 3.11 严格类型检查" >&2
+  exit 1
+fi
+
+run_id="market-typecheck-$(date +%s)-$$"
+image="market-typecheck:$run_id"
+container="market-typecheck-$run_id"
+dockerfile=$(mktemp "${TMPDIR:-/tmp}/market-typecheck.XXXXXX.Dockerfile")
+
+cleanup() {
+  rc=$?
+  trap - EXIT
+  docker rm --force --volumes "$container" >/dev/null 2>&1 || true
+  docker image rm "$image" >/dev/null 2>&1 || true
+  rm -f "$dockerfile"
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM HUP
+trap 'exit 130' INT
+
+cat >"$dockerfile" <<'EOF'
+FROM ghcr.io/astral-sh/uv:0.9.7 AS uv
+FROM python:3.11-slim
+WORKDIR /workspace
+COPY --from=uv /uv /usr/local/bin/uv
+COPY apps/api/pyproject.toml apps/api/uv.lock ./apps/api/
+RUN uv sync --project apps/api --locked
+COPY apps/api/ ./apps/api/
+ENV PATH=/workspace/apps/api/.venv/bin:$PATH
+EOF
+
+docker build --progress plain --label "org.astrhub.market.typecheck=$run_id" \
+  --file "$dockerfile" --tag "$image" "$ROOT"
+docker run --init --name "$container" --label "org.astrhub.market.typecheck=$run_id" \
+  --network none --cpus=4 --memory=6g --memory-swap=6g --pids-limit=384 \
+  --cap-drop=ALL --security-opt no-new-privileges "$image" \
+  bash -ec '
+    cd /workspace/apps/api
+    python -m basedpyright \
+      --project pyrightconfig.json \
+      --pythonpath /workspace/apps/api/.venv/bin/python
+  '

@@ -4,9 +4,13 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import pytest
+
 from app.artifacts.notifications import ArtifactNotificationDispatcher
 from app.artifacts.repository import InMemoryArtifactRepository
 from app.config import load_settings
+
+pytestmark = pytest.mark.unit
 
 
 class ArtifactRepositoryStub:

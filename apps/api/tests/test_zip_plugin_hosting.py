@@ -28,6 +28,8 @@ from app.artifacts.jobs import ZIP_LOGO_MAX_BYTES, _extract_zip_assets
 from app.artifacts.storage import ArtifactStorageError, build_quarantine_key
 from tests.github_access_helpers import install_github_access_double
 
+pytestmark = pytest.mark.unit
+
 
 def _app(tmp_path, *, local=False, limit=5):
     settings = load_settings(

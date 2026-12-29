@@ -15,6 +15,9 @@ from app.auth import Role
 from app.config import load_settings
 from app.store import InMemoryMarketStore
 from tests.github_access_helpers import install_github_access_double
+from tests.support.http import use_async_client
+
+pytestmark = pytest.mark.unit
 
 RESERVED_RECORD_FIELDS = {
     "plugin_id",
@@ -154,7 +157,7 @@ def test_plugins_json_follows_astrbot_2026_06_27_schema_and_stable_md5(monkeypat
                 return FakeResponse(200, {"content": encoded})
             return FakeResponse(404, {})
 
-    monkeypatch.setattr(main_module.httpx, "AsyncClient", FakeAsyncClient)
+    use_async_client(monkeypatch, main_module, FakeAsyncClient)
 
     submitted = client.post(
         "/v1/plugins/submissions",
@@ -305,7 +308,7 @@ def test_github_sync_clears_removed_readme_changelog_logo_and_i18n(monkeypatch) 
                 return FakeResponse(200, {"content": base64.b64encode(raw).decode("ascii")})
             return FakeResponse(404, {})
 
-    monkeypatch.setattr(main_module.httpx, "AsyncClient", FakeAsyncClient)
+    use_async_client(monkeypatch, main_module, FakeAsyncClient)
 
     created = client.post(
         "/v1/plugins/submissions",
@@ -548,7 +551,7 @@ def test_github_sync_preserves_i18n_on_transient_errors_and_skips_deep_json(monk
                 )
             return FakeResponse(404, {})
 
-    monkeypatch.setattr(main_module.httpx, "AsyncClient", FakeAsyncClient)
+    use_async_client(monkeypatch, main_module, FakeAsyncClient)
 
     created = client.post(
         "/v1/plugins/submissions",
@@ -683,7 +686,7 @@ def test_github_sync_publishes_and_clears_plugin_credits(monkeypatch) -> None:
                 )
             return FakeResponse(404, {})
 
-    monkeypatch.setattr(main_module.httpx, "AsyncClient", FakeAsyncClient)
+    use_async_client(monkeypatch, main_module, FakeAsyncClient)
 
     submitted = client.post(
         "/v1/plugins/submissions",

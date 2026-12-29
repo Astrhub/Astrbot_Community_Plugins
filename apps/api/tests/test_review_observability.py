@@ -12,6 +12,8 @@ from app.artifacts.runtime import build_artifact_runtime
 from app.config import load_settings
 from app.store import InMemoryMarketStore
 
+pytestmark = pytest.mark.unit
+
 
 def runtime_policy() -> dict:
     return {

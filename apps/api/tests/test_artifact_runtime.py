@@ -13,6 +13,9 @@ from app.artifacts.runtime import build_artifact_runtime
 from app.config import load_settings
 from app.main import create_app
 from app.store import InMemoryMarketStore
+from test_object_storage_stage2 import FakeS3Client
+
+pytestmark = pytest.mark.unit
 
 
 def test_external_review_deployment_validation(tmp_path) -> None:
@@ -89,12 +92,12 @@ def test_s3_artifact_settings_fail_closed_without_required_values() -> None:
     assert "must-not-leak" not in str(status)
 
 
-def test_artifact_runtime_configures_runner_without_starting_worker_loop() -> None:
+def test_artifact_runtime_configures_runner_without_starting_worker_loop(tmp_path) -> None:
     settings = load_settings(
         {
             "ARTIFACTS_ENABLED": "true",
             "ARTIFACT_CDN_BASE_URL": "https://cdn.example.com",
-            "ARTIFACT_LOCAL_ROOT": "/tmp/artifacts",
+            "ARTIFACT_LOCAL_ROOT": str(tmp_path / "artifacts"),
             "DATABASE_URL": "postgresql://example.invalid/market",
         }
     )
@@ -105,15 +108,21 @@ def test_artifact_runtime_configures_runner_without_starting_worker_loop() -> No
     assert runtime.available is False
     assert runtime.generation == 0
 
-    asyncio.run(runtime.start(first_store))
-    runtime.rebind_store(second_store)
+    async def scenario() -> None:
+        try:
+            await runtime.start(first_store)
+            runtime.rebind_store(second_store)
 
-    assert runtime.store is second_store
-    assert runtime.generation == 2
-    assert runtime.started is True
-    assert runtime.job_runner is not None
-    assert runtime.public_status()["components_configured"] is True
-    assert runtime.public_status()["worker_ready"] is False
+            assert runtime.store is second_store
+            assert runtime.generation == 2
+            assert runtime.started is True
+            assert runtime.job_runner is not None
+            assert runtime.public_status()["components_configured"] is True
+            assert runtime.public_status()["worker_ready"] is False
+        finally:
+            await runtime.close()
+
+    asyncio.run(scenario())
 
 
 def test_health_reports_redacted_artifact_readiness() -> None:
@@ -148,6 +157,8 @@ def test_health_reports_redacted_artifact_readiness() -> None:
         }
     )
     app = create_app(settings=settings, store=InMemoryMarketStore())
+    s3 = FakeS3Client()
+    app.state.storage_manager._s3_client_factory = lambda _profile, _config: s3
 
     with TestClient(app) as client:
         payload = client.get("/health").json()

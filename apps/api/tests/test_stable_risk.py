@@ -18,6 +18,8 @@ from app.config import load_settings
 from app.main import create_app
 from app.store import InMemoryMarketStore
 
+pytestmark = pytest.mark.unit
+
 
 def test_llm_only_and_same_path_different_sha_do_not_revoke_stable(tmp_path: Path) -> None:
     async def scenario() -> tuple[list[str], str, str, int]:
@@ -489,7 +491,7 @@ def test_stable_risk_route_hides_feed_handles_failure_and_notifies_admins(
             )[0]
             return stable, candidate, finding
 
-        stable, candidate, finding = asyncio.run(seed())
+        stable, candidate, finding = client.portal.call(seed)
         path = f"/v1/admin/artifacts/{candidate['id']}/findings/{finding['id']}/stable-risk"
         payload = {
             "expected_version": 1,
@@ -511,7 +513,7 @@ def test_stable_risk_route_hides_feed_handles_failure_and_notifies_admins(
         assert response.json()["correlation"]["kind"] == "path_sha"
         plugin_key = f"{plugin['author']}/{plugin['name']}"
         assert plugin_key not in client.get("/plugins.json").json()
-        stored_stable = asyncio.run(repository.get_artifact(stable["id"]))
+        stored_stable = client.portal.call(repository.get_artifact, stable["id"])
         assert stored_stable and stored_stable["publication_status"] == "revoking"
         assert stored_stable["published_key"]
 
@@ -523,8 +525,8 @@ def test_stable_risk_route_hides_feed_handles_failure_and_notifies_admins(
             raise RuntimeError("origin unavailable")
 
         storage.revoke_published = fail_revoke
-        asyncio.run(app.state.artifact_runtime.job_runner.run_once())
-        failed = asyncio.run(repository.get_artifact(stable["id"]))
+        client.portal.call(app.state.artifact_runtime.job_runner.run_once)
+        failed = client.portal.call(repository.get_artifact, stable["id"])
         assert failed and failed["publication_status"] == "revoke_failed"
         assert plugin_key not in client.get("/plugins.json").json()
         storage.revoke_published = original_revoke

@@ -8,20 +8,15 @@ from typing import Any
 
 import asyncpg
 import pytest
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.artifacts.models import ArtifactStateError
 from app.artifacts.repository import PgArtifactRepository
 from app.config import load_settings
 from app.main import create_app
-from app.schema_migrations import apply_schema_migrations
-from app.store import SCHEMA_SQL, InMemoryMarketStore
-from test_advanced_artifact_postgres import (
-    PooledRepositoryStore,
-    _configure_json_codec,
-    database_url,
-)
+from app.store import InMemoryMarketStore
+from test_advanced_artifact_postgres import PooledRepositoryStore, _configure_json_codec
+from tests.support.services import isolated_database
 
 
 def _settings(tmp_path: Path) -> Any:
@@ -41,48 +36,6 @@ def _settings(tmp_path: Path) -> Any:
     )
 
 
-async def _start_pg(
-    url: str, app: FastAPI
-) -> tuple[asyncpg.Connection, asyncpg.Pool, str, PgArtifactRepository]:
-    control = await asyncpg.connect(url)
-    schema = f"owner_admin_{uuid.uuid4().hex}"
-    pool: asyncpg.Pool | None = None
-    try:
-        await control.execute(f'CREATE SCHEMA "{schema}"')
-        await control.execute(f'SET search_path TO "{schema}"')
-        await _configure_json_codec(control)
-        await control.execute(SCHEMA_SQL)
-        await apply_schema_migrations(control)
-        pool = await asyncpg.create_pool(
-            url,
-            min_size=2,
-            max_size=8,
-            server_settings={"search_path": schema},
-            init=_configure_json_codec,
-        )
-    except Exception:
-        if pool is not None:
-            await pool.close()
-        await control.close()
-        cleanup = await asyncpg.connect(url)
-        try:
-            await cleanup.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-        finally:
-            await cleanup.close()
-        raise
-    repo = PgArtifactRepository(PooledRepositoryStore(pool))
-    runtime = app.state.artifact_runtime
-    runtime.repository = repo
-    runtime.service.repository = repo
-    return control, pool, schema, repo
-
-
-async def _stop_pg(control: asyncpg.Connection, pool: asyncpg.Pool, schema: str) -> None:
-    await pool.close()
-    await control.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-    await control.close()
-
-
 class _Harness:
     def __init__(
         self,
@@ -90,15 +43,14 @@ class _Harness:
         client: TestClient,
         store: InMemoryMarketStore,
         repo: Any,
-        pg: tuple[asyncpg.Connection, asyncpg.Pool, str] | None,
+        pool: asyncpg.Pool | None,
     ) -> None:
         self.kind = kind
         self.client = client
         self.portal = client.portal
         self.store = store
         self.repo = repo
-        self.pg = pg
-        self.pool = pg[1] if pg is not None else None
+        self.pool = pool
         self.seq = 0
 
     def call(self, func: Any, /, *args: Any, **kwargs: Any) -> Any:
@@ -266,26 +218,35 @@ class _Harness:
         ]
 
 
-@pytest.fixture(params=["memory", "postgres"])
+@pytest.fixture(
+    params=[
+        pytest.param("memory", marks=pytest.mark.unit),
+        pytest.param("postgres", marks=pytest.mark.integration),
+    ]
+)
 def harness(request: pytest.FixtureRequest, tmp_path: Path) -> Any:
     kind = request.param
-    url = database_url() if kind == "postgres" else ""
     store = InMemoryMarketStore()
     app = create_app(settings=_settings(tmp_path), store=store)
     with TestClient(app) as client:
         assert client.portal is not None
-        pg = None
-        control = pool = schema = None
-        if kind == "postgres":
-            control, pool, schema, repo = client.portal.call(_start_pg, url, app)
-            pg = (control, pool, schema)
-        else:
-            repo = app.state.artifact_runtime.repository
-        try:
-            yield _Harness(kind, client, store, repo, pg)
-        finally:
-            if pg is not None:
-                client.portal.call(_stop_pg, control, pool, schema)
+        runtime = app.state.artifact_runtime
+        if kind == "memory":
+            yield _Harness(kind, client, store, runtime.repository, None)
+            return
+
+        portal = client.portal
+        with portal.wrap_async_context_manager(isolated_database()) as url:
+            pool = portal.call(
+                lambda: asyncpg.create_pool(url, min_size=2, max_size=8, init=_configure_json_codec)
+            )
+            try:
+                repo = PgArtifactRepository(PooledRepositoryStore(pool))
+                runtime.repository = repo
+                runtime.service.repository = repo
+                yield _Harness(kind, client, store, repo, pool)
+            finally:
+                portal.call(pool.close)
 
 
 def test_owner_approve_and_manual_review_rules_match(harness: _Harness) -> None:

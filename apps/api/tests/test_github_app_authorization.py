@@ -109,6 +109,7 @@ def email_user(store):
     )
 
 
+@pytest.mark.unit
 def test_app_only_pages_and_oauth_union(tmp_path, private_key):
     raw = repo()
     extras = [
@@ -174,6 +175,7 @@ def test_app_only_pages_and_oauth_union(tmp_path, private_key):
     asyncio.run(run())
 
 
+@pytest.mark.unit
 def test_submission_uses_app_first_and_never_borrows_oauth_for_an_app_check(tmp_path, private_key):
     async def run():
         raw = repo()
@@ -305,6 +307,7 @@ async def approved_app_case(tmp_path, private_key, *, cdn, policy=False):
 @pytest.mark.parametrize(
     "change", ["scope", "owner", "revoked", "binding", "reviewer", "hash", "source", "policy"]
 )
+@pytest.mark.unit
 def test_publication_rechecks_installation_and_saved_evidence(tmp_path, private_key, cdn, change):
     async def run():
         request, user, reviewer, remote, aid = await approved_app_case(
@@ -363,6 +366,7 @@ def test_publication_rechecks_installation_and_saved_evidence(tmp_path, private_
 
 @pytest.mark.parametrize("cdn", [False, True])
 @pytest.mark.parametrize("mismatch", ["market_owner", "installation"])
+@pytest.mark.unit
 def test_foreign_app_grant_cannot_configure_or_publish(tmp_path, private_key, cdn, mismatch):
     async def run():
         request, user, other, remote, aid = await approved_app_case(tmp_path, private_key, cdn=cdn)
@@ -426,6 +430,7 @@ def test_foreign_app_grant_cannot_configure_or_publish(tmp_path, private_key, cd
 
 
 @pytest.mark.parametrize("cdn", [False, True])
+@pytest.mark.unit
 def test_explicit_app_loader_replaces_only_the_upstream_read(tmp_path, private_key, cdn):
     async def run():
         request, user, reviewer, remote, aid = await approved_app_case(
@@ -477,6 +482,7 @@ def test_explicit_app_loader_replaces_only_the_upstream_read(tmp_path, private_k
 
 
 @pytest.mark.parametrize("revoke", [False, True])
+@pytest.mark.integration
 def test_author_rereview_and_review_claim_postgres(tmp_path, private_key, revoke):
     async def run():
         async with market(tmp_path) as m:

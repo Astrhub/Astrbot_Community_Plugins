@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import asyncio
 import hashlib
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.artifacts.diff import ArtifactDiffService, manifest_tree_sha256
@@ -13,6 +13,8 @@ from app.artifacts.storage import build_content_key
 from app.config import load_settings
 from app.main import create_app
 from app.store import InMemoryMarketStore
+
+pytestmark = pytest.mark.unit
 
 
 def test_artifact_content_routes_enforce_visibility_binding_limits_and_no_store(
@@ -90,7 +92,7 @@ def test_artifact_content_routes_enforce_visibility_binding_limits_and_no_store(
             )
             return base, current, current_files, diff
 
-        base, current, files, diff = asyncio.run(seed())
+        base, current, files, diff = client.portal.call(seed)
         owner_headers = {"x-dev-github-login": "alice"}
         other_headers = {"x-dev-github-login": "mallory"}
 
@@ -141,7 +143,7 @@ def test_artifact_content_routes_enforce_visibility_binding_limits_and_no_store(
 
         base_file_id = next(
             item["id"]
-            for item in asyncio.run(repository.list_artifact_files(base["id"]))
+            for item in client.portal.call(repository.list_artifact_files, base["id"])
             if item["path"] == "main.py"
         )
         cross_file = client.get(

@@ -316,6 +316,7 @@ async function submitPackage() {
       <input
         :key="inputKey"
         type="file"
+        :aria-label="mode === 'rereview-upload' ? '选择新 ZIP 重审包' : '选择 ZIP 插件包'"
         accept=".zip,application/zip"
         :disabled="blocked"
         @change="chooseFile"

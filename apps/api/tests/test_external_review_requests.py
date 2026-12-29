@@ -1,11 +1,10 @@
 from __future__ import annotations
 
 import asyncio
-import json
-import os
 from datetime import UTC, datetime, timedelta
 
 import asyncpg
+
 import httpx
 import pytest
 
@@ -21,9 +20,7 @@ from app.artifacts.models import (
 from app.artifacts.observability import normalize_worker_heartbeat
 from app.artifacts.repository import InMemoryArtifactRepository
 from app.artifacts.runtime import _tool_health_projection, _worker_health_projection
-from app.schema_migrations import apply_schema_migrations, discover_schema_migrations
-from app.store import SCHEMA_SQL
-from test_advanced_artifact_postgres import database_url
+from tests.support.services import database_url
 
 NOW = datetime(2026, 12, 19, 12, 0, tzinfo=UTC)
 
@@ -61,16 +58,19 @@ def _report_payload(request_id: str, artifact_id: str, *, sequence: int, body: b
 @pytest.mark.parametrize(
     ("header", "expected"), [("1", 1), ("3600", 3600), ("0", 17), ("3601", 17), ("busy", 17)]
 )
+@pytest.mark.unit
 def test_retry_after_prefers_valid_header_over_protocol_delay(header: str, expected: int) -> None:
     response = httpx.Response(429, headers={"Retry-After": header})
     error = ProtocolError(error_code="rate_limited", retry_after_seconds=17)
     assert _parse_retry_after(response, error) == expected
 
 
+@pytest.mark.unit
 def test_retry_after_without_usable_delay_leaves_backoff_to_worker() -> None:
     assert _parse_retry_after(httpx.Response(429), None) is None
 
 
+@pytest.mark.unit
 def test_external_review_enum_values_are_exposed() -> None:
     assert {"external_review_dispatch", "external_review_reconcile"} <= {
         item.value for item in JobType
@@ -87,6 +87,7 @@ def test_external_review_enum_values_are_exposed() -> None:
     assert "external_review_timeout" in {item.value for item in ExternalReviewTerminalStatus}
 
 
+@pytest.mark.unit
 def test_heartbeat_normalization_accepts_external_reviewer_fields() -> None:
     normalized = normalize_worker_heartbeat(
         worker_kind="external_reviewer",
@@ -147,6 +148,7 @@ def test_heartbeat_normalization_accepts_external_reviewer_fields() -> None:
         normalize_worker_heartbeat(**{**valid, "heartbeat_id": ""})
 
 
+@pytest.mark.unit
 def test_worker_projection_reports_queue_separately_and_lists_external_reviewer() -> None:
     heartbeats = [
         {
@@ -198,6 +200,7 @@ def _reviewer_heartbeat(ready: bool, *, live: bool = True, reason: str = "") -> 
     }
 
 
+@pytest.mark.unit
 def test_external_reviewer_projection_requires_live_ready_reviewer_component() -> None:
     def project(heartbeats):
         workers = _worker_health_projection(heartbeats, heartbeat_error=False)
@@ -261,6 +264,7 @@ def test_external_reviewer_projection_requires_live_ready_reviewer_component() -
     assert failed["artifact_worker"]["reasons"] == ["health_lookup_failed"]
 
 
+@pytest.mark.unit
 def test_tool_projection_lists_remote_tools_without_worker_identity() -> None:
     tools = _tool_health_projection(
         {
@@ -308,6 +312,7 @@ def test_tool_projection_lists_remote_tools_without_worker_identity() -> None:
     ] == "archive-verify-v1"
 
 
+@pytest.mark.unit
 def test_in_memory_external_review_request_and_reports_are_unique_per_artifact_and_sequence() -> (
     None
 ):
@@ -384,6 +389,7 @@ def test_in_memory_external_review_request_and_reports_are_unique_per_artifact_a
     assert result["second"]["attempt"] == 2
 
 
+@pytest.mark.unit
 def test_in_memory_external_review_replays_validate_identity_and_reports() -> None:
     repository = InMemoryArtifactRepository()
 
@@ -534,17 +540,17 @@ async def _exercise_heartbeat_replay(repository) -> None:
     assert len(await repository.list_review_worker_heartbeats()) == 2
 
 
+@pytest.mark.integration
 def test_external_reviewer_heartbeat_rejects_replay_and_stale_sample_against_postgres() -> None:
     asyncio.run(_run_heartbeat_replay_scenario(database_url()))
 
 
 async def _run_heartbeat_replay_scenario(url: str) -> None:
     from app.artifacts.repository import PgArtifactRepository
-    from test_advanced_artifact_postgres import RepositoryStore, begin_isolated_schema
+    from test_advanced_artifact_postgres import RepositoryStore, begin_test_transaction
 
-    connection, transaction = await begin_isolated_schema(url)
+    connection, transaction = await begin_test_transaction(url)
     try:
-        await apply_schema_migrations(connection, discover_schema_migrations())
         repository = PgArtifactRepository(RepositoryStore(connection))
         await _exercise_heartbeat_replay(repository)
     finally:
@@ -552,77 +558,105 @@ async def _run_heartbeat_replay_scenario(url: str) -> None:
         await connection.close()
 
 
+@pytest.mark.unit
 def test_external_reviewer_heartbeat_rejects_replay_and_stale_sample_in_memory() -> None:
     asyncio.run(_exercise_heartbeat_replay(InMemoryArtifactRepository()))
 
 
-def test_migration_027_applies_cleanly_and_enforces_unique_active_request() -> None:
-    database_url = os.getenv("ASTRBOT_TEST_DATABASE_URL", "")
-    if not database_url:
-        pytest.skip("Set ASTRBOT_TEST_DATABASE_URL to run PostgreSQL migration test")
-    asyncio.run(_run_migration_scenario(database_url))
+@pytest.mark.integration
+def test_external_review_runtime_constraints_against_postgres() -> None:
+    asyncio.run(_run_external_review_runtime_constraints_scenario(database_url()))
 
 
-async def _run_migration_scenario(url: str) -> None:
-    connection = await asyncpg.connect(url)
-    await connection.set_type_codec(
-        "jsonb",
-        schema="pg_catalog",
-        encoder=json.dumps,
-        decoder=json.loads,
+async def _insert_external_review_request(
+    connection: asyncpg.Connection, payload: dict[str, object]
+) -> None:
+    await connection.execute(
+        """
+        INSERT INTO external_review_requests (
+            request_id, artifact_id, attempt, reviewer_id, policy_version_id,
+            source_snapshot, target_snapshot, request_body, request_sha256,
+            queued_at, queue_deadline_at, deadline_at
+        ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9, $10, $11, $12)
+        """,
+        payload["request_id"],
+        payload["artifact_id"],
+        payload["attempt"],
+        payload["reviewer_id"],
+        payload["policy_version_id"],
+        payload["source_snapshot"],
+        payload["target_snapshot"],
+        payload["request_body"],
+        payload["request_sha256"],
+        NOW,
+        payload["queue_deadline_at"],
+        payload["deadline_at"],
     )
-    transaction = connection.transaction()
-    await transaction.start()
+
+
+async def _insert_external_review_report(
+    connection: asyncpg.Connection, payload: dict[str, object]
+) -> None:
+    await connection.execute(
+        """
+        INSERT INTO external_review_reports (
+            request_id, sequence, artifact_id, status, body, body_sha256
+        ) VALUES ($1, $2, $3, $4, $5, $6)
+        """,
+        payload["request_id"],
+        payload["sequence"],
+        payload["artifact_id"],
+        payload["status"],
+        payload["body"],
+        payload["body_sha256"],
+    )
+
+
+async def _insert_review_run(
+    connection: asyncpg.Connection, run_id: str, artifact_id: str, run_type: str
+) -> None:
+    await connection.execute(
+        """
+        INSERT INTO review_runs (id, artifact_id, type, status, idempotency_key)
+        VALUES ($1, $2, $3, 'queued', $4)
+        """,
+        run_id,
+        artifact_id,
+        run_type,
+        f"{run_id}:once",
+    )
+
+
+async def _insert_author_rereview_request(
+    connection: asyncpg.Connection,
+    request_id: str,
+    request_key: str,
+    *,
+    mode: str,
+    request_sha256: str,
+) -> None:
+    from uuid import UUID
+
+    await connection.execute(
+        """
+        INSERT INTO author_rereview_requests (
+            id, actor_id, request_key, plugin_id, target_id,
+            listing_version, listing_version_updated_at, state, mode, request_sha256
+        ) VALUES ($1, 'owner-1', $2, 'plugin-1', 'artifact-1', 'v1.0.0', now(), 'completed', $3, $4)
+        """,
+        request_id,
+        UUID(request_key),
+        mode,
+        request_sha256,
+    )
+
+
+async def _run_external_review_runtime_constraints_scenario(url: str) -> None:
+    from test_advanced_artifact_postgres import begin_test_transaction, seed_market
+
+    connection, transaction = await begin_test_transaction(url)
     try:
-        await connection.execute("SET LOCAL search_path TO pg_temp")
-        await connection.execute(SCHEMA_SQL)
-        migrations = discover_schema_migrations()
-        external_review_index = next(
-            index
-            for index, item in enumerate(migrations)
-            if item.version == "20261219_027_external_review_requests"
-        )
-        assert [item.version for item in migrations[external_review_index:]] == [
-            "20261219_027_external_review_requests",
-            "20261219_028_author_rereview_modes",
-            "20261225_029_pyright_and_review_extensions",
-            "20261226_030_worker_idle_perf_and_storage_revision",
-            "20261226_031_zip_plugin_hosting",
-            "20261227_032_decision_model_category_backfill",
-        ]
-        await apply_schema_migrations(connection, migrations[:external_review_index])
-        await connection.execute(
-            """
-            INSERT INTO market_users (id, github_id, github_login, github_name, role)
-            VALUES ('owner-1', '100', 'alice', 'Alice', 'user')
-            """
-        )
-        await connection.execute(
-            """
-            INSERT INTO market_plugins (
-                id, name, display_name, desc_text, author, repo,
-                owner_user_id, owner_github_login, status
-            ) VALUES (
-                'plugin-1', 'astrbot_plugin_external', 'External',
-                'External fixture', 'Alice',
-                'https://github.com/alice/astrbot_plugin_external',
-                'owner-1', 'alice', 'pending'
-            )
-            """
-        )
-        await connection.execute(
-            """
-            INSERT INTO plugin_artifacts (
-                id, plugin_id, source_type, source_repo, archive_sha256,
-                size_bytes, quarantine_key, path_suffix
-            ) VALUES (
-                'artifact-1', 'plugin-1', 'upload',
-                'https://github.com/alice/astrbot_plugin_external',
-                $1, 128, 'artifacts/artifact-1/source.zip', 'abcdef1234'
-            )
-            """,
-            "a" * 64,
-        )
+        await seed_market(connection)
         await connection.execute(
             """
             INSERT INTO review_policies (
@@ -633,207 +667,145 @@ async def _run_migration_scenario(url: str) -> None:
         )
         await connection.execute(
             """
-            INSERT INTO review_worker_heartbeats (
-                worker_kind, worker_id, components, capacity, active_count, expires_at
+            INSERT INTO plugin_artifacts (
+                id, plugin_id, source_type, source_repo, archive_sha256,
+                size_bytes, quarantine_key, path_suffix, policy_version_id
             ) VALUES (
-                'artifact_worker', 'legacy-worker',
-                '{"artifact_worker":{"ready":true}}'::jsonb, 1, 0, now() + interval '1 hour'
+                'artifact-1', 'plugin-1', 'upload',
+                'https://github.com/alice/astrbot_plugin_advanced', $1,
+                128, 'artifacts/artifact-1/source.zip', 'abcdef1234', 'policy-1'
             )
-            """
-        )
-        assert await apply_schema_migrations(
-            connection, migrations[: external_review_index + 1]
-        ) == ["20261219_027_external_review_requests"]
-        assert (
-            await apply_schema_migrations(connection, migrations[: external_review_index + 1]) == []
+            """,
+            "a" * 64,
         )
 
-        # Widened worker_kind accepts external_reviewer while legacy rows stay readable.
-        await connection.execute(
-            """
-            INSERT INTO review_worker_heartbeats (
-                worker_kind, worker_id, components, capacity, active_count, queue_length,
-                sampled_at, heartbeat_id, instance_id, tool_versions, ruleset_updated_at,
-                expires_at
-            ) VALUES (
-                'external_reviewer', 'reviewer-1',
-                '{"reviewer":{"ready":true}}'::jsonb, 1, 1, 3,
-                now(), 'hb_1', 'instance-1', '{"static":"v1"}'::jsonb, now(),
-                now() + interval '1 hour'
+        for job_id, job_type in (
+            ("job-ext-dispatch", "external_review_dispatch"),
+            ("job-ext-reconcile", "external_review_reconcile"),
+        ):
+            await connection.execute(
+                """
+                INSERT INTO artifact_jobs (id, artifact_id, type, idempotency_key)
+                VALUES ($1, 'artifact-1', $2, $3)
+                """,
+                job_id,
+                job_type,
+                f"{job_id}:once",
             )
-            """
+        job_types = await connection.fetch(
+            "SELECT type FROM artifact_jobs WHERE artifact_id = 'artifact-1' ORDER BY type"
         )
-        kinds = await connection.fetch(
-            "SELECT worker_kind FROM review_worker_heartbeats ORDER BY worker_kind"
-        )
-        assert [str(row["worker_kind"]) for row in kinds] == [
-            "artifact_worker",
-            "external_reviewer",
+        assert [str(row["type"]) for row in job_types] == [
+            "external_review_dispatch",
+            "external_review_reconcile",
         ]
 
-        # Widened job/run type checks accept the new control plane values.
-        await connection.execute(
-            """
-            INSERT INTO artifact_jobs (id, artifact_id, type, idempotency_key)
-            VALUES ('job-ext-1', 'artifact-1', 'external_review_dispatch', 'job-ext-1-once')
-            """
+        valid_run_types = (
+            "archive_verify",
+            "egress_observation",
+            "decision_model",
+            "triage_small_llm",
+            "ocr_deep_review",
+            "pyright_typecheck",
         )
-        await connection.execute(
-            """
-            INSERT INTO artifact_jobs (id, artifact_id, type, idempotency_key)
-            VALUES ('job-ext-2', 'artifact-1', 'external_review_reconcile', 'job-ext-2-once')
-            """
+        for index, run_type in enumerate(valid_run_types):
+            await _insert_review_run(connection, f"run-ext-{index}", "artifact-1", run_type)
+        run_types = await connection.fetch(
+            "SELECT type FROM review_runs WHERE artifact_id = 'artifact-1' ORDER BY id"
         )
-        await connection.execute(
-            """
-            INSERT INTO review_runs (id, artifact_id, type, status)
-            VALUES
-                ('run-archive', 'artifact-1', 'archive_verify', 'queued'),
-                ('run-egress', 'artifact-1', 'egress_observation', 'queued'),
-                ('run-triage', 'artifact-1', 'triage_small_llm', 'queued'),
-                ('run-ocr', 'artifact-1', 'ocr_deep_review', 'queued')
-            """
-        )
+        assert {str(row["type"]) for row in run_types} == set(valid_run_types)
 
-        # One active request per artifact, unique (artifact_id, attempt), and immutable rounds.
-        await connection.execute(
-            """
-            INSERT INTO external_review_requests (
-                request_id, artifact_id, attempt, reviewer_id, policy_version_id,
-                source_snapshot, target_snapshot, request_body, request_sha256,
-                queue_deadline_at, deadline_at
-            ) VALUES (
-                'xrv_1', 'artifact-1', 1, 'reviewer-1', 'policy-1',
-                '{}'::jsonb, '{}'::jsonb, $1, $2,
-                now() + interval '1800 seconds', now() + interval '2100 seconds'
-            )
-            """,
-            b"{}",
-            "b" * 64,
+        await _insert_external_review_request(
+            connection, _request_payload("xrv-1", "artifact-1", attempt=1)
         )
-        with pytest.raises(asyncpg.UniqueViolationError):
+        with pytest.raises(asyncpg.exceptions.UniqueViolationError):
             async with connection.transaction():
-                await connection.execute(
-                    """
-                    INSERT INTO external_review_requests (
-                        request_id, artifact_id, attempt, reviewer_id, policy_version_id,
-                        request_body, request_sha256, queue_deadline_at, deadline_at
-                    ) VALUES (
-                        'xrv_dup', 'artifact-1', 2, 'reviewer-1', 'policy-1',
-                        $1, $2, now() + interval '1800 seconds', now() + interval '2100 seconds'
-                    )
-                    """,
-                    b"{}",
-                    "b" * 64,
+                await _insert_external_review_request(
+                    connection, _request_payload("xrv-active-conflict", "artifact-1", attempt=2)
                 )
-        await connection.execute(
-            """
-            INSERT INTO external_review_reports (
-                request_id, sequence, artifact_id, status, body, body_sha256
-            ) VALUES ('xrv_1', 1, 'artifact-1', 'in_progress', $1, $2)
-            """,
-            b'{"sequence":1}',
-            "d" * 64,
-        )
-        with pytest.raises(asyncpg.UniqueViolationError):
-            async with connection.transaction():
-                await connection.execute(
-                    """
-                    INSERT INTO external_review_reports (
-                        request_id, sequence, artifact_id, status, body, body_sha256
-                    ) VALUES ('xrv_1', 1, 'artifact-1', 'in_progress', $1, $2)
-                    """,
-                    b'{"sequence":1,"changed":true}',
-                    "e" * 64,
-                )
+
         await connection.execute(
             """
             UPDATE external_review_requests
                SET request_state = 'superseded', superseded_reason = 'retryable_failure',
                    superseded_at = now(), finished_at = now(), updated_at = now()
-             WHERE request_id = 'xrv_1'
+             WHERE request_id = 'xrv-1'
             """
         )
-        await connection.execute(
+        with pytest.raises(asyncpg.exceptions.UniqueViolationError):
+            async with connection.transaction():
+                await _insert_external_review_request(
+                    connection, _request_payload("xrv-attempt-reuse", "artifact-1", attempt=1)
+                )
+        await _insert_external_review_request(
+            connection, _request_payload("xrv-2", "artifact-1", attempt=2)
+        )
+        requests = await connection.fetch(
             """
-            INSERT INTO external_review_requests (
-                request_id, artifact_id, attempt, reviewer_id, policy_version_id,
-                request_body, request_sha256, queue_deadline_at, deadline_at
-            ) VALUES (
-                'xrv_2', 'artifact-1', 2, 'reviewer-1', 'policy-1',
-                $1, $2, now() + interval '1800 seconds', now() + interval '2100 seconds'
+            SELECT request_id, attempt, request_state
+              FROM external_review_requests
+             WHERE artifact_id = 'artifact-1'
+             ORDER BY attempt
+            """
+        )
+        assert [(row["request_id"], row["attempt"], row["request_state"]) for row in requests] == [
+            ("xrv-1", 1, "superseded"),
+            ("xrv-2", 2, "active"),
+        ]
+
+        report = _report_payload("xrv-2", "artifact-1", sequence=1, body=b'{"sequence":1}')
+        await _insert_external_review_report(connection, report)
+        with pytest.raises(asyncpg.exceptions.UniqueViolationError):
+            async with connection.transaction():
+                changed = _report_payload(
+                    "xrv-2", "artifact-1", sequence=1, body=b'{"changed":true}'
+                )
+                await _insert_external_review_report(connection, changed)
+        assert (
+            await connection.fetchval(
+                """
+            SELECT count(*)
+              FROM external_review_reports
+             WHERE request_id = 'xrv-2' AND sequence = 1
+            """
             )
-            """,
-            b"{}",
-            "b" * 64,
+            == 1
         )
 
-        # Migration 028 preserves existing author_rereview_requests rows and enforces mode/hash checks.
-        await connection.execute(
+        with pytest.raises(asyncpg.exceptions.CheckViolationError):
+            async with connection.transaction():
+                await _insert_review_run(
+                    connection, "run-invalid-type", "artifact-1", "pyright_unknown"
+                )
+
+        with pytest.raises(asyncpg.exceptions.CheckViolationError):
+            async with connection.transaction():
+                await _insert_author_rereview_request(
+                    connection,
+                    "rereview-invalid-mode",
+                    "00000000-0000-0000-0000-000000000001",
+                    mode="invalid_mode",
+                    request_sha256="a" * 64,
+                )
+        with pytest.raises(asyncpg.exceptions.CheckViolationError):
+            async with connection.transaction():
+                await _insert_author_rereview_request(
+                    connection,
+                    "rereview-invalid-digest",
+                    "00000000-0000-0000-0000-000000000002",
+                    mode="upload_new",
+                    request_sha256="not-a-digest",
+                )
+        assert (
+            await connection.fetchval(
+                """
+            SELECT count(*)
+              FROM author_rereview_requests
+             WHERE id IN ('rereview-invalid-mode', 'rereview-invalid-digest')
             """
-            INSERT INTO author_rereview_requests (
-                id, actor_id, request_key, plugin_id, target_id,
-                listing_version, listing_version_updated_at, state
-            ) VALUES (
-                'legacy-req-1', 'owner-1', '00000000-0000-0000-0000-000000000001',
-                'plugin-1', 'artifact-1', 'v1.0.0', now(), 'completed'
             )
-            """
+            == 0
         )
-        assert await apply_schema_migrations(connection, migrations) == [
-            "20261219_028_author_rereview_modes",
-            "20261225_029_pyright_and_review_extensions",
-            "20261226_030_worker_idle_perf_and_storage_revision",
-            "20261226_031_zip_plugin_hosting",
-            "20261227_032_decision_model_category_backfill",
-        ]
-        assert await apply_schema_migrations(connection, migrations) == []
-        await connection.execute(
-            """
-            INSERT INTO review_runs (id, artifact_id, type, status)
-            VALUES ('run-pyright-side', 'artifact-1', 'pyright_typecheck', 'succeeded')
-            """
-        )
-        with pytest.raises(asyncpg.CheckViolationError):
-            async with connection.transaction():
-                await connection.execute(
-                    """
-                    INSERT INTO review_runs (id, artifact_id, type, status)
-                    VALUES ('run-unknown-type', 'artifact-1', 'pyright_unknown', 'succeeded')
-                    """
-                )
-        legacy_row = await connection.fetchrow(
-            "SELECT mode, request_sha256 FROM author_rereview_requests WHERE id = 'legacy-req-1'"
-        )
-        assert legacy_row is not None
-        assert legacy_row["mode"] == "git_refresh"
-        assert legacy_row["request_sha256"] == ""
-        with pytest.raises(asyncpg.CheckViolationError):
-            async with connection.transaction():
-                await connection.execute(
-                    """
-                    INSERT INTO author_rereview_requests (
-                        id, actor_id, request_key, plugin_id, target_id,
-                        listing_version, listing_version_updated_at, state, mode
-                    ) VALUES (
-                        'bad-mode', 'owner-1', '00000000-0000-0000-0000-000000000002',
-                        'plugin-1', 'artifact-1', 'v1.0.0', now(), 'completed', 'invalid_mode'
-                    )
-                    """
-                )
-        with pytest.raises(asyncpg.CheckViolationError):
-            async with connection.transaction():
-                await connection.execute(
-                    """
-                    INSERT INTO author_rereview_requests (
-                        id, actor_id, request_key, plugin_id, target_id,
-                        listing_version, listing_version_updated_at, state, mode, request_sha256
-                    ) VALUES (
-                        'bad-hash', 'owner-1', '00000000-0000-0000-0000-000000000003',
-                        'plugin-1', 'artifact-1', 'v1.0.0', now(), 'completed', 'upload_new', 'not-sha'
-                    )
-                    """
-                )
     finally:
         await transaction.rollback()
         await connection.close()

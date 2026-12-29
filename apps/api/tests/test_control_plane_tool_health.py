@@ -1,6 +1,10 @@
+import pytest
+
 from app.artifacts.policy import parse_review_policy
 from app.artifacts.runtime import _finalize_review_status
 from app.config import load_settings
+
+pytestmark = pytest.mark.unit
 
 
 def test_api_uses_live_worker_health_without_copying_scanner_endpoints(tmp_path):

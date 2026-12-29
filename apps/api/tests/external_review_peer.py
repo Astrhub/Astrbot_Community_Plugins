@@ -25,6 +25,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
 
+from tests.support.network import register_loopback_port, unregister_loopback_port
 from app.artifacts.external_review import PRIVATE_NO_STORE_HEADERS
 from app.artifacts.external_review_contract import (
     ArchiveVerifyCheck,
@@ -207,6 +208,8 @@ class _UvicornThreadRunner:
         self._thread: threading.Thread | None = None
         self._error: BaseException | None = None
 
+        self._registered_port: int | None = None
+
     @property
     def base_url(self) -> str:
         if self.port <= 0:
@@ -220,6 +223,8 @@ class _UvicornThreadRunner:
         sock, bound_port = _bind_ephemeral_socket(self.host, self._requested_port)
         self._sock = sock
         self.port = bound_port
+        register_loopback_port(bound_port)
+        self._registered_port = bound_port
         config = uvicorn.Config(
             self.app,
             host=self.host,
@@ -280,6 +285,9 @@ class _UvicornThreadRunner:
             except OSError:
                 pass
         self._server = None
+        if self._registered_port is not None:
+            unregister_loopback_port(self._registered_port)
+            self._registered_port = None
         self._thread = None
         self._sock = None
 

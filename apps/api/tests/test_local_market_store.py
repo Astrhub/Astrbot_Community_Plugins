@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -15,6 +14,8 @@ import app.main as main_module
 from app.auth import Role, hash_password
 from app.config import load_settings
 from app.store import LocalFileMarketStore
+
+pytestmark = pytest.mark.unit
 
 ROOT = Path(__file__).parents[3]
 
@@ -319,7 +320,6 @@ def test_compose_files_remove_hardcoded_domain_and_provide_local_single_process_
     assert '"uvicorn", "app.main:app"' in root_dockerfile
 
 
-@pytest.mark.skipif(shutil.which("docker") is None, reason="Docker CLI is unavailable")
 def test_local_compose_renders_with_default_environment() -> None:
     subprocess.run(
         ["docker", "compose", "-f", "docker-compose-local.yml", "config", "--quiet"],

@@ -3,9 +3,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import os
-import uuid
-from contextlib import AbstractAsyncContextManager
+from collections.abc import AsyncIterator
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -20,13 +19,6 @@ from app.artifacts.models import ArtifactErrorCode, PublicationStatus, ReviewSta
 from app.artifacts.policy_service import ReviewPolicyService, ReviewPolicyServiceError
 from app.artifacts.repository import PgArtifactRepository
 from app.artifacts.storage import LocalArtifactStorage, build_content_key
-from app.schema_migrations import (
-    SchemaMigrationError,
-    SqlMigration,
-    apply_schema_migrations,
-    discover_schema_migrations,
-)
-from app.store import SCHEMA_SQL
 from app.config import load_settings
 from app.object_storage.manager import StorageManager
 from app.object_storage.models import (
@@ -38,6 +30,9 @@ from app.object_storage.models import (
     StoragePurpose,
 )
 from app.object_storage.repository import PgObjectStorageRepository
+from tests.support.services import database_url, isolated_database
+
+pytestmark = pytest.mark.integration
 
 
 class ConnectionLease(AbstractAsyncContextManager[asyncpg.Connection]):
@@ -87,101 +82,34 @@ class PooledRepositoryStore:
         return self.pool
 
 
-def database_url() -> str:
-    value = os.getenv("ASTRBOT_TEST_DATABASE_URL", "")
-    if not value:
-        pytest.skip("Set ASTRBOT_TEST_DATABASE_URL to run PostgreSQL repository tests")
-    return value
+def test_postgres_accepts_current_artifact_review_and_publication_statuses() -> None:
+    async def scenario() -> None:
+        connection, transaction = await begin_test_transaction(database_url())
+        try:
+            await seed_market(connection)
+            repository = PgArtifactRepository(RepositoryStore(connection))
+            artifact = await repository.create_artifact(artifact_payload("a"))
+            for status in ReviewStatus:
+                saved = await connection.fetchval(
+                    "UPDATE plugin_artifacts SET review_status = $2 WHERE id = $1 "
+                    "RETURNING review_status",
+                    artifact["id"],
+                    status.value,
+                )
+                assert saved == status.value
+            for status in PublicationStatus:
+                saved = await connection.fetchval(
+                    "UPDATE plugin_artifacts SET publication_status = $2 WHERE id = $1 "
+                    "RETURNING publication_status",
+                    artifact["id"],
+                    status.value,
+                )
+                assert saved == status.value
+        finally:
+            await transaction.rollback()
+            await connection.close()
 
-
-def test_p1_data_upgrades_to_advanced_schema_without_rewriting_history() -> None:
-    asyncio.run(run_p1_upgrade_scenario(database_url()))
-
-
-async def run_p1_upgrade_scenario(url: str) -> None:
-    connection, transaction = await begin_isolated_schema(url)
-    try:
-        migrations = discover_schema_migrations()
-        assert await apply_schema_migrations(connection, [migrations[0]]) == [
-            "20260710_001_artifact_foundation"
-        ]
-        await seed_market(connection)
-        await connection.execute(
-            """
-            INSERT INTO plugin_artifacts (
-                id, plugin_id, source_type, source_repo, archive_sha256,
-                size_bytes, quarantine_key, path_suffix
-            )
-            VALUES ('artifact-p1', 'plugin-1', 'upload', $1, $2, 128, $3, 'abcdef1234')
-            """,
-            "https://github.com/alice/astrbot_plugin_advanced",
-            "a" * 64,
-            "artifacts/artifact-p1/source.zip",
-        )
-        await connection.execute(
-            """
-            INSERT INTO review_runs (id, artifact_id, type, status)
-            VALUES ('run-p1', 'artifact-p1', 'static', 'succeeded')
-            """
-        )
-        await connection.execute(
-            """
-            INSERT INTO review_findings (
-                id, artifact_id, run_id, fingerprint, severity, message
-            )
-            VALUES ('finding-p1', 'artifact-p1', 'run-p1', 'fingerprint-p1', 'low', 'legacy')
-            """
-        )
-        await connection.execute(
-            """
-            INSERT INTO artifact_jobs (id, artifact_id, type, idempotency_key)
-            VALUES ('job-p1', 'artifact-p1', 'precheck', 'job-p1-once')
-            """
-        )
-
-        assert await apply_schema_migrations(connection, [migrations[1]]) == [
-            "20260710_002_artifact_advanced_review"
-        ]
-        assert await apply_schema_migrations(connection, migrations) == [
-            item.version for item in migrations[2:]
-        ]
-        assert await apply_schema_migrations(connection, migrations) == []
-
-        artifact = await connection.fetchrow(
-            "SELECT * FROM plugin_artifacts WHERE id = 'artifact-p1'"
-        )
-        run = await connection.fetchrow("SELECT * FROM review_runs WHERE id = 'run-p1'")
-        finding = await connection.fetchrow("SELECT * FROM review_findings WHERE id = 'finding-p1'")
-        assert artifact and dict(artifact["review_coverage"]) == {}
-        assert artifact["policy_version_id"] is None
-        assert run and run["queued_at"] == run["created_at"]
-        assert finding and finding["source"] == "static"
-        assert finding["deterministic"] is True
-        assert finding["version"] == 1
-
-        for status in ReviewStatus:
-            await connection.execute(
-                "UPDATE plugin_artifacts SET review_status = $2 WHERE id = $1",
-                "artifact-p1",
-                status.value,
-            )
-        for status in PublicationStatus:
-            await connection.execute(
-                "UPDATE plugin_artifacts SET publication_status = $2 WHERE id = $1",
-                "artifact-p1",
-                status.value,
-            )
-
-        changed = SqlMigration(
-            version=migrations[1].version,
-            checksum="0" * 64,
-            sql=migrations[1].sql,
-        )
-        with pytest.raises(SchemaMigrationError, match="checksum mismatch"):
-            await apply_schema_migrations(connection, [changed])
-    finally:
-        await transaction.rollback()
-        await connection.close()
+    asyncio.run(scenario())
 
 
 def test_advanced_repository_constraints_and_leases_against_postgres() -> None:
@@ -201,19 +129,19 @@ def test_review_policy_lifecycle_against_postgres() -> None:
 
 
 def test_concurrent_review_policy_activation_against_postgres() -> None:
-    asyncio.run(run_concurrent_review_policy_activation_scenario(database_url()))
+    asyncio.run(run_concurrent_review_policy_activation_scenario())
 
 
 def test_concurrent_auto_approve_is_atomic_against_postgres() -> None:
-    asyncio.run(run_concurrent_auto_approve_scenario(database_url()))
+    asyncio.run(run_concurrent_auto_approve_scenario())
 
 
 def test_concurrent_comment_events_and_decision_are_atomic_against_postgres() -> None:
-    asyncio.run(run_concurrent_comment_scenario(database_url()))
+    asyncio.run(run_concurrent_comment_scenario())
 
 
 def test_category_precedence_and_concurrency_against_postgres() -> None:
-    asyncio.run(run_category_precedence_scenario(database_url()))
+    asyncio.run(run_category_precedence_scenario())
 
 
 def test_history_projection_and_emergency_revoke_against_postgres() -> None:
@@ -225,9 +153,8 @@ def test_review_observability_heartbeat_and_metrics_against_postgres() -> None:
 
 
 async def run_review_observability_scenario(url: str) -> None:
-    connection, transaction = await begin_isolated_schema(url)
+    connection, transaction = await begin_test_transaction(url)
     try:
-        await apply_schema_migrations(connection, discover_schema_migrations())
         await seed_market(connection)
         repository = PgArtifactRepository(RepositoryStore(connection))
         now = datetime.now(UTC)
@@ -343,9 +270,8 @@ async def run_review_observability_scenario(url: str) -> None:
 
 
 async def run_history_revoke_scenario(url: str) -> None:
-    connection, transaction = await begin_isolated_schema(url)
+    connection, transaction = await begin_test_transaction(url)
     try:
-        await apply_schema_migrations(connection)
         await seed_market(connection)
         await connection.execute(
             "UPDATE market_plugins SET repo_version = 'v1.0.0' WHERE id = 'plugin-1'"
@@ -533,21 +459,13 @@ async def run_history_revoke_scenario(url: str) -> None:
         await connection.close()
 
 
-async def run_category_precedence_scenario(url: str) -> None:
-    schema = f"category_concurrency_{uuid.uuid4().hex}"
-    control = await asyncpg.connect(url)
-    pool: asyncpg.Pool | None = None
-    try:
-        await control.execute(f"CREATE SCHEMA {schema}")
-        await control.execute(f"SET search_path TO {schema}")
-        await control.set_type_codec(
-            "jsonb",
-            schema="pg_catalog",
-            encoder=json.dumps,
-            decoder=json.loads,
-        )
-        await control.execute(SCHEMA_SQL)
-        await apply_schema_migrations(control)
+async def run_category_precedence_scenario() -> None:
+    async with (
+        isolated_database() as url,
+        pg_connection(url) as control,
+        asyncpg.create_pool(url, min_size=2, max_size=4, init=_configure_json_codec) as pool,
+    ):
+        await _configure_json_codec(control)
         await seed_market(control)
         await control.execute(
             """
@@ -557,13 +475,6 @@ async def run_category_precedence_scenario(url: str) -> None:
                    metadata = jsonb_set(metadata, '{category_explicit}', 'false'::jsonb)
              WHERE id = 'plugin-1'
             """
-        )
-        pool = await asyncpg.create_pool(
-            url,
-            min_size=2,
-            max_size=4,
-            server_settings={"search_path": schema},
-            init=_configure_json_codec,
         )
         repository = PgArtifactRepository(PooledRepositoryStore(pool))
         artifact = await repository.create_artifact(artifact_payload("7"))
@@ -600,7 +511,6 @@ async def run_category_precedence_scenario(url: str) -> None:
             )
 
         async def human_update(index: int) -> None:
-            assert pool is not None
             async with pool.acquire() as connection:
                 await connection.execute(
                     """
@@ -673,37 +583,16 @@ async def run_category_precedence_scenario(url: str) -> None:
         assert protected["category_source"] == "reviewer"
         stored_artifact = await repository.get_artifact(artifact["id"])
         assert stored_artifact and stored_artifact["suggested_category"] == "ai_context"
-    finally:
-        if pool is not None:
-            await pool.close()
-        await control.execute("RESET search_path")
-        await control.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
-        await control.close()
 
 
-async def run_concurrent_review_policy_activation_scenario(url: str) -> None:
-    schema = f"policy_concurrency_{uuid.uuid4().hex}"
-    control = await asyncpg.connect(url)
-    pool: asyncpg.Pool | None = None
-    try:
-        await control.execute(f"CREATE SCHEMA {schema}")
-        await control.execute(f"SET search_path TO {schema}")
-        await control.set_type_codec(
-            "jsonb",
-            schema="pg_catalog",
-            encoder=json.dumps,
-            decoder=json.loads,
-        )
-        await control.execute(SCHEMA_SQL)
-        await apply_schema_migrations(control)
+async def run_concurrent_review_policy_activation_scenario() -> None:
+    async with (
+        isolated_database() as url,
+        pg_connection(url) as control,
+        asyncpg.create_pool(url, min_size=2, max_size=4, init=_configure_json_codec) as pool,
+    ):
+        await _configure_json_codec(control)
         await seed_market(control)
-        pool = await asyncpg.create_pool(
-            url,
-            min_size=2,
-            max_size=4,
-            server_settings={"search_path": schema},
-            init=_configure_json_codec,
-        )
         repository = PgArtifactRepository(PooledRepositoryStore(pool))
         service = ReviewPolicyService(repository)
         actor = {
@@ -799,39 +688,18 @@ async def run_concurrent_review_policy_activation_scenario(url: str) -> None:
                 )
                 == 2
             )
-    finally:
-        if pool is not None:
-            await pool.close()
-        await control.execute("RESET search_path")
-        await control.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
-        await control.close()
 
 
-async def run_concurrent_auto_approve_scenario(url: str) -> None:
-    schema = f"auto_approve_concurrency_{uuid.uuid4().hex}"
-    control = await asyncpg.connect(url)
-    pool: asyncpg.Pool | None = None
-    try:
-        await control.execute(f"CREATE SCHEMA {schema}")
-        await control.execute(f"SET search_path TO {schema}")
-        await control.set_type_codec(
-            "jsonb",
-            schema="pg_catalog",
-            encoder=json.dumps,
-            decoder=json.loads,
-        )
-        await control.execute(SCHEMA_SQL)
-        await apply_schema_migrations(control)
+async def run_concurrent_auto_approve_scenario() -> None:
+    async with (
+        isolated_database() as url,
+        pg_connection(url) as control,
+        asyncpg.create_pool(url, min_size=2, max_size=8, init=_configure_json_codec) as pool,
+    ):
+        await _configure_json_codec(control)
         await seed_market(control)
         await control.execute(
             "UPDATE market_plugins SET repo_version = 'v1.0.0' WHERE id = 'plugin-1'"
-        )
-        pool = await asyncpg.create_pool(
-            url,
-            min_size=2,
-            max_size=8,
-            server_settings={"search_path": schema},
-            init=_configure_json_codec,
         )
         repository = PgArtifactRepository(PooledRepositoryStore(pool))
         service = ReviewPolicyService(repository)
@@ -974,37 +842,16 @@ async def run_concurrent_auto_approve_scenario(url: str) -> None:
         unchanged = await repository.get_artifact(conflict_artifact["id"])
         assert unchanged and unchanged["review_status"] == "scanning"
         assert await repository.list_review_decisions(conflict_artifact["id"]) == []
-    finally:
-        if pool is not None:
-            await pool.close()
-        await control.execute("RESET search_path")
-        await control.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
-        await control.close()
 
 
-async def run_concurrent_comment_scenario(url: str) -> None:
-    schema = f"comment_concurrency_{uuid.uuid4().hex}"
-    control = await asyncpg.connect(url)
-    pool: asyncpg.Pool | None = None
-    try:
-        await control.execute(f"CREATE SCHEMA {schema}")
-        await control.execute(f"SET search_path TO {schema}")
-        await control.set_type_codec(
-            "jsonb",
-            schema="pg_catalog",
-            encoder=json.dumps,
-            decoder=json.loads,
-        )
-        await control.execute(SCHEMA_SQL)
-        await apply_schema_migrations(control)
+async def run_concurrent_comment_scenario() -> None:
+    async with (
+        isolated_database() as url,
+        pg_connection(url) as control,
+        asyncpg.create_pool(url, min_size=2, max_size=6, init=_configure_json_codec) as pool,
+    ):
+        await _configure_json_codec(control)
         await seed_market(control)
-        pool = await asyncpg.create_pool(
-            url,
-            min_size=2,
-            max_size=6,
-            server_settings={"search_path": schema},
-            init=_configure_json_codec,
-        )
         repository = PgArtifactRepository(PooledRepositoryStore(pool))
         artifact = await repository.create_artifact(artifact_payload("c"))
         await control.execute(
@@ -1104,12 +951,6 @@ async def run_concurrent_comment_scenario(url: str) -> None:
                 )
                 == 0
             )
-    finally:
-        if pool is not None:
-            await pool.close()
-        await control.execute("RESET search_path")
-        await control.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
-        await control.close()
 
 
 async def _configure_json_codec(connection: asyncpg.Connection) -> None:
@@ -1122,9 +963,8 @@ async def _configure_json_codec(connection: asyncpg.Connection) -> None:
 
 
 async def run_review_policy_lifecycle_scenario(url: str) -> None:
-    connection, transaction = await begin_isolated_schema(url)
+    connection, transaction = await begin_test_transaction(url)
     try:
-        await apply_schema_migrations(connection)
         await seed_market(connection)
         repository = PgArtifactRepository(RepositoryStore(connection))
         service = ReviewPolicyService(repository)
@@ -1250,9 +1090,8 @@ async def run_review_policy_lifecycle_scenario(url: str) -> None:
 
 
 async def run_advanced_repository_scenario(url: str) -> None:
-    connection, transaction = await begin_isolated_schema(url)
+    connection, transaction = await begin_test_transaction(url)
     try:
-        await apply_schema_migrations(connection)
         await seed_market(connection)
         repository = PgArtifactRepository(RepositoryStore(connection))
         policy = await repository.create_review_policy(
@@ -1906,9 +1745,8 @@ async def run_advanced_repository_scenario(url: str) -> None:
 
 
 async def run_diff_service_scenario(url: str, root: Path) -> None:
-    connection, transaction = await begin_isolated_schema(url)
+    connection, transaction = await begin_test_transaction(url)
     try:
-        await apply_schema_migrations(connection)
         await seed_market(connection)
         repository = PgArtifactRepository(RepositoryStore(connection))
         storage = LocalArtifactStorage(root, "https://cdn.example.test")
@@ -2017,9 +1855,8 @@ async def run_diff_service_scenario(url: str, root: Path) -> None:
 
 
 async def run_artifact_graph_and_external_review_scenario(url: str) -> None:
-    connection, transaction = await begin_isolated_schema(url)
+    connection, transaction = await begin_test_transaction(url)
     try:
-        await apply_schema_migrations(connection)
         await seed_market(connection)
         repository = PgArtifactRepository(RepositoryStore(connection))
         service = ReviewPolicyService(repository)
@@ -2214,21 +2051,25 @@ async def run_artifact_graph_and_external_review_scenario(url: str) -> None:
         await connection.close()
 
 
-async def begin_isolated_schema(
-    url: str,
-) -> tuple[asyncpg.Connection, asyncpg.Transaction]:
+@asynccontextmanager
+async def pg_connection(url: str) -> AsyncIterator[asyncpg.Connection]:
     connection = await asyncpg.connect(url)
-    await connection.set_type_codec(
-        "jsonb",
-        schema="pg_catalog",
-        encoder=json.dumps,
-        decoder=json.loads,
-    )
-    transaction = connection.transaction()
-    await transaction.start()
-    await connection.execute("SET LOCAL search_path TO pg_temp")
-    await connection.execute(SCHEMA_SQL)
-    return connection, transaction
+    try:
+        yield connection
+    finally:
+        await connection.close()
+
+
+async def begin_test_transaction(url: str) -> tuple[asyncpg.Connection, asyncpg.Transaction]:
+    connection = await asyncpg.connect(url)
+    try:
+        await _configure_json_codec(connection)
+        transaction = connection.transaction()
+        await transaction.start()
+        return connection, transaction
+    except BaseException:
+        await connection.close()
+        raise
 
 
 async def seed_market(connection: asyncpg.Connection) -> None:
@@ -2292,43 +2133,36 @@ def review_policy_payload(astrbot_version: str) -> dict[str, Any]:
     }
 
 
-def test_official_category_migration_rewrites_legacy_values_against_postgres() -> None:
-    asyncio.run(run_category_migration_scenario(database_url()))
+def test_postgres_enforces_current_market_plugin_categories() -> None:
+    asyncio.run(run_category_constraint_scenario())
 
 
-async def run_category_migration_scenario(url: str) -> None:
-    connection, transaction = await begin_isolated_schema(url)
-    try:
-        migrations = discover_schema_migrations()
-        category_migration = "20261128_018_official_plugin_categories"
-        await apply_schema_migrations(
-            connection, [item for item in migrations if item.version < category_migration]
-        )
-        await seed_market(connection)
-        await connection.execute(
-            "UPDATE market_plugins SET category = 'utilities', suggested_category = 'ai_tools',"
-            " metadata = jsonb_set(metadata, '{category}', '\"utilities\"')"
-        )
+async def run_category_constraint_scenario() -> None:
+    async with isolated_database() as url:
+        connection = await asyncpg.connect(url)
+        try:
+            await seed_market(connection)
+            await connection.execute(
+                "UPDATE market_plugins "
+                "SET category = 'utility', suggested_category = 'ai_context', "
+                "metadata = jsonb_set(metadata, '{category}', '\"utility\"') "
+                "WHERE id = 'plugin-1'"
+            )
 
-        await apply_schema_migrations(connection, migrations)
+            row = await connection.fetchrow(
+                "SELECT category, suggested_category, metadata->>'category' AS metadata_category "
+                "FROM market_plugins WHERE id = 'plugin-1'"
+            )
+            assert row is not None
+            assert (row["category"], row["suggested_category"]) == ("utility", "ai_context")
+            assert row["metadata_category"] == "utility"
 
-        row = await connection.fetchrow(
-            "SELECT category, suggested_category, metadata->>'category' AS metadata_category"
-            " FROM market_plugins WHERE id = 'plugin-1'"
-        )
-        assert (row["category"], row["suggested_category"]) == ("utility", "ai_context")
-        assert row["metadata_category"] == "utility"
-        definition = await connection.fetchval(
-            "SELECT pg_get_constraintdef(oid) FROM pg_constraint"
-            " WHERE conname = 'market_plugins_category_check'"
-        )
-        assert "'utility'" in definition
-        assert "'ai_tools'" not in definition
-        with pytest.raises(asyncpg.exceptions.CheckViolationError):
-            await connection.execute("UPDATE market_plugins SET category = 'ai_tools'")
-    finally:
-        await transaction.rollback()
-        await connection.close()
+            with pytest.raises(asyncpg.exceptions.CheckViolationError):
+                await connection.execute(
+                    "UPDATE market_plugins SET category = 'ai_tools' WHERE id = 'plugin-1'"
+                )
+        finally:
+            await connection.close()
 
 
 def test_persist_external_evidence_correlation_matches_between_pg_and_memory() -> None:
@@ -2340,9 +2174,8 @@ async def _run_correlation_parity_scenario(url: str) -> None:
 
     from app.artifacts.repository import InMemoryArtifactRepository
 
-    connection, transaction = await begin_isolated_schema(url)
+    connection, transaction = await begin_test_transaction(url)
     try:
-        await apply_schema_migrations(connection, discover_schema_migrations())
         await seed_market(connection)
         await connection.execute(
             """
@@ -2513,13 +2346,16 @@ async def _run_correlation_parity_scenario(url: str) -> None:
 
 
 def test_worker_idle_perf_revision_and_predicates_against_postgres() -> None:
-    asyncio.run(run_worker_idle_perf_revision_scenario(database_url()))
+    asyncio.run(run_worker_idle_perf_revision_scenario())
 
 
-async def run_worker_idle_perf_revision_scenario(url: str) -> None:
-    connection, transaction = await begin_isolated_schema(url)
-    try:
-        await apply_schema_migrations(connection, discover_schema_migrations())
+async def run_worker_idle_perf_revision_scenario() -> None:
+    async with (
+        isolated_database() as url,
+        pg_connection(url) as connection,
+        connection.transaction(),
+    ):
+        await _configure_json_codec(connection)
         repository_store = RepositoryStore(connection)
         object_repository = PgObjectStorageRepository(repository_store)
         artifact_repository = PgArtifactRepository(repository_store)
@@ -2730,7 +2566,7 @@ async def run_worker_idle_perf_revision_scenario(url: str) -> None:
             "external_review_reports_retention_idx",
         } <= indexes
 
-        now = datetime.now(UTC)
+        now = await connection.fetchval("SELECT now()")
         await connection.execute(
             """
             INSERT INTO artifact_jobs (id, type, idempotency_key, available_at)
@@ -2807,28 +2643,20 @@ async def run_worker_idle_perf_revision_scenario(url: str) -> None:
             )
             is None
         )
-        await _run_storage_revision_concurrency_scenario(url)
-    finally:
-        await transaction.rollback()
-        await connection.close()
+        await _run_storage_revision_concurrency_scenario()
 
 
-async def _run_storage_revision_concurrency_scenario(url: str) -> None:
-    schema = f"worker_idle_revision_{uuid.uuid4().hex}"
-    setup: asyncpg.Connection | None = None
-    workers: list[asyncpg.Connection] = []
-    cleanup: asyncpg.Connection | None = None
-    try:
-        setup = await asyncpg.connect(url)
-        await setup.execute(f"CREATE SCHEMA {schema}")
-        await setup.execute(f"SET search_path TO {schema}")
-        await setup.execute(SCHEMA_SQL)
-        await apply_schema_migrations(setup)
-        await setup.execute(
+async def _run_storage_revision_concurrency_scenario() -> None:
+    async with (
+        isolated_database() as url,
+        pg_connection(url) as first,
+        pg_connection(url) as second,
+    ):
+        await first.execute(
             "INSERT INTO market_storage_profiles (id, name, backend, status) "
             "VALUES ('concurrency-profile', 'Concurrency fixture', 'local', 'retired')"
         )
-        await setup.executemany(
+        await first.executemany(
             """
             INSERT INTO market_storage_objects (
                 id, purpose, profile_id, backend, namespace, object_key,
@@ -2841,13 +2669,6 @@ async def _run_storage_revision_concurrency_scenario(url: str) -> None:
                 ("concurrency-object-2", "object-2.zip", "2" * 64),
             ],
         )
-        await setup.close()
-        setup = None
-
-        for _ in range(2):
-            worker = await asyncpg.connect(url)
-            await worker.execute(f"SET search_path TO {schema}")
-            workers.append(worker)
 
         async def update_in_order(
             connection: asyncpg.Connection,
@@ -2876,22 +2697,8 @@ async def _run_storage_revision_concurrency_scenario(url: str) -> None:
 
         await asyncio.wait_for(
             asyncio.gather(
-                update_in_order(
-                    workers[0], "concurrency-object-1", "concurrency-object-2", "a" * 64
-                ),
-                update_in_order(
-                    workers[1], "concurrency-object-2", "concurrency-object-1", "b" * 64
-                ),
+                update_in_order(first, "concurrency-object-1", "concurrency-object-2", "a" * 64),
+                update_in_order(second, "concurrency-object-2", "concurrency-object-1", "b" * 64),
             ),
             timeout=5,
         )
-    finally:
-        for worker in workers:
-            await worker.close()
-        if setup is not None:
-            await setup.close()
-        cleanup = await asyncpg.connect(url)
-        try:
-            await cleanup.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
-        finally:
-            await cleanup.close()

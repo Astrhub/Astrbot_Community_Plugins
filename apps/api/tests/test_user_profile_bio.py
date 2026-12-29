@@ -2,11 +2,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.config import load_settings
 from app.main import create_app
 from app.store import InMemoryMarketStore, LocalFileMarketStore
+
+pytestmark = pytest.mark.unit
 
 
 def _auth_client(store: InMemoryMarketStore, user: dict) -> TestClient:

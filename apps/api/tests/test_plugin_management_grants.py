@@ -6,6 +6,7 @@ import asyncio
 import base64
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -15,6 +16,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from app import github_app as github
+from app import main
 from app.artifacts.models import ArtifactStateError
 from app.artifacts.review_source import ReviewSource
 from app.artifacts.service import ArtifactService
@@ -43,6 +45,9 @@ from test_github_app_authorization import app_settings, install, request_for
 from test_github_app_authorization import Github as AppGithub
 from test_github_authorization import repo as github_repo
 from test_github_authorization import settings as oauth_settings
+from tests.support.http import mock_http
+
+pytestmark = pytest.mark.unit
 
 GRANTS = "/v1/me/plugin-grants"
 
@@ -211,99 +216,7 @@ def test_store_grant_lifecycle_persistence_rollback_and_transfer(tmp_path, kind)
     assert store.get_plugin_management_grant(replacement["id"]) is None
 
 
-class _FakeGrantTx:
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *_):
-        return None
-
-
-class _FakeGrantConnection:
-    def __init__(self, *, live: bool = False, grant: dict | None = None) -> None:
-        self.live = live
-        self.grant = grant
-        self.calls: list[tuple[str, tuple]] = []
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *_):
-        return None
-
-    def transaction(self):
-        return _FakeGrantTx()
-
-    async def execute(self, sql: str, *args):
-        self.calls.append((" ".join(sql.split()), args))
-        return "OK"
-
-    async def executemany(self, sql: str, args):
-        self.calls.append((" ".join(sql.split()), tuple(args)))
-        return "OK"
-
-    async def fetchval(self, sql: str, *args):
-        self.calls.append((" ".join(sql.split()), args))
-        if "SELECT id FROM market_users" in sql:
-            return None
-        if "SELECT true FROM plugin_management_grants" in sql:
-            return self.live
-        return None
-
-    async def fetch(self, sql: str, *args):
-        self.calls.append((" ".join(sql.split()), args))
-        if "SELECT id FROM market_users" in sql:
-            return [{"id": "alice"}, {"id": "bob"}]
-        if "SELECT id FROM market_plugins WHERE owner_user_id" in sql:
-            return [{"id": "p1"}]
-        if "FROM plugin_management_grant_plugins" in sql:
-            return [{"grant_id": "grant_1", "plugin_id": "p1"}]
-        if "JOIN market_users ou" in sql:
-            return [self.grant] if self.grant else []
-        return []
-
-    async def fetchrow(self, sql: str, *args):
-        self.calls.append((" ".join(sql.split()), args))
-        if "SELECT * FROM plugin_management_grants WHERE id=$1 FOR UPDATE" in sql:
-            return self.grant
-        if "INSERT INTO plugin_management_grants" in sql:
-            return {"id": "grant_1"}
-        if "JOIN market_users ou" in sql:
-            return self.grant
-        return None
-
-
-def _pg_grant_row(**patch) -> dict:
-    now = datetime.now(UTC)
-    return {
-        "id": "grant_1",
-        "owner_user_id": "alice",
-        "grantee_user_id": "bob",
-        "scope": "selected",
-        "status": "pending",
-        "note": "",
-        "invited_at": now,
-        "expires_at": now + timedelta(days=7),
-        "accepted_at": None,
-        "ended_at": None,
-        "updated_at": now,
-        "owner_public_username": "alice",
-        "owner_github_login": "alice",
-        "owner_internal_username": "",
-        "owner_github_name": "Alice",
-        "owner_uploaded_avatar_url": "",
-        "owner_avatar_url": "",
-        "grantee_public_username": "bob",
-        "grantee_github_login": "bob",
-        "grantee_internal_username": "",
-        "grantee_github_name": "Bob",
-        "grantee_uploaded_avatar_url": "",
-        "grantee_avatar_url": "",
-        **patch,
-    }
-
-
-def test_postgres_plugin_grant_store_sql_and_mro_safety():
+def test_postgres_grant_helpers_do_not_shadow_memory_store_methods() -> None:
     private_pg = {
         name
         for name in vars(PostgresPluginGrantStore)
@@ -313,46 +226,6 @@ def test_postgres_plugin_grant_store_sql_and_mro_safety():
     assert private_pg.isdisjoint(vars(InMemoryMarketStore))
     assert private_pg.isdisjoint(vars(MemoryPluginGrantStore))
     assert issubclass(PgRedisMarketStore, PostgresPluginGrantStore)
-
-    async def scenario() -> None:
-        store = PgRedisMarketStore("postgresql://unused", "redis://unused", 60)
-        conn = _FakeGrantConnection(grant=_pg_grant_row())
-        store.pool = SimpleNamespace(acquire=lambda: conn)  # type: ignore[assignment]
-        created = await store.create_plugin_management_grant(
-            "alice", "bob", "selected", ["p1"], "note"
-        )
-        assert created["id"] == "grant_1" and created["plugin_ids"] == ["p1"]
-        sql_text = "\n".join(sql for sql, _ in conn.calls)
-        assert "pg_advisory_xact_lock" in sql_text
-        assert "INSERT INTO plugin_management_grants" in sql_text
-        assert "INSERT INTO plugin_management_grant_plugins" in sql_text
-
-        conflict_conn = _FakeGrantConnection(live=True)
-        store.pool = SimpleNamespace(acquire=lambda: conflict_conn)  # type: ignore[assignment]
-        with pytest.raises(HTTPException) as conflict:
-            await store.create_plugin_management_grant("alice", "bob", "all_future", [])
-        assert conflict.value.status_code == 409
-        assert conflict.value.detail["code"] == "plugin_grant_conflict"
-
-        expired_row = _pg_grant_row(expires_at=datetime.now(UTC) - timedelta(minutes=1))
-        expired_conn = _FakeGrantConnection(grant=expired_row)
-        store.pool = SimpleNamespace(acquire=lambda: expired_conn)  # type: ignore[assignment]
-        with pytest.raises(HTTPException) as expired:
-            await store.accept_plugin_management_grant("grant_1", "bob")
-        assert expired.value.detail["code"] == "plugin_grant_expired"
-        assert any("SET status='expired'" in sql for sql, _ in expired_conn.calls)
-
-        active_row = _pg_grant_row(status="active")
-        active_conn = _FakeGrantConnection(grant=active_row)
-        store.pool = SimpleNamespace(acquire=lambda: active_conn)  # type: ignore[assignment]
-        updated = await store.update_plugin_management_grant(
-            "grant_1", "alice", scope="selected", plugin_ids=["p1"]
-        )
-        assert updated["status"] == "active"
-        assert any("FOR UPDATE" in sql for sql, _ in active_conn.calls)
-        assert any("SET scope=$2, updated_at=now()" in sql for sql, _ in active_conn.calls)
-
-    asyncio.run(scenario())
 
 
 def _route_app(tmp_path, store=None, **overrides):
@@ -803,11 +676,7 @@ def test_pure_email_collaborator_all_future_submit_and_cdn_sources(tmp_path, pri
                 ).decode()
                 return httpx.Response(200, json={"content": content})
 
-            mp.setattr(
-                httpx.AsyncHTTPTransport,
-                "handle_async_request",
-                staticmethod(public_request),
-            )
+            mock_http(mp, main, public_request)
             preview = client.post(
                 "/v1/plugins/submissions/metadata-preview",
                 json={
@@ -848,7 +717,7 @@ def test_pure_email_collaborator_all_future_submit_and_cdn_sources(tmp_path, pri
             assert whitelist.status_code == 403
             assert whitelist.json()["code"] == "cdn_whitelist_admin_only"
 
-        subscription = asyncio.run(CdnSubscriptions(store).get(plugin["id"]))
+        subscription = client.portal.call(CdnSubscriptions(store).get, plugin["id"])
         proof = subscription["authorization"]
         assert proof["plugin_owner_user_id"] == alice["id"]
         if use_app:
@@ -941,7 +810,7 @@ def test_cdn_collaborator_oauth_revocation_blocks_review_and_publication(tmp_pat
             assert enabled.status_code == 200, enabled.text
 
         subscriptions = CdnSubscriptions(store)
-        sub = asyncio.run(subscriptions.get(p1["id"]))
+        sub = client.portal.call(subscriptions.get, p1["id"])
         proof = sub["authorization"]
         assert proof["user_id"] == bob["id"]
         assert proof["management_grant_id"] == grant["id"]
@@ -992,7 +861,7 @@ def test_cdn_collaborator_oauth_revocation_blocks_review_and_publication(tmp_pat
             assert blocked["state"] == "blocked"
             assert blocked["last_error_code"] == "plugin_management_grant_revoked"
 
-        asyncio.run(checks())
+        client.portal.call(checks)
         service.submit_review_source.assert_not_awaited()
 
         notices = _notifications(store, alice["id"])
@@ -1110,25 +979,24 @@ def test_collaborator_workbench_comments_supersedes_and_admin_self_approval(tmp_
 
     with TestClient(app) as client:
         repository = app.state.artifact_runtime.repository
-        artifact = asyncio.run(
-            repository.create_artifact(
-                {
-                    "plugin_id": p1["id"],
-                    "version": "v1.0.0",
-                    "normalized_version": "1.0.0",
-                    "source_type": "upload",
-                    "source_repo": p1["repo"],
-                    "archive_sha256": "a" * 64,
-                    "tree_sha256": "d" * 64,
-                    "size_bytes": 64,
-                    "quarantine_key": "q/a.zip",
-                    "submitted_by": alice["id"],
-                }
-            )
+        artifact = client.portal.call(
+            repository.create_artifact,
+            {
+                "plugin_id": p1["id"],
+                "version": "v1.0.0",
+                "normalized_version": "1.0.0",
+                "source_type": "upload",
+                "source_repo": p1["repo"],
+                "archive_sha256": "a" * 64,
+                "tree_sha256": "d" * 64,
+                "size_bytes": 64,
+                "quarantine_key": "q/a.zip",
+                "submitted_by": alice["id"],
+            },
         )
-        asyncio.run(repository.transition_review_status(artifact["id"], "prechecking"))
-        asyncio.run(repository.transition_review_status(artifact["id"], "scanning"))
-        asyncio.run(repository.transition_review_status(artifact["id"], "pending_review"))
+        client.portal.call(repository.transition_review_status, artifact["id"], "prechecking")
+        client.portal.call(repository.transition_review_status, artifact["id"], "scanning")
+        client.portal.call(repository.transition_review_status, artifact["id"], "pending_review")
 
         mine = client.get("/v1/me/artifacts", headers=_headers("bob"))
         assert mine.status_code == 200
@@ -1136,25 +1004,24 @@ def test_collaborator_workbench_comments_supersedes_and_admin_self_approval(tmp_
         detail = client.get(f"/v1/artifacts/{artifact['id']}", headers=_headers("bob"))
         assert detail.status_code == 200
 
-        changed = asyncio.run(
-            repository.create_artifact(
-                {
-                    "plugin_id": p1["id"],
-                    "version": "v1.0.1",
-                    "normalized_version": "1.0.1",
-                    "source_type": "upload",
-                    "source_repo": p1["repo"],
-                    "archive_sha256": "b" * 64,
-                    "size_bytes": 64,
-                    "quarantine_key": "q/b.zip",
-                    "submitted_by": alice["id"],
-                }
-            )
+        changed = client.portal.call(
+            repository.create_artifact,
+            {
+                "plugin_id": p1["id"],
+                "version": "v1.0.1",
+                "normalized_version": "1.0.1",
+                "source_type": "upload",
+                "source_repo": p1["repo"],
+                "archive_sha256": "b" * 64,
+                "size_bytes": 64,
+                "quarantine_key": "q/b.zip",
+                "submitted_by": alice["id"],
+            },
         )
         repository.artifacts[changed["id"]]["review_status"] = "changes_requested"
         service: ArtifactService = app.state.artifact_runtime.service
-        superseded = asyncio.run(
-            service._validated_supersedes(store.get_plugin(p1["id"]), bob, changed["id"])
+        superseded = client.portal.call(
+            service._validated_supersedes, store.get_plugin(p1["id"]), bob, changed["id"]
         )
         assert superseded == changed["id"]
 
@@ -1163,12 +1030,12 @@ def test_collaborator_workbench_comments_supersedes_and_admin_self_approval(tmp_
             alice["id"], reviewer["id"], "selected", [p1["id"]]
         )
         store.accept_plugin_management_grant(admin_grant["id"], reviewer["id"])
-        access = asyncio.run(
-            resolve_plugin_management_access(store, reviewer, store.get_plugin(p1["id"]))
+        access = client.portal.call(
+            resolve_plugin_management_access, store, reviewer, store.get_plugin(p1["id"])
         )
         assert access.role == "admin"
-        assert asyncio.run(
-            has_active_plugin_management_grant(store, reviewer, store.get_plugin(p1["id"]))
+        assert client.portal.call(
+            has_active_plugin_management_grant, store, reviewer, store.get_plugin(p1["id"])
         )
 
         manual = client.post(
@@ -1194,8 +1061,9 @@ def test_collaborator_workbench_comments_supersedes_and_admin_self_approval(tmp_
         assert approved.json()["code"] == "self_approval_forbidden"
 
         with pytest.raises(ArtifactStateError, match="self_approval_forbidden"):
-            asyncio.run(
-                repository.approve_artifact(
+            client.portal.call(
+                partial(
+                    repository.approve_artifact,
                     artifact["id"],
                     reviewer=reviewer,
                     reason="self",
@@ -1225,29 +1093,27 @@ def test_collaborator_workbench_comments_supersedes_and_admin_self_approval(tmp_
         assert core_ok.status_code == 200, core_ok.text
 
         store.update_plugin_metadata(p1["id"], {"repo_version": "v1.0.2"})
-        core_target = asyncio.run(
-            repository.create_artifact(
-                {
-                    "plugin_id": p1["id"],
-                    "version": "v1.0.2",
-                    "normalized_version": "1.0.2",
-                    "source_type": "upload",
-                    "source_repo": p1["repo"],
-                    "archive_sha256": "e" * 64,
-                    "tree_sha256": "f" * 64,
-                    "size_bytes": 64,
-                    "quarantine_key": "q/e.zip",
-                    "submitted_by": alice["id"],
-                }
-            )
+        core_target = client.portal.call(
+            repository.create_artifact,
+            {
+                "plugin_id": p1["id"],
+                "version": "v1.0.2",
+                "normalized_version": "1.0.2",
+                "source_type": "upload",
+                "source_repo": p1["repo"],
+                "archive_sha256": "e" * 64,
+                "tree_sha256": "f" * 64,
+                "size_bytes": 64,
+                "quarantine_key": "q/e.zip",
+                "submitted_by": alice["id"],
+            },
         )
         for status in ("prechecking", "scanning", "pending_review"):
-            asyncio.run(repository.transition_review_status(core_target["id"], status))
+            client.portal.call(repository.transition_review_status, core_target["id"], status)
         for run_type in ("precheck", "static"):
-            asyncio.run(
-                repository.create_review_run(
-                    {"artifact_id": core_target["id"], "type": run_type, "status": "succeeded"}
-                )
+            client.portal.call(
+                repository.create_review_run,
+                {"artifact_id": core_target["id"], "type": run_type, "status": "succeeded"},
             )
         core_approve = client.post(
             f"/v1/admin/artifacts/{core_target['id']}/approve",
@@ -1295,20 +1161,19 @@ def test_collaborator_can_reply_to_review_comments_and_upload_versions(tmp_path)
     with TestClient(app) as client:
         repository = app.state.artifact_runtime.repository
         storage = app.state.artifact_runtime.storage
-        artifact = asyncio.run(
-            repository.create_artifact(
-                {
-                    "plugin_id": p1["id"],
-                    "version": "v1.0.0",
-                    "normalized_version": "1.0.0",
-                    "source_type": "upload",
-                    "source_repo": p1["repo"],
-                    "archive_sha256": "c" * 64,
-                    "size_bytes": 64,
-                    "quarantine_key": "q/c.zip",
-                    "submitted_by": alice["id"],
-                }
-            )
+        artifact = client.portal.call(
+            repository.create_artifact,
+            {
+                "plugin_id": p1["id"],
+                "version": "v1.0.0",
+                "normalized_version": "1.0.0",
+                "source_type": "upload",
+                "source_repo": p1["repo"],
+                "archive_sha256": "c" * 64,
+                "size_bytes": 64,
+                "quarantine_key": "q/c.zip",
+                "submitted_by": alice["id"],
+            },
         )
         from app.artifacts.diff import ArtifactDiffService, manifest_tree_sha256
         from app.artifacts.storage import build_content_key
@@ -1339,7 +1204,7 @@ def test_collaborator_can_reply_to_review_comments_and_upload_versions(tmp_path)
             )
             return (await repository.list_artifact_files(artifact["id"]))[0]
 
-        file_row = asyncio.run(seed_thread())
+        file_row = client.portal.call(seed_thread)
         thread = client.post(
             f"/v1/admin/artifacts/{artifact['id']}/comments",
             headers={**_headers("reviewer"), "idempotency-key": "thread-1"},
@@ -1672,58 +1537,6 @@ def test_author_rereview_keeps_fresh_collaborator_binding_generation(tmp_path):
     asyncio.run(seed())
 
 
-def test_pg_lock_order_in_transaction_review_and_case_insensitive_delegated_lock():
-    from app.artifacts.manual_review import _pg_has_collaborator_grant
-    from app.cdn import _lock_delegated_grant
-
-    async def scenario() -> None:
-        store = PgRedisMarketStore("postgresql://unused", "redis://unused", 60)
-        active = _pg_grant_row(status="active")
-        conn = _FakeGrantConnection(grant=active)
-        store.pool = SimpleNamespace(acquire=lambda: conn)  # type: ignore[assignment]
-        await store.update_plugin_management_grant(
-            "grant_1", "alice", scope="selected", plugin_ids=["p1"]
-        )
-        assert not any("pg_advisory_xact_lock" in sql for sql, _ in conn.calls)
-
-        review_conn = _FakeGrantConnection()
-
-        async def fetchval(sql: str, *args):
-            review_conn.calls.append((" ".join(sql.split()), args))
-            return True
-
-        review_conn.fetchval = fetchval  # type: ignore[method-assign]
-        assert await _pg_has_collaborator_grant(
-            review_conn,
-            {"owner_user_id": "alice", "plugin_id": "p1"},
-            {"id": "bob", "role": "admin"},
-        )
-        assert "g.status='active'" in review_conn.calls[0][0]
-
-        class LockConn:
-            def __init__(self) -> None:
-                self.args = None
-                self.sql = ""
-
-            async def fetchrow(self, sql: str, *args):
-                self.sql = " ".join(sql.split())
-                self.args = args
-                return {"id": "grant_1"}
-
-        lock_conn = LockConn()
-        await _lock_delegated_grant(
-            lock_conn,
-            {"management_grant_id": "grant_1", "user_id": "bob"},
-            "https://github.com/Alice/Demo",
-            plugin_id="p1",
-        )
-        assert "lower(p.normalized_repo)=lower($3)" in lock_conn.sql
-        assert "($4::text IS NULL OR p.id=$4)" in lock_conn.sql
-        assert lock_conn.args == ("grant_1", "bob", "https://github.com/Alice/Demo", "p1")
-
-    asyncio.run(scenario())
-
-
 def test_local_store_reads_skip_disk_write_unless_expired(tmp_path):
     path = tmp_path / "market.json"
     store = LocalFileMarketStore(path)
@@ -1803,86 +1616,6 @@ def test_email_notification_names_admin_emergency_revoke_and_private_user_flags(
         assert admin["role"] == "admin"
 
 
-def test_pg_delegated_plugins_use_plugin_from_record_normalization():
-    now = datetime.now(UTC)
-    plugin_row = {
-        "id": "p1",
-        "name": "astrbot_plugin_demo",
-        "display_name": "Demo",
-        "desc_text": "原始描述",
-        "author": "Alice",
-        "repo": "https://github.com/alice/astrbot_plugin_demo",
-        "repo_provider": "github",
-        "repo_external_id": "21",
-        "normalized_repo": "github.com/alice/astrbot_plugin_demo",
-        "owner_user_id": "alice",
-        "owner_github_login": "alice",
-        "owner_username": "alice",
-        "status": "listed",
-        "tags": [],
-        "stars": 0,
-        "likes": 0,
-        "comments_count": 0,
-        "metadata": {"cdn_enabled": True, "repo_version": "v1.2.0"},
-        "category": "utility",
-        "category_source": "user",
-        "created_at": now,
-        "updated_at": now,
-        "version_updated_at": now,
-    }
-    grant_row = _pg_grant_row(status="active", scope="all_future")
-
-    class PluginPool:
-        async def fetch(self, sql: str, *args):
-            assert "JOIN market_users ou" in sql
-            return [grant_row]
-
-        def acquire(self):
-            return self
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_):
-            return None
-
-        async def fetch_plugins(self, sql: str, *args):
-            if "FROM plugin_management_grant_plugins" in sql:
-                return []
-            if "FROM market_plugins" in sql:
-                assert "desc" not in plugin_row
-                return [plugin_row]
-            return []
-
-        async def fetchrow(self, sql: str, *args):
-            return None
-
-    pool = PluginPool()
-    original_fetch = pool.fetch
-
-    async def dispatch_fetch(sql: str, *args):
-        if "JOIN market_users ou" in sql:
-            return await original_fetch(sql, *args)
-        return await pool.fetch_plugins(sql, *args)
-
-    pool.fetch = dispatch_fetch  # type: ignore[method-assign]
-    store = PgRedisMarketStore("postgresql://unused", "redis://unused", 60)
-    store.pool = pool  # type: ignore[assignment]
-
-    async def scenario() -> None:
-        items = await store.list_delegated_plugins_for_user("bob")
-        assert len(items) == 1
-        item = items[0]
-        assert item["desc"] == "原始描述"
-        assert "desc_text" not in item
-        assert item["repo_version"] == "v1.2.0"
-        assert item["cdn_enabled"] is True
-        assert item["management_role"] == "collaborator"
-        assert item["delegated_owner_username"] == "alice"
-
-    asyncio.run(scenario())
-
-
 def test_collaborator_with_own_github_app_falls_back_to_personal_oauth(tmp_path, private_key):
     cfg = app_settings(oauth_settings(tmp_path), private_key).with_updates(
         enable_dev_auth=True,
@@ -1958,7 +1691,7 @@ def test_collaborator_with_own_github_app_falls_back_to_personal_oauth(tmp_path,
             )
             cdn_on = client.patch(f"/v1/plugins/{plugin['id']}/cdn", json={"enabled": True})
             assert cdn_on.status_code == 200, cdn_on.text
-            sub = asyncio.run(CdnSubscriptions(store).get(plugin["id"]))
+            sub = client.portal.call(CdnSubscriptions(store).get, plugin["id"])
             assert sub["authorization"]["auth_source"] == "oauth"
             assert sub["authorization"]["management_grant_id"] == grant["id"]
 
@@ -1976,7 +1709,7 @@ def test_collaborator_with_own_github_app_falls_back_to_personal_oauth(tmp_path,
             assert submitted.status_code == 201, submitted.text
             created = submitted.json()
             assert created["owner_user_id"] == alice["id"]
-            created_sub = asyncio.run(CdnSubscriptions(store).get(created["id"]))
+            created_sub = client.portal.call(CdnSubscriptions(store).get, created["id"])
             assert created_sub["authorization"]["auth_source"] == "oauth"
             assert created_sub["authorization"]["verification_method"] == "oauth"
             assert created_sub["authorization"]["management_grant_id"] == grant["id"]

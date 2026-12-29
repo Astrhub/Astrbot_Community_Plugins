@@ -43,6 +43,8 @@ from app.main import format_astrbot_plugin
 from app.store import InMemoryMarketStore
 from test_artifact_repository import artifact_payload, make_repository
 
+pytestmark = pytest.mark.unit
+
 
 VERSION_LOOKUP_SOURCE = (
     "import requests\n"

@@ -7,12 +7,12 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
-from redis.exceptions import RedisError
+from redis.exceptions import ConnectionError as RedisConnectionError
 
 import app.main as main_module
-from app.auth import Role, hash_password
 from app.config import (
     DEFAULT_SESSION_MAX_AGE_SECONDS,
     DEFAULT_TRUSTED_SESSION_MAX_AGE_SECONDS,
@@ -22,6 +22,8 @@ from app.config import (
 from app.git_sources.models import OAuthTokenSet, OAuthUserProfile
 from app.sessions import hash_session_token, parse_device_label, session_ttl_for
 from app.store import InMemoryMarketStore, LocalFileMarketStore, PgRedisMarketStore
+from tests.support.accounts import fixture_password_hash
+
 
 TEST_CREDENTIAL_KEY = "trusted-session-test-master-key-123456"
 
@@ -67,6 +69,7 @@ def _cookie_max_age(response: Any, cookie_name: str) -> int | None:
     return None
 
 
+@pytest.mark.unit
 def test_parse_device_label_and_config_bounds() -> None:
     assert (
         parse_device_label(
@@ -98,14 +101,15 @@ def test_parse_device_label_and_config_bounds() -> None:
     assert session_ttl_for(shorter_trusted, trusted=True) == 86400
 
 
+@pytest.mark.unit
 def test_password_login_cookie_duration_regular_vs_trusted_and_core_admin() -> None:
     client, store = _make_app()
     cookie_name = client.app.state.settings.session_cookie_name
-    store.create_internal_admin("rootadmin", hash_password("adminpass123"))
+    store.create_internal_admin("rootadmin", fixture_password_hash("adminpass123"))
     store.create_email_user(
         username="alice",
         email="alice@example.com",
-        password_hash=hash_password("alicepass123"),
+        password_hash=fixture_password_hash("alicepass123"),
     )
 
     regular = client.post(
@@ -148,6 +152,7 @@ def test_password_login_cookie_duration_regular_vs_trusted_and_core_admin() -> N
     assert session_check.json()["session"]["is_current"] is True
 
 
+@pytest.mark.unit
 def test_email_direct_register_honors_trust_device() -> None:
     client, _store = _make_app()
     cookie_name = client.app.state.settings.session_cookie_name
@@ -167,12 +172,13 @@ def test_email_direct_register_honors_trust_device() -> None:
     assert "token" not in res.json()["session"]
 
 
+@pytest.mark.unit
 def test_fixed_absolute_expiry_is_not_extended_on_access() -> None:
     store = InMemoryMarketStore(session_ttl_seconds=60)
     user = store.create_email_user(
         username="bob",
         email="bob@example.com",
-        password_hash=hash_password("password123"),
+        password_hash=fixture_password_hash("password123"),
     )
     created = store.create_session(user["id"], trusted=False, ttl_seconds=120)
     initial_expires_at = created["expires_at"]
@@ -189,6 +195,7 @@ def test_fixed_absolute_expiry_is_not_extended_on_access() -> None:
     assert store.state["sessions"] == []
 
 
+@pytest.mark.unit
 def test_github_and_third_party_oauth_trust_device_and_bind_preserves_session(
     monkeypatch: Any,
 ) -> None:
@@ -267,17 +274,18 @@ def test_github_and_third_party_oauth_trust_device_and_bind_preserves_session(
     assert sessions[0]["trusted"] is True
 
 
+@pytest.mark.unit
 def test_session_management_endpoints_ownership_cache_headers_and_openapi() -> None:
     client_a1, store = _make_app()
     alice = store.create_email_user(
         username="alice",
         email="alice@example.com",
-        password_hash=hash_password("password123"),
+        password_hash=fixture_password_hash("password123"),
     )
     store.create_email_user(
         username="bob",
         email="bob@example.com",
-        password_hash=hash_password("password123"),
+        password_hash=fixture_password_hash("password123"),
     )
 
     # Alice logs in on 3 devices (1 trusted, 2 regular)
@@ -419,13 +427,14 @@ def test_session_management_endpoints_ownership_cache_headers_and_openapi() -> N
     assert alice["id"]
 
 
+@pytest.mark.unit
 def test_local_file_store_migrates_legacy_sessions_and_persists_trusted_devices(
     tmp_path: Path,
 ) -> None:
     data_path = tmp_path / "market-state.json"
     store = LocalFileMarketStore(data_path, session_ttl_seconds=60)
     store.connect()
-    admin = store.create_internal_admin("owner", hash_password("password123"))
+    admin = store.create_internal_admin("owner", fixture_password_hash("password123"))
     trusted = store.create_session(
         admin["id"],
         trusted=True,
@@ -487,308 +496,119 @@ def test_local_file_store_migrates_legacy_sessions_and_persists_trusted_devices(
     assert persisted["sessions"][0]["token_hash"] == hash_session_token(trusted["token"])
 
 
-def test_pg_redis_store_pg_authoritative_sessions_legacy_migration_and_redis_outage() -> None:
-    class FakeRedis:
-        def __init__(self, *, fail: bool = False) -> None:
-            self.data: dict[str, str] = {}
-            self.fail = fail
+@pytest.mark.integration
+def test_pg_redis_store_pg_authoritative_sessions_legacy_migration_and_redis_outage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import AsyncExitStack
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
 
-        async def get(self, key: str) -> str | None:
-            if self.fail:
-                raise RedisError("redis unavailable")
-            return self.data.get(key)
-
-        async def set(self, key: str, value: str, ex: int | None = None) -> None:
-            if self.fail:
-                raise RedisError("redis unavailable")
-            self.data[key] = value
-
-        async def delete(self, key: str) -> int:
-            if self.fail:
-                raise RedisError("redis unavailable")
-            return int(self.data.pop(key, None) is not None)
-
-        async def scan_iter(self, match: str, count: int = 200):
-            if self.fail:
-                raise RedisError("redis unavailable")
-            prefix = match.removesuffix("*")
-            for key in list(self.data):
-                if key.startswith(prefix):
-                    yield key
-
-    class FakeTransaction:
-        async def __aenter__(self) -> None:
-            return None
-
-        async def __aexit__(self, *args: object) -> None:
-            return None
-
-    class FakeConnection:
-        def __init__(self, pool: FakePool) -> None:
-            self.pool = pool
-
-        def transaction(self) -> FakeTransaction:
-            return FakeTransaction()
-
-        async def fetchrow(self, query: str, *args: Any) -> dict[str, Any] | None:
-            return await self.pool.fetchrow(query, *args)
-
-        async def fetch(self, query: str, *args: Any) -> list[dict[str, Any]]:
-            return await self.pool.fetch(query, *args)
-
-        async def execute(self, query: str, *args: Any) -> str:
-            return await self.pool.execute(query, *args)
-
-    class FakeAcquire:
-        def __init__(self, pool: FakePool) -> None:
-            self.pool = pool
-
-        async def __aenter__(self) -> FakeConnection:
-            return FakeConnection(self.pool)
-
-        async def __aexit__(self, *args: object) -> None:
-            return None
-
-    class FakePool:
-        def __init__(self, user_row: dict[str, Any]) -> None:
-            self.user_row = dict(user_row)
-            self.sessions: dict[str, dict[str, Any]] = {}
-            self.fail_next_last_seen_update = False
-
-        def acquire(self) -> FakeAcquire:
-            return FakeAcquire(self)
-
-        async def fetchrow(self, query: str, *args: Any) -> dict[str, Any] | None:
-            if "SELECT session_version FROM market_users" in query:
-                if args[0] == self.user_row["id"]:
-                    return {"session_version": self.user_row["session_version"]}
-                return None
-            if "INSERT INTO market_user_sessions" in query:
-                row = {
-                    "id": args[0],
-                    "user_id": args[1],
-                    "token_hash": args[2],
-                    "trusted": args[3],
-                    "session_version": args[4],
-                    "device_label": args[5],
-                    "user_agent": args[6],
-                    "ip_address": args[7],
-                    "created_at": args[8],
-                    "last_seen_at": args[8],
-                    "expires_at": args[9],
-                    "revoked_at": None,
-                }
-                self.sessions[row["id"]] = row
-                return dict(row)
-            if "to_jsonb(s) AS session_row" in query:
-                for row in self.sessions.values():
-                    if row["token_hash"] != args[0]:
-                        continue
-                    if "s.revoked_at IS NULL" in query and row["revoked_at"] is not None:
-                        continue
-                    if row["user_id"] == self.user_row["id"]:
-                        return {"session_row": dict(row), "user_row": dict(self.user_row)}
-                    if "LEFT JOIN market_users" in query:
-                        return {"session_row": dict(row), "user_row": None}
-                return None
-            if "UPDATE market_user_sessions" in query and "WHERE id = $1 AND user_id = $2" in query:
-                row = self.sessions.get(args[0])
-                if row and row["user_id"] == args[1] and row["revoked_at"] is None:
-                    row["revoked_at"] = datetime.now(UTC)
-                    return dict(row)
-                return None
-            if "UPDATE market_users" in query and "SET password_hash = $2" in query:
-                if args[0] != self.user_row["id"]:
-                    return None
-                self.user_row["password_hash"] = args[1]
-                if args[4]:
-                    self.user_row["session_version"] = int(self.user_row["session_version"]) + 1
-                return dict(self.user_row)
-            if "FROM market_users WHERE id = $1" in query:
-                return dict(self.user_row) if args[0] == self.user_row["id"] else None
-            raise AssertionError(f"Unexpected fetchrow query: {query}")
-
-        async def fetch(self, query: str, *args: Any) -> list[dict[str, Any]]:
-            now = datetime.now(UTC)
-            if "UPDATE market_user_sessions" in query and "AND session_version < $2" in query:
-                revoked: list[dict[str, Any]] = []
-                for row in self.sessions.values():
-                    if (
-                        row["user_id"] == args[0]
-                        and row["revoked_at"] is None
-                        and row["session_version"] < args[1]
-                    ):
-                        row["revoked_at"] = now
-                        revoked.append({"token_hash": row["token_hash"]})
-                return revoked
-            if "UPDATE market_user_sessions" in query and "AND token_hash <> $2" in query:
-                revoked = []
-                for row in self.sessions.values():
-                    if (
-                        row["user_id"] == args[0]
-                        and row["revoked_at"] is None
-                        and row["token_hash"] != args[1]
-                        and row["expires_at"] > now
-                        and row["session_version"] == args[2]
-                    ):
-                        row["revoked_at"] = now
-                        revoked.append({"token_hash": row["token_hash"]})
-                return revoked
-            if "FROM market_user_sessions" in query and "WHERE user_id = $1" in query:
-                return [
-                    dict(row)
-                    for row in self.sessions.values()
-                    if row["user_id"] == args[0]
-                    and row["revoked_at"] is None
-                    and row["expires_at"] > now
-                    and row["session_version"] == args[1]
-                ]
-            raise AssertionError(f"Unexpected fetch query: {query}")
-
-        async def execute(self, query: str, *args: Any) -> str:
-            now = datetime.now(UTC)
-            if "DELETE FROM market_user_sessions" in query:
-                for sid in list(self.sessions):
-                    row = self.sessions[sid]
-                    if row["user_id"] == args[0] and (
-                        row["expires_at"] <= now or row["revoked_at"] is not None
-                    ):
-                        self.sessions.pop(sid)
-                return "DELETE"
-            if "INSERT INTO market_user_sessions" in query and "ON CONFLICT" in query:
-                if any(item["token_hash"] == args[2] for item in self.sessions.values()):
-                    return "INSERT 0 0"
-                self.sessions[args[0]] = {
-                    "id": args[0],
-                    "user_id": args[1],
-                    "token_hash": args[2],
-                    "trusted": False,
-                    "session_version": args[3],
-                    "device_label": args[4],
-                    "user_agent": args[5],
-                    "ip_address": args[6],
-                    "created_at": args[7],
-                    "last_seen_at": args[8],
-                    "expires_at": args[9],
-                    "revoked_at": None,
-                }
-                return "INSERT 0 1"
-            if "UPDATE market_user_sessions" in query and "SET last_seen_at" in query:
-                if self.fail_next_last_seen_update:
-                    self.fail_next_last_seen_update = False
-                    return "UPDATE 0"
-                row = self.sessions.get(args[0])
-                if row and row["revoked_at"] is None:
-                    row["last_seen_at"] = args[1]
-                    return "UPDATE 1"
-                return "UPDATE 0"
-            if "UPDATE market_user_sessions" in query and "WHERE token_hash = $1" in query:
-                for row in self.sessions.values():
-                    if row["token_hash"] == args[0] and row["revoked_at"] is None:
-                        row["revoked_at"] = now
-                        return "UPDATE 1"
-                return "UPDATE 0"
-            raise AssertionError(f"Unexpected execute query: {query}")
+    from test_advanced_artifact_postgres import pg_connection
+    from tests.support.services import isolated_database, redis_url
 
     async def run() -> None:
-        user_row = {
-            "id": "usr_1",
-            "role": Role.USER.value,
-            "public_username": "alice",
-            "github_login": "",
-            "github_name": "Alice",
-            "internal_username": "",
-            "auth_source": "email",
-            "email": "alice@example.com",
-            "email_verified_at": None,
-            "session_version": 1,
-            "password_hash": "",
-            "avatar_url": "",
-            "created_at": datetime.now(UTC),
-            "updated_at": datetime.now(UTC),
-        }
-        store = PgRedisMarketStore(
-            "postgresql://unused",
-            "redis://unused",
-            DEFAULT_SESSION_MAX_AGE_SECONDS,
-        )
-        store.redis = FakeRedis()
-        store.pool = FakePool(user_row)
+        async with AsyncExitStack() as stack:
+            url = await stack.enter_async_context(isolated_database())
+            store = PgRedisMarketStore(url, redis_url(), DEFAULT_SESSION_MAX_AGE_SECONDS)
+            stack.push_async_callback(store.close)
+            await store.connect()
+            assert store.redis is not None
+            db = await stack.enter_async_context(pg_connection(url))
+            user = await store.create_email_user(
+                username="alice", email="alice@example.test", password_hash="old-hash"
+            )
+            uid = user["id"]
+            token = f"sess_{uuid4().hex}"
+            key = store._legacy_session_key(token)
+            stack.push_async_callback(store.redis.delete, key)
+            created_at = datetime.now(UTC).isoformat()
+            legacy = json.dumps(
+                {
+                    "token": token,
+                    "user_id": uid,
+                    "session_version": user["session_version"],
+                    "created_at": created_at,
+                    "last_seen_at": created_at,
+                }
+            )
+            orphan = json.dumps({**json.loads(legacy), "user_id": "deleted"})
+            await store.redis.set(key, orphan, ex=300)
+            assert await store.get_user_by_session(token, read_only=True) is None
+            assert await store.redis.get(key) == orphan
+            assert await store.get_session_by_token(token) is None
+            assert await store.redis.get(key) is None
 
-        # 1. Pre-upgrade legacy Redis session auto-migrates into PG and deletes legacy key.
-        legacy_token = "sess_legacy_redis_token"
-        now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
-        store.redis.data[store._legacy_session_key(legacy_token)] = json.dumps(
-            {
-                "token": legacy_token,
-                "user_id": "usr_1",
-                "session_version": 1,
-                "created_at": now_iso,
-                "last_seen_at": now_iso,
-            }
-        )
-        cached = store.redis.data.copy()
-        readonly = await store.get_user_by_session(legacy_token, read_only=True)
-        assert readonly and readonly["id"] == "usr_1"
-        assert not store.pool.sessions and store.redis.data == cached
-        for user_id, revoked in [("usr_1", now_iso), ("deleted", None)]:
-            store.pool.sessions["old"] = {
-                "token_hash": hash_session_token(legacy_token),
-                "user_id": user_id,
-                "revoked_at": revoked,
-            }
-            assert await store.get_user_by_session(legacy_token, read_only=True) is None
-            assert await store.get_session_by_token(legacy_token) is None
-            assert store.redis.data == cached
-        store.pool.sessions.clear()
-        migrated_user = await store.get_user_by_session(legacy_token)
-        assert migrated_user is not None and migrated_user["id"] == "usr_1"
-        assert store._legacy_session_key(legacy_token) not in store.redis.data
-        assert len(await store.list_user_sessions("usr_1")) == 1
+            await store.redis.set(key, legacy, ex=300)
+            readonly = await store.get_user_by_session(token, read_only=True)
+            assert readonly and readonly["id"] == uid
+            assert await db.fetchval("SELECT count(*) FROM market_user_sessions") == 0
+            assert await store.redis.get(key) == legacy
 
-        # 2. Redis outage must not break PG-backed session creation, auth, revocation, or password change.
-        store.redis.fail = True
-        trusted = await store.create_session(
-            "usr_1",
-            trusted=True,
-            ttl_seconds=DEFAULT_TRUSTED_SESSION_MAX_AGE_SECONDS,
-            user_agent="Mozilla/5.0 (Windows NT 10.0) Chrome/131.0.0.0",
-            ip_address="203.0.113.10",
-        )
-        assert store.redis.data == {}
-        assert (await store.get_user_by_session(trusted["token"]))["id"] == "usr_1"
+            # A revoked PostgreSQL session must take precedence over a stale Redis copy.
+            revoked = await store.create_session(uid, token=token)
+            await store.revoke_user_session(uid, revoked["id"])
+            assert await store.get_user_by_session(token, read_only=True) is None
+            assert await store.get_session_by_token(token) is None
+            assert await store.redis.get(key) == legacy
+            await db.execute("DELETE FROM market_user_sessions WHERE id = $1", revoked["id"])
+            migrated = await store.get_user_by_session(token)
+            assert migrated and migrated["id"] == uid
+            assert await store.redis.get(key) is None
+            assert await db.fetchval(
+                "SELECT token_hash FROM market_user_sessions WHERE user_id = $1", uid
+            ) == hash_session_token(token)
+            assert len(await store.list_user_sessions(uid)) == 1
 
-        # 3. Revoking other sessions includes the migrated legacy session and excludes expired ones.
-        expired_row_id = "sess_expired_inert"
-        store.pool.sessions[expired_row_id] = {
-            "id": expired_row_id,
-            "user_id": "usr_1",
-            "token_hash": hash_session_token("sess_expired_raw"),
-            "trusted": False,
-            "session_version": 1,
-            "device_label": "未知设备",
-            "user_agent": "",
-            "ip_address": "",
-            "created_at": datetime.now(UTC) - timedelta(days=10),
-            "last_seen_at": datetime.now(UTC) - timedelta(days=10),
-            "expires_at": datetime.now(UTC) - timedelta(days=1),
-            "revoked_at": None,
-        }
-        assert await store.revoke_other_user_sessions("usr_1", trusted["token"]) == 1
-        assert await store.get_user_by_session(legacy_token) is None
+            # Only this store's cache client fails; PostgreSQL remains authoritative.
+            with monkeypatch.context() as outage:
+                unavailable = AsyncMock(side_effect=RedisConnectionError("redis unavailable"))
+                outage.setattr(store.redis, "execute_command", unavailable)
+                trusted = await store.create_session(
+                    uid,
+                    trusted=True,
+                    ttl_seconds=DEFAULT_TRUSTED_SESSION_MAX_AGE_SECONDS,
+                    user_agent="Mozilla/5.0 (Windows NT 10.0) Chrome/131.0.0.0",
+                    ip_address="203.0.113.10",
+                )
+                assert (await store.get_user_by_session(trusted["token"]))["id"] == uid
+                await db.execute(
+                    "INSERT INTO market_user_sessions (id, user_id, token_hash, expires_at) "
+                    "VALUES ('expired', $1, $2, now() - interval '1 day')",
+                    uid,
+                    hash_session_token("sess_expired_raw"),
+                )
+                assert await store.revoke_other_user_sessions(uid, trusted["token"]) == 1
+                assert await store.get_user_by_session(token) is None
+                assert await db.fetchval(
+                    "SELECT revoked_at IS NULL FROM market_user_sessions WHERE id = 'expired'"
+                )
+                assert (await store.get_user_by_session(trusted["token"]))["id"] == uid
+                updated = await store.set_user_password(uid, "new-hash", bump_session_version=True)
+                assert updated and updated["session_version"] == user["session_version"] + 1
+                assert await store.get_user_by_session(trusted["token"]) is None
+                unavailable.assert_awaited()
 
-        # 4. Concurrent revocation during stale last_seen_at sync immediately denies access.
-        store.pool.sessions[trusted["id"]]["last_seen_at"] = datetime.now(UTC) - timedelta(hours=1)
-        store.pool.fail_next_last_seen_update = True
-        assert await store.get_user_by_session(trusted["token"]) is None
+            fresh = await store.create_session(uid, trusted=True, ttl_seconds=3600)
+            rows = await db.fetch("SELECT id FROM market_user_sessions WHERE user_id = $1", uid)
+            assert [row["id"] for row in rows] == [fresh["id"]]
+            await db.execute(
+                "UPDATE market_user_sessions SET last_seen_at = now() - interval '1 hour' "
+                "WHERE id = $1",
+                fresh["id"],
+            )
+            load_session = store._load_active_session_by_token
 
-        # 5. Password change succeeds even during Redis outage and only revokes older session_version.
-        updated_user = await store.set_user_password("usr_1", "new-hash", bump_session_version=True)
-        assert updated_user is not None and updated_user["session_version"] == 2
-        assert await store.get_user_by_session(trusted["token"]) is None
+            async def revoke_after_read(raw_token: str, *, read_only: bool = False):
+                loaded = await load_session(raw_token, read_only=read_only)
+                assert loaded is not None
+                await db.execute(
+                    "UPDATE market_user_sessions SET revoked_at = now() WHERE id = $1", fresh["id"]
+                )
+                return loaded
 
-        # 6. Creating a new session cleans up expired and revoked historical rows for this user.
-        fresh = await store.create_session("usr_1", trusted=True, ttl_seconds=3600)
-        assert list(store.pool.sessions.keys()) == [fresh["id"]]
+            with monkeypatch.context() as race:
+                race.setattr(store, "_load_active_session_by_token", revoke_after_read)
+                assert await store.get_user_by_session(fresh["token"]) is None
 
     asyncio.run(run())

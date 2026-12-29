@@ -18,6 +18,8 @@ from app.artifacts.runner_contract import (
     validate_runtime_result_identity,
 )
 
+pytestmark = pytest.mark.unit
+
 
 def request_payload() -> dict:
     return {

@@ -15,6 +15,8 @@ from app.config import load_settings
 from app.main import create_app, github_repository_read_token
 from app.store import InMemoryMarketStore
 
+pytestmark = pytest.mark.unit
+
 
 REPO = "https://github.com/team/astrbot_plugin_example"
 

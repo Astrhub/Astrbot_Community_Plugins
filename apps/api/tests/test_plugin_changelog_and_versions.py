@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 
+import pytest
 import httpx
 from fastapi.testclient import TestClient
 
@@ -18,6 +19,9 @@ from app.git_sources.models import parse_repository_ref
 from app.git_sources.registry import get_provider_oauth_config
 from app.git_sources.v5_providers import AtomGitAdapter, GiteeAdapter
 from app.store import InMemoryMarketStore
+from tests.support.http import use_async_client
+
+pytestmark = pytest.mark.unit
 
 
 class FakeRedis:
@@ -139,7 +143,7 @@ def test_github_changelog_uses_redis_cache_and_refreshes(monkeypatch) -> None:
         assert body["content"] == files[name]
         assert body["cached"] is cached
 
-    monkeypatch.setattr(main_module.httpx, "AsyncClient", _fake_async_client(handler))
+    use_async_client(monkeypatch, main_module, _fake_async_client(handler))
     plugin_id = plugin["id"]
     endpoint = f"/v1/plugins/{plugin_id}/changelog"
     lower_url = f"{raw_root}/changelog.md"
@@ -206,7 +210,7 @@ def test_github_changelog_falls_back_to_releases_and_caches_empty_state(monkeypa
             )
         return _response(url, 404, json={"message": "Not Found"})
 
-    monkeypatch.setattr(main_module.httpx, "AsyncClient", _fake_async_client(release_handler))
+    use_async_client(monkeypatch, main_module, _fake_async_client(release_handler))
 
     with _make_client(store, enable_artifacts=False) as client:
         fallback = client.get(f"/v1/plugins/{plugin['id']}/changelog")
@@ -234,7 +238,7 @@ def test_github_changelog_falls_back_to_releases_and_caches_empty_state(monkeypa
             return _response(url, 200, json=[])
         return _response(url, 404, json={"message": "Not Found"})
 
-    monkeypatch.setattr(main_module.httpx, "AsyncClient", _fake_async_client(empty_handler))
+    use_async_client(monkeypatch, main_module, _fake_async_client(empty_handler))
 
     with _make_client(store2) as client2:
         empty_resp = client2.get(f"/v1/plugins/{plugin2['id']}/changelog")
@@ -279,7 +283,7 @@ def test_versions_merges_published_cdn_artifacts_and_github_releases(monkeypatch
             )
         return _response(url, 404)
 
-    monkeypatch.setattr(main_module.httpx, "AsyncClient", _fake_async_client(handler))
+    use_async_client(monkeypatch, main_module, _fake_async_client(handler))
 
     with _make_client(store, enable_artifacts=True) as client:
         repo = InMemoryArtifactRepository(store)
@@ -384,7 +388,7 @@ def test_versions_degrades_gracefully_when_upstream_releases_fail(monkeypatch) -
             json={"message": "API rate limit exceeded"},
         )
 
-    monkeypatch.setattr(main_module.httpx, "AsyncClient", _fake_async_client(failing_handler))
+    use_async_client(monkeypatch, main_module, _fake_async_client(failing_handler))
 
     with _make_client(store) as client:
         resp = client.get(f"/v1/plugins/{plugin['id']}/versions")

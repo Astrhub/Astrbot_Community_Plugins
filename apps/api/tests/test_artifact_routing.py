@@ -17,6 +17,8 @@ from app.artifacts.stages import RoutingStage, StageContext, StageOutcomeKind
 from app.artifacts.storage import LocalArtifactStorage
 from app.store import InMemoryMarketStore
 
+pytestmark = pytest.mark.unit
+
 POLICY_ID = "policy-routing-v1"
 SBOM_SHA = "e" * 64
 

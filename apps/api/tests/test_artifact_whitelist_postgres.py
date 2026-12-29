@@ -1,7 +1,6 @@
 """CDN whitelist transactions against PostgreSQL and a local quarantine store."""
 
 import asyncio
-import uuid
 from contextlib import asynccontextmanager
 from email import policy
 from email.parser import BytesParser
@@ -27,9 +26,8 @@ from app.cdn import CdnSubscriptions
 from app.config import load_settings
 from app.github_authorization import verify_publication_access
 from app.main import create_app
-from app.schema_migrations import apply_schema_migrations
-from app.store import SCHEMA_SQL, PgRedisMarketStore
-from test_advanced_artifact_postgres import _configure_json_codec, database_url, seed_market
+from app.store import PgRedisMarketStore
+from test_advanced_artifact_postgres import _configure_json_codec, pg_connection, seed_market
 from test_artifact_pipeline import (
     _MemoryRedis,
     _activate_compatible_policy,
@@ -40,6 +38,10 @@ from test_artifact_pipeline import (
     plugin_zip,
 )
 from test_git_providers import _make_plugin_zip
+from tests.support.network import registered_loopback_port
+from tests.support.services import isolated_database
+
+pytestmark = pytest.mark.integration
 
 
 REPO = "https://github.com/alice/astrbot_plugin_demo"
@@ -59,16 +61,12 @@ async def whitelist_market(
     remote_owner_id: int = REPOSITORY_OWNER_ID,
     remote_full_name: str | None = None,
 ):
-    url = database_url()
-    db = await asyncpg.connect(url)
-    schema = f"whitelist_{uuid.uuid4().hex}"
-    pool = None
-    try:
-        await db.execute(f"CREATE SCHEMA {schema}")
-        await db.execute(f"SET search_path TO {schema}")
+    async with (
+        isolated_database() as url,
+        pg_connection(url) as db,
+        asyncpg.create_pool(url, min_size=1, max_size=4, init=_configure_json_codec) as pool,
+    ):
         await _configure_json_codec(db)
-        await db.execute(SCHEMA_SQL)
-        await apply_schema_migrations(db)
         await seed_market(db)
         await db.execute(
             "UPDATE market_users SET role='admin', github_id=$1 WHERE id='owner-1'",
@@ -83,14 +81,7 @@ async def whitelist_market(
             str(REPOSITORY_ID),
             repo_url.rsplit("/", 1)[-1],
         )
-        store = PgRedisMarketStore("postgresql://unused", "redis://unused", 60)
-        pool = await asyncpg.create_pool(
-            url,
-            min_size=1,
-            max_size=4,
-            init=_configure_json_codec,
-            server_settings={"search_path": schema},
-        )
+        store = PgRedisMarketStore(url, "redis://unused", 60)
         store.pool = pool
         proof = {
             "id": str(REPOSITORY_ID),
@@ -162,12 +153,6 @@ async def whitelist_market(
             yield db, repo, storage, worker
         finally:
             await worker.close()
-    finally:
-        if pool is not None:
-            await pool.close()
-        await db.execute("RESET search_path")
-        await db.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
-        await db.close()
 
 
 async def queue_package(
@@ -235,25 +220,27 @@ async def assert_publication_delivery(db, repo, artifact_id, event_type, status)
         "UPDATE market_users SET notification_email='owner@example.test' WHERE id='owner-1'"
     )
     async with await asyncio.start_server(receive_smtp, "127.0.0.1", 0) as smtp:
-        settings = load_settings(
-            {
-                "APP_ENV_FILE": "/dev/null",
-                "EMAIL_PROVIDER": "smtp",
-                "SMTP_HOST": "127.0.0.1",
-                "SMTP_PORT": str(smtp.sockets[0].getsockname()[1]),
-                "SMTP_ENCRYPTION": "none",
-                "SMTP_FROM": "market@example.test",
-            }
-        )
-        dispatcher = ArtifactNotificationDispatcher(
-            repository=repo,
-            store=repo.store,
-            settings=settings,
-            worker_id="test-mail",
-            lease_seconds=60,
-        )
-        assert await dispatcher.run_once() == 1
-        assert await dispatcher.run_once() == 0
+        smtp_port = int(smtp.sockets[0].getsockname()[1])
+        with registered_loopback_port(smtp_port):
+            settings = load_settings(
+                {
+                    "APP_ENV_FILE": "/dev/null",
+                    "EMAIL_PROVIDER": "smtp",
+                    "SMTP_HOST": "127.0.0.1",
+                    "SMTP_PORT": str(smtp_port),
+                    "SMTP_ENCRYPTION": "none",
+                    "SMTP_FROM": "market@example.test",
+                }
+            )
+            dispatcher = ArtifactNotificationDispatcher(
+                repository=repo,
+                store=repo.store,
+                settings=settings,
+                worker_id="test-mail",
+                lease_seconds=60,
+            )
+            assert await dispatcher.run_once() == 1
+            assert await dispatcher.run_once() == 0
 
     (station,) = await db.fetch("SELECT * FROM market_notifications")
     assert station["metadata"]["event_type"] == event_type

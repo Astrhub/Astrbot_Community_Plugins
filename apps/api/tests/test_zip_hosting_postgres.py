@@ -13,6 +13,8 @@ from test_artifact_pipeline import _activate_compatible_policy
 from test_author_rereview_postgres import market
 from test_zip_plugin_hosting import _zip_assets
 
+pytestmark = pytest.mark.integration
+
 
 def _headers(m, actor="owner-1"):
     return {"cookie": f"{m.settings.session_cookie_name}={m.sessions[actor]}"}

@@ -1,4 +1,8 @@
+import pytest
+
 from app.store import is_stale_observation
+
+pytestmark = pytest.mark.unit
 
 
 def test_is_stale_observation_compares_instants_not_strings() -> None:

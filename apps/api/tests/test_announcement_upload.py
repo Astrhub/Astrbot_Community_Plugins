@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from app.announcement_upload import (
     MAX_ANNOUNCEMENT_MULTIPART_BYTES,
     AnnouncementImageUploadMiddleware,
 )
 from app.config import load_settings
 from app.media_proxy import detect_safe_image_mime
+
+pytestmark = pytest.mark.unit
 
 
 def test_streaming_body_limit_rejects_misdeclared_content_length() -> None:

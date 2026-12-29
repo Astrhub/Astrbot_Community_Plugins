@@ -18,6 +18,8 @@ from app.artifacts.repository import InMemoryArtifactRepository
 from app.artifacts.storage import LocalArtifactStorage, build_content_key
 from app.store import InMemoryMarketStore
 
+pytestmark = pytest.mark.unit
+
 
 def test_content_service_pages_registered_text_and_never_exposes_private_keys(
     tmp_path: Path,

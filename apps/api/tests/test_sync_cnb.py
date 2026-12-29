@@ -9,6 +9,8 @@ from typing import Any
 import pytest
 import yaml
 
+pytestmark = pytest.mark.unit
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SYNC_SCRIPT_PATH = REPO_ROOT / "scripts" / "sync_cnb.py"
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "sync-cnb.yml"

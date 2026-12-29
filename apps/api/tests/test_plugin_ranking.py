@@ -20,6 +20,8 @@ from app.plugin_ranking import (
 from app.seo_render import clear_template_cache
 from app.store import InMemoryMarketStore, LocalFileMarketStore
 
+pytestmark = pytest.mark.unit
+
 BROWSER_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
 
 MINIMAL_INDEX_HTML = """<!doctype html>

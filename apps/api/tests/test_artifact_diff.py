@@ -25,6 +25,8 @@ from app.artifacts.stages import DiffGraphStage, StageContext, StageOutcomeKind
 from app.artifacts.storage import LocalArtifactStorage, build_content_key
 from app.store import InMemoryMarketStore
 
+pytestmark = pytest.mark.unit
+
 
 def test_diff_classifies_files_and_only_accepts_unambiguous_exact_renames(
     tmp_path: Path,

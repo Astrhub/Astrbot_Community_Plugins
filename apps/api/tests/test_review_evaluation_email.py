@@ -9,6 +9,8 @@ from app.artifacts.notifications import ArtifactNotificationDispatcher, _email_e
 from app.config import load_settings
 from test_artifact_notifications import ArtifactRepositoryStub
 
+pytestmark = pytest.mark.unit
+
 
 @pytest.mark.parametrize("event_type", ["artifact_approved", "artifact_published"])
 def test_approval_email_includes_saved_evaluation_and_current_site_mail_settings(

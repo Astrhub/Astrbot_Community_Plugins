@@ -9,6 +9,8 @@ from app.config import load_settings
 from app.store import InMemoryMarketStore
 from tests.github_access_helpers import install_github_access_double
 
+pytestmark = pytest.mark.unit
+
 
 def make_client() -> TestClient:
     settings = load_settings(

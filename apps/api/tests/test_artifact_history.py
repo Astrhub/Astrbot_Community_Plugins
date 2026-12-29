@@ -15,6 +15,8 @@ from app.config import load_settings
 from app.main import create_app
 from app.store import InMemoryMarketStore
 
+pytestmark = pytest.mark.unit
+
 
 def test_history_projection_is_cursor_stable_bounded_and_redacted() -> None:
     async def scenario() -> tuple[list[dict[str, Any]], str, str]:
@@ -249,13 +251,12 @@ def test_history_route_enforces_visibility_and_no_store(tmp_path: Path) -> None:
     app = create_app(settings=settings, store=store)
     with TestClient(app) as client:
         repository = app.state.artifact_runtime.repository
-        artifact = asyncio.run(
-            repository.create_artifact(_artifact_payload(plugin, owner, "history-route"))
+        artifact = client.portal.call(
+            repository.create_artifact, _artifact_payload(plugin, owner, "history-route")
         )
-        asyncio.run(
-            repository.create_review_run(
-                {"artifact_id": artifact["id"], "type": "static", "status": "succeeded"}
-            )
+        client.portal.call(
+            repository.create_review_run,
+            {"artifact_id": artifact["id"], "type": "static", "status": "succeeded"},
         )
         path = f"/v1/artifacts/{artifact['id']}/history"
         assert client.get(path).status_code == 401

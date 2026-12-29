@@ -114,7 +114,7 @@ const pluginItemSchema = z
     name: pluginTextSchema,
     hosting_mode: z.enum(["git", "zip"]).optional(),
     display_name: pluginTextSchema,
-    version: pluginTextSchema.transform((value) => value || "1.0.0"),
+    version: pluginTextSchema,
     logo: pluginTextSchema,
     tags: z
       .unknown()

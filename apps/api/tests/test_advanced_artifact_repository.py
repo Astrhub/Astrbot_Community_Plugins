@@ -8,6 +8,8 @@ from app.artifacts.models import ArtifactErrorCode, ReviewStatus
 from app.artifacts.repository import InMemoryArtifactRepository
 from app.store import InMemoryMarketStore
 
+pytestmark = pytest.mark.unit
+
 
 def make_repository() -> tuple[InMemoryArtifactRepository, dict, dict]:
     store = InMemoryMarketStore()

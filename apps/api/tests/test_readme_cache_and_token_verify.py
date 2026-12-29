@@ -4,6 +4,7 @@ import base64
 from collections.abc import Callable
 from typing import Any
 
+import pytest
 import httpx
 from fastapi.testclient import TestClient
 
@@ -11,6 +12,9 @@ import app.main as main_module
 from app.auth import Role
 from app.config import load_settings
 from app.store import InMemoryMarketStore
+from tests.support.http import use_async_client
+
+pytestmark = pytest.mark.unit
 
 
 class FakeRedis:
@@ -114,7 +118,7 @@ def test_plugin_readme_uses_redis_cache_and_refreshes(monkeypatch) -> None:
             },
         )
 
-    monkeypatch.setattr(main_module.httpx, "AsyncClient", fake_async_client(handler))
+    use_async_client(monkeypatch, main_module, fake_async_client(handler))
 
     with make_client(store) as client:
         first = client.get(f"/v1/plugins/{plugin['id']}/readme")
@@ -146,7 +150,7 @@ def test_plugin_readme_missing_path_returns_404(monkeypatch) -> None:
             return response(url, 200, json={"default_branch": "develop"})
         return response(url, 404, text="not found")
 
-    monkeypatch.setattr(main_module.httpx, "AsyncClient", fake_async_client(handler))
+    use_async_client(monkeypatch, main_module, fake_async_client(handler))
 
     with make_client(store) as client:
         missing = client.get(
@@ -176,7 +180,7 @@ def test_plugin_readme_raw_fallback_does_not_forward_token(monkeypatch) -> None:
             return response(url, 200, text="# Raw fallback\n")
         return response(url, 404, text="not found")
 
-    monkeypatch.setattr(main_module.httpx, "AsyncClient", fake_async_client(handler))
+    use_async_client(monkeypatch, main_module, fake_async_client(handler))
 
     with make_client(store) as client:
         result = client.get(f"/v1/plugins/{plugin['id']}/readme")
@@ -198,7 +202,7 @@ def test_github_token_verify_requires_core_admin_and_valid_index(monkeypatch) ->
     def handler(url: str, headers: dict[str, str]) -> httpx.Response:
         raise AssertionError("GitHub must not be called for rejected requests")
 
-    monkeypatch.setattr(main_module.httpx, "AsyncClient", fake_async_client(handler))
+    use_async_client(monkeypatch, main_module, fake_async_client(handler))
 
     with make_client(store) as client:
         unauthenticated = client.post(
@@ -235,7 +239,7 @@ def test_github_token_verify_updates_active_and_disabled_statuses(monkeypatch) -
             return response(url, 200, json={"rate": {"remaining": 5000}})
         return response(url, 401, json={"message": "Bad credentials"})
 
-    monkeypatch.setattr(main_module.httpx, "AsyncClient", fake_async_client(handler))
+    use_async_client(monkeypatch, main_module, fake_async_client(handler))
     headers = {"x-dev-github-login": core["github_login"]}
 
     with make_client(store) as client:

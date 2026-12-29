@@ -70,6 +70,7 @@ def codes(report):
     return {i.code for i in report.issues}
 
 
+@pytest.mark.unit
 def test_strict_wrapper_ignores_finder_files_without_guessing_other_layouts(inspect_zip):
     entries = {"demo/main.py": "pass", "demo/metadata.yml": META}
     report = inspect_zip(package({**entries, "__MACOSX/._demo": "x", ".DS_Store": ""}))
@@ -87,6 +88,7 @@ def test_strict_wrapper_ignores_finder_files_without_guessing_other_layouts(insp
         assert inspect_zip(package(other)).structure.detected_wrapper_dir is None
 
 
+@pytest.mark.unit
 def test_compatibility_entry_points_keep_git_tree_and_enforce_strict_zip(tmp_path, inspect_zip):
     path = tmp_path / "source.zip"
     checker = ArchivePrechecker(load_settings({}).artifacts)
@@ -111,6 +113,7 @@ def test_compatibility_entry_points_keep_git_tree_and_enforce_strict_zip(tmp_pat
     assert exc.value.code == "metadata_required_field_missing" and exc.value.path == "metadata.yaml"
 
 
+@pytest.mark.unit
 def test_structure_counts_empty_and_ambiguous_without_parsing_arbitrary_metadata(inspect_zip):
     report = inspect_zip(package({"main.py": "", "metadata.yaml": "[", "metadata.yml": META}))
     assert codes(report) == {"entrypoint_empty", "metadata_ambiguous"}
@@ -125,6 +128,7 @@ def test_structure_counts_empty_and_ambiguous_without_parsing_arbitrary_metadata
     }
 
 
+@pytest.mark.unit
 def test_redundant_entries_are_distinct_bounded_and_nonblocking(inspect_zip):
     extras = {".git/": "", ".git/config": "", "lib/__pycache__/x.pyc": "", "__MACOSX/x": ""}
     extras.update({f"folder{i}/.DS_Store": "" for i in range(24)})
@@ -136,6 +140,7 @@ def test_redundant_entries_are_distinct_bounded_and_nonblocking(inspect_zip):
     assert "result" not in report.to_dict()
 
 
+@pytest.mark.unit
 def test_collects_independent_archive_structure_and_field_errors(inspect_zip):
     link = zipfile.ZipInfo("link")
     link.external_attr = (stat.S_IFLNK | 0o777) << 16
@@ -183,6 +188,7 @@ def test_collects_independent_archive_structure_and_field_errors(inspect_zip):
     assert len(inspect_zip(package({f"{i}.wasm": "" for i in range(300)})).issues) == 200
 
 
+@pytest.mark.unit
 def test_corrupt_encrypted_and_nul_names_do_not_hide_other_diagnostics(inspect_zip):
     data = bytearray(
         package({"secret": "", "nullname": "", "bad": b"faulty-data", "metadata.yaml": "{}"})
@@ -199,6 +205,7 @@ def test_corrupt_encrypted_and_nul_names_do_not_hide_other_diagnostics(inspect_z
     }
 
 
+@pytest.mark.unit
 def test_archive_limits_stop_before_reading_members(inspect_zip, monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("member was read after a fatal archive error")
@@ -231,6 +238,7 @@ def forge_size(data, size=10):
 
 
 @pytest.mark.parametrize("compressed", [False, True])
+@pytest.mark.unit
 def test_forged_file_size_is_not_a_read_limit(inspect_zip, tmp_path, compressed):
     data = forge_size(
         package({"main.py": b"a" * 131072, "metadata.yaml": META}, compressed=compressed)
@@ -251,6 +259,7 @@ def test_forged_file_size_is_not_a_read_limit(inspect_zip, tmp_path, compressed)
         assert codes(inspect_zip(data)) == {"zip_bomb_suspected"}
 
 
+@pytest.mark.unit
 def test_forged_metadata_size_and_unsupported_compression(inspect_zip, tmp_path):
     data = forge_size(flat(b"x" * (MAX_METADATA_BYTES + 1)))
     assert codes(inspect_zip(data)) == {"metadata_too_large"}
@@ -265,10 +274,12 @@ def test_forged_metadata_size_and_unsupported_compression(inspect_zip, tmp_path)
 @pytest.mark.parametrize(
     "paths", [("foo", "foo/bar.py"), ("Foo/a/b", "foo"), ("foo/", "FOO"), ("foo", "FOO/bar/")]
 )
+@pytest.mark.unit
 def test_file_directory_conflicts(inspect_zip, paths):
     assert codes(inspect_zip(flat(**dict.fromkeys(paths, b"")))) == {"duplicate_path"}
 
 
+@pytest.mark.unit
 def test_stripped_wrapper_does_not_collide_with_inner_directory(inspect_zip):
     entries = {
         "repo-main/": "",
@@ -290,6 +301,7 @@ def test_stripped_wrapper_does_not_collide_with_inner_directory(inspect_zip):
         ("nested: {a: 1, a: 2}", "metadata_invalid"),
     ],
 )
+@pytest.mark.unit
 def test_invalid_yaml_retains_editable_source(inspect_zip, text, code):
     report = inspect_zip(flat(text))
     assert codes(report) == {code} and report.metadata_raw_text == text and report.metadata is None
@@ -305,10 +317,12 @@ def test_invalid_yaml_retains_editable_source(inspect_zip, text, code):
         ("[name]: test", "键名必须是标量（第 1 行，第 1 列）"),
     ],
 )
+@pytest.mark.unit
 def test_yaml_error_locations(inspect_zip, source, detail):
     assert detail in inspect_zip(flat(source)).issues[0].message
 
 
+@pytest.mark.unit
 def test_yaml_extension_dates_are_json_strings(inspect_zip):
     report = inspect_zip(flat(META + "released: 2026-01-01\next: [2026-01-01T12:00:00Z]"))
     assert report.valid and report.metadata["released"] == "2026-01-01"
@@ -328,10 +342,12 @@ def test_yaml_extension_dates_are_json_strings(inspect_zip):
         "[" * 33 + "]" * 33,
     ],
 )
+@pytest.mark.unit
 def test_invalid_yaml_extension_is_structured(inspect_zip, value):
     assert codes(inspect_zip(flat(META + f"ext: {value}"))) == {"metadata_invalid"}
 
 
+@pytest.mark.unit
 def test_metadata_bytes_and_required_fields(inspect_zip):
     for data, code in [
         (b"\xff", "metadata_invalid"),
@@ -358,6 +374,7 @@ def test_metadata_bytes_and_required_fields(inspect_zip):
     assert inspect_zip(flat(META.replace("desc:", "description:"))).metadata["desc"] == "Demo"
 
 
+@pytest.mark.unit
 def test_optional_fields_and_compatibility_warnings(inspect_zip):
     metadata = (
         META
@@ -393,6 +410,7 @@ def test_optional_fields_and_compatibility_warnings(inspect_zip):
         assert all(i.severity == "warning" and i.category == "metadata" for i in report.issues)
 
 
+@pytest.mark.unit
 def test_explicit_null_and_blank_optional_fields(inspect_zip):
     fields = ("display_name", "short_desc", "astrbot_version", "tags", "social_link")
     report = inspect_zip(flat(META + "".join(f"{field}: null\n" for field in fields)))
@@ -412,6 +430,7 @@ def test_explicit_null_and_blank_optional_fields(inspect_zip):
     "alias,official",
     [("ai_tools", "ai_context"), ("integrations", "integration"), ("utilities", "utility")],
 )
+@pytest.mark.unit
 def test_legacy_category_warns_with_official_replacement(inspect_zip, alias, official):
     report = inspect_zip(flat(META + f"category: {alias}"))
     assert report.valid and codes(report) == {"metadata_category_warning"}
@@ -419,6 +438,7 @@ def test_legacy_category_warns_with_official_replacement(inspect_zip, alias, off
     assert not inspect_zip(flat(META + f"category: {official}")).issues
 
 
+@pytest.mark.unit
 def test_repo_and_identity_rules(inspect_zip):
     for repo in ("http://example.test", "123", "https://[", '"https://site.test/\\n"'):
         report = inspect_zip(flat(META + f"repo: {repo}"), expected_repo=REPO)
@@ -470,6 +490,7 @@ def post(client, data=None, *, plugin_id="", filename="demo.zip"):
     )
 
 
+@pytest.mark.unit
 def test_precheck_access_openapi_and_verified_email(tmp_path):
     app = make_app(tmp_path)
     with TestClient(app) as client:
@@ -499,6 +520,7 @@ def test_precheck_access_openapi_and_verified_email(tmp_path):
         assert post(client).json()["code"] == "user_muted"
 
 
+@pytest.mark.unit
 def test_precheck_rejects_before_parsing_multipart(tmp_path, monkeypatch):
     app = make_app(tmp_path, ZIP_PRECHECK_RPM="1", ARTIFACT_MAX_UPLOAD_BYTES="1000")
     headers = {"content-type": "multipart/form-data", "content-length": "300000"}
@@ -523,6 +545,7 @@ def test_precheck_rejects_before_parsing_multipart(tmp_path, monkeypatch):
         rejected(429, "zip_precheck_rate_limited")
 
 
+@pytest.mark.unit
 def test_invalid_multipart_and_missing_zip(tmp_path):
     with TestClient(make_app(tmp_path)) as client:
         login(client)
@@ -534,6 +557,7 @@ def test_invalid_multipart_and_missing_zip(tmp_path):
             assert response.status_code == 422 and response.json()["code"] == "zip_file_required"
 
 
+@pytest.mark.unit
 def test_chunked_precheck_stops_at_raw_body_limit(tmp_path):
     app = make_app(tmp_path, ARTIFACT_MAX_UPLOAD_BYTES="1000")
     with TestClient(app) as client:
@@ -562,6 +586,7 @@ def test_chunked_precheck_stops_at_raw_body_limit(tmp_path):
         assert response.status_code == 413 and response.json()["code"] == "archive_too_large"
 
 
+@pytest.mark.unit
 def test_revoked_memory_session_is_denied_without_mutation(tmp_path):
     with TestClient(make_app(tmp_path)) as client:
         login(client)
@@ -575,6 +600,7 @@ def test_revoked_memory_session_is_denied_without_mutation(tmp_path):
 
 
 @pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.unit
 def test_precheck_no_persistence_and_cleanup(tmp_path, monkeypatch, enabled):
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     app = make_app(
@@ -620,6 +646,7 @@ def test_precheck_no_persistence_and_cleanup(tmp_path, monkeypatch, enabled):
             assert not runtime.available
 
 
+@pytest.mark.integration
 def test_postgres_concurrent_prechecks_leave_sessions_and_artifacts_unchanged(tmp_path):
     async def scenario():
         async with oauth_schema() as (store, db):
@@ -660,6 +687,7 @@ def test_postgres_concurrent_prechecks_leave_sessions_and_artifacts_unchanged(tm
     asyncio.run(scenario())
 
 
+@pytest.mark.unit
 def test_rate_limit_is_independent_for_ip_and_user(tmp_path, monkeypatch):
     from datetime import UTC, datetime
     from unittest.mock import Mock
@@ -687,6 +715,7 @@ def test_rate_limit_is_independent_for_ip_and_user(tmp_path, monkeypatch):
         assert all(k.startswith("rate_limit:zip_precheck:") for k in app.state.rate_limit_counters)
 
 
+@pytest.mark.unit
 def test_update_mode_checks_access_identity_and_git_repo(tmp_path):
     app = make_app(tmp_path)
     with TestClient(app) as client:
@@ -727,6 +756,7 @@ def test_update_mode_checks_access_identity_and_git_repo(tmp_path):
         (False, REPO, "upload", True),
     ],
 )
+@pytest.mark.unit
 def test_stage_records_diagnostics_and_only_enqueues_diff_for_valid_archives(
     tmp_path, wrapped, source_repo, source_type, success
 ):
@@ -794,6 +824,7 @@ def test_stage_records_diagnostics_and_only_enqueues_diff_for_valid_archives(
 
 @pytest.mark.parametrize("source_type", ["upload", "git", "zip"])
 @pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.unit
 def test_runtime_precheck_checks_identity_and_tag_limit(tmp_path, source_type, dynamic):
     async def scenario():
         store = InMemoryMarketStore()
@@ -855,6 +886,7 @@ def test_runtime_precheck_checks_identity_and_tag_limit(tmp_path, source_type, d
     asyncio.run(scenario())
 
 
+@pytest.mark.unit
 def test_github_root_check_preview_and_non_cdn_submission(tmp_path, monkeypatch):
     app = make_app(tmp_path, GITHUB_METADATA_SYNC_ENABLED="true")
     store = app.state.store
@@ -913,6 +945,7 @@ def test_github_root_check_preview_and_non_cdn_submission(tmp_path, monkeypatch)
         )
 
 
+@pytest.mark.unit
 def test_unknown_root_does_not_block_preview(monkeypatch):
     async def fetch_metadata(*args, **kwargs):
         return PLUGIN

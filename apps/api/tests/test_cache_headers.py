@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.config import load_settings
 from app.main import cache_control_for_path, create_app
 from app.store import InMemoryMarketStore
+
+pytestmark = pytest.mark.unit
 
 
 def test_cache_control_classifies_static_html_feeds_and_apis() -> None:

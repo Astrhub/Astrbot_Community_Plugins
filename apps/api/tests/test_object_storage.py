@@ -38,6 +38,8 @@ from app.object_storage import (
 )
 from app.store import InMemoryMarketStore
 
+pytestmark = pytest.mark.unit
+
 
 async def _chunk_stream(*chunks: bytes):
     for chunk in chunks:
@@ -526,14 +528,18 @@ def test_legacy_config_mapping_preserves_artifact_urls_and_leaves_avatar_unbound
         store=InMemoryMarketStore(),
         allow_in_memory_artifacts=True,
     )
-    asyncio.run(runtime.start(runtime.store))
-    try:
-        assert runtime.available is True
-        assert runtime.object_storage is not None
-        assert runtime.storage.object_storage is runtime.object_storage
-        assert runtime.object_storage.get_binding(StoragePurpose.AVATAR) is None
-    finally:
-        asyncio.run(runtime.close())
+
+    async def scenario() -> None:
+        await runtime.start(runtime.store)
+        try:
+            assert runtime.available is True
+            assert runtime.object_storage is not None
+            assert runtime.storage.object_storage is runtime.object_storage
+            assert runtime.object_storage.get_binding(StoragePurpose.AVATAR) is None
+        finally:
+            await runtime.close()
+
+    asyncio.run(scenario())
 
     bad_settings = load_settings(
         {

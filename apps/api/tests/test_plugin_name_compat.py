@@ -23,6 +23,8 @@ from app.store import InMemoryMarketStore
 from tests.github_access_helpers import install_github_access_double
 from test_artifact_pipeline import _MemoryRedis, _activate_compatible_policy, byte_stream
 
+pytestmark = pytest.mark.unit
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 

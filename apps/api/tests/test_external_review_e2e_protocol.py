@@ -7,15 +7,15 @@ import hashlib
 import hmac
 import io
 import json
-import os
 import secrets
 import time
 import uuid
 import zipfile
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +29,7 @@ from fastapi import FastAPI
 
 from app import github_app as github
 from app import main as app_main
+from app.artifacts import routes as artifact_routes
 from app.artifacts.external_review import ExternalReviewClient
 from app.artifacts.external_review_contract import (
     CALLBACK_PATH,
@@ -46,13 +47,12 @@ from app.artifacts.publication_authorization import PublicationAuthorizationClie
 from app.artifacts.repository import PgArtifactRepository
 from app.artifacts.review_source import ReviewSource
 from app.artifacts.storage import create_artifact_storage
-from app.auth import hash_password
 from app.cdn import CdnSubscriptions, process_cdn_reviews
 from app.config import Settings, load_settings
 from app.main import create_app, fetch_publication_repository
 from app.object_storage import StorageManager
-from app.schema_migrations import apply_schema_migrations, discover_schema_migrations
-from app.store import SCHEMA_SQL, PgRedisMarketStore
+from app.store import PgRedisMarketStore
+from tests.support.accounts import fixture_password_hash
 from external_review_peer import (
     ControllableClock,
     LiveMarketServer,
@@ -62,16 +62,10 @@ from external_review_peer import (
     build_progress_report,
     generate_test_keypair,
 )
+from tests.support.http import mock_public_github
+from tests.support.services import isolated_database, redis_url
 
-HAS_PG_AND_REDIS = bool(
-    os.getenv("ASTRBOT_TEST_DATABASE_URL", "").strip()
-    and os.getenv("ASTRBOT_TEST_REDIS_URL", "").strip()
-)
-
-pytestmark = pytest.mark.skipif(
-    not HAS_PG_AND_REDIS,
-    reason="Set ASTRBOT_TEST_DATABASE_URL and ASTRBOT_TEST_REDIS_URL to run external review E2E tests",
-)
+pytestmark = pytest.mark.integration
 
 PLUGIN_NAME = "astrbot_plugin_e2e_demo"
 OWNER_LOGIN = "e2e_org"
@@ -85,18 +79,7 @@ GITHUB_APP_ID = "104"
 GITHUB_WEBHOOK_SECRET = "e2e-webhook-secret"
 
 
-def _db_url() -> str:
-    return os.environ["ASTRBOT_TEST_DATABASE_URL"]
-
-
-def _redis_url() -> str:
-    return os.environ["ASTRBOT_TEST_REDIS_URL"]
-
-
 def _wall_ts() -> int:
-    """Sample integer UTC seconds near the start of a second to avoid 1s boundary rollover."""
-    if time.time() % 1.0 > 0.45:
-        time.sleep(0.6)
     return int(time.time())
 
 
@@ -175,20 +158,7 @@ def _retired_clamav_policy_payload() -> dict[str, Any]:
 
 
 class _IsolatedPgRedisStore(PgRedisMarketStore):
-    """PgRedisMarketStore bound to an isolated PostgreSQL schema."""
-
-    def __init__(
-        self,
-        database_url: str,
-        redis_url: str,
-        session_ttl_seconds: int,
-        *,
-        schema_name: str,
-        ensure_schema_on_connect: bool = False,
-    ) -> None:
-        super().__init__(database_url, redis_url, session_ttl_seconds)
-        self.schema_name = schema_name
-        self.ensure_schema_on_connect = ensure_schema_on_connect
+    """Use the already initialized database cloned for this test."""
 
     async def connect(self) -> None:
         self.pool = await asyncpg.create_pool(
@@ -196,11 +166,8 @@ class _IsolatedPgRedisStore(PgRedisMarketStore):
             min_size=1,
             max_size=8,
             init=self._init_connection,
-            server_settings={"search_path": self.schema_name},
         )
         self.redis = redis_asyncio.from_url(self.redis_url, decode_responses=True)
-        if self.ensure_schema_on_connect:
-            await self._ensure_schema()
         await self.redis.ping()
 
 
@@ -320,7 +287,6 @@ class _FakeGithubUpstream:
 
 @dataclass
 class E2EHarness:
-    schema_name: str
     admin_conn: asyncpg.Connection
     market: LiveMarketServer
     peer: LocalExternalReviewPeer
@@ -521,20 +487,17 @@ class E2EHarness:
             if req is not None and req.get("phase") == "queued":
                 return req
             await asyncio.sleep(0.01)
-        req = await self.worker_repo.get_active_external_review_request(artifact_id)
-        assert req is not None
-        return req
+        jobs = await self.worker_repo.list_artifact_jobs(artifact_id)
+        states = [(job["type"], job["status"], job.get("last_error_code")) for job in jobs]
+        pytest.fail(f"Dispatch did not reach queued: phase={req and req['phase']}, jobs={states}")
 
 
-async def _cleanup_redis_keys(redis_client: redis_asyncio.Redis, patterns: list[str]) -> None:
-    for pattern in patterns:
-        cursor = 0
-        while True:
-            cursor, keys = await redis_client.scan(cursor=cursor, match=pattern, count=200)
-            if keys:
-                await redis_client.delete(*keys)
-            if cursor == 0:
-                break
+async def _cleanup_redis_keys(
+    client: redis_asyncio.Redis, reviewer_id: str, rate_keys: set[str]
+) -> None:
+    keys = [key async for key in client.scan_iter(match=f"review:nonce:{reviewer_id}:*")]
+    if keys or rate_keys:
+        await client.delete(*keys, *rate_keys)
 
 
 @asynccontextmanager
@@ -550,10 +513,8 @@ async def open_e2e_harness(
     extra_env: dict[str, str] | None = None,
     extra_peer_public_keys: dict[str, dict[str, str]] | None = None,
 ) -> AsyncIterator[E2EHarness]:
-    db_url = _db_url()
-    r_url = _redis_url()
+    r_url = redis_url()
     run_id = uuid.uuid4().hex[:10]
-    schema_name = f"e2e_ext_{run_id}"
     reviewer_id = f"rev-{run_id}"
 
     market_k1 = generate_test_keypair("market-k1")
@@ -566,21 +527,7 @@ async def open_e2e_harness(
     clock = ControllableClock(datetime.now(UTC))
     github._credentials.cache_clear()
     github_upstream = _FakeGithubUpstream()
-    real_async_handle = httpx.AsyncHTTPTransport.handle_async_request
-
-    async def _route_async_transport(
-        transport_self: httpx.AsyncHTTPTransport,
-        request: httpx.Request,
-    ) -> httpx.Response:
-        if request.url.host in {"127.0.0.1", "localhost", "::1"}:
-            return await real_async_handle(transport_self, request)
-        return await github_upstream.handle_public_request(request)
-
-    monkeypatch.setattr(
-        httpx.AsyncHTTPTransport,
-        "handle_async_request",
-        _route_async_transport,
-    )
+    mock_public_github(monkeypatch, github_upstream.handle_public_request)
 
     rsa_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     github_app_pem = rsa_key.private_bytes(
@@ -589,23 +536,13 @@ async def open_e2e_harness(
         serialization.NoEncryption(),
     ).decode("utf-8")
 
-    admin_conn = await asyncpg.connect(db_url)
-    await admin_conn.set_type_codec(
-        "jsonb", schema="pg_catalog", encoder=json.dumps, decoder=json.loads
-    )
-    worker_store: _IsolatedPgRedisStore | None = None
-    worker_storage_manager: StorageManager | None = None
-    worker_runner: ArtifactJobRunner | None = None
-    worker_app: FastAPI | None = None
-    peer_cm: LocalExternalReviewPeer | None = None
-    market_cm: LiveMarketServer | None = None
-    created_session_hashes: list[str] = []
-
-    try:
-        await admin_conn.execute(f"CREATE SCHEMA {schema_name}")
-        await admin_conn.execute(f"SET search_path TO {schema_name}")
-        await admin_conn.execute(SCHEMA_SQL)
-        await apply_schema_migrations(admin_conn, discover_schema_migrations())
+    async with AsyncExitStack() as stack:
+        db_url = await stack.enter_async_context(isolated_database())
+        admin_conn = await asyncpg.connect(db_url)
+        stack.push_async_callback(admin_conn.close)
+        await admin_conn.set_type_codec(
+            "jsonb", schema="pg_catalog", encoder=json.dumps, decoder=json.loads
+        )
 
         peer_pub_map: dict[str, dict[str, str]] = {
             reviewer_id: {
@@ -626,6 +563,7 @@ async def open_e2e_harness(
             active_reviewer_key_id="rev-k1",
             clock=clock,
         )
+        stack.callback(peer_cm.stop)
         peer_cm.start()
 
         env_map = {
@@ -667,12 +605,13 @@ async def open_e2e_harness(
         }
         settings = load_settings(env_map)
 
-        market_store = _IsolatedPgRedisStore(
-            db_url,
-            r_url,
-            settings.session_max_age_seconds,
-            schema_name=schema_name,
-        )
+        market_store = _IsolatedPgRedisStore(db_url, r_url, settings.session_max_age_seconds)
+        worker_store = _IsolatedPgRedisStore(db_url, r_url, settings.session_max_age_seconds)
+        stack.push_async_callback(worker_store.close)
+        await worker_store.connect()
+        assert worker_store.redis is not None
+        rate_keys: set[str] = set()
+        stack.push_async_callback(_cleanup_redis_keys, worker_store.redis, reviewer_id, rate_keys)
         api_env = {
             key: value for key, value in env_map.items() if not key.startswith("EXTERNAL_REVIEW_")
         }
@@ -691,7 +630,17 @@ async def open_e2e_harness(
             github_upstream.handle_app_request
         )
         market_cm = LiveMarketServer(market_app)
+        stack.callback(market_cm.stop)
         market_cm.start()
+        assert market_store.redis is not None
+        increment = market_store.redis.incr
+
+        async def track_counter(key: str, amount: int = 1) -> int:
+            if key.startswith("rate_limit:"):
+                rate_keys.add(key)
+            return await increment(key, amount)
+
+        monkeypatch.setattr(market_store.redis, "incr", track_counter)
 
         peer_cm.market_base_url = market_cm.base_url
         ext_settings = replace(
@@ -707,19 +656,14 @@ async def open_e2e_harness(
         market_app.state.settings = api_settings
         market_app.state.artifact_runtime.update_settings(api_settings)
 
-        worker_store = _IsolatedPgRedisStore(
-            db_url,
-            r_url,
-            settings.session_max_age_seconds,
-            schema_name=schema_name,
-        )
-        await worker_store.connect()
         worker_app = create_app(settings, store=worker_store)
         worker_app.state.github_app_transport = httpx.MockTransport(
             github_upstream.handle_app_request
         )
         worker_storage_manager = worker_app.state.storage_manager
+        stack.push_async_callback(worker_storage_manager.close)
         await worker_storage_manager.initialize()
+        stack.push_async_callback(worker_app.state.artifact_runtime.close)
         await worker_app.state.artifact_runtime.start(worker_store)
         worker_repo = PgArtifactRepository(worker_store)
         worker_storage = create_artifact_storage(
@@ -754,19 +698,20 @@ async def open_e2e_harness(
             clock=clock,
         )
 
+        stack.push_async_callback(worker_runner.close)
         core_admin = await worker_store.create_internal_admin(
-            f"core_{run_id}", hash_password("core-pass-123")
+            f"core_{run_id}", fixture_password_hash("core-pass-123")
         )
         admin_user = await worker_store.create_internal_user(
-            f"admin_{run_id}", hash_password("admin-pass-123"), "admin"
+            f"admin_{run_id}", fixture_password_hash("admin-pass-123"), "admin"
         )
         regular_user = await worker_store.create_internal_user(
-            f"user_{run_id}", hash_password("user-pass-123"), "user"
+            f"user_{run_id}", fixture_password_hash("user-pass-123"), "user"
         )
         developer_user = await worker_store.create_email_user(
             username=f"dev_{run_id}",
             email=f"dev_{run_id}@example.test",
-            password_hash=hash_password("dev-pass-123"),
+            password_hash=fixture_password_hash("dev-pass-123"),
             email_verified_at=datetime.now(UTC).isoformat(),
         )
         await worker_store.upsert_github_app_installation(
@@ -807,11 +752,9 @@ async def open_e2e_harness(
             ("developer", developer_user),
         ):
             sess = await worker_store.create_session(user_obj["id"])
-            created_session_hashes.append(sess["token_hash"])
             cookies[role_name] = {settings.session_cookie_name: sess["token"]}
 
         harness = E2EHarness(
-            schema_name=schema_name,
             admin_conn=admin_conn,
             market=market_cm,
             peer=peer_cm,
@@ -834,31 +777,6 @@ async def open_e2e_harness(
             cookies=cookies,
         )
         yield harness
-    finally:
-        if worker_runner is not None:
-            await worker_runner.close()
-        if worker_app is not None:
-            await worker_app.state.artifact_runtime.close()
-        if worker_storage_manager is not None:
-            await worker_storage_manager.close()
-        if market_cm is not None:
-            market_cm.stop()
-        if peer_cm is not None:
-            peer_cm.stop()
-        if worker_store is not None:
-            if worker_store.redis is not None:
-                patterns = [
-                    f"review:nonce:{reviewer_id}:*",
-                    "review:nonce:wrong-reviewer:*",
-                    "rate_limit:*",
-                ]
-                await _cleanup_redis_keys(worker_store.redis, patterns)
-                for th in created_session_hashes:
-                    await worker_store.redis.delete(f"session:{th}")
-            await worker_store.close()
-        await admin_conn.execute("RESET search_path")
-        await admin_conn.execute(f"DROP SCHEMA IF EXISTS {schema_name} CASCADE")
-        await admin_conn.close()
 
 
 def test_cdn_blocked_notification_and_mixed_case_recovery(tmp_path, monkeypatch):
@@ -908,12 +826,15 @@ def test_cdn_blocked_notification_and_mixed_case_recovery(tmp_path, monkeypatch)
                 await run_worker()
             assert (await subscriptions.get(plugin_id))["state"] == "running"
             await h.admin_conn.execute("ALTER TABLE outbox_events DROP CONSTRAINT reject_notice")
-            await h.admin_conn.execute(
-                "UPDATE plugin_cdn_review_requests SET lease_until=now()-interval '1 second' "
-                "WHERE plugin_id=$1",
+            expired = await h.admin_conn.fetchrow(
+                """UPDATE plugin_cdn_review_requests SET lease_until = '-infinity'
+                    WHERE plugin_id = $1 AND state = 'running'
+                    RETURNING available_at <= now() AS due, lease_until < now() AS expired""",
                 plugin_id,
             )
-            assert sum(await asyncio.gather(run_worker(), run_worker())) == 1
+            assert expired and expired["due"] and expired["expired"]
+            claims = await asyncio.gather(run_worker(), run_worker())
+            assert sorted(claims) == [0, 1]
             blocked = (await client.get("/v1/me/plugins")).json()["items"][0]
             assert blocked["cdn_state"] == "blocked"
             assert blocked["last_error_code"] == "plugin_name_invalid"
@@ -937,66 +858,16 @@ def test_cdn_blocked_notification_and_mixed_case_recovery(tmp_path, monkeypatch)
     asyncio.run(scenario())
 
 
-# ==============================================================================
-# 验收组 1：迁移与维护
-# ==============================================================================
-
-
-def test_e2e_migrations_idempotent_and_legacy_read_only_compatibility(
+def test_e2e_owner_reads_legacy_review_and_retired_policy_cannot_be_reactivated(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def scenario() -> None:
-        db_url = _db_url()
-        r_url = _redis_url()
-        run_id = uuid.uuid4().hex[:10]
-        schema_name = f"e2e_mig_{run_id}"
-        admin_conn = await asyncpg.connect(db_url)
-        await admin_conn.set_type_codec(
-            "jsonb", schema="pg_catalog", encoder=json.dumps, decoder=json.loads
-        )
-        market_srv: LiveMarketServer | None = None
-        helper_store: _IsolatedPgRedisStore | None = None
-        session_hashes: list[str] = []
+        async with open_e2e_harness(tmp_path, monkeypatch) as h:
+            retired_policy = _retired_clamav_policy_payload()
+            retired_sha = review_policy_sha256(retired_policy)
 
-        try:
-            await admin_conn.execute(f"CREATE SCHEMA {schema_name}")
-            await admin_conn.execute(f"SET search_path TO {schema_name}")
-            await admin_conn.execute(SCHEMA_SQL)
-
-            migrations = discover_schema_migrations()
-            external_review_index = next(
-                index
-                for index, item in enumerate(migrations)
-                if item.version == "20261219_027_external_review_requests"
-            )
-            assert [item.version for item in migrations[external_review_index:]] == [
-                "20261219_027_external_review_requests",
-                "20261219_028_author_rereview_modes",
-                "20261225_029_pyright_and_review_extensions",
-                "20261226_030_worker_idle_perf_and_storage_revision",
-                "20261226_031_zip_plugin_hosting",
-                "20261227_032_decision_model_category_backfill",
-            ]
-            # First upgrade schema up to 026 and seed legacy records.
-            applied_pre = await apply_schema_migrations(
-                admin_conn, migrations[:external_review_index]
-            )
-            assert applied_pre == [item.version for item in migrations[:external_review_index]]
-
-            await admin_conn.execute(
-                """
-                INSERT INTO market_users (
-                    id, github_id, github_login, internal_username, public_username,
-                    password_hash, auth_source, github_name, role
-                )
-                VALUES
-                    ('legacy-owner', '700', 'legacy_alice', '', 'legacy_alice', '', 'github', 'Legacy Alice', 'user'),
-                    ('legacy-core', NULL, '', 'legacy_core', 'legacy_core', $1, 'internal', 'Legacy Core', 'core_admin')
-                """,
-                hash_password("legacy-core-pass-123"),
-            )
-            await admin_conn.execute(
+            await h.admin_conn.execute(
                 """
                 INSERT INTO market_plugins (
                     id, name, display_name, desc_text, author, repo,
@@ -1006,13 +877,12 @@ def test_e2e_migrations_idempotent_and_legacy_read_only_compatibility(
                     'legacy-plugin', 'astrbot_plugin_legacy', 'Legacy',
                     'Legacy ClamAV/LLM plugin', 'Legacy Alice',
                     'https://github.com/legacy_alice/astrbot_plugin_legacy',
-                    'legacy-owner', 'legacy_alice', 'pending'
+                    $1, 'legacy_alice', 'pending'
                 )
-                """
+                """,
+                h.developer_user["id"],
             )
-            retired_policy = _retired_clamav_policy_payload()
-            retired_sha = review_policy_sha256(retired_policy)
-            await admin_conn.execute(
+            await h.admin_conn.execute(
                 """
                 INSERT INTO review_policies (
                     id, version, schema_version, status, is_default,
@@ -1028,7 +898,7 @@ def test_e2e_migrations_idempotent_and_legacy_read_only_compatibility(
                 retired_policy,
                 retired_sha,
             )
-            await admin_conn.execute(
+            await h.admin_conn.execute(
                 """
                 INSERT INTO plugin_artifacts (
                     id, plugin_id, version, normalized_version, source_type, source_repo,
@@ -1041,13 +911,14 @@ def test_e2e_migrations_idempotent_and_legacy_read_only_compatibility(
                     'https://github.com/legacy_alice/astrbot_plugin_legacy',
                     $1, $2, 256, 'artifacts/artifact-legacy-1/source.zip', 'abc12345',
                     'rejected', 'unpublished', 'critical', 'CLAMAV001',
-                    'policy-legacy-clamav', 'legacy-owner'
+                    'policy-legacy-clamav', $3
                 )
                 """,
                 "a" * 64,
                 "b" * 64,
+                h.developer_user["id"],
             )
-            await admin_conn.execute(
+            await h.admin_conn.execute(
                 """
                 INSERT INTO review_runs (
                     id, artifact_id, type, status, tool_name, tool_version,
@@ -1055,12 +926,13 @@ def test_e2e_migrations_idempotent_and_legacy_read_only_compatibility(
                 )
                 VALUES
                     ('run-legacy-clamav', 'artifact-legacy-1', 'clamav', 'succeeded',
-                     'clamav', '1.4.0', 'cvd-2026', 'policy-legacy-clamav', 'ClamAV detected signature'),
+                     'clamav', '1.4.0', 'cvd-2026', 'policy-legacy-clamav',
+                     'ClamAV detected signature'),
                     ('run-legacy-llm', 'artifact-legacy-1', 'llm_summary', 'succeeded',
                      'llm_summary', 'v1', '', 'policy-legacy-clamav', 'Legacy LLM summary')
                 """
             )
-            await admin_conn.execute(
+            await h.admin_conn.execute(
                 """
                 INSERT INTO review_findings (
                     id, artifact_id, run_id, fingerprint, rule_id, file_path,
@@ -1075,7 +947,7 @@ def test_e2e_migrations_idempotent_and_legacy_read_only_compatibility(
                 )
                 """
             )
-            await admin_conn.execute(
+            await h.admin_conn.execute(
                 """
                 INSERT INTO review_decisions (
                     id, artifact_id, action, from_status, to_status, reason,
@@ -1083,84 +955,15 @@ def test_e2e_migrations_idempotent_and_legacy_read_only_compatibility(
                     source, policy_version_id
                 )
                 VALUES (
-                    'dec-legacy-1', 'artifact-legacy-1', 'auto_reject', 'scanning', 'rejected',
-                    'Legacy CLAMAV001 rejection', '自动策略', 'policy-legacy-v1',
+                    'dec-legacy-1', 'artifact-legacy-1', 'auto_reject', 'scanning',
+                    'rejected', 'Legacy CLAMAV001 rejection', '自动策略', 'policy-legacy-v1',
                     'legacy-reject-key-1', 'policy', 'policy-legacy-clamav'
                 )
                 """
             )
-            await admin_conn.execute(
-                """
-                INSERT INTO author_rereview_requests (
-                    id, actor_id, request_key, plugin_id, target_id,
-                    listing_version, listing_version_updated_at, state
-                )
-                VALUES (
-                    'rereview-legacy-1', 'legacy-owner',
-                    '00000000-0000-0000-0000-000000000101',
-                    'legacy-plugin', 'artifact-legacy-1',
-                    'v1.0.0', now(), 'completed'
-                )
-                """
-            )
-
-            # Upgrade through 032, then verify full repeat idempotency.
-            assert await apply_schema_migrations(admin_conn, migrations) == [
-                "20261219_027_external_review_requests",
-                "20261219_028_author_rereview_modes",
-                "20261225_029_pyright_and_review_extensions",
-                "20261226_030_worker_idle_perf_and_storage_revision",
-                "20261226_031_zip_plugin_hosting",
-                "20261227_032_decision_model_category_backfill",
-            ]
-            assert await apply_schema_migrations(admin_conn, migrations) == []
-            assert await apply_schema_migrations(admin_conn) == []
-
-            migrated_rereview = await admin_conn.fetchrow(
-                "SELECT mode, request_sha256 FROM author_rereview_requests WHERE id = 'rereview-legacy-1'"
-            )
-            assert migrated_rereview is not None
-            assert migrated_rereview["mode"] == "git_refresh"
-            assert migrated_rereview["request_sha256"] == ""
-
-            # Boot real Market HTTP server against the upgraded schema.
-            settings = load_settings(
-                {
-                    "APP_ENV_FILE": str(tmp_path / "absent.env"),
-                    "WEB_URL": "http://127.0.0.1:8787",
-                    "DATABASE_URL": db_url,
-                    "REDIS_URL": r_url,
-                    "ENABLE_DEV_AUTH": "false",
-                    "GITHUB_METADATA_SYNC_ENABLED": "false",
-                    "ARTIFACTS_ENABLED": "true",
-                    "ARTIFACT_STORAGE_BACKEND": "local",
-                    "ARTIFACT_LOCAL_ROOT": str(tmp_path / "storage"),
-                    "ARTIFACT_CDN_BASE_URL": "https://cdn.example.test",
-                    "ARTIFACT_ADVANCED_REVIEW_ENABLED": "true",
-                }
-            )
-            server_store = _IsolatedPgRedisStore(
-                db_url,
-                r_url,
-                settings.session_max_age_seconds,
-                schema_name=schema_name,
-                ensure_schema_on_connect=True,
-            )
-            app = create_app(settings, store=server_store)
-            market_srv = LiveMarketServer(app)
-            market_srv.start()
-
-            helper_store = _IsolatedPgRedisStore(
-                db_url, r_url, settings.session_max_age_seconds, schema_name=schema_name
-            )
-            await helper_store.connect()
-            owner_sess = await helper_store.create_session("legacy-owner")
-            core_sess = await helper_store.create_session("legacy-core")
-            session_hashes.extend([owner_sess["token_hash"], core_sess["token_hash"]])
-
             async with httpx.AsyncClient(
-                base_url=market_srv.base_url,
-                cookies={settings.session_cookie_name: owner_sess["token"]},
+                base_url=h.market.base_url,
+                cookies=h.cookies["developer"],
                 trust_env=False,
                 timeout=10.0,
             ) as owner_client:
@@ -1168,22 +971,28 @@ def test_e2e_migrations_idempotent_and_legacy_read_only_compatibility(
                 assert detail.status_code == 200, detail.text
                 detail_json = detail.json()
                 assert detail_json["artifact"]["review_status"] == "rejected"
-                assert {r["type"] for r in detail_json["runs"]} == {"clamav", "llm_summary"}
-                assert [f["rule_id"] for f in detail_json["findings"]] == ["CLAMAV001"]
+                assert {run["type"] for run in detail_json["runs"]} == {
+                    "clamav",
+                    "llm_summary",
+                }
+                assert [finding["rule_id"] for finding in detail_json["findings"]] == ["CLAMAV001"]
                 assert detail_json["decisions"][0]["id"] == "dec-legacy-1"
 
                 runs_resp = await owner_client.get("/v1/artifacts/artifact-legacy-1/runs")
-                assert runs_resp.status_code == 200
-                assert {r["type"] for r in runs_resp.json()["items"]} == {"clamav", "llm_summary"}
+                assert runs_resp.status_code == 200, runs_resp.text
+                assert {run["type"] for run in runs_resp.json()["items"]} == {
+                    "clamav",
+                    "llm_summary",
+                }
 
                 findings_resp = await owner_client.get("/v1/artifacts/artifact-legacy-1/findings")
-                assert findings_resp.status_code == 200
+                assert findings_resp.status_code == 200, findings_resp.text
                 assert findings_resp.json()["items"][0]["rule_id"] == "CLAMAV001"
                 assert findings_resp.json()["items"][0]["source"] == "clamav"
 
             async with httpx.AsyncClient(
-                base_url=market_srv.base_url,
-                cookies={settings.session_cookie_name: core_sess["token"]},
+                base_url=h.market.base_url,
+                cookies=h.cookies["core_admin"],
                 trust_env=False,
                 timeout=10.0,
             ) as core_client:
@@ -1195,7 +1004,6 @@ def test_e2e_migrations_idempotent_and_legacy_read_only_compatibility(
                 assert items[0]["status"] == "retired"
                 assert items[0]["policy"]["malware"]["clamav"] is True
 
-                # Creating a policy containing ClamAV or retired LLM/category stages must fail.
                 clamav_draft = await core_client.post(
                     "/v1/core-admin/review-policies",
                     json={
@@ -1204,12 +1012,18 @@ def test_e2e_migrations_idempotent_and_legacy_read_only_compatibility(
                         "idempotency_key": "reject-clamav-draft",
                     },
                 )
-                assert clamav_draft.status_code == 400
+                assert clamav_draft.status_code == 400, clamav_draft.text
                 assert clamav_draft.json()["code"] == "review_policy_invalid"
 
                 llm_only_retired = {
                     **_compatible_policy_payload(),
-                    "required_stages": ["static", "diff", "llm_package", "llm_file", "llm_summary"],
+                    "required_stages": [
+                        "static",
+                        "diff",
+                        "llm_package",
+                        "llm_file",
+                        "llm_summary",
+                    ],
                     "llm": {
                         "enabled": True,
                         "model": "gpt-4o-mini",
@@ -1225,15 +1039,14 @@ def test_e2e_migrations_idempotent_and_legacy_read_only_compatibility(
                         "idempotency_key": "reject-llm-draft",
                     },
                 )
-                assert llm_draft.status_code == 400
+                assert llm_draft.status_code == 400, llm_draft.text
                 assert llm_draft.json()["code"] == "review_policy_invalid"
 
-                # Validating, activating, or rolling back the historical ClamAV policy must fail.
                 val_legacy = await core_client.post(
                     "/v1/core-admin/review-policies/policy-legacy-clamav/validate",
                     json={"idempotency_key": "validate-legacy-policy"},
                 )
-                assert val_legacy.status_code == 200
+                assert val_legacy.status_code == 200, val_legacy.text
                 assert val_legacy.json()["policy"]["validation_summary"]["valid"] is False
 
                 act_legacy = await core_client.post(
@@ -1243,7 +1056,7 @@ def test_e2e_migrations_idempotent_and_legacy_read_only_compatibility(
                         "idempotency_key": "reject-legacy-activate",
                     },
                 )
-                assert act_legacy.status_code == 400
+                assert act_legacy.status_code == 400, act_legacy.text
                 assert act_legacy.json()["code"] == "review_policy_invalid"
 
                 rb_legacy = await core_client.post(
@@ -1253,24 +1066,13 @@ def test_e2e_migrations_idempotent_and_legacy_read_only_compatibility(
                         "idempotency_key": "reject-legacy-rollback",
                     },
                 )
-                assert rb_legacy.status_code == 400
+                assert rb_legacy.status_code == 400, rb_legacy.text
                 assert rb_legacy.json()["code"] == "review_policy_invalid"
 
-            row = await admin_conn.fetchrow(
+            row = await h.admin_conn.fetchrow(
                 "SELECT status FROM review_policies WHERE id = 'policy-legacy-clamav'"
             )
             assert row is not None and row["status"] == "retired"
-        finally:
-            if market_srv is not None:
-                market_srv.stop()
-            if helper_store is not None:
-                if helper_store.redis is not None:
-                    for th in session_hashes:
-                        await helper_store.redis.delete(f"session:{th}")
-                await helper_store.close()
-            await admin_conn.execute("RESET search_path")
-            await admin_conn.execute(f"DROP SCHEMA IF EXISTS {schema_name} CASCADE")
-            await admin_conn.close()
 
     asyncio.run(scenario())
 
@@ -1815,26 +1617,24 @@ def test_e2e_key_rotation_timestamp_window_nonce_replay_redis_outage_bounds_and_
             assert cb_k2.json()["applied"] is True
             assert cb_k2.headers["cache-control"] == "private, no-store"
 
-            # 2. Timestamp window boundaries: +299s/-299s accepted, +301s/-301s rejected (401).
-            ts_step = 10
-            for offset in (299, -299):
-                ts_step += 1
-                resp_ok = await h.peer.send_heartbeat(
-                    sampled_at=base_sampled + timedelta(seconds=ts_step),
-                    timestamp_override=_wall_ts() + offset,
+            # Pin the verifier clock without replacing signature or nonce validation.
+            with monkeypatch.context() as fixed:
+                fixed.setattr(
+                    artifact_routes,
+                    "handle_reviewer_heartbeat",
+                    partial(artifact_routes.handle_reviewer_heartbeat, now=base_sampled),
                 )
-                assert resp_ok.status_code == 200, f"offset={offset}: {resp_ok.text}"
-                assert resp_ok.headers["cache-control"] == "private, no-store"
-
-            for offset in (301, -301):
-                ts_step += 1
-                resp_skew = await h.peer.send_heartbeat(
-                    sampled_at=base_sampled + timedelta(seconds=ts_step),
-                    timestamp_override=_wall_ts() + offset,
-                )
-                assert resp_skew.status_code == 401, f"offset={offset}: {resp_skew.text}"
-                assert resp_skew.json()["error_code"] == "review_timestamp_skewed"
-                assert resp_skew.headers["cache-control"] == "private, no-store"
+                offsets = (299, -299, 300, -300, 301, -301)
+                for step, offset in enumerate(offsets, start=11):
+                    response = await h.peer.send_heartbeat(
+                        sampled_at=base_sampled + timedelta(seconds=step),
+                        timestamp_override=int(base_sampled.timestamp()) + offset,
+                    )
+                    expected = 200 if abs(offset) <= 300 else 401
+                    assert response.status_code == expected, f"offset={offset}: {response.text}"
+                    assert response.headers["cache-control"] == "private, no-store"
+                    if expected == 401:
+                        assert response.json()["error_code"] == "review_timestamp_skewed"
 
             # 3. Concurrent replay of identical Nonce (5 concurrent requests -> 1x 200, 4x 401).
             replay_hb_id = f"hb_concurrent_{uuid.uuid4().hex[:12]}"

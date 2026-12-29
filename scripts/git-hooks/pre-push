@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT=$(git rev-parse --show-toplevel)
+cd "$ROOT"
+
+updates=()
+while IFS= read -r line; do
+  [[ -n "$line" ]] && updates+=("$line")
+done
+
+if [[ ${#updates[@]} -ne 1 ]]; then
+  echo "[pre-push] 只允许推送一条当前分支引用" >&2
+  exit 1
+fi
+
+read -r local_ref local_oid remote_ref remote_oid <<<"${updates[0]}"
+branch=$(git branch --show-current)
+head=$(git rev-parse HEAD)
+expected_ref="refs/heads/$branch"
+
+if [[ -z "$branch" || "$local_ref" != "$expected_ref" || "$remote_ref" != "$expected_ref" ]]; then
+  echo "[pre-push] 只允许推送当前分支 $expected_ref" >&2
+  exit 1
+fi
+if [[ "$local_oid" != "$head" ]]; then
+  echo "[pre-push] 推送对象必须等于当前 HEAD" >&2
+  exit 1
+fi
+
+if ! git diff --quiet || ! git diff --cached --quiet || [[ -n "$(git ls-files --others --exclude-standard)" ]]; then
+  echo "[pre-push] 工作区、暂存区和未跟踪文件必须干净" >&2
+  exit 1
+fi
+
+PYTHON=${PYTHON:-/root/work/.venv/bin/python}
+if [[ ! -x "$PYTHON" ]]; then
+  echo "[pre-push] Python 工具环境不存在：$PYTHON" >&2
+  exit 1
+fi
+NODE_OPTIONS=${NODE_OPTIONS:---max-old-space-size=2048} "$PYTHON" -m ruff check apps/api
+NODE_OPTIONS=${NODE_OPTIONS:---max-old-space-size=2048} "$PYTHON" -m ruff format --check apps/api
+
+VP_BIN=${VP_BIN:-$(command -v vp 2>/dev/null || true)}
+VP_BIN=${VP_BIN:-$HOME/.vite-plus/bin/vp}
+if [[ ! -x "$VP_BIN" && ! -L "$VP_BIN" ]]; then
+  echo "[pre-push] vp (Vite+) 未找到" >&2
+  exit 1
+fi
+(
+  cd apps/market-web
+  "$VP_BIN" check
+)
+
+if [[ "$branch" != "$(git branch --show-current)" || "$head" != "$(git rev-parse HEAD)" ]]; then
+  echo "[pre-push] 检查期间分支或 HEAD 发生变化" >&2
+  exit 1
+fi

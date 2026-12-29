@@ -1,3 +1,5 @@
+import pytest
+
 from app.site_links import (
     canonical_action_path,
     describe_site_path,
@@ -5,6 +7,8 @@ from app.site_links import (
     render_email_html,
     site_action,
 )
+
+pytestmark = pytest.mark.unit
 
 ORIGIN = "https://plugins.eloina.cn"
 

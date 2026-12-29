@@ -26,18 +26,20 @@ from app.store import InMemoryMarketStore, PgRedisMarketStore
 from github_access_helpers import install_github_access_double
 from test_advanced_artifact_postgres import (
     SingleConnectionPool,
-    begin_isolated_schema,
+    begin_test_transaction,
     database_url,
     seed_market,
 )
 from test_artifact_pipeline import byte_stream
 from test_github_release_source import _versioned_plugin_zip
 from test_optional_cdn import submit
+from tests.support.http import mock_http, mock_public_github
 
 
 REPO = "https://github.com/alice/astrbot_plugin_demo"
 
 
+@pytest.mark.unit
 def test_sync_pins_release_and_branch_before_download_and_survives_retries(tmp_path, monkeypatch):
     settings = load_settings(
         {
@@ -61,7 +63,7 @@ def test_sync_pins_release_and_branch_before_download_and_survives_retries(tmp_p
     branch_zip = _versioned_plugin_zip(version="v2.0.0")
     downloads = []
 
-    async def github(_transport, request):
+    async def github(request):
         path = request.url.path
         if path == repo_path:
             return httpx.Response(
@@ -123,7 +125,7 @@ def test_sync_pins_release_and_branch_before_download_and_survives_retries(tmp_p
             return httpx.Response(200, content=branch_zip)
         raise AssertionError(f"Unexpected GitHub URL: {request.url}")
 
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", github)
+    mock_public_github(monkeypatch, github)
     with TestClient(app) as client:
         response = submit(client, cdn_enabled=True)
         assert response.status_code == 201, response.text
@@ -188,11 +190,12 @@ def test_sync_pins_release_and_branch_before_download_and_survives_retries(tmp_p
                     assert conflict.value.code == "review_source_conflict"
             assert len(repo.artifacts) == len(repo.jobs) == 2
 
-        asyncio.run(run())
+        client.portal.call(run)
 
 
 @pytest.mark.parametrize("provider", ["github", "gitea"])
 @pytest.mark.parametrize("new_version", ["v1.0.0", "v2.0.0"])
+@pytest.mark.unit
 def test_failed_sha_requires_fresh_metadata_at_the_new_commit(
     tmp_path, monkeypatch, provider, new_version
 ):
@@ -249,10 +252,7 @@ def test_failed_sha_requires_fresh_metadata_at_the_new_commit(
             return httpx.Response(200, json={"sha": "d" * 40})
         raise AssertionError(str(request.url))
 
-    async def github(_transport, request):
-        return upstream(request)
-
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", github)
+    mock_http(monkeypatch, main, upstream)
     app.state.git_provider_adapter_factory = lambda cfg, name: _adapter_for(name, cfg, upstream)
 
     async def run():
@@ -286,6 +286,7 @@ def test_failed_sha_requires_fresh_metadata_at_the_new_commit(
     asyncio.run(run())
 
 
+@pytest.mark.unit
 def test_fresh_default_branch_lookup_never_selects_a_release():
     paths = []
 
@@ -315,6 +316,7 @@ def test_fresh_default_branch_lookup_never_selects_a_release():
     ]
 
 
+@pytest.mark.unit
 def test_legacy_snapshot_uses_only_the_artifacts_own_evidence():
     legacy = {
         "version": "v1.0.0",
@@ -332,6 +334,7 @@ def test_legacy_snapshot_uses_only_the_artifacts_own_evidence():
         pinned_review_version({**legacy, "normalized_version": "9.0.0"})
 
 
+@pytest.mark.unit
 def test_matches_review_source_allows_same_commit_tag_archive_release_and_rejects_mismatches():
     commit = "c" * 40
     repo_id = "1458506983"
@@ -461,6 +464,7 @@ def test_matches_review_source_allows_same_commit_tag_archive_release_and_reject
 
 
 @pytest.mark.parametrize("legacy_snapshot", [True, False])
+@pytest.mark.unit
 def test_cdn_release_tag_archive_reuses_tag_artifact_and_allows_manual_approve(
     tmp_path, monkeypatch, legacy_snapshot
 ):
@@ -483,7 +487,7 @@ def test_cdn_release_tag_archive_reuses_tag_artifact_and_allows_manual_approve(
     commit = "c" * 40
     archive = _versioned_plugin_zip(version="1.1.8")
 
-    async def github(_transport, request):
+    async def github(request):
         if request.url.path == "/repos/alice/astrbot_plugin_demo":
             return httpx.Response(
                 200,
@@ -498,7 +502,7 @@ def test_cdn_release_tag_archive_reuses_tag_artifact_and_allows_manual_approve(
             )
         raise AssertionError(f"Unexpected GitHub URL: {request.url}")
 
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", github)
+    mock_public_github(monkeypatch, github)
     with TestClient(app) as client:
         response = submit(client, cdn_enabled=True)
         assert response.status_code == 201, response.text
@@ -576,18 +580,17 @@ def test_cdn_release_tag_archive_reuses_tag_artifact_and_allows_manual_approve(
             assert approved is not None
             assert approved["review_status"] == "approved"
 
-        asyncio.run(run())
+        client.portal.call(run)
 
 
+@pytest.mark.integration
 def test_postgres_pinned_zip_admission_fences_versions_leases_and_consent(tmp_path):
     from app.artifacts.repository import PgArtifactRepository
-    from app.schema_migrations import apply_schema_migrations
 
     async def run():
-        connection, transaction = await begin_isolated_schema(database_url())
+        connection, transaction = await begin_test_transaction(database_url())
         github = GithubSourceClient()
         try:
-            await apply_schema_migrations(connection)
             await seed_market(connection)
             store = PgRedisMarketStore("postgresql://unused", "redis://unused", 60)
             store.pool = SingleConnectionPool(connection)

@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
+from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote
@@ -15,9 +16,6 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app.auth import hash_password
-from app.config import load_settings
-from app.main import create_app
 from app.object_storage import (
     ObjectStorageError,
     StorageManager,
@@ -29,7 +27,10 @@ from app.object_storage import (
 )
 from app.object_storage.models import StorageMigrationItemStatus, StorageMigrationStatus
 from app.object_storage.webdav_driver import _verify_dns_global
-from app.store import InMemoryMarketStore
+
+from tests.support.storage_client import create_storage_app, storage_client
+
+pytestmark = pytest.mark.unit
 
 
 class FakeWebDavServer(httpx.AsyncBaseTransport):
@@ -483,46 +484,35 @@ def test_webdav_non_conditional_server_uses_cas_key_and_rejects_same_name_confli
     asyncio.run(run())
 
 
-def _make_webdav_app(
-    servers: dict[str, FakeWebDavServer],
-) -> tuple[TestClient, Any]:
-    store = InMemoryMarketStore()
-    store.create_internal_admin("coreadmin", hash_password("corepass123"))
-    settings = load_settings().with_updates(
-        oauth_credential_key="webdav-stage3-master-key",
-    )
-    app = create_app(settings=settings, store=store)
+@pytest.fixture
+def webdav_api() -> Iterator[tuple[TestClient, StorageManager, FakeWebDavServer, FakeWebDavServer]]:
+    expected_basic = "Basic " + base64.b64encode(b"ops:pass123").decode("ascii")
+    dav_broken = FakeWebDavServer(expected_auth=expected_basic, support_range=False)
+    dav_main = FakeWebDavServer(expected_auth=expected_basic, support_conditional_put=True)
+    dav_cas = FakeWebDavServer(expected_auth="Bearer cas-tok", support_conditional_put=False)
+    servers = {"dav-broken": dav_broken, "dav-main": dav_main, "dav-cas": dav_cas}
+    app = create_storage_app("webdav-stage3-master-key")
 
     def _client_factory(profile: Any, _cfg: dict[str, Any]) -> httpx.AsyncClient:
         transport = servers[profile.id]
         return httpx.AsyncClient(transport=transport)
 
     app.state.storage_manager._webdav_client_factory = _client_factory
-    client = TestClient(app, follow_redirects=False)
-    login = client.post(
-        "/v1/auth/internal/login",
-        json={"username": "coreadmin", "password": "corepass123"},
-    )
-    assert login.status_code == 200
-    return client, app
+    with storage_client(app, manual_migrations=True) as client:
+        login = client.post(
+            "/v1/auth/internal/login",
+            json={"username": "coreadmin", "password": "corepass123"},
+        )
+        assert login.status_code == 200
+        yield client, app.state.storage_manager, dav_main, dav_cas
 
 
 def test_webdav_capability_gate_migration_fault_recovery_and_cas_alias_delivery(
     tmp_path: Path,
+    webdav_api: tuple[TestClient, StorageManager, FakeWebDavServer, FakeWebDavServer],
 ) -> None:
-    expected_basic = "Basic " + base64.b64encode(b"ops:pass123").decode("ascii")
-    dav_broken = FakeWebDavServer(expected_auth=expected_basic, support_range=False)
-    dav_main = FakeWebDavServer(expected_auth=expected_basic, support_conditional_put=True)
-    dav_cas = FakeWebDavServer(expected_auth="Bearer cas-tok", support_conditional_put=False)
-
-    client, app = _make_webdav_app(
-        {
-            "dav-broken": dav_broken,
-            "dav-main": dav_main,
-            "dav-cas": dav_cas,
-        }
-    )
-    manager: StorageManager = app.state.storage_manager
+    client, manager, dav_main, dav_cas = webdav_api
+    assert client.portal is not None
 
     # 1. Create source local-fs, broken WebDAV (no Range), healthy WebDAV, and non-conditional WebDAV.
     assert (
@@ -651,7 +641,7 @@ def test_webdav_capability_gate_migration_fault_recovery_and_cas_alias_delivery(
         by_key = {o.key: o.id for o in objs}
         return by_key[pkg1_key], by_key[pkg2_key], by_key["artifacts/q1/source.zip"]
 
-    pkg1_id, pkg2_id, quarantine_id = asyncio.run(seed())
+    pkg1_id, pkg2_id, quarantine_id = client.portal.call(seed)
 
     # Private quarantine object on WebDAV must never be exposed via public endpoints.
     assert client.get(f"/v1/storage/public/{quarantine_id}").status_code == 404
@@ -667,7 +657,7 @@ def test_webdav_capability_gate_migration_fault_recovery_and_cas_alias_delivery(
 
     # Inject a transient timeout for pkg2 on dav_main.
     dav_main.fail_put_once_substring = "p2-1.0.0-33334444.zip"
-    first_run = asyncio.run(manager.run_migration(mig_id))
+    first_run = client.portal.call(partial(manager.run_migration, mig_id))
     assert first_run.status == StorageMigrationStatus.COMPLETED_WITH_ERRORS
     assert first_run.completed_count == 1
     assert first_run.failed_count == 1
@@ -679,7 +669,7 @@ def test_webdav_capability_gate_migration_fault_recovery_and_cas_alias_delivery(
     # Reconnect WebDAV -> retry failed -> ONLY pkg2 retries and finishes cleanly.
     dav_main.disconnected = False
     assert client.post(f"/v1/admin/storage/migrations/{mig_id}/retry-failed").status_code == 200
-    second_run = asyncio.run(manager.run_migration(mig_id))
+    second_run = client.portal.call(partial(manager.run_migration, mig_id))
     assert second_run.status == StorageMigrationStatus.COMPLETED
     assert second_run.completed_count == 2
     assert second_run.failed_count == 0

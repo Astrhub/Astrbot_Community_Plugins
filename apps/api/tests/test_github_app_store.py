@@ -4,20 +4,26 @@ import asyncio
 import inspect
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import asyncpg
 import pytest
 from fastapi import HTTPException
 
-from app.schema_migrations import apply_schema_migrations, discover_schema_migrations
-from app.store import SCHEMA_SQL, InMemoryMarketStore, LocalFileMarketStore, PgRedisMarketStore
-from test_advanced_artifact_postgres import database_url, seed_market
+from app import github_app_store
+from app.store import InMemoryMarketStore, LocalFileMarketStore, PgRedisMarketStore
 from test_git_oauth_postgres import oauth_schema
+from tests.support.services import isolated_database
 
 
+STORE_KINDS = [
+    pytest.param("memory", marks=pytest.mark.unit),
+    pytest.param("local", marks=pytest.mark.unit),
+    pytest.param("postgres", marks=pytest.mark.integration),
+]
 OWNER, OTHER = "owner-1", "reviewer-1"
 INSTALL = {
     "installation_id": "10",
@@ -81,7 +87,7 @@ async def call(store: Any, name: str, *args: Any, **kwargs: Any) -> Any:
     return await asyncio.to_thread(method, *args, **kwargs)
 
 
-@pytest.mark.parametrize("kind", ["memory", "local", "postgres"])
+@pytest.mark.parametrize("kind", STORE_KINDS)
 def test_installation_claim_snapshot_and_revocation(kind: str, tmp_path: Path) -> None:
     async def scenario() -> None:
         async with open_store(kind, tmp_path / "market.json") as store:
@@ -247,7 +253,7 @@ def test_installation_claim_snapshot_and_revocation(kind: str, tmp_path: Path) -
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("kind", ["memory", "local", "postgres"])
+@pytest.mark.parametrize("kind", STORE_KINDS)
 @pytest.mark.parametrize("initial", ["missing", "revoked"])
 def test_callback_claim_cannot_restore_removed_repo(
     kind: str, initial: str, tmp_path: Path
@@ -303,8 +309,10 @@ def test_callback_claim_cannot_restore_removed_repo(
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("kind", ["memory", "local", "postgres"])
-def test_app_binding_generations_isolation_and_delivery_retry(kind: str, tmp_path: Path) -> None:
+@pytest.mark.parametrize("kind", STORE_KINDS)
+def test_app_binding_generations_isolation_and_delivery_retry(
+    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     async def scenario() -> None:
         async with open_store(kind, tmp_path / "market.json") as store:
             await call(store, "upsert_github_app_installation", INSTALL, repos=[REPO, SECOND])
@@ -408,9 +416,27 @@ def test_app_binding_generations_isolation_and_delivery_retry(kind: str, tmp_pat
             assert await call(store, "forget_github_app_webhook_delivery", "delivery")
             assert await call(store, "record_github_app_webhook_delivery", "delivery")
             assert not await call(store, "record_github_app_webhook_delivery", "state:delivery")
-            assert await call(store, "record_github_app_webhook_delivery", "expires", 1)
+            now = 1_800_000_000.0
+            if kind == "postgres":
+                before = await store.pool.fetchval("SELECT now()")
+            else:
+                monkeypatch.setattr(github_app_store, "time", SimpleNamespace(time=lambda: now))
+            assert await call(store, "record_github_app_webhook_delivery", "expires", 60)
             assert not await call(store, "record_github_app_webhook_delivery", "expires")
-            await asyncio.sleep(1.05)
+            if kind == "postgres":
+                expiry, after = await store.pool.fetchrow(
+                    "SELECT expires_at, now() FROM market_github_app_webhook_deliveries "
+                    "WHERE delivery_id='expires'"
+                )
+                ttl = timedelta(seconds=60)
+                assert before + ttl <= expiry <= after + ttl
+                await store.pool.execute(
+                    "UPDATE market_github_app_webhook_deliveries SET expires_at = now() "
+                    "WHERE delivery_id='expires'"
+                )
+            else:
+                assert store.state["githubAppDeliveries"]["expires"] == now + 60
+                now += 60
             assert await call(store, "record_github_app_webhook_delivery", "expires")
             with pytest.raises(ValueError):
                 await call(store, "revoke_git_repository_bindings_for_installation", "")
@@ -422,7 +448,7 @@ def test_app_binding_generations_isolation_and_delivery_retry(kind: str, tmp_pat
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("kind", ["memory", "local", "postgres"])
+@pytest.mark.parametrize("kind", STORE_KINDS)
 def test_snapshot_preserves_identity_and_rolls_back_invalid_input(
     kind: str, tmp_path: Path
 ) -> None:
@@ -497,6 +523,7 @@ def test_snapshot_preserves_identity_and_rolls_back_invalid_input(
     asyncio.run(scenario())
 
 
+@pytest.mark.unit
 def test_local_failed_write_rolls_back_and_restart_retains_grants(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -523,39 +550,56 @@ def test_local_failed_write_rolls_back_and_restart_retains_grants(
         assert not current.record_github_app_webhook_delivery("state:nonce")
 
 
-def test_upgrade_preserves_legacy_oauth_bindings_and_restricts_user_deletion() -> None:
+@pytest.mark.integration
+def test_postgres_oauth_binding_defaults_and_installation_user_deletion_guard() -> None:
     async def scenario() -> None:
-        conn = await asyncpg.connect(database_url())
-        try:
-            async with conn.transaction():
-                await conn.execute("SET LOCAL search_path TO pg_temp")
-                await conn.execute(SCHEMA_SQL)
-                migrations = discover_schema_migrations()
-                previous = [m for m in migrations if m.version < "20261211_023"]
-                await apply_schema_migrations(conn, previous)
-                await seed_market(conn)
-                await conn.execute("""
-                    ALTER TABLE market_git_repository_bindings RENAME CONSTRAINT
-                        market_git_repository_bindings_verification_method_check TO legacy_method;
-                    INSERT INTO market_git_repository_bindings(id,user_id,normalized_repo,repo_url,provider)
-                    VALUES ('legacy','owner-1','https://github.com/demo/one','https://github.com/Demo/One','github');
-                """)
-                await apply_schema_migrations(conn, migrations)
+        async with isolated_database() as url:
+            conn = await asyncpg.connect(url)
+            try:
+                await conn.execute(
+                    """
+                    INSERT INTO market_users (
+                        id, github_id, github_login, github_name, role
+                    )
+                    VALUES
+                        ('owner-1', '100', 'alice', 'Alice', 'user'),
+                        ('reviewer-1', '200', 'reviewer', 'Reviewer', 'admin')
+                    """
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO market_git_repository_bindings (
+                        id, user_id, normalized_repo, repo_url, provider
+                    )
+                    VALUES (
+                        'legacy', 'owner-1', 'https://github.com/demo/one',
+                        'https://github.com/Demo/One', 'github'
+                    )
+                    """
+                )
                 assert tuple(
                     await conn.fetchrow(
-                        "SELECT verification_method, installation_id FROM market_git_repository_bindings WHERE id='legacy'"
+                        """
+                        SELECT verification_method, installation_id
+                        FROM market_git_repository_bindings
+                        WHERE id = 'legacy'
+                        """
                     )
                 ) == ("oauth", "")
-                await conn.execute("""
-                    INSERT INTO market_github_app_installations
-                        (installation_id,linked_user_id,account_id,account_login,account_type,repository_selection,status)
-                    VALUES ('10','reviewer-1','22','Demo','Organization','selected','deleted')
-                """)
+                await conn.execute(
+                    """
+                    INSERT INTO market_github_app_installations (
+                        installation_id, linked_user_id, account_id, account_login,
+                        account_type, repository_selection, status
+                    )
+                    VALUES ('10', 'reviewer-1', '22', 'Demo', 'Organization', 'selected', 'deleted')
+                    """
+                )
                 with pytest.raises(asyncpg.ForeignKeyViolationError) as exc:
                     async with conn.transaction():
-                        await conn.execute("DELETE FROM market_users WHERE id='reviewer-1'")
+                        await conn.execute("DELETE FROM market_users WHERE id = 'reviewer-1'")
                 assert exc.value.table_name == "market_github_app_installations"
-        finally:
-            await conn.close()
+            finally:
+                await conn.close()
 
     asyncio.run(scenario())

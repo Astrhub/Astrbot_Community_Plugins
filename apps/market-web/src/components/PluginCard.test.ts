@@ -14,7 +14,7 @@ const plugin: Plugin = {
   id: "astrbot_plugin_new",
   name: "astrbot_plugin_new",
   display_name: "New Plugin",
-  version: "1.0.0",
+  version: "",
   logo: "",
   desc: "Plugin card fixture",
   author: "Alice",
@@ -69,6 +69,7 @@ describe("PluginCard", () => {
     const pinia = createPinia();
     usePluginStore(pinia).apiBaseUrl = "https://api.example/";
     const wrapper = mount(Host, { global: { plugins: [pinia, router] } });
+    expect(wrapper.find(".version-author span").text()).toBe("未知");
 
     expect(wrapper.find(".metric-item--star").text()).toContain("12");
     expect(wrapper.find(".metric-item--like").text()).toContain("7");

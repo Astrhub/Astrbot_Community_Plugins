@@ -4,6 +4,8 @@ import asyncio
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
+
 from app.config import load_settings
 from app.object_storage.models import (
     StorageBackend,
@@ -16,6 +18,8 @@ from app.object_storage.manager import StorageManager
 from app.object_storage.repository import create_object_storage_repository
 from app.object_storage.service import LEGACY_PUBLISHED_PROFILE_ID
 from app.store import LocalFileMarketStore
+
+pytestmark = pytest.mark.unit
 
 
 def test_avatar_purpose_stays_unbound_after_storage_manager_restart(tmp_path: Path) -> None:

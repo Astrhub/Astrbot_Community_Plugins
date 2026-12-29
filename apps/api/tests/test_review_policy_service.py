@@ -19,6 +19,8 @@ from app.artifacts.policy_service import (
 )
 from app.artifacts.repository import InMemoryArtifactRepository
 
+pytestmark = pytest.mark.unit
+
 CORE_ADMIN = {
     "id": "core-1",
     "role": "core_admin",

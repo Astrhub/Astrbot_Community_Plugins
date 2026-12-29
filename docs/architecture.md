@@ -394,7 +394,7 @@ create_app(settings, store)
 
 ### 构建与运行时 SEO 注入
 
-根目录 `package.json` 提供 `dev:web`、`build:web`、`dev:api`、`start:api`、`test` 等快捷脚本。执行 `npm run build:web` 仅运行 `vp build` 输出标准前端静态产物，产物 `dist/index.html` 保留 `<!-- SSR_HEAD_START -->`、`<!-- SSR_HEAD_END -->` 与 `<!-- SSR_BODY -->` 占位标记。
+根目录 `Makefile` 提供构建和测试入口。执行 `make build-web` 通过 `vp build` 输出标准前端静态产物，产物 `dist/index.html` 保留 `<!-- SSR_HEAD_START -->`、`<!-- SSR_HEAD_END -->` 与 `<!-- SSR_BODY -->` 占位标记。
 
 FastAPI 进程（`apps/api/app/seo_render.py`）在请求期实时基于运行期 `WEB_URL` 与站点配置向模板注入页面 `<head>` 元数据、JSON-LD 与轻量语义 `#app` 骨架，并动态生成 `/sitemap.xml`（仅收录静态公开页、已上架插件和拥有已上架插件的作者，带 60 秒短缓存与写路径主动失效）和 `/robots.txt`，支持弱 `ETag`／`304` 协商缓存与 `GET`／`HEAD`。
 

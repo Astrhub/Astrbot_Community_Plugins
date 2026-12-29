@@ -6,6 +6,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+pytestmark = pytest.mark.unit
+
 FIXTURE_ROOT = Path(__file__).parent / "fixtures/runtime_plugins"
 EXPECTED_SCENARIOS = {
     "pass",

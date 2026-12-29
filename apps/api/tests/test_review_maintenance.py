@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app import github_app as github
@@ -33,6 +34,8 @@ from test_artifact_pipeline import (
     plugin_zip,
 )
 from tests.github_access_helpers import install_github_access_double
+
+pytestmark = pytest.mark.unit
 
 REPO = "https://github.com/alice/astrbot_plugin_demo"
 HOOK = "/v1/webhooks/github-app"

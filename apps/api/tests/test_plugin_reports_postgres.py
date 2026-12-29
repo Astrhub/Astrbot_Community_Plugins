@@ -10,6 +10,8 @@ from app.main import create_app
 from app.plugin_reports import PluginReportSubmission
 from test_git_oauth_postgres import oauth_schema as market_schema
 
+pytestmark = pytest.mark.integration
+
 REASON = "举报说明请保留原始记录与发生时间。" * 2
 PAYLOAD = {"category": "privacy", "reason": REASON}
 FIRST = "/v1/plugins/plugin-1/reports"

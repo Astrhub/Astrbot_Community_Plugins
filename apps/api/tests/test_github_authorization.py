@@ -20,6 +20,8 @@ from app.github_authorization import (
 import app.main as main_module
 from app.store import InMemoryMarketStore, PgRedisMarketStore
 
+pytestmark = pytest.mark.unit
+
 
 def settings(tmp_path):
     return load_settings(

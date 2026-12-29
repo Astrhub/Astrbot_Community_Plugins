@@ -31,10 +31,12 @@ from app.git_sources.models import OAuthTokenSet
 from app.git_sources.registry import get_provider_adapter
 from app.github_authorization import GithubRepositoryAccess
 from app.main import create_app
-from app.schema_migrations import apply_schema_migrations
-from app.store import PgRedisMarketStore, SCHEMA_SQL
-from test_advanced_artifact_postgres import _configure_json_codec, database_url, seed_market
+from app.store import PgRedisMarketStore
+from test_advanced_artifact_postgres import _configure_json_codec, pg_connection, seed_market
 from test_artifact_pipeline import _activate_compatible_policy, byte_stream
+from tests.support.services import isolated_database
+
+pytestmark = pytest.mark.integration
 
 
 class Upstream:
@@ -209,26 +211,17 @@ class Market:
 
 @asynccontextmanager
 async def market(root: Path):
-    url = database_url()
-    schema = f"author_rereview_{uuid.uuid4().hex}"
     m = Market()
-    m.db = await asyncpg.connect(url)
-    pool = None
-    try:
-        await m.db.execute(f"CREATE SCHEMA {schema}")
-        await m.db.execute(f"SET search_path TO {schema}")
+    async with (
+        isolated_database() as url,
+        pg_connection(url) as db,
+        asyncpg.create_pool(url, min_size=1, max_size=4, init=_configure_json_codec) as pool,
+    ):
+        m.db = db
         await _configure_json_codec(m.db)
-        await m.db.execute(SCHEMA_SQL)
-        await apply_schema_migrations(m.db)
         await seed_market(m.db)
         m.store = PgRedisMarketStore(url, "redis://unused", 3600)
-        pool = m.store.pool = await asyncpg.create_pool(
-            url,
-            min_size=1,
-            max_size=4,
-            init=_configure_json_codec,
-            server_settings={"search_path": schema},
-        )
+        m.store.pool = pool
         m.settings = load_settings(
             {
                 "APP_ENV_FILE": "/dev/null",
@@ -293,12 +286,6 @@ async def market(root: Path):
                 yield m
             finally:
                 await m.service.close()
-    finally:
-        if pool is not None:
-            await pool.close()
-        await m.db.execute("RESET search_path")
-        await m.db.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
-        await m.db.close()
 
 
 def test_rereview_accepts_case_only_difference_and_rejects_another_name(tmp_path):

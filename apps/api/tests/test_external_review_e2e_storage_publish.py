@@ -19,7 +19,6 @@ from app.git_sources.credentials import CredentialStore, OAuthTokenSet
 from app.object_storage.models import StoragePurpose
 from external_review_peer import build_outcome_report
 from test_external_review_e2e_protocol import (
-    HAS_PG_AND_REDIS,
     OWNER_LOGIN,
     PLUGIN_NAME,
     _build_plugin_zip,
@@ -27,10 +26,7 @@ from test_external_review_e2e_protocol import (
     open_e2e_harness,
 )
 
-pytestmark = pytest.mark.skipif(
-    not HAS_PG_AND_REDIS,
-    reason="Set ASTRBOT_TEST_DATABASE_URL and ASTRBOT_TEST_REDIS_URL to run external review E2E tests",
-)
+pytestmark = pytest.mark.integration
 
 
 async def _byte_stream(data: bytes) -> AsyncIterator[bytes]:

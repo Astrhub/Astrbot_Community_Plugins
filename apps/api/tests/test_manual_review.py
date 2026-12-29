@@ -15,7 +15,6 @@ from app.artifacts.schemas import ArtifactDetailResponse
 from app.artifacts.service import public_artifact
 from app.config import load_settings
 from app.main import create_app
-from app.schema_migrations import apply_schema_migrations
 from test_artifact_orchestration import _external_settings
 from test_artifact_repository import artifact_payload, make_repository
 
@@ -68,6 +67,7 @@ async def _bind_policy(repo, artifact_id: str, policy_doc: dict | None = None) -
 
 
 @pytest.mark.parametrize("state", ["scanning", "pending_review", "processing_failed"])
+@pytest.mark.unit
 def test_manual_approve_closes_external_request_and_is_atomic_and_idempotent(state):
     async def scenario():
         repo, owner, plugin = make_repository()
@@ -155,6 +155,7 @@ def test_manual_approve_closes_external_request_and_is_atomic_and_idempotent(sta
     asyncio.run(scenario())
 
 
+@pytest.mark.unit
 def test_admin_and_core_admin_may_self_approve():
     async def scenario():
         for role in ("admin", "core_admin"):
@@ -220,6 +221,7 @@ def test_admin_and_core_admin_may_self_approve():
 
 
 @pytest.mark.parametrize("legacy_ruleset", ["p1.1", "precheck-v2"])
+@pytest.mark.unit
 def test_retry_rejects_active_external_request_and_incompatible_policy_and_enqueues_precheck_or_diff(
     legacy_ruleset,
 ):
@@ -366,6 +368,7 @@ def test_retry_rejects_active_external_request_and_incompatible_policy_and_enque
     asyncio.run(scenario())
 
 
+@pytest.mark.unit
 def test_manual_routes_and_context_do_not_require_scan_reports(tmp_path):
     repo, owner, plugin = make_repository()
     store = repo.store
@@ -429,20 +432,20 @@ def test_manual_routes_and_context_do_not_require_scan_reports(tmp_path):
         assert len(repository.decisions) == 2
 
 
+@pytest.mark.integration
 def test_postgres_first_release_null_and_manual_actions():
     from test_advanced_artifact_postgres import (
         RepositoryStore,
         artifact_payload as pg_payload,
-        begin_isolated_schema,
+        begin_test_transaction,
         database_url,
         review_policy_payload as pg_policy_payload,
         seed_market,
     )
 
     async def scenario(url):
-        connection, transaction = await begin_isolated_schema(url)
+        connection, transaction = await begin_test_transaction(url)
         try:
-            await apply_schema_migrations(connection)
             await seed_market(connection)
             await connection.execute(
                 "UPDATE market_plugins SET repo_version='v1.0.0' WHERE id='plugin-1'"
@@ -629,6 +632,7 @@ def test_postgres_first_release_null_and_manual_actions():
         ({"actor": {"id": "user", "role": "user"}}, "review_admin_required"),
     ],
 )
+@pytest.mark.unit
 def test_manual_approval_rejects_invalid_commands_without_side_effects(change, code):
     async def scenario():
         repo, owner, plugin = make_repository()
@@ -651,6 +655,7 @@ def test_manual_approval_rejects_invalid_commands_without_side_effects(change, c
     asyncio.run(scenario())
 
 
+@pytest.mark.unit
 def test_rerun_releases_routing_dedupe_keys_and_dispatches_new_external_attempt():
     from test_artifact_orchestration import _compatible_policy_payload, _review_fixture
 

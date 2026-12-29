@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-import asyncio
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -20,6 +20,8 @@ from test_artifact_pipeline import (
     plugin_zip,
 )
 from tests.github_access_helpers import install_github_access_double
+
+pytestmark = pytest.mark.unit
 
 
 def _artifact_app(tmp_path: Path) -> FastAPI:
@@ -42,10 +44,11 @@ def _artifact_app(tmp_path: Path) -> FastAPI:
     return app
 
 
-def _enable_single_track(app: FastAPI, tmp_path: Path) -> None:
+def _enable_single_track(client: TestClient, tmp_path: Path) -> None:
+    app = client.app
     runtime = app.state.artifact_runtime
     repository = runtime.repository
-    asyncio.run(_activate_compatible_policy(repository))
+    client.portal.call(_activate_compatible_policy, repository)
     market_pem, peer_pub_pem, _, peer_priv = _pem_pair()
     ext_settings = _external_settings(
         tmp_path / "external",
@@ -60,21 +63,22 @@ def _enable_single_track(app: FastAPI, tmp_path: Path) -> None:
     runner.update_external_review_settings(ext_settings, external_review_client=ext_client)
 
 
-def _drive_to_pending_review(app: FastAPI, artifact_id: str) -> None:
+def _drive_to_pending_review(client: TestClient, artifact_id: str) -> None:
+    app = client.app
     runtime = app.state.artifact_runtime
     runner = runtime.job_runner
     repository = runtime.repository
     # 1: precheck, 2: diff_graph, 3: external_review_dispatch
     for _ in range(3):
-        assert asyncio.run(runner.run_once()) == 1
-    active = asyncio.run(repository.get_active_external_review_request(artifact_id))
+        assert client.portal.call(runner.run_once) == 1
+    active = client.portal.call(repository.get_active_external_review_request, artifact_id)
     assert active is not None
     repository.external_review_requests[active["request_id"]]["next_reconcile_at"] = (
         datetime.now(UTC) - timedelta(seconds=1)
     ).isoformat()
     # 4: external_review_reconcile, 5: route_review
     for _ in range(2):
-        assert asyncio.run(runner.run_once()) == 1
+        assert client.portal.call(runner.run_once) == 1
 
 
 def test_artifact_routes_enforce_ownership_and_publish_feed(tmp_path: Path) -> None:
@@ -91,7 +95,7 @@ def test_artifact_routes_enforce_ownership_and_publish_feed(tmp_path: Path) -> N
     }
 
     with TestClient(app) as client:
-        _enable_single_track(app, tmp_path)
+        _enable_single_track(client, tmp_path)
         assert client.get("/v1/me/artifacts").status_code == 401
         owner_headers = {"x-dev-github-login": "alice"}
         created = client.post(
@@ -142,22 +146,21 @@ def test_artifact_routes_enforce_ownership_and_publish_feed(tmp_path: Path) -> N
         assert submitted.status_code == 202
         artifact_id = submitted.json()["artifact"]["id"]
         repository = app.state.artifact_runtime.repository
-        asyncio.run(
-            repository.create_review_run(
-                {
-                    "artifact_id": artifact_id,
-                    "type": "category",
-                    "status": "failed",
-                    "summary": "AI 分类建议不可用",
-                    "raw_result": {
-                        "provider_response": {"hidden": "private"},
-                        "meta": {"error_type": "invalid_response", "prompt": "sensitive"},
-                        "smoke_message": "缺少模块 /runtime/workspace/venv/a.py https://internal.test token=secret",
-                    },
-                    "raw_result_key": "private/category-result.json",
-                    "error_code": "category_result_invalid",
-                }
-            )
+        client.portal.call(
+            repository.create_review_run,
+            {
+                "artifact_id": artifact_id,
+                "type": "category",
+                "status": "failed",
+                "summary": "AI 分类建议不可用",
+                "raw_result": {
+                    "provider_response": {"hidden": "private"},
+                    "meta": {"error_type": "invalid_response", "prompt": "sensitive"},
+                    "smoke_message": "缺少模块 /runtime/workspace/venv/a.py https://internal.test token=secret",
+                },
+                "raw_result_key": "private/category-result.json",
+                "error_code": "category_result_invalid",
+            },
         )
         public_runs = client.get(
             f"/v1/artifacts/{artifact_id}/runs",
@@ -235,7 +238,7 @@ def test_artifact_routes_enforce_ownership_and_publish_feed(tmp_path: Path) -> N
         )
         assert muted_registration.status_code == 403
 
-        _drive_to_pending_review(app, artifact_id)
+        _drive_to_pending_review(client, artifact_id)
 
         detail = client.get(f"/v1/artifacts/{artifact_id}", headers=owner_headers)
         assert detail.status_code == 200
@@ -260,7 +263,7 @@ def test_artifact_routes_enforce_ownership_and_publish_feed(tmp_path: Path) -> N
         assert self_approval.status_code == 200
         assert self_approval.json()["artifact"]["review_status"] == "approved"
         # 先发布 v1.0.0 清空任务队列；保留 owner 的 admin 角色供发布前复核。
-        assert asyncio.run(app.state.artifact_runtime.job_runner.run_once()) == 1
+        assert client.portal.call(app.state.artifact_runtime.job_runner.run_once) == 1
         owner_detail = client.get(f"/v1/artifacts/{artifact_id}", headers=owner_headers).json()
         assert owner_detail["artifact"]["publication_status"] == "published"
 
@@ -273,7 +276,7 @@ def test_artifact_routes_enforce_ownership_and_publish_feed(tmp_path: Path) -> N
         )
         assert uploaded.status_code == 202
         reviewer_artifact_id = uploaded.json()["artifact"]["id"]
-        _drive_to_pending_review(app, reviewer_artifact_id)
+        _drive_to_pending_review(client, reviewer_artifact_id)
 
         reviewer = store.upsert_github_user({"id": "200", "login": "reviewer", "name": "Reviewer"})
         store.update_user_role(reviewer["id"], "admin")
@@ -297,7 +300,7 @@ def test_artifact_routes_enforce_ownership_and_publish_feed(tmp_path: Path) -> N
             [artifact_id, reviewer_artifact_id]
         )
         store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.1.0"})
-        asyncio.run(app.state.artifact_runtime.job_runner.run_once())
+        client.portal.call(app.state.artifact_runtime.job_runner.run_once)
 
         feed = client.get("/plugins.json").json()
         plugin_key = f"{plugin['author']}/{plugin['name']}"
@@ -341,7 +344,7 @@ def test_artifact_routes_enforce_ownership_and_publish_feed(tmp_path: Path) -> N
             raise RuntimeError("CDN origin unavailable")
 
         runtime.storage.revoke_published = fail_revoke
-        asyncio.run(runtime.job_runner.run_once())
+        client.portal.call(runtime.job_runner.run_once)
         failed_revoke = client.get(
             f"/v1/artifacts/{reviewer_artifact_id}", headers=owner_headers
         ).json()
@@ -355,7 +358,7 @@ def test_artifact_routes_enforce_ownership_and_publish_feed(tmp_path: Path) -> N
             json={"reason": "retry confirmed critical risk"},
         )
         assert retry_revoke.status_code == 200
-        asyncio.run(runtime.job_runner.run_once())
+        client.portal.call(runtime.job_runner.run_once)
         revoked = client.get(f"/v1/artifacts/{reviewer_artifact_id}", headers=owner_headers).json()
         assert revoked["artifact"]["publication_status"] == "revoked"
         assert any(item["action"] == "revoke" for item in revoked["decisions"])
@@ -380,7 +383,7 @@ def test_history_page_serves_selected_zip_and_revocation_never_retargets_current
     store.update_user_role(reviewer["id"], "admin")
     repo = "https://github.com/alice/astrbot_plugin_demo"
     with TestClient(app) as client:
-        _enable_single_track(app, tmp_path)
+        _enable_single_track(client, tmp_path)
         registration = client.post(
             "/v1/plugins/registrations",
             headers=owner_headers,
@@ -409,7 +412,7 @@ def test_history_page_serves_selected_zip_and_revocation_never_retargets_current
             assert response.status_code == 202
             artifact_id = response.json()["artifact"]["id"]
             packages[version] = artifact_id, content
-            _drive_to_pending_review(app, artifact_id)
+            _drive_to_pending_review(client, artifact_id)
         for artifact_id, _ in reversed(packages.values()):
             approved = client.post(
                 f"/v1/admin/artifacts/{artifact_id}/approve",
@@ -417,7 +420,7 @@ def test_history_page_serves_selected_zip_and_revocation_never_retargets_current
                 json={"reason": "Checked original package"},
             )
             assert approved.status_code == 200
-            assert asyncio.run(worker.run_once()) == 1
+            assert client.portal.call(worker.run_once) == 1
 
         old, current = (item[0] for item in packages.values())
         versions = client.get(f"/v1/plugins/{plugin_id}/versions").json()
@@ -453,7 +456,7 @@ def test_history_page_serves_selected_zip_and_revocation_never_retargets_current
             revoked.status_code == 200 and revoked.headers["cache-control"] == "private, no-store"
         )
         assert client.get(f"/packages/{plugin_id}/{old}").status_code == 404
-        assert asyncio.run(worker.run_once()) == 1
+        assert client.portal.call(worker.run_once) == 1
         assert client.get(f"/packages/{plugin_id}/{current}").content == packages["v2.0.0"][1]
         assert store.get_plugin(plugin_id)["status"] == "listed"
         assert store.get_plugin(plugin_id)["current_artifact_id"] == current
@@ -489,24 +492,23 @@ def test_artifact_detail_uses_latest_successful_precheck_or_market_listing(tmp_p
 
         runtime = app.state.artifact_runtime
         repository = runtime.repository
-        asyncio.run(_activate_compatible_policy(repository))
+        client.portal.call(_activate_compatible_policy, repository)
 
         def add_run(run_type: str, status: str, metadata: dict[str, object]) -> str:
-            run = asyncio.run(
-                repository.create_review_run(
-                    {
-                        "artifact_id": artifact_id,
-                        "type": run_type,
-                        "status": status,
-                        "raw_result": {"metadata": metadata, "provider_response": "private-report"},
-                        "raw_result_key": "private/precheck.json",
-                    }
-                )
+            run = client.portal.call(
+                repository.create_review_run,
+                {
+                    "artifact_id": artifact_id,
+                    "type": run_type,
+                    "status": status,
+                    "raw_result": {"metadata": metadata, "provider_response": "private-report"},
+                    "raw_result_key": "private/precheck.json",
+                },
             )
             return run["id"]
 
         add_run("precheck", "succeeded", {"desc": "上一次预检"})
-        asyncio.run(runtime.job_runner.run_once())
+        client.portal.call(runtime.job_runner.run_once)
         add_run("precheck", "failed", {"desc": "失败的预检"})
         replaced = add_run("precheck", "succeeded", {"desc": "被替代的预检"})
         repository.runs[replaced]["superseded_at"] = datetime.now(UTC).isoformat()
@@ -539,15 +541,14 @@ def test_artifact_detail_uses_latest_successful_precheck_or_market_listing(tmp_p
         )
         reviewer = app.state.store.upsert_github_user({"id": "201", "login": "reviewer"})
         app.state.store.update_user_role(reviewer["id"], "admin")
-        job = asyncio.run(
-            repository.enqueue_job(
-                {
-                    "artifact_id": artifact_id,
-                    "type": "runtime_collect",
-                    "stage_name": "runtime:shadow",
-                    "idempotency_key": "shadow-preview",
-                }
-            )
+        job = client.portal.call(
+            repository.enqueue_job,
+            {
+                "artifact_id": artifact_id,
+                "type": "runtime_collect",
+                "stage_name": "runtime:shadow",
+                "idempotency_key": "shadow-preview",
+            },
         )
         repository.jobs[job["id"]]["status"] = "running"
         preview = client.get(
@@ -611,8 +612,8 @@ def test_admin_can_idempotently_request_artifact_changes(tmp_path: Path) -> None
         )
         artifact_id = submitted.json()["artifact"]["id"]
         repository = app.state.artifact_runtime.repository
-        asyncio.run(repository.transition_review_status(artifact_id, "prechecking"))
-        asyncio.run(repository.transition_review_status(artifact_id, "scanning"))
+        client.portal.call(repository.transition_review_status, artifact_id, "prechecking")
+        client.portal.call(repository.transition_review_status, artifact_id, "scanning")
 
         owner_forbidden = client.post(
             f"/v1/admin/artifacts/{artifact_id}/request-changes",
@@ -638,7 +639,7 @@ def test_admin_can_idempotently_request_artifact_changes(tmp_path: Path) -> None
             json={"reason": "wait for automated review"},
         )
         assert invalid_state.status_code == 409
-        asyncio.run(repository.transition_review_status(artifact_id, "pending_review"))
+        client.portal.call(repository.transition_review_status, artifact_id, "pending_review")
         missing_reason = client.post(
             f"/v1/admin/artifacts/{artifact_id}/request-changes",
             headers=headers,
