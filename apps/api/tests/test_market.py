@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from email.message import EmailMessage
 from types import SimpleNamespace
+from typing import TypedDict, Unpack
 
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 import pytest
 
@@ -20,6 +22,13 @@ from tests.support.http import use_async_client
 pytestmark = pytest.mark.unit
 
 
+class _MarketClient(TestClient):
+    app: FastAPI
+
+    def __init__(self, app: FastAPI) -> None:
+        super().__init__(app)
+
+
 @pytest.fixture(autouse=True)
 def mock_repository_authorization_boundary(monkeypatch):
     original = main_module.create_app
@@ -32,7 +41,7 @@ def mock_repository_authorization_boundary(monkeypatch):
     monkeypatch.setattr(main_module, "create_app", create_app)
 
 
-def make_client(enable_dev_auth: bool = True, *, metadata_sync: bool = True) -> TestClient:
+def make_client(enable_dev_auth: bool = True, *, metadata_sync: bool = True) -> _MarketClient:
     settings = load_settings(
         {
             "ENABLE_DEV_AUTH": "true" if enable_dev_auth else "false",
@@ -45,10 +54,10 @@ def make_client(enable_dev_auth: bool = True, *, metadata_sync: bool = True) -> 
     )
     app = main_module.create_app(settings=settings, store=InMemoryMarketStore())
     install_github_access_double(app)
-    return TestClient(app)
+    return _MarketClient(app)
 
 
-def enable_test_email(client: TestClient) -> None:
+def enable_test_email(client: _MarketClient) -> None:
     client.app.state.settings = client.app.state.settings.with_updates(
         email_provider="smtp",
         smtp_host="smtp.example.com",
@@ -56,11 +65,12 @@ def enable_test_email(client: TestClient) -> None:
     )
 
 
-def make_store_request(store: InMemoryMarketStore) -> SimpleNamespace:
-    return SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(store=store)))
+def make_store_request(store: InMemoryMarketStore) -> Request:
+    app = SimpleNamespace(state=SimpleNamespace(store=store))
+    return Request({"type": "http", "app": app})
 
 
-def make_setup_client(tmp_path) -> TestClient:
+def make_setup_client(tmp_path) -> _MarketClient:
     settings = load_settings(
         {
             "ENABLE_DEV_AUTH": "true",
@@ -93,7 +103,7 @@ def make_setup_client(tmp_path) -> TestClient:
         return store
 
     app.state.setup_initializer = fake_setup_initializer
-    return TestClient(app)
+    return _MarketClient(app)
 
 
 def setup_payload(
@@ -138,7 +148,23 @@ def plugin_payload(
     }
 
 
-def system_settings_payload() -> dict[str, object]:
+class _EmailSettingsPayload(TypedDict):
+    provider: str
+    smtp: dict[str, str | int | bool]
+    cloudflare: dict[str, str]
+    daily_limit: int
+    verification_daily_limit_per_user: int
+
+
+class _SystemSettingsPayload(TypedDict):
+    site: dict[str, str]
+    auth: dict[str, str | bool]
+    github: dict[str, str]
+    market: dict[str, str | int | bool | list[int]]
+    email: _EmailSettingsPayload
+
+
+def system_settings_payload() -> _SystemSettingsPayload:
     return {
         "site": {
             "name": "AstrHub",
@@ -1724,6 +1750,7 @@ def test_market_feature_flags_close_submission_likes_and_comments() -> None:
     client = TestClient(main_module.create_app(settings=settings, store=store))
     login = client.get("/v1/auth/debug-login?login=alice")
     user = store.get_user_by_id(login.json()["user"]["id"])
+    assert user is not None
     plugin = store.submit_plugin(user, plugin_payload())
     store.update_plugin_status(plugin["id"], "listed", user["id"])
 
@@ -2498,6 +2525,9 @@ def test_astrbot_plugin_source_matches_core_custom_registry_format() -> None:
     assert client.get("/v1/astrbot/plugins.json").json() == feed
 
 
+_GitHubResponseData = dict[str, object] | list[dict[str, str]]
+
+
 def test_submission_enriches_plugin_metadata_from_github(monkeypatch) -> None:
     client = make_client()
     login = client.get("/v1/auth/debug-login?login=alice")
@@ -2520,12 +2550,12 @@ def test_submission_enriches_plugin_metadata_from_github(monkeypatch) -> None:
     )
 
     class FakeResponse:
-        def __init__(self, status_code: int, data: dict[str, object]) -> None:
+        def __init__(self, status_code: int, data: _GitHubResponseData) -> None:
             self.status_code = status_code
             self._data = data
             self.headers = {}
 
-        def json(self) -> dict[str, object]:
+        def json(self) -> _GitHubResponseData:
             return self._data
 
     class FakeAsyncClient:
@@ -2846,12 +2876,12 @@ def test_submission_uses_explicit_display_name_and_desc_fields(monkeypatch) -> N
     )
 
     class FakeResponse:
-        def __init__(self, status_code: int, data: dict[str, object]) -> None:
+        def __init__(self, status_code: int, data: _GitHubResponseData) -> None:
             self.status_code = status_code
             self._data = data
             self.headers = {}
 
-        def json(self) -> dict[str, object]:
+        def json(self) -> _GitHubResponseData:
             return self._data
 
     class FakeAsyncClient:
@@ -2897,12 +2927,12 @@ def test_github_metadata_uses_system_fallback_token(monkeypatch) -> None:
     seen_authorizations = []
 
     class FakeResponse:
-        def __init__(self, status_code: int, data: dict[str, object]) -> None:
+        def __init__(self, status_code: int, data: _GitHubResponseData) -> None:
             self.status_code = status_code
             self._data = data
             self.headers = {}
 
-        def json(self) -> dict[str, object]:
+        def json(self) -> _GitHubResponseData:
             return self._data
 
     class FakeAsyncClient:
@@ -2939,7 +2969,7 @@ def test_github_metadata_uses_system_fallback_token(monkeypatch) -> None:
             "GITHUB_API_TOKEN": "system-readonly-token",
         }
     )
-    client = TestClient(main_module.create_app(settings=settings, store=InMemoryMarketStore()))
+    client = _MarketClient(main_module.create_app(settings=settings, store=InMemoryMarketStore()))
     login = client.get("/v1/auth/debug-login?login=alice")
     client.app.state.store.update_user_role(login.json()["user"]["id"], Role.ADMIN.value)
 
@@ -3093,7 +3123,14 @@ def test_plugin_refresh_reports_github_rate_limit(monkeypatch) -> None:
 
 
 def test_cloudflare_email_test_uses_official_sending_endpoint(monkeypatch) -> None:
-    requests: list[dict[str, object]] = []
+    class CloudflarePostOptions(TypedDict):
+        headers: dict[str, str]
+        json: dict[str, object]
+
+    class CloudflareRequest(CloudflarePostOptions):
+        url: str
+
+    requests: list[CloudflareRequest] = []
 
     class FakeCloudflareResponse:
         status_code = 200
@@ -3112,7 +3149,9 @@ def test_cloudflare_email_test_uses_official_sending_endpoint(monkeypatch) -> No
         async def __aexit__(self, *args) -> None:
             pass
 
-        async def post(self, url: str, **kwargs) -> FakeCloudflareResponse:
+        async def post(
+            self, url: str, **kwargs: Unpack[CloudflarePostOptions]
+        ) -> FakeCloudflareResponse:
             requests.append({"url": url, **kwargs})
             return FakeCloudflareResponse()
 
@@ -3206,6 +3245,7 @@ def test_cloudflare_email_errors_are_reported(monkeypatch) -> None:
 
 def test_smtp_email_uses_auto_encryption_by_default(monkeypatch) -> None:
     calls: dict[str, object] = {}
+    messages: list[EmailMessage] = []
 
     class FakeSmtpClient:
         is_connected = True
@@ -3219,8 +3259,8 @@ def test_smtp_email_uses_auto_encryption_by_default(monkeypatch) -> None:
         async def login(self, username: str, password: str) -> None:
             calls["login"] = (username, password)
 
-        async def send_message(self, message) -> None:
-            calls["message"] = message
+        async def send_message(self, message: EmailMessage) -> None:
+            messages.append(message)
 
         async def quit(self) -> None:
             calls["quit"] = True
@@ -3247,13 +3287,14 @@ def test_smtp_email_uses_auto_encryption_by_default(monkeypatch) -> None:
         "validate_certs": True,
     }
     assert calls["login"] == ("user", "secret")
-    assert calls["message"]["From"] == "Astrhub Plugins Market <noreply@example.com>"
-    assert calls["message"]["Subject"] == "Hello"
+    assert messages[-1]["From"] == "Astrhub Plugins Market <noreply@example.com>"
+    assert messages[-1]["Subject"] == "Hello"
     assert calls["quit"] is True
 
 
 def test_smtp_email_can_force_auth_login(monkeypatch) -> None:
     calls: dict[str, object] = {}
+    messages: list[EmailMessage] = []
 
     class FakeSmtpClient:
         is_connected = True
@@ -3267,8 +3308,8 @@ def test_smtp_email_can_force_auth_login(monkeypatch) -> None:
         async def auth_login(self, username: str, password: str) -> None:
             calls["auth_login"] = (username, password)
 
-        async def send_message(self, message) -> None:
-            calls["message"] = message
+        async def send_message(self, message: EmailMessage) -> None:
+            messages.append(message)
 
         async def quit(self) -> None:
             pass
@@ -3299,7 +3340,7 @@ def test_smtp_email_can_force_auth_login(monkeypatch) -> None:
         "validate_certs": False,
     }
     assert calls["auth_login"] == ("user", "secret")
-    assert calls["message"]["From"] == "Custom Sender <noreply@example.com>"
+    assert messages[-1]["From"] == "Custom Sender <noreply@example.com>"
 
 
 def test_smtp_email_error_message_includes_server_response(monkeypatch) -> None:
