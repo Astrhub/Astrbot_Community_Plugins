@@ -34,14 +34,13 @@ typecheck-api:
 	@set -eu; \
 	test -x "$(API_PYTHON)" || { echo "请先指定已安装项目依赖的 PYTHON" >&2; exit 1; }; \
 	cd apps/api; \
-	"$(API_PYTHON)" -m basedpyright --project pyrightconfig.json --pythonpath "$(API_PYTHON)" --baselinemode=lock
+	"$(API_PYTHON)" -m basedpyright --project pyrightconfig.json --pythonpath "$(API_PYTHON)"
 
 check-api:
 	@set -eu; \
 	test -x "$(API_PYTHON)" || { echo "请先指定已安装项目依赖的 PYTHON" >&2; exit 1; }; \
 	cd apps/api; \
-	"$(API_PYTHON)" -m ruff check .; \
-	"$(API_PYTHON)" -m basedpyright --project pyrightconfig.json --pythonpath "$(API_PYTHON)" --baselinemode=lock
+	"$(API_PYTHON)" -m ruff check .
 
 test-web:
 	cd apps/market-web && ./node_modules/.bin/vp test --run

@@ -83,7 +83,7 @@ make test-api-unit                        # 后端无服务单测
 make test-api-integration                 # 后端临时 PostgreSQL + Redis 集成测试
 make test-api                             # 后端两车道及测试报告完整性核对
 make test-web                             # 前端 Vitest
-make check-api                            # Ruff + basedpyright 锁定基线
+make check-api                            # Ruff 检查
 make check-web                            # vp check
 ```
 

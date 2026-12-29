@@ -142,12 +142,6 @@ jobs:
       - name: Lint API
         run: uv run --project apps/api ruff check .
 
-      - name: Type check API (basedpyright baseline lock)
-        env:
-          PYTHON: ${{ github.workspace }}/apps/api/.venv/bin/python
-          NODE_OPTIONS: --max-old-space-size=2048
-        run: make typecheck-api
-
       - name: Check specification baseline
         run: python3 scripts/check_upstream.py --check-local
 

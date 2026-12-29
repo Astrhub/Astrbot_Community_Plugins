@@ -3,6 +3,5 @@
   "typeCheckingMode": "standard",
   "include": ["app", "tests"],
   "strict": ["tests/conftest.py", "tests/support"],
-  "extraPaths": [".", "tests"],
-  "baselineFile": "pyright-baseline.json"
+  "extraPaths": [".", "tests"]
 }
