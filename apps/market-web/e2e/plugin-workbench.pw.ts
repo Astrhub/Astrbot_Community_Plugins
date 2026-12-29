@@ -814,6 +814,8 @@ test("admin collaborators retry identical ZIPs and see the maintenance delay", a
   await input.setInputFiles(newFile);
   await expect(submit).toBeEnabled();
   await submit.click();
+  await expect.poll(() => keys.length).toBe(3);
+  await expect(page.getByText("审查服务维护中，请在 300 秒后重试").first()).toBeVisible();
   expect(keys).toHaveLength(3);
   expect(keys[0]).toMatch(/^[a-f0-9-]{36}$/);
   expect(keys[1]).toBe(keys[0]);
