@@ -265,7 +265,7 @@ jobs:
           export APP_ENV_FILE="$state_dir/.env"
           export LOCAL_DATA_PATH="$state_dir/market-state.json"
           export ARTIFACT_LOCAL_ROOT="$state_dir/artifacts"
-          uv run --project apps/api uvicorn app.main:app --host 127.0.0.1 --port 8787 >"$RUNNER_TEMP/market-api.log" 2>&1 &
+          uv run --project . uvicorn app.main:app --host 127.0.0.1 --port 8787 >"$RUNNER_TEMP/market-api.log" 2>&1 &
           echo $! > "$RUNNER_TEMP/market-api.pid"
           for _ in $(seq 1 60); do
             curl --fail --silent http://127.0.0.1:8787/health >/dev/null && exit 0
