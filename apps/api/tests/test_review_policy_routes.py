@@ -2,16 +2,19 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime
+from functools import partial
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app.artifacts.policy import review_policy_sha256
 from app.artifacts.routes import _policy_envelope
-from app.auth import hash_password
 from app.config import load_settings
 from app.main import create_app
 from app.store import InMemoryMarketStore
+from tests.support.accounts import fixture_password_hash
+
+pytestmark = pytest.mark.unit
 
 
 def _policy_payload(*, runtime: bool = False) -> dict:
@@ -49,9 +52,9 @@ def _client(*, maintenance: bool = False) -> TestClient:
         }
     )
     store = InMemoryMarketStore()
-    store.create_internal_admin("coreadmin", hash_password("core-pass-123"))
-    store.create_internal_user("reviewer", hash_password("admin-pass-123"), "admin")
-    store.create_internal_user("author", hash_password("user-pass-123"), "user")
+    store.create_internal_admin("coreadmin", fixture_password_hash("core-pass-123"))
+    store.create_internal_user("reviewer", fixture_password_hash("admin-pass-123"), "admin")
+    store.create_internal_user("author", fixture_password_hash("user-pass-123"), "user")
     return TestClient(create_app(settings=settings, store=store), follow_redirects=False)
 
 
@@ -70,8 +73,9 @@ def _register_external_reviewer_heartbeat(
     runtime_reason: str = "",
 ) -> None:
     repository = client.app.state.artifact_runtime.repository
-    asyncio.run(
-        repository.upsert_review_worker_heartbeat(
+    client.portal.call(
+        partial(
+            repository.upsert_review_worker_heartbeat,
             worker_kind="external_reviewer",
             worker_id="reviewer-route-test",
             components={
@@ -393,18 +397,17 @@ def test_retired_policies_are_readable_via_get_but_rejected_on_mutations() -> No
     with _client() as client:
         _register_external_reviewer_heartbeat(client)
         repo = client.app.state.artifact_runtime.repository
-        legacy_row = asyncio.run(
-            repo.create_review_policy(
-                {
-                    "version": "legacy-retired-v1",
-                    "schema_version": "1",
-                    "status": "retired",
-                    "is_default": True,
-                    "policy": legacy_payload,
-                    "policy_sha256": review_policy_sha256(legacy_payload),
-                    "validation_summary": {"valid": True},
-                }
-            )
+        legacy_row = client.portal.call(
+            repo.create_review_policy,
+            {
+                "version": "legacy-retired-v1",
+                "schema_version": "1",
+                "status": "retired",
+                "is_default": True,
+                "policy": legacy_payload,
+                "policy_sha256": review_policy_sha256(legacy_payload),
+                "validation_summary": {"valid": True},
+            },
         )
 
         _login(client, "coreadmin", "core-pass-123")

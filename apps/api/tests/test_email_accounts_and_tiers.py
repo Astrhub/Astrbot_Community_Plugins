@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import re
 from pathlib import Path
 from typing import Any
@@ -101,6 +100,7 @@ def _bind_github(
     assert callback.status_code in {302, 307}
 
 
+@pytest.mark.unit
 def test_direct_email_registration_and_login_by_username_or_email() -> None:
     client, _store = _make_app(
         {
@@ -175,6 +175,7 @@ def test_direct_email_registration_and_login_by_username_or_email() -> None:
     assert by_username.json()["user"]["account_tier"] == "user"
 
 
+@pytest.mark.unit
 def test_verified_email_registration_challenges_security_and_limits(monkeypatch: Any) -> None:
     sent = _capture_emails(monkeypatch)
     client, _store = _make_app(
@@ -256,6 +257,7 @@ def test_verified_email_registration_challenges_security_and_limits(monkeypatch:
     assert len(sent) == before_count
 
 
+@pytest.mark.unit
 def test_verification_max_attempts_and_send_failure_rollback(monkeypatch: Any) -> None:
     client, store = _make_app(
         {"EMAIL_REGISTRATION_ENABLED": "true", "EMAIL_VERIFICATION_REQUIRED": "true"}
@@ -308,9 +310,9 @@ def test_verification_max_attempts_and_send_failure_rollback(monkeypatch: Any) -
     assert after.json()["code"] == "challenge_expired"
 
 
-def test_five_tier_lifecycle_oauth_binding_unbinding_and_api_keys(
-    monkeypatch: Any, tmp_path: Path, request: pytest.FixtureRequest
-) -> None:
+@pytest.fixture
+def tier_market(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    _capture_emails(monkeypatch)
     client, store = _make_app(
         {
             "EMAIL_REGISTRATION_ENABLED": "true",
@@ -322,8 +324,15 @@ def test_five_tier_lifecycle_oauth_binding_unbinding_and_api_keys(
             "GITHUB_METADATA_SYNC_ENABLED": "false",
         }
     )
-    client.__enter__()
-    request.addfinalizer(lambda: client.__exit__(None, None, None))
+    with client:
+        yield client, store
+
+
+@pytest.mark.unit
+def test_five_tier_lifecycle_oauth_binding_unbinding_and_api_keys(
+    monkeypatch: pytest.MonkeyPatch, tier_market
+) -> None:
+    client, store = tier_market
 
     # 1. Guest submits -> 401
     assert (
@@ -456,10 +465,12 @@ def test_five_tier_lifecycle_oauth_binding_unbinding_and_api_keys(
     )
     assert write_without_oauth.status_code == 403
     assert write_without_oauth.json()["code"] == "oauth_binding_required"
-    ok_write, status_write, _ = asyncio.run(
-        main_module.verify_api_key_access(
-            store, f"Bearer {write_secret}", store.list_api_keys(), "market:write"
-        )
+    ok_write, status_write, _ = client.portal.call(
+        main_module.verify_api_key_access,
+        store,
+        f"Bearer {write_secret}",
+        store.list_api_keys(),
+        "market:write",
     )
     assert ok_write is False and status_write == 403
     # Cannot submit new plugin or change repo without active OAuth binding
@@ -496,16 +507,17 @@ def test_five_tier_lifecycle_oauth_binding_unbinding_and_api_keys(
 
     # Previously issued write API key fails live market:write verification after downgrade
     all_keys = store.list_api_keys()
-    ok_read, status_read, _ = asyncio.run(
-        main_module.verify_api_key_access(store, f"Bearer {write_secret}", all_keys, "market:read")
+    ok_read, status_read, _ = client.portal.call(
+        main_module.verify_api_key_access, store, f"Bearer {write_secret}", all_keys, "market:read"
     )
     assert ok_read is True and status_read == 200
-    ok_write, status_write, _ = asyncio.run(
-        main_module.verify_api_key_access(store, f"Bearer {write_secret}", all_keys, "market:write")
+    ok_write, status_write, _ = client.portal.call(
+        main_module.verify_api_key_access, store, f"Bearer {write_secret}", all_keys, "market:write"
     )
     assert ok_write is False and status_write == 403
 
 
+@pytest.mark.unit
 def test_oauth_lockout_protection_and_first_time_password_setup() -> None:
     client, _store = _make_app()
     login = client.get("/v1/auth/debug-login", params={"login": "gh_only_dev"})
@@ -537,6 +549,7 @@ def test_oauth_lockout_protection_and_first_time_password_setup() -> None:
     assert unbound.json()["user"]["account_tier"] == "user"
 
 
+@pytest.mark.unit
 def test_password_reset_verifies_unverified_email_and_revokes_all_sessions(
     monkeypatch: Any,
 ) -> None:
@@ -608,6 +621,7 @@ def test_password_reset_verifies_unverified_email_and_revokes_all_sessions(
     assert relogin.json()["user"]["email_verified"] is True
 
 
+@pytest.mark.unit
 def test_email_change_verified_and_unverified_modes(monkeypatch: Any) -> None:
     sent = _capture_emails(monkeypatch)
     client, _store = _make_app(
@@ -673,6 +687,7 @@ def test_email_change_verified_and_unverified_modes(monkeypatch: Any) -> None:
     assert direct_change.json()["user"]["email_verified"] is False
 
 
+@pytest.mark.unit
 def test_author_page_api_and_web_404_and_notification_email_fallback(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
@@ -726,6 +741,7 @@ def test_author_page_api_and_web_404_and_notification_email_fallback(
     assert client.get("/v1/authors/does_not_exist_12345/plugins").status_code == 404
 
 
+@pytest.mark.unit
 def test_cross_column_username_disambiguation_and_shared_site_email_limit(
     monkeypatch: Any,
 ) -> None:
@@ -765,6 +781,7 @@ def test_cross_column_username_disambiguation_and_shared_site_email_limit(
     assert req2.json()["code"] == "email_daily_limit_exceeded"
 
 
+@pytest.mark.unit
 def test_local_file_store_persists_email_accounts_and_oauth_identities(tmp_path: Path) -> None:
     data_path = tmp_path / "market-state.json"
     store1 = LocalFileMarketStore(data_path)
@@ -795,6 +812,7 @@ def test_local_file_store_persists_email_accounts_and_oauth_identities(tmp_path:
     assert identities[0]["provider_login"] == "local_gh"
 
 
+@pytest.mark.unit
 def test_password_reset_code_is_invalidated_by_email_change(monkeypatch: Any) -> None:
     sent = _capture_emails(monkeypatch)
     client, store = _make_app(
@@ -847,6 +865,7 @@ def test_password_reset_code_is_invalidated_by_email_change(monkeypatch: Any) ->
     assert current["email_verified_at"] is None
 
 
+@pytest.mark.unit
 def test_email_quota_rolls_back_early_returns_and_send_failures(monkeypatch: Any) -> None:
     sent = _capture_emails(monkeypatch)
     client, store = _make_app(
@@ -905,6 +924,7 @@ def test_email_quota_rolls_back_early_returns_and_send_failures(monkeypatch: Any
     assert store.get_rate_limit_count(site_key) == 1
 
 
+@pytest.mark.unit
 def test_site_email_daily_limit_reservation_is_atomic(monkeypatch: Any) -> None:
     async def smtp_ok(*_args: Any, **_kwargs: Any) -> None:
         await asyncio.sleep(0)
@@ -932,6 +952,7 @@ def test_site_email_daily_limit_reservation_is_atomic(monkeypatch: Any) -> None:
     assert store.get_rate_limit_count(f"email_daily_site:{utc_day_stamp()}") == 1
 
 
+@pytest.mark.unit
 def test_ambiguous_internal_and_public_username_login_is_rejected() -> None:
     client, store = _make_app(
         {"EMAIL_REGISTRATION_ENABLED": "true", "EMAIL_VERIFICATION_REQUIRED": "false"}
@@ -952,6 +973,7 @@ def test_ambiguous_internal_and_public_username_login_is_rejected() -> None:
     assert response.json()["code"] == "login_identifier_ambiguous"
 
 
+@pytest.mark.unit
 def test_author_namespace_uses_public_username_for_aliases_and_legacy_plugins() -> None:
     client, store = _make_app(
         {"EMAIL_REGISTRATION_ENABLED": "true", "EMAIL_VERIFICATION_REQUIRED": "false"}
@@ -1048,10 +1070,11 @@ def test_author_namespace_uses_public_username_for_aliases_and_legacy_plugins() 
     assert [item["name"] for item in seeded.list_author_plugins("a_gh")] == ["astrbot_plugin_a"]
 
 
+@pytest.mark.integration
 def test_pg_redis_rate_limit_reservation_is_atomic() -> None:
-    url = os.getenv("ASTRBOT_TEST_REDIS_URL")
-    if not url:
-        pytest.skip("Set ASTRBOT_TEST_REDIS_URL for Redis tests")
+    from tests.support.services import redis_url
+
+    url = redis_url()
 
     async def run() -> None:
         store = PgRedisMarketStore("postgresql://unused", url, 60)

@@ -2,12 +2,23 @@
 
 import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
+import { strToU8, zipSync } from "fflate";
 import { expect, test, type Browser, type Page, type Route, type TestInfo } from "@playwright/test";
 import type { ArtifactGroup } from "../src/types/artifacts";
 
 type FixtureMode = "loaded" | "loading" | "empty" | "error";
 
 const now = "2026-07-17T04:00:00Z";
+function zipBytes(source: string): Buffer {
+  return Buffer.from(
+    zipSync({
+      "metadata.yaml": strToU8(
+        "name: astrbot_plugin_audit_guard\ndesc: Demo\nversion: 1.0.0\nauthor: Alice\nrepo: https://github.com/demo/audit-guard\n",
+      ),
+      "main.py": strToU8(source),
+    }),
+  );
+}
 
 function artifact(id: "artifact-alpha" | "artifact-beta") {
   const second = id === "artifact-beta";
@@ -267,6 +278,20 @@ async function installApi(
       });
     }
     if (pathname === "/v1/plugins") return json(route, { items: [] });
+    if (pathname === "/v1/plugins/astrbot_plugin_audit_guard") {
+      return json(route, {
+        id: "astrbot_plugin_audit_guard",
+        name: "astrbot_plugin_audit_guard",
+        display_name: "审查护栏",
+        status: "listed",
+        version: "1.4.0",
+        repo: "https://github.com/demo/audit-guard",
+        author: "review-author",
+        owner_user_id: "owner-1",
+        cdn_enabled: true,
+        hosting_mode: "git",
+      });
+    }
     if (pathname === "/v1/me/plugins") return json(route, { items: [], delegated_items: [] });
     if (pathname === "/v1/me/notifications/unread-count") return json(route, { count: 0 });
     if (pathname === "/v1/me") {
@@ -769,16 +794,26 @@ test("admin collaborators retry identical ZIPs and see the maintenance delay", a
   await page.goto("/plugin-workbench?artifact=artifact-alpha");
   await expect(page.getByText("协管权限", { exact: true })).toBeVisible();
   const submit = page.getByRole("button", { name: "上传新 ZIP 重审" });
-  for (const data of ["abc", "abc", "def"]) {
-    await page.getByLabel("选择新 ZIP 重审包").setInputFiles({
-      name: "same.zip",
-      mimeType: "application/zip",
-      buffer: Buffer.from(data),
-    });
-    await submit.click();
-    await expect(submit).toBeEnabled();
-  }
-  await expect(page.getByText("审查服务维护中，请在 300 秒后重试")).toBeVisible();
+  const sameFile = {
+    name: "same.zip",
+    mimeType: "application/zip",
+    buffer: zipBytes("abc"),
+  };
+  const newFile = {
+    name: "new.zip",
+    mimeType: "application/zip",
+    buffer: zipBytes("def"),
+  };
+  const input = page.getByLabel("选择新 ZIP 重审包");
+  await input.setInputFiles(sameFile);
+  await expect(submit).toBeEnabled();
+  await submit.click();
+  await expect(submit).toBeEnabled();
+  await submit.click();
+  await expect(submit).toBeEnabled();
+  await input.setInputFiles(newFile);
+  await expect(submit).toBeEnabled();
+  await submit.click();
   expect(keys).toHaveLength(3);
   expect(keys[0]).toMatch(/^[a-f0-9-]{36}$/);
   expect(keys[1]).toBe(keys[0]);

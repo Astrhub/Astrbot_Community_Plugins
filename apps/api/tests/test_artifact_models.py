@@ -19,6 +19,8 @@ from app.artifacts.models import (
     validate_review_transition,
 )
 
+pytestmark = pytest.mark.unit
+
 
 def test_advanced_review_enum_contract_keeps_critical_as_risk_only() -> None:
     assert ReviewStatus.CHANGES_REQUESTED.value == "changes_requested"

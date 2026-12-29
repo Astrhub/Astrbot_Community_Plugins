@@ -21,6 +21,8 @@ from app.artifacts.policy import (
     review_policy_sha256,
 )
 
+pytestmark = pytest.mark.unit
+
 
 def policy_payload() -> dict:
     return {

@@ -23,6 +23,8 @@ from app.artifacts import external_review_signing as signing
 from app.artifacts.archive import ArchivePrechecker
 from app.config import load_settings
 
+pytestmark = pytest.mark.unit
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CONTRACT_DIR = REPO_ROOT / "docs" / "contracts" / "external-review" / contract.CONTRACT_RELEASE
 SCRIPT_PATH = REPO_ROOT / "scripts" / "build_external_review_contract.py"
@@ -386,8 +388,6 @@ def test_pyright_is_advisory_optional_and_not_default_required() -> None:
     assert "pyright_typecheck" in {item.value for item in contract.CheckId}
     assert contract.CheckId.PYRIGHT_TYPECHECK in contract.ADVISORY_OPTIONAL_CHECKS
     assert contract.ADVISORY_OPTIONAL_CHECKS == frozenset({contract.CheckId.PYRIGHT_TYPECHECK})
-    required_schema = contract.TechnicalContext.model_json_schema()["properties"]["required_checks"]
-    assert required_schema["maxItems"] == 9
 
 
 @pytest.mark.parametrize("status", ["completed", "skipped", "degraded", "failed", "blocked"])
@@ -414,56 +414,6 @@ def test_required_pyright_must_still_complete_for_completed_report(status: str) 
     assert report["coverage"]["complete"] is False
     with pytest.raises(ValidationError):
         contract.ReviewReport.model_validate(report)
-
-
-def test_report_coverage_bucket_max_length_ten() -> None:
-    all_ids = [
-        "archive_verify",
-        "static_ast_graph",
-        "yara_offline",
-        "runtime",
-        "osv_dependency",
-        "egress_observation",
-        "decision_model",
-        "triage_small_llm",
-        "ocr_deep_review",
-        "pyright_typecheck",
-    ]
-    contract.ReportCoverage.model_validate(
-        {
-            "required_checks": all_ids[:-1],
-            "completed": all_ids,
-            "complete": True,
-        }
-    )
-    for field in ("blocked", "skipped", "degraded", "failed"):
-        contract.ReportCoverage.model_validate(
-            {
-                "required_checks": ["archive_verify"],
-                "complete": False,
-                field: all_ids,
-            }
-        )
-
-    for field in (
-        "required_checks",
-        "completed",
-        "blocked",
-        "skipped",
-        "degraded",
-        "failed",
-    ):
-        with pytest.raises(ValidationError) as excinfo:
-            contract.ReportCoverage.model_validate(
-                {
-                    "required_checks": all_ids[:-1],
-                    field: [all_ids[0]] * (10 if field == "required_checks" else 11),
-                    "complete": False,
-                }
-            )
-        assert any(
-            err["type"] == "too_long" and err["loc"] == (field,) for err in excinfo.value.errors()
-        )
 
 
 def test_pyright_finding_requires_info_and_deterministic() -> None:

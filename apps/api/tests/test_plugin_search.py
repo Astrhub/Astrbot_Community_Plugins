@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
@@ -13,6 +14,8 @@ from app.plugin_search import (
     tokenize_query_clause,
 )
 from app.store import InMemoryMarketStore
+
+pytestmark = pytest.mark.unit
 
 
 def _plugin(plugin_id: str, **overrides: object) -> dict[str, object]:

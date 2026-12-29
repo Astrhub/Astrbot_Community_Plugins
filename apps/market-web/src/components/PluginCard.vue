@@ -57,8 +57,8 @@ const isZipHosted = computed(() => props.plugin.hosting_mode === "zip");
 const publisherHandle = computed(() => pluginPublisherHandle(props.plugin));
 const publisherProfilePath = computed(() => pluginPublisherPath(publisherHandle.value));
 const formattedVersion = computed(() => {
-  const version = String(props.plugin.version || "1.0.0");
-  return version.startsWith("v") ? version : `v${version}`;
+  const version = String(props.plugin.version || "").trim();
+  return version ? (version.startsWith("v") ? version : `v${version}`) : "未知";
 });
 const logoUrl = computed(() => resolvePluginLogoUrl(props.plugin, store.apiBaseUrl));
 const isNew = computed(() => isNewPlugin(props.plugin.created_at));

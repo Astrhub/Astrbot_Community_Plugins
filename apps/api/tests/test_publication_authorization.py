@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 import pytest
 import httpx
 
+from app.artifacts import publication_authorization
 from app.artifacts.jobs import ArtifactJobRunner, JobExecutionError
 from app.artifacts.publication_authorization import (
     PublicationAuthorizationError,
@@ -12,6 +13,9 @@ from app.artifacts.publication_authorization import (
 )
 from app.artifacts.repository import InMemoryArtifactRepository
 from app.store import InMemoryMarketStore
+from tests.support.http import mock_http
+
+pytestmark = pytest.mark.unit
 
 
 def setup_runner():
@@ -122,12 +126,7 @@ def test_worker_receives_only_scoped_api_receipt_and_handles_invalid_responses(m
             },
         )
 
-    original = httpx.AsyncClient
-    monkeypatch.setattr(
-        httpx,
-        "AsyncClient",
-        lambda **kwargs: original(transport=httpx.MockTransport(handler), **kwargs),
-    )
+    mock_http(monkeypatch, publication_authorization, handler)
 
     async def run():
         nonlocal response_mode

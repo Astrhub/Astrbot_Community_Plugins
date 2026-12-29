@@ -29,6 +29,8 @@ from app.artifacts.stages import (
 from app.artifacts.storage import ArtifactStorage
 from app.config import load_settings
 
+pytestmark = pytest.mark.unit
+
 
 class _RecordingRepository:
     def __init__(self) -> None:

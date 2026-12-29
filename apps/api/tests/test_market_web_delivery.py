@@ -2,11 +2,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 import app.main as main_module
 from app.config import load_settings
 from app.store import InMemoryMarketStore
+
+pytestmark = pytest.mark.unit
 
 MINIMAL_SSR_INDEX = """<!doctype html>
 <html lang="zh-CN">

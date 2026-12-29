@@ -9,6 +9,8 @@ from app import main
 from app.config import load_settings
 from app.schemas import GithubAppSetupConfig, SetupConfig
 
+pytestmark = pytest.mark.unit
+
 
 PUBLIC = {
     "enabled": True,

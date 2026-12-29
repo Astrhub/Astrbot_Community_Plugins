@@ -10,10 +10,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.artifacts.repository import InMemoryArtifactRepository, PgArtifactRepository
-from app.schema_migrations import apply_schema_migrations
 from test_advanced_artifact_postgres import (
     RepositoryStore,
-    begin_isolated_schema,
+    begin_test_transaction,
     database_url,
 )
 from test_artifact_routes import _artifact_app
@@ -34,6 +33,7 @@ def login(client: TestClient, role: str) -> None:
     client.cookies.set(client.app.state.settings.session_cookie_name, session["token"])
 
 
+@pytest.mark.unit
 def test_queue_permissions_cache_and_query_bounds(tmp_path: Path) -> None:
     with TestClient(_artifact_app(tmp_path)) as client:
         for role, expected in [(None, 401), ("user", 403), ("admin", 200), ("core_admin", 200)]:
@@ -124,7 +124,6 @@ async def seed_rows(
 
 
 async def postgres_queue(db: asyncpg.Connection) -> PgArtifactRepository:
-    await apply_schema_migrations(db)
     await db.execute(
         """INSERT INTO market_users (id, github_id, github_login, github_name, role)
            VALUES ('owner-1', '100', 'alice', 'Alice', 'user'),
@@ -149,7 +148,12 @@ async def postgres_queue(db: asyncpg.Connection) -> PgArtifactRepository:
     return repository
 
 
-@pytest.fixture(params=["memory", "postgres"])
+@pytest.fixture(
+    params=[
+        pytest.param("memory", marks=pytest.mark.unit),
+        pytest.param("postgres", marks=pytest.mark.integration),
+    ]
+)
 def queue_client(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[TestClient]:
     url = database_url() if request.param == "postgres" else None
     app = _artifact_app(tmp_path)
@@ -174,7 +178,7 @@ def queue_client(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[Tes
             yield client
             return
 
-        db, transaction = portal.call(begin_isolated_schema, url)
+        db, transaction = portal.call(begin_test_transaction, url)
         try:
             app.state.artifact_runtime.service.repository = portal.call(postgres_queue, db)
             yield client

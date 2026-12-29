@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.auth import hash_password
@@ -28,124 +29,8 @@ from app.object_storage import (
 from app.object_storage.models import StorageMigrationItemStatus, StorageMigrationStatus
 from app.store import InMemoryMarketStore, LocalFileMarketStore
 
-
-class FakePgBlobPool:
-    """In-memory asyncpg-compatible pool implementing the SQL subset used by PostgresObjectStorageDriver."""
-
-    def __init__(self) -> None:
-        self.objects: dict[str, dict[str, Any]] = {}
-        self.chunks: dict[str, dict[int, bytes]] = {}
-        self.schemas: set[str] = {"public"}
-
-    @asynccontextmanager
-    async def acquire(self) -> AsyncIterator[_FakePgConn]:
-        yield _FakePgConn(self)
-
-    async def close(self) -> None:
-        return None
-
-
-class _FakePgConn:
-    def __init__(self, pool: FakePgBlobPool) -> None:
-        self._pool = pool
-
-    @asynccontextmanager
-    async def transaction(self) -> AsyncIterator[None]:
-        objs_snapshot = {k: dict(v) for k, v in self._pool.objects.items()}
-        chunks_snapshot = {k: dict(v) for k, v in self._pool.chunks.items()}
-        try:
-            yield None
-        except Exception:
-            self._pool.objects = objs_snapshot
-            self._pool.chunks = chunks_snapshot
-            raise
-
-    async def execute(self, sql: str, *args: Any) -> str:
-        normalized = " ".join(sql.split())
-        if normalized.startswith("CREATE SCHEMA IF NOT EXISTS"):
-            schema = normalized.split('"')[1]
-            self._pool.schemas.add(schema)
-            return "CREATE SCHEMA"
-        if normalized.startswith("CREATE TABLE IF NOT EXISTS"):
-            return "CREATE TABLE"
-        if normalized.startswith("DELETE FROM") and "WHERE id = $1" in normalized:
-            object_id = str(args[0])
-            self._pool.objects.pop(object_id, None)
-            self._pool.chunks.pop(object_id, None)
-            return "DELETE 1"
-        if normalized.startswith("DELETE FROM") and "WHERE profile_id = $1" in normalized:
-            profile_id, namespace, key = str(args[0]), str(args[1]), str(args[2])
-            for oid, row in list(self._pool.objects.items()):
-                if (
-                    row["profile_id"] == profile_id
-                    and row["namespace"] == namespace
-                    and row["object_key"] == key
-                ):
-                    self._pool.objects.pop(oid, None)
-                    self._pool.chunks.pop(oid, None)
-            return "DELETE"
-        if "INSERT INTO" in normalized and "market_storage_blob_chunks" in normalized:
-            if "SELECT $1, chunk_index" in normalized:
-                new_id, src_id = str(args[0]), str(args[1])
-                self._pool.chunks[new_id] = dict(self._pool.chunks.get(src_id, {}))
-                return "INSERT"
-            object_id, idx, data = str(args[0]), int(args[1]), bytes(args[2])
-            self._pool.chunks.setdefault(object_id, {})[idx] = data
-            return "INSERT 1"
-        raise AssertionError(f"Unexpected SQL execute: {normalized}")
-
-    async def fetchrow(self, sql: str, *args: Any) -> dict[str, Any] | None:
-        normalized = " ".join(sql.split())
-        if normalized.startswith("SELECT * FROM") and "WHERE profile_id = $1" in normalized:
-            profile_id, namespace, key = str(args[0]), str(args[1]), str(args[2])
-            for row in self._pool.objects.values():
-                if (
-                    row["profile_id"] == profile_id
-                    and row["namespace"] == namespace
-                    and row["object_key"] == key
-                ):
-                    return dict(row)
-            return None
-        if normalized.startswith("INSERT INTO") and "market_storage_blob_objects" in normalized:
-            row = {
-                "id": str(args[0]),
-                "profile_id": str(args[1]),
-                "namespace": str(args[2]),
-                "object_key": str(args[3]),
-                "size_bytes": int(args[4]),
-                "sha256": str(args[5]),
-                "content_type": str(args[6]),
-                "metadata": str(args[7]),
-                "chunk_size": int(args[8]),
-                "chunk_count": int(args[9]),
-            }
-            self._pool.objects[row["id"]] = row
-            return dict(row)
-        raise AssertionError(f"Unexpected SQL fetchrow: {normalized}")
-
-    async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
-        normalized = " ".join(sql.split())
-        if "FROM" in normalized and "market_storage_blob_chunks" in normalized:
-            object_id = str(args[0])
-            bucket = self._pool.chunks.get(object_id, {})
-            if "BETWEEN $2 AND $3" in normalized:
-                start_idx, end_idx = int(args[1]), int(args[2])
-                return [
-                    {"chunk_index": idx, "data": bucket[idx]}
-                    for idx in sorted(bucket)
-                    if start_idx <= idx <= end_idx
-                ]
-            return [{"data": bucket[idx]} for idx in sorted(bucket)]
-        if "SELECT namespace, object_key, size_bytes" in normalized:
-            profile_id, namespace = str(args[0]), str(args[1])
-            matches = [
-                row
-                for row in self._pool.objects.values()
-                if row["profile_id"] == profile_id and row["namespace"] == namespace
-            ]
-            matches.sort(key=lambda r: str(r["object_key"]))
-            return [dict(row) for row in matches]
-        raise AssertionError(f"Unexpected SQL fetch: {normalized}")
+from tests.support.services import isolated_database
+from tests.support.storage_client import create_storage_app, storage_client
 
 
 class FakeS3Client:
@@ -265,37 +150,22 @@ async def _chunk_stream(payload: bytes, size: int = 333) -> AsyncIterator[bytes]
         yield payload[offset : offset + size]
 
 
-@pytest.mark.parametrize("driver_kind", ["filesystem", "sqlite", "postgresql"])
+@pytest.mark.parametrize(
+    "driver_kind",
+    [
+        pytest.param("filesystem", marks=pytest.mark.unit),
+        pytest.param("sqlite", marks=pytest.mark.unit),
+        pytest.param("postgresql", marks=pytest.mark.integration),
+    ],
+)
 def test_local_drivers_contract_streaming_range_copy_and_delete(
     tmp_path: Path,
     driver_kind: str,
 ) -> None:
-    if driver_kind == "filesystem":
-        driver: Any = LocalFilesystemDriver(
-            profile_id="contract-fs",
-            root=tmp_path / "fs",
-            public_base_url="https://cdn.example.com/packages",
-        )
-    elif driver_kind == "sqlite":
-        driver = SqliteObjectStorageDriver(
-            profile_id="contract-sqlite",
-            db_path=tmp_path / "blobs.sqlite3",
-            public_base_url="https://cdn.example.com/packages",
-            chunk_size=1024,
-        )
-    else:
-        driver = PostgresObjectStorageDriver(
-            profile_id="contract-pg",
-            pool=FakePgBlobPool(),
-            schema="blob_store",
-            public_base_url="https://cdn.example.com/packages",
-            chunk_size=1024,
-        )
-
     payload = (b"AstrBotChunkData" * 200) + b"TAIL-END!"
     payload_sha = hashlib.sha256(payload).hexdigest()
 
-    async def exercise() -> None:
+    async def exercise(driver: Any) -> None:
         stored = await driver.put_object(
             "alice/demo/1.0.0/demo.zip",
             _chunk_stream(payload),
@@ -390,9 +260,41 @@ def test_local_drivers_contract_streaming_range_copy_and_delete(
             is None
         )
 
-    asyncio.run(exercise())
+    async def run() -> None:
+        base_url = "https://cdn.example.com/packages"
+        if driver_kind == "filesystem":
+            await exercise(
+                LocalFilesystemDriver(
+                    profile_id="contract-fs", root=tmp_path / "fs", public_base_url=base_url
+                )
+            )
+        elif driver_kind == "sqlite":
+            await exercise(
+                SqliteObjectStorageDriver(
+                    profile_id="contract-sqlite",
+                    db_path=tmp_path / "blobs.sqlite3",
+                    public_base_url=base_url,
+                    chunk_size=1024,
+                )
+            )
+        else:
+            async with isolated_database() as url:
+                driver = PostgresObjectStorageDriver(
+                    profile_id="contract-pg",
+                    dsn=url,
+                    schema="blob_store",
+                    public_base_url=base_url,
+                    chunk_size=1024,
+                )
+                try:
+                    await exercise(driver)
+                finally:
+                    await driver.close()
+
+    asyncio.run(run())
 
 
+@pytest.mark.unit
 def test_sqlite_and_pg_path_and_schema_validators(tmp_path: Path) -> None:
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
@@ -416,11 +318,8 @@ def test_sqlite_and_pg_path_and_schema_validators(tmp_path: Path) -> None:
     assert validate_pg_schema("storage_blobs_1") == "storage_blobs_1"
 
 
-def _make_storage_app(
-    tmp_path: Path, *, s3_client: FakeS3Client | None = None
-) -> tuple[TestClient, Any]:
+def _make_storage_app(*, s3_client: FakeS3Client | None = None) -> FastAPI:
     store = InMemoryMarketStore()
-    store.create_internal_admin("coreadmin", hash_password("corepass123"))
     store.create_internal_user("regularuser", hash_password("userpass123"), "user")
     dev_user = store.create_internal_user("devuser", hash_password("devpass123"), "user")
     store.upsert_oauth_identity(
@@ -432,13 +331,10 @@ def _make_storage_app(
     )
     store.create_internal_user("adminuser", hash_password("adminpass123"), "admin")
 
-    settings = load_settings().with_updates(
-        oauth_credential_key="test-master-key-for-storage-stage2",
-    )
-    app = create_app(settings=settings, store=store)
+    app = create_storage_app("test-master-key-for-storage-stage2", store=store)
     if s3_client is not None:
         app.state.storage_manager._s3_client_factory = lambda _profile, _cfg: s3_client
-    return TestClient(app, follow_redirects=False), app
+    return app
 
 
 def _login(client: TestClient, username: str, password: str) -> None:
@@ -449,9 +345,14 @@ def _login(client: TestClient, username: str, password: str) -> None:
     assert res.status_code == 200, res.text
 
 
-def test_storage_admin_authz_cache_headers_and_openapi_filtering(tmp_path: Path) -> None:
-    client, _ = _make_storage_app(tmp_path)
+@pytest.fixture(name="client")
+def guest_client() -> Iterator[TestClient]:
+    with storage_client(_make_storage_app()) as client:
+        yield client
 
+
+@pytest.mark.unit
+def test_storage_admin_authz_cache_headers_and_openapi_filtering(client: TestClient) -> None:
     # Guest denied & OpenAPI excludes /v1/admin/storage/*
     guest_res = client.get("/v1/admin/storage/profiles")
     assert guest_res.status_code == 401
@@ -487,12 +388,20 @@ def test_storage_admin_authz_cache_headers_and_openapi_filtering(tmp_path: Path)
     assert "/v1/admin/storage/migrations/{migration_id}" in core_schema["paths"]
 
 
+@pytest.fixture
+def s3_api() -> Iterator[tuple[TestClient, FakeS3Client]]:
+    fake_s3 = FakeS3Client()
+    with storage_client(_make_storage_app(s3_client=fake_s3)) as client:
+        _login(client, "coreadmin", "corepass123")
+        yield client, fake_s3
+
+
+@pytest.mark.unit
 def test_profile_crud_secret_encryption_preservation_health_probe_and_local_persistence(
     tmp_path: Path,
+    s3_api: tuple[TestClient, FakeS3Client],
 ) -> None:
-    fake_s3 = FakeS3Client()
-    client, app = _make_storage_app(tmp_path, s3_client=fake_s3)
-    _login(client, "coreadmin", "corepass123")
+    client, fake_s3 = s3_api
 
     # Create S3 profile with encrypted credentials.
     create_s3 = client.post(
@@ -575,12 +484,21 @@ def test_profile_crud_secret_encryption_preservation_health_probe_and_local_pers
     asyncio.run(persist_and_reload())
 
 
+@pytest.fixture
+def migration_api() -> Iterator[tuple[TestClient, StorageManager]]:
+    app = _make_storage_app()
+    with storage_client(app, manual_migrations=True) as client:
+        _login(client, "coreadmin", "corepass123")
+        yield client, app.state.storage_manager
+
+
+@pytest.mark.unit
 def test_end_to_end_rebind_migration_pause_retry_range_aliases_and_decommission_gates(
     tmp_path: Path,
+    migration_api: tuple[TestClient, StorageManager],
 ) -> None:
-    client, app = _make_storage_app(tmp_path)
-    _login(client, "coreadmin", "corepass123")
-    manager: StorageManager = app.state.storage_manager
+    client, manager = migration_api
+    assert client.portal is not None
 
     fs_a_root = tmp_path / "fs-a"
     sqlite_b_path = tmp_path / "sqlite-b.sqlite3"
@@ -680,7 +598,7 @@ def test_end_to_end_rebind_migration_pause_retry_range_aliases_and_decommission_
             by_key["artifacts/art-1/source.zip"],
         )
 
-    alpha_id, beta_id, gamma_id, quarantine_id = asyncio.run(seed_objects())
+    alpha_id, beta_id, gamma_id, quarantine_id = client.portal.call(seed_objects)
 
     # Place an unregistered orphan file on local-fs-a to verify reconciliation report & decommission gate.
     orphan_path = fs_a_root / "orphan" / "untracked.zip"
@@ -723,12 +641,12 @@ def test_end_to_end_rebind_migration_pause_retry_range_aliases_and_decommission_
         assert rec.public_url == f"/v1/storage/public/{rec.id}"
         return rec.id
 
-    fresh_id = asyncio.run(write_new_to_sqlite_b())
+    fresh_id = client.portal.call(write_new_to_sqlite_b)
     assert client.get(f"/v1/storage/public/{fresh_id}").content == b"FRESH-ON-SQLITE-B"
 
     # 4. Pause & Resume test: paused migration does not process items.
     assert client.post(f"/v1/admin/storage/migrations/{migration_id}/pause").status_code == 200
-    paused_state = asyncio.run(manager.run_migration(migration_id))
+    paused_state = client.portal.call(partial(manager.run_migration, migration_id))
     assert paused_state.status == StorageMigrationStatus.PAUSED
     assert paused_state.completed_count == 0
     assert client.post(f"/v1/admin/storage/migrations/{migration_id}/resume").status_code == 200
@@ -778,7 +696,7 @@ def test_end_to_end_rebind_migration_pause_retry_range_aliases_and_decommission_
         assert result.skipped_count == 1  # gamma
         assert result.failed_count == 1  # beta
 
-    asyncio.run(simulate_concurrent_replace_and_transient_error())
+    client.portal.call(simulate_concurrent_replace_and_transient_error)
 
     # While beta failed, beta is STILL readable from source profile (zero data loss!).
     assert client.get(f"/v1/storage/public/{beta_id}").content == beta_bytes
@@ -789,7 +707,7 @@ def test_end_to_end_rebind_migration_pause_retry_range_aliases_and_decommission_
     # Because orphan/untracked.zip is still in unknown_objects, status stays completed_with_errors.
     retry_res = client.post(f"/v1/admin/storage/migrations/{migration_id}/retry-failed")
     assert retry_res.status_code == 200, retry_res.text
-    final_mig = asyncio.run(manager.run_migration(migration_id))
+    final_mig = client.portal.call(partial(manager.run_migration, migration_id))
     assert final_mig.status == StorageMigrationStatus.COMPLETED_WITH_ERRORS
     assert final_mig.completed_count == 2
     assert final_mig.skipped_count == 1
@@ -880,6 +798,7 @@ def test_end_to_end_rebind_migration_pause_retry_range_aliases_and_decommission_
     assert delete_ok.json()["status"] == "removed"
 
 
+@pytest.mark.unit
 def test_storage_manager_skips_unwritable_legacy_local_root_without_crashing(
     tmp_path: Path,
 ) -> None:

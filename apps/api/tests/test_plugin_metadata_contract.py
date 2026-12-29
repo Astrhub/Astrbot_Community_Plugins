@@ -11,29 +11,23 @@ from app.artifacts.schemas import PluginRegistrationPayload
 from app.config import load_settings
 from app.git_sources.base import parse_metadata_yaml_bytes
 from app.store import InMemoryMarketStore
+from tests.support.http import mock_http
+
+pytestmark = pytest.mark.unit
 
 
 def test_preview_reads_only_metadata_file_and_keeps_absent_fields_empty(monkeypatch):
     paths = []
     metadata = "name: astrbot_plugin_demo\ndescription: |\n  第一行包含 # 正文\n  第二行描述\n"
 
-    class Client:
-        async def __aenter__(self):
-            return self
+    def metadata_request(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        assert request.url.path.endswith("/contents/metadata.yaml"), (
+            "Repository topics/about must not supply metadata"
+        )
+        return httpx.Response(200, json={"content": base64.b64encode(metadata.encode()).decode()})
 
-        async def __aexit__(self, *_):
-            pass
-
-        async def get(self, url, **kwargs):
-            paths.append(url)
-            assert url.endswith("/contents/metadata.yaml"), (
-                "Repository topics/about must not supply metadata"
-            )
-            return httpx.Response(
-                200, json={"content": base64.b64encode(metadata.encode()).decode()}
-            )
-
-    monkeypatch.setattr(market.httpx, "AsyncClient", lambda **kwargs: Client())
+    mock_http(monkeypatch, market, metadata_request)
     preview = asyncio.run(
         market.fetch_plugin_submission_metadata_preview(
             "https://github.com/org/astrbot_plugin_demo", load_settings({}), {"id": "alice"}

@@ -8,6 +8,7 @@ import io
 import json
 import zipfile
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +35,10 @@ from app.git_sources.registry import ensure_valid_provider_token, get_provider_o
 from app.git_sources.v5_providers import AtomGitAdapter, GiteeAdapter
 from app.github_authorization import save_authorization
 from app.store import InMemoryMarketStore, LocalFileMarketStore
+from tests.support.accounts import fixture_password_hash
 from test_artifact_pipeline import _activate_compatible_policy
+
+pytestmark = pytest.mark.unit
 
 TEST_MASTER_KEY = "test-independent-oauth-master-key-32bytes"
 
@@ -297,7 +301,7 @@ def test_gitlab_oauth_login_link_conflict_unbind_and_token_rotation(tmp_path: Pa
     other = store.create_email_user(
         username="bob_email",
         email="bob@example.com",
-        password_hash=main_module.hash_password("password123"),
+        password_hash=fixture_password_hash("password123"),
     )
     other_session = store.create_session(other["id"])
     other_client = TestClient(app, follow_redirects=False)
@@ -697,7 +701,7 @@ def test_third_party_cdn_submission_binding_revoke_and_transfer(tmp_path: Path) 
 
     alice = store.create_oauth_user(provider="gitea", provider_login="alice")
     bob = store.create_oauth_user(provider="gitea", provider_login="bob")
-    admin = store.create_internal_admin("core", main_module.hash_password("password123"))
+    admin = store.create_internal_admin("core", fixture_password_hash("password123"))
 
     cred_store = CredentialStore(store, cfg.oauth_credential_key)
     cred_ref = asyncio.run(
@@ -725,6 +729,7 @@ def test_third_party_cdn_submission_binding_revoke_and_transfer(tmp_path: Path) 
     admin_session = store.create_session(admin["id"])
 
     with TestClient(app) as client:
+        call = client.portal.call
         client.cookies.set(cfg.session_cookie_name, alice_session["token"])
         sub = client.post(
             "/v1/plugins/submissions",
@@ -741,33 +746,28 @@ def test_third_party_cdn_submission_binding_revoke_and_transfer(tmp_path: Path) 
         plugin = sub.json()
         assert plugin["cdn_enabled"] is True
 
-        queued = asyncio.run(CdnSubscriptions(store).get(plugin["id"]))
+        queued = call(CdnSubscriptions(store).get, plugin["id"])
         target = queued["source_target"]
         assert target["ref"] == "main" and target["commit_sha"] == commit_sha
         assert target["repo_external_id"] == "303" and "gt-token" not in str(target)
         branch_sha = "b" * 40
         # Process CDN review -> creates source_type='git' artifact pinned to commit_sha
-        processed = asyncio.run(
-            process_cdn_reviews(
-                app,
-                repository_loader=lambda _r: None,  # not used for third-party providers
-            )
-        )
+        processed = call(partial(process_cdn_reviews, app, repository_loader=lambda _: None))
         assert processed == 1
-        sub_row = asyncio.run(CdnSubscriptions(store).get(plugin["id"]))
+        sub_row = call(CdnSubscriptions(store).get, plugin["id"])
         assert sub_row is not None
         assert sub_row["state"] == "submitted"
         artifact_id = sub_row["artifact_id"]
         assert artifact_id
-        artifact = asyncio.run(app.state.artifact_runtime.repository.get_artifact(artifact_id))
+        artifact = call(app.state.artifact_runtime.repository.get_artifact, artifact_id)
         assert artifact["source_type"] == "git"
         assert artifact["source_commit_sha"] == commit_sha
         snapshot = artifact["submitted_by_snapshot"]["review_snapshot"]
         assert snapshot["source_target"] == target and snapshot["package_version"] == "v1.0.0"
         metadata_version = "v2.0.0"
-        asyncio.run(main_module.refresh_plugin_github_metadata_for_plugin(app, plugin, alice))
-        asyncio.run(process_cdn_reviews(app, repository_loader=lambda _: None))
-        latest = asyncio.run(CdnSubscriptions(store).get(plugin["id"]))
+        call(main_module.refresh_plugin_github_metadata_for_plugin, app, plugin, alice)
+        call(partial(process_cdn_reviews, app, repository_loader=lambda _: None))
+        latest = call(CdnSubscriptions(store).get, plugin["id"])
         assert latest["source_target"]["commit_sha"] == branch_sha
         assert (
             latest["last_error_code"] == "review_version_mismatch" and latest["artifact_id"] is None
@@ -794,14 +794,14 @@ def test_third_party_cdn_submission_binding_revoke_and_transfer(tmp_path: Path) 
         assert active_binding["binding_generation"] == 1
 
         # Admin lists and transfers binding -> bumps generation & blocks old CDN publication
-        admin_client = TestClient(app)
-        admin_client.cookies.set(cfg.session_cookie_name, admin_session["token"])
-        listed = admin_client.get("/v1/admin/git-bindings")
+        admin_headers = {"cookie": f"{cfg.session_cookie_name}={admin_session['token']}"}
+        listed = client.get("/v1/admin/git-bindings", headers=admin_headers)
         assert listed.status_code == 200
         binding_id = listed.json()["items"][0]["id"]
 
-        transferred = admin_client.post(
+        transferred = client.post(
             f"/v1/admin/git-bindings/{binding_id}/transfer",
+            headers=admin_headers,
             json={"target_user_id": bob["id"], "reason": "Ownership transfer"},
         )
         assert transferred.status_code == 200
@@ -816,8 +816,9 @@ def test_third_party_cdn_submission_binding_revoke_and_transfer(tmp_path: Path) 
         assert authz_blocked.status_code == 403
         assert authz_blocked.json()["code"] == "git_binding_revoked"
 
-        revoked = admin_client.post(
+        revoked = client.post(
             f"/v1/admin/git-bindings/{new_binding['id']}/revoke",
+            headers=admin_headers,
             json={"reason": "Security revoke"},
         )
         assert revoked.status_code == 200
@@ -829,7 +830,7 @@ def test_admin_settings_keep_provider_secrets_and_master_key_out_of_options(
 ) -> None:
     cfg = load_settings(_base_env(tmp_path))
     store = InMemoryMarketStore()
-    store.create_internal_admin("core", main_module.hash_password("password123"))
+    store.create_internal_admin("core", fixture_password_hash("password123"))
     app = main_module.create_app(settings=cfg, store=store)
     client = TestClient(app)
     client.post("/v1/auth/internal/login", json={"username": "core", "password": "password123"})
@@ -994,7 +995,6 @@ def test_overseas_media_proxy_for_gitlab_gitea_and_avatars(tmp_path: Path) -> No
 
 
 def test_cdn_admin_whitelist_bypass_and_fail_closed_checks(tmp_path: Path, monkeypatch) -> None:
-    from functools import partial
     from types import SimpleNamespace
 
     from app.artifacts import publication_authorization
@@ -1098,6 +1098,7 @@ def test_cdn_admin_whitelist_bypass_and_fail_closed_checks(tmp_path: Path, monke
     normal_session = store.create_session(normal_user["id"])
 
     with TestClient(app) as client:
+        call = client.portal.call
         # 1. Normal user cannot request cdn_whitelist
         client.cookies.set(cfg.session_cookie_name, normal_session["token"])
         forbidden = client.post(
@@ -1134,26 +1135,21 @@ def test_cdn_admin_whitelist_bypass_and_fail_closed_checks(tmp_path: Path, monke
         assert plugin["cdn_whitelist"] is True
 
         # A CDN update queues one publish job without releasing the quarantine object.
-        processed = asyncio.run(
-            process_cdn_reviews(
-                app,
-                repository_loader=lambda _r: None,
-            )
-        )
+        processed = call(partial(process_cdn_reviews, app, repository_loader=lambda _: None))
         assert processed == 1
-        sub_row = asyncio.run(CdnSubscriptions(store).get(plugin["id"]))
+        sub_row = call(CdnSubscriptions(store).get, plugin["id"])
         assert sub_row is not None and sub_row["state"] == "submitted"
         artifact_id = sub_row["artifact_id"]
 
         runtime = app.state.artifact_runtime
         runner, repo = runtime.job_runner, runtime.repository
         package_url = f"/packages/{plugin['id']}/{artifact_id}"
-        jobs = asyncio.run(repo.list_artifact_jobs(artifact_id))
+        jobs = call(repo.list_artifact_jobs, artifact_id)
         assert [job["type"] for job in jobs] == ["publish"]
-        assert not asyncio.run(repo.list_pending_outbox(10))
+        assert not call(repo.list_pending_outbox, 10)
         assert jobs[0]["payload"]["inspect_whitelist_archive"] is True
         assert jobs[0]["idempotency_key"] == f"cdn-whitelist-publish:{artifact_id}"
-        assert asyncio.run(repo.get_artifact(artifact_id))["review_status"] == "quarantined"
+        assert call(repo.get_artifact, artifact_id)["review_status"] == "quarantined"
         assert client.get(package_url).status_code == 404
         assert package_url not in client.get("/plugins.json").text
 
@@ -1166,8 +1162,8 @@ def test_cdn_admin_whitelist_bypass_and_fail_closed_checks(tmp_path: Path, monke
 
         with monkeypatch.context() as patch:
             patch.setattr(runtime.storage, "download_quarantine", download_once)
-            assert asyncio.run(runner.run_once()) == 1
-        artifact = asyncio.run(repo.get_artifact(artifact_id))
+            assert call(runner.run_once) == 1
+        artifact = call(repo.get_artifact, artifact_id)
         assert artifact["review_status"] == "approved"
         assert artifact["publication_status"] == "published"
         assert artifact["normalized_version"] == "1.0.0"
@@ -1177,13 +1173,13 @@ def test_cdn_admin_whitelist_bypass_and_fail_closed_checks(tmp_path: Path, monke
             item.get("download_url") == cfg.web_url.rstrip("/") + package_url
             for item in client.get("/plugins.json").json().values()
         )
-        asyncio.run(runner._run_publish(jobs[0]))
-        assert [job["status"] for job in asyncio.run(repo.list_artifact_jobs(artifact_id))] == [
+        call(runner._run_publish, jobs[0])
+        assert [job["status"] for job in call(repo.list_artifact_jobs, artifact_id)] == [
             "succeeded"
         ]
-        assert asyncio.run(repo.list_artifact_files(artifact_id)) == []
-        assert asyncio.run(repo.list_review_runs(artifact_id)) == []
-        (decision,) = asyncio.run(repo.list_review_decisions(artifact_id))
+        assert call(repo.list_artifact_files, artifact_id) == []
+        assert call(repo.list_review_runs, artifact_id) == []
+        (decision,) = call(repo.list_review_decisions, artifact_id)
         assert decision["action"] == "auto_approve" and decision["source"] == "system"
         assert decision["from_status"] == "quarantined" and decision["input_run_ids"] == []
         assert decision["metadata"]["cdn_whitelist"] is True
@@ -1198,13 +1194,13 @@ def test_cdn_admin_whitelist_bypass_and_fail_closed_checks(tmp_path: Path, monke
             },
         )
         assert resubmitted.status_code == 201 and resubmitted.json()["cdn_whitelist"] is True
-        before_registration = asyncio.run(CdnSubscriptions(store).get(plugin["id"]))
+        before_registration = call(CdnSubscriptions(store).get, plugin["id"])
         registered = client.post(
             "/v1/plugins/registrations",
             json={key: plugin[key] for key in ("name", "desc", "repo", "author")},
         )
         assert registered.status_code == 200
-        persisted = asyncio.run(CdnSubscriptions(store).get(plugin["id"]))
+        persisted = call(CdnSubscriptions(store).get, plugin["id"])
         assert persisted["authorization"] == before_registration["authorization"]
 
         store.update_plugin_metadata(plugin["id"], {"repo_external_id": ""})
@@ -1228,11 +1224,11 @@ def test_cdn_admin_whitelist_bypass_and_fail_closed_checks(tmp_path: Path, monke
         mismatched = client.post(upload_url, files={"file": ("plugin.zip", v2_zip)})
         assert mismatched.status_code == 202
         rejected_id = mismatched.json()["artifact"]["id"]
-        assert asyncio.run(runner.run_once()) == 1
-        rejected = asyncio.run(repo.get_artifact(rejected_id))
+        assert call(runner.run_once) == 1
+        rejected = call(repo.get_artifact, rejected_id)
         assert rejected["review_status"] == "rejected"
         assert rejected["rejection_code"] == "repo_version_changed"
-        assert asyncio.run(repo.list_review_runs(rejected_id)) == []
+        assert call(repo.list_review_runs, rejected_id) == []
         rejected_url = f"/packages/{plugin['id']}/{rejected_id}"
         assert client.get(rejected_url).status_code == 404
         assert rejected_url not in client.get("/plugins.json").text
@@ -1249,11 +1245,11 @@ def test_cdn_admin_whitelist_bypass_and_fail_closed_checks(tmp_path: Path, monke
         manual = client.post(upload_url, files={"file": ("plugin.zip", valid)})
         assert manual.status_code == 202
         manual_id = manual.json()["artifact"]["id"]
-        (manual_job,) = asyncio.run(repo.list_artifact_jobs(manual_id))
+        (manual_job,) = call(repo.list_artifact_jobs, manual_id)
         assert manual_job["type"] == "publish"
-        assert asyncio.run(runner.run_once()) == 1
+        assert call(runner.run_once) == 1
         assert client.get(f"/packages/{plugin['id']}/{manual_id}").content == valid
-        (manual_decision,) = asyncio.run(repo.list_review_decisions(manual_id))
+        (manual_decision,) = call(repo.list_review_decisions, manual_id)
         assert manual_decision["metadata"]["repo_external_id"] == "909"
         assert manual_decision["metadata"]["repo_owner_id"] == "99"
         assert store.get_plugin(plugin["id"])["repo_external_id"] == ""
@@ -1317,21 +1313,21 @@ def test_cdn_admin_whitelist_bypass_and_fail_closed_checks(tmp_path: Path, monke
         uploaded = client.post(upload_url, files={"file": ("plugin.zip", v3_zip)})
         assert uploaded.status_code == 202
         pending_id = uploaded.json()["artifact"]["id"]
-        (fast_job,) = asyncio.run(repo.list_artifact_jobs(pending_id))
+        (fast_job,) = call(repo.list_artifact_jobs, pending_id)
         assert fast_job["type"] == "publish"
         store.update_user_role(admin_user["id"], "user")
-        assert asyncio.run(runner.run_once()) == 1
-        fallback = asyncio.run(repo.list_artifact_jobs(pending_id))
+        assert call(runner.run_once) == 1
+        fallback = call(repo.list_artifact_jobs, pending_id)
         assert {(j["type"], j["status"]) for j in fallback} == {
             ("publish", "succeeded"),
             ("precheck", "queued"),
         }
-        assert asyncio.run(repo.list_review_decisions(pending_id)) == []
-        asyncio.run(_activate_compatible_policy(repo))
-        assert asyncio.run(runner.run_once()) == 1
-        assert asyncio.run(repo.get_artifact(pending_id))["review_status"] == "scanning"
-        assert asyncio.run(repo.list_artifact_files(pending_id))
-        assert {j["type"] for j in asyncio.run(repo.list_artifact_jobs(pending_id))} == {
+        assert call(repo.list_review_decisions, pending_id) == []
+        call(_activate_compatible_policy, repo)
+        assert call(runner.run_once) == 1
+        assert call(repo.get_artifact, pending_id)["review_status"] == "scanning"
+        assert call(repo.list_artifact_files, pending_id)
+        assert {j["type"] for j in call(repo.list_artifact_jobs, pending_id)} == {
             "publish",
             "precheck",
             "diff_graph",
@@ -1682,6 +1678,7 @@ def test_mixed_case_repo_publication_and_repo_change_clears_stale_id(tmp_path: P
     session = store.create_session(dev["id"])
 
     with TestClient(app) as client:
+        call = client.portal.call
         client.cookies.set(cfg.session_cookie_name, session["token"])
         created = client.post(
             "/v1/plugins/submissions",
@@ -1701,14 +1698,9 @@ def test_mixed_case_repo_publication_and_repo_change_clears_stale_id(tmp_path: P
         assert plugin["repo"] == "https://gitea.com/MyTeam/astrbot_plugin_Mixed"
         assert plugin["repo_external_id"] == "5150"
 
-        processed = asyncio.run(
-            process_cdn_reviews(
-                app,
-                repository_loader=lambda _r: None,
-            )
-        )
+        processed = call(partial(process_cdn_reviews, app, repository_loader=lambda _: None))
         assert processed == 1
-        sub_row = asyncio.run(CdnSubscriptions(store).get(plugin["id"]))
+        sub_row = call(CdnSubscriptions(store).get, plugin["id"])
         assert sub_row is not None and sub_row["artifact_id"]
         artifact_id = sub_row["artifact_id"]
 
@@ -1725,14 +1717,14 @@ def test_mixed_case_repo_publication_and_repo_change_clears_stale_id(tmp_path: P
                 lease_seconds=60,
                 poll_seconds=1,
             )
-        asyncio.run(runner.run_once(limit=1))
+        call(partial(runner.run_once, limit=1))
 
         # Publication access revalidation must accept mixed-case plugin['repo'] vs lowercased source_repo
         from app.github_authorization import verify_publication_access
         from types import SimpleNamespace
 
         fake_req = SimpleNamespace(app=app)
-        verified = asyncio.run(verify_publication_access(fake_req, artifact_id))  # type: ignore[arg-type]
+        verified = call(verify_publication_access, fake_req, artifact_id)  # type: ignore[arg-type]
         assert verified["artifact_id"] == artifact_id
         assert verified["repo"] == "https://gitea.com/MyTeam/astrbot_plugin_Mixed"
 

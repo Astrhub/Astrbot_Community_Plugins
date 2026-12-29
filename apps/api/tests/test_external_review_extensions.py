@@ -62,6 +62,8 @@ from external_review_peer import (
 )
 from test_artifact_orchestration import _external_settings
 
+pytestmark = pytest.mark.unit
+
 NOW = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
 CUR_SHA = "3" * 64
 CUR_TREE = "4" * 64

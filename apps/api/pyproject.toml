@@ -25,13 +25,24 @@ dependencies = [
 dev = [
   "pre-commit>=4.0.0",
   "pytest>=8.3.0",
+  "pytest-timeout==2.4.0",
   "pytest-xdist>=3.6.0",
   "ruff>=0.8.0",
+  "basedpyright==1.39.9",
 ]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+
+addopts = ["--strict-markers", "--strict-config"]
+required_plugins = ["pytest-timeout==2.4.0", "pytest-xdist>=3.6.0"]
+timeout = 120
+markers = [
+  "unit: tests that stay within in-memory or local test doubles.",
+  "integration: tests that use PostgreSQL, Redis, or live E2E fixtures.",
+]
+xfail_strict = true
 
 [tool.ruff]
 line-length = 100

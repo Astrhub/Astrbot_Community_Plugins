@@ -19,6 +19,8 @@ from app.artifacts.storage import (
 )
 from app.config import load_settings
 
+pytestmark = pytest.mark.unit
+
 
 async def byte_stream(*chunks: bytes):
     for chunk in chunks:

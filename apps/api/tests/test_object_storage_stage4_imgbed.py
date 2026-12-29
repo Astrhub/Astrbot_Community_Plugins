@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
@@ -13,9 +14,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app.auth import hash_password
 from app.config import load_settings
-from app.main import create_app
 from app.object_storage import (
     AVATAR_VARIANT_SIZES,
     ImgBedObjectStorageDriver,
@@ -32,6 +31,10 @@ from app.object_storage import (
     validate_imgbed_scopes,
 )
 from app.store import InMemoryMarketStore
+
+from tests.support.storage_client import create_storage_app, storage_client
+
+pytestmark = pytest.mark.unit
 
 
 def _parse_multipart_file(content_type: str, body: bytes) -> tuple[str, bytes, str]:
@@ -517,32 +520,8 @@ def test_imgbed_driver_src_preservation_folder_isolation_and_conflict_detection(
     asyncio.run(run())
 
 
-def _make_imgbed_app(
-    servers: dict[str, FakeImgBedServer],
-) -> tuple[TestClient, Any]:
-    store = InMemoryMarketStore()
-    store.create_internal_admin("coreadmin", hash_password("corepass123"))
-    settings = load_settings().with_updates(
-        oauth_credential_key="imgbed-stage4-master-key",
-    )
-    app = create_app(settings=settings, store=store)
-
-    def _client_factory(profile: Any, _cfg: dict[str, Any]) -> httpx.AsyncClient:
-        return httpx.AsyncClient(transport=servers[profile.id])
-
-    app.state.storage_manager._imgbed_client_factory = _client_factory
-    client = TestClient(app, follow_redirects=False)
-    login = client.post(
-        "/v1/auth/internal/login",
-        json={"username": "coreadmin", "password": "corepass123"},
-    )
-    assert login.status_code == 200
-    return client, app
-
-
-def test_imgbed_purpose_gates_migration_history_url_and_controlled_decommission_drill(
-    tmp_path: Path,
-) -> None:
+@pytest.fixture
+def imgbed_api() -> Iterator[tuple[TestClient, StorageManager, FakeImgBedServer]]:
     avatar_server = FakeImgBedServer(
         expected_token="tok-avatar-upload-only",
         granted_scopes={"upload"},
@@ -560,15 +539,32 @@ def test_imgbed_purpose_gates_migration_history_url_and_controlled_decommission_
         support_range=True,
         cache_control="public, max-age=86400",
     )
+    servers = {
+        "imgbed-avatar": avatar_server,
+        "imgbed-no-zip": zip_blocked_server,
+        "imgbed-plugins": plugins_server,
+    }
+    app = create_storage_app("imgbed-stage4-master-key")
 
-    client, app = _make_imgbed_app(
-        {
-            "imgbed-avatar": avatar_server,
-            "imgbed-no-zip": zip_blocked_server,
-            "imgbed-plugins": plugins_server,
-        }
-    )
-    manager: StorageManager = app.state.storage_manager
+    def _client_factory(profile: Any, _cfg: dict[str, Any]) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=servers[profile.id])
+
+    app.state.storage_manager._imgbed_client_factory = _client_factory
+    with storage_client(app) as client:
+        login = client.post(
+            "/v1/auth/internal/login",
+            json={"username": "coreadmin", "password": "corepass123"},
+        )
+        assert login.status_code == 200
+        yield client, app.state.storage_manager, plugins_server
+
+
+def test_imgbed_purpose_gates_migration_history_url_and_controlled_decommission_drill(
+    tmp_path: Path,
+    imgbed_api: tuple[TestClient, StorageManager, FakeImgBedServer],
+) -> None:
+    client, manager, plugins_server = imgbed_api
+    assert client.portal is not None
     legacy_root = tmp_path / "legacy-old-pkg"
 
     # 1. Create legacy local published profile, local quarantine profile, and 3 ImgBed profiles.
@@ -707,7 +703,7 @@ def test_imgbed_purpose_gates_migration_history_url_and_controlled_decommission_
         by_key = {o.key: o.id for o in objs}
         return by_key["users/u1/avatar-v1.png"], by_key[plugin_key]
 
-    avatar_obj_id, plugin_obj_id = asyncio.run(seed_avatar_and_plugin())
+    avatar_obj_id, plugin_obj_id = client.portal.call(seed_avatar_and_plugin)
 
     # Before migration, retiring or removing legacy-old-pkg is forbidden (409).
     retire_blocked = client.post("/v1/admin/storage/profiles/legacy-old-pkg/retire")

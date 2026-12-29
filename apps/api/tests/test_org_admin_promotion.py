@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
+import pytest
 import httpx
 from fastapi.testclient import TestClient
 
@@ -10,6 +11,9 @@ import app.main as main_module
 from app.config import load_settings
 from app.store import InMemoryMarketStore
 from tests.github_access_helpers import install_github_access_double
+from tests.support.http import use_async_client
+
+pytestmark = pytest.mark.unit
 
 
 def make_client() -> TestClient:
@@ -50,7 +54,7 @@ def test_promote_org_admin_falls_back_to_site_token_when_oauth_membership_is_pri
             return httpx.Response(204)
 
     monkeypatch.setattr(main_module, "is_github_org_member", mock_is_github_org_member)
-    monkeypatch.setattr(main_module.httpx, "AsyncClient", MockAsyncClient)
+    use_async_client(monkeypatch, main_module, MockAsyncClient)
 
     client = make_client()
     store = client.app.state.store
@@ -83,7 +87,7 @@ def test_promote_org_admin_does_not_promote_non_member_with_site_token(monkeypat
             return httpx.Response(404, json={"message": "Not Found"})
 
     monkeypatch.setattr(main_module, "is_github_org_member", mock_is_github_org_member)
-    monkeypatch.setattr(main_module.httpx, "AsyncClient", MockAsyncClient)
+    use_async_client(monkeypatch, main_module, MockAsyncClient)
 
     client = make_client()
     store = client.app.state.store

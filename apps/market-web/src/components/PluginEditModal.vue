@@ -128,8 +128,8 @@ const pluginTitle = computed(() => {
   return props.plugin.display_name || props.plugin.name || String(props.plugin.id);
 });
 const pluginVersion = computed(() => {
-  const version = String(props.plugin?.version || "1.0.0");
-  return version.startsWith("v") ? version : `v${version}`;
+  const version = String(props.plugin?.version || "").trim();
+  return version ? (version.startsWith("v") ? version : `v${version}`) : "未知";
 });
 const pluginStatus = computed<StatusMeta>(() => {
   const status = props.plugin?.status || "pending";

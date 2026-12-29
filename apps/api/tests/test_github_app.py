@@ -21,6 +21,8 @@ from app.main import create_app
 from app.openapi_filter import filter_openapi_by_role
 from app.store import LocalFileMarketStore
 
+pytestmark = pytest.mark.unit
+
 INSTALL = "/v1/auth/github-app/install"
 CALLBACK = "/v1/auth/github-app/callback"
 INSTALLATIONS = "/v1/me/github-app/installations"

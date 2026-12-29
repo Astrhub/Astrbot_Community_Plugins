@@ -21,6 +21,8 @@ from test_artifact_pipeline import byte_stream, plugin_zip
 from test_artifact_repository import artifact_payload, make_repository
 from test_metadata_runtime import DIGEST, INDEX, _runtime_policy_payload
 
+pytestmark = pytest.mark.unit
+
 
 @pytest.mark.parametrize("already_dispatched", [False, True])
 def test_manual_publish_and_routing_are_isolated_from_shadow_runtime(tmp_path, already_dispatched):

@@ -37,7 +37,7 @@
 ```text
 .
 ├── .github/workflows/ci.yml    # 按变更路径执行检查的 GitHub Actions 工作流
-├── .vite-hooks/                # 前端 pre-commit（vp staged）与后端 pre-push（ruff）钩子
+├── .vite-hooks/                # 统一转发到 scripts/git-hooks/ 的本地钩子
 ├── apps/
 │   ├── market-web/             # Vue 3 + Vite+ + TypeScript 前端应用
 │   └── api/                    # FastAPI 后端、artifact 审查控制面、协议客户端与 pytest 套件
@@ -50,7 +50,8 @@
 ├── docker-compose-local.yml    # 本地自用单进程版编排（仅 app，单文件持久化，无需 PG/Redis）
 ├── .env.example                # 根目录 Docker Compose 环境变量示例
 ├── SECURITY.md                 # 安全漏洞报告策略与受支持版本说明
-└── package.json                # 根目录快捷脚本（dev:api / dev:web / build:web / start:api / test）
+├── scripts/git-hooks/           # 只读 pre-commit / pre-push 检查
+└── Makefile                     # 后端、前端和类型检查入口
 ```
 
 ## 快速开始（本地开发）
@@ -77,9 +78,13 @@ VITE_API_BASE_URL=http://127.0.0.1:8787
 常用本地构建与测试命令：
 
 ```bash
-npm run build:web                       # 生产构建前端到 apps/market-web/dist
-npm test                                # 运行后端 pytest（无需真实 PG/Redis）
-npm --prefix apps/market-web test       # 运行前端 Vitest（vp test --run）
+make build-web                            # 生产构建前端到 apps/market-web/dist
+make test-api-unit                        # 后端无服务单测
+make test-api-integration                 # 后端临时 PostgreSQL + Redis 集成测试
+make test-api                             # 后端两车道及测试报告完整性核对
+make test-web                             # 前端 Vitest
+make check-api                            # Ruff + basedpyright 锁定基线
+make check-web                            # vp check
 ```
 
 ## 部署指南
@@ -367,17 +372,15 @@ vp test --run     # 前端单元测试
 
 升级 Vite+ 时，先在 `apps/market-web` 安装现有锁定依赖，再运行 `vp migrate --no-interactive --no-agent --no-editor --no-hooks`，按新版依赖固定 `overrides.vitest`，用 npm 更新并提交该目录的 `package-lock.json`，同时将 CI 的 Vite+ CLI 升到同一版本。
 
-安装本地 Git hooks（前端在 `pre-commit` 自动运行 `vp staged`，后端在 `pre-push` 运行 Ruff 检查）：
+本地 Git hooks 通过 `.vite-hooks` 转发到 `scripts/git-hooks/`。已有 `core.hooksPath` 指向 `.vite-hooks` 时，执行以下命令确认入口可执行：
 
 ```bash
-ln -sf ../../.vite-hooks/pre-commit .git/hooks/pre-commit
-uv sync --project apps/api
-uv run --project apps/api --directory apps/api pre-commit install --hook-type pre-push
+make setup-hooks
 ```
 
 - 插件 ID 遵循 `astrbot_plugin_<name>` 命名约定，所有 API 路由位于 `/v1/*`，管理员与核心管理员操作使用显式路径。
-- 后端测试位于 `apps/api/tests/`，基于 `pytest` + FastAPI `TestClient`，无需真实 PostgreSQL/Redis 即可运行主测试套件。
-- 前端测试采用 `*.test.ts` 就近放置，通过 `vp test --run` 执行（`npm test` 为等价别名）。
+- 后端测试位于 `apps/api/tests/`，按 `unit` 和 `integration` 分层。单测不连接服务；集成测试只使用本次启动的临时 PostgreSQL 和 Redis，缺少服务或测试跳过时直接失败。
+- 前端测试采用 `*.test.ts` 就近放置，通过 `make test-web` 执行。`pre-push` 只检查干净工作区的当前分支 HEAD，不自动修复、安装依赖或暂存文件。
 
 ## 相关文档与安全反馈
 

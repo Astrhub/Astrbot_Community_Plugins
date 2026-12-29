@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 
+import pytest
 import httpx
 from fastapi.testclient import TestClient
 
@@ -24,6 +25,7 @@ from app.seo_render import SiteSeoContext, build_plugin_detail_page, build_sitem
 from app.store import InMemoryMarketStore
 from test_git_oauth_postgres import oauth_schema
 from tests.github_access_helpers import install_github_access_double
+from tests.support.http import use_async_client
 
 
 def _make_settings():
@@ -44,6 +46,7 @@ def _b64(text: str) -> str:
     return base64.b64encode(text.encode("utf-8")).decode("ascii")
 
 
+@pytest.mark.unit
 def test_resolve_version_change_timestamp_skips_non_version_edits() -> None:
     commits = [
         MetadataCommit(sha="a" * 40, committed_at="2026-09-01T12:00:00Z"),
@@ -67,6 +70,7 @@ def test_resolve_version_change_timestamp_skips_non_version_edits() -> None:
     assert lookup.timestamp == "2026-08-15T16:43:02Z"
 
 
+@pytest.mark.unit
 def test_resolve_version_change_timestamp_handles_single_commit_and_edges() -> None:
     fetched: list[str] = []
 
@@ -123,6 +127,7 @@ def test_resolve_version_change_timestamp_handles_single_commit_and_edges() -> N
     assert should_resolve_version_timestamp("", force=True) is False
 
 
+@pytest.mark.unit
 def test_github_submission_calibration_feed_stability_and_version_bump(monkeypatch) -> None:
     store = InMemoryMarketStore()
     app = main_module.create_app(_make_settings(), store)
@@ -218,7 +223,7 @@ def test_github_submission_calibration_feed_stability_and_version_bump(monkeypat
                 return FakeResponse(200, text=text)
             return FakeResponse(404, {})
 
-    monkeypatch.setattr(main_module.httpx, "AsyncClient", FakeAsyncClient)
+    use_async_client(monkeypatch, main_module, FakeAsyncClient)
 
     submitted = client.post(
         "/v1/plugins/submissions",
@@ -284,6 +289,7 @@ def test_github_submission_calibration_feed_stability_and_version_bump(monkeypat
     )
 
 
+@pytest.mark.unit
 def test_legacy_uncalibrated_plugin_backfills_once_and_retries_after_transient_error(
     monkeypatch,
 ) -> None:
@@ -372,7 +378,7 @@ def test_legacy_uncalibrated_plugin_backfills_once_and_retries_after_transient_e
                 return FakeResponse(200, text="name: astrbot_plugin_legacy\nversion: v1.0.0\n")
             return FakeResponse(404, {})
 
-    monkeypatch.setattr(main_module.httpx, "AsyncClient", FakeAsyncClient)
+    use_async_client(monkeypatch, main_module, FakeAsyncClient)
 
     # First sync hits transient 503 on commits: sync still succeeds and keeps existing timestamp.
     first = client.post(f"/v1/plugins/{legacy['id']}/refresh-github", json={})
@@ -395,6 +401,7 @@ def test_legacy_uncalibrated_plugin_backfills_once_and_retries_after_transient_e
     assert state["commits_calls"] == 2
 
 
+@pytest.mark.unit
 def test_third_party_adapters_resolve_metadata_version_updated_at() -> None:
     def gitlab_handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/repository/commits"):
@@ -523,6 +530,7 @@ def test_third_party_adapters_resolve_metadata_version_updated_at() -> None:
     assert gt_lookup.timestamp == "2026-06-15T14:20:00Z"
 
 
+@pytest.mark.unit
 def test_seo_render_prefers_version_updated_at_over_row_updated_at() -> None:
     ctx = SiteSeoContext(
         origin="https://plugins.eloina.cn",
@@ -554,6 +562,7 @@ def test_seo_render_prefers_version_updated_at_over_row_updated_at() -> None:
     assert "2026-12-10T18:30:00Z" not in sitemap
 
 
+@pytest.mark.integration
 def test_postgres_store_persists_and_calibrates_version_updated_at() -> None:
     async def scenario() -> None:
         async with oauth_schema() as (store, _db):

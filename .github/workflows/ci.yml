@@ -12,6 +12,9 @@ on:
       - "deploy/**"
       - ".github/workflows/ci.yml"
       - "scripts/**"
+      - "Makefile"
+      - "package.json"
+      - ".vite-hooks/**"
       - ".github/upstream-baseline.json"
   pull_request:
     branches: [main]
@@ -24,6 +27,9 @@ on:
       - "deploy/**"
       - ".github/workflows/ci.yml"
       - "scripts/**"
+      - "Makefile"
+      - "package.json"
+      - ".vite-hooks/**"
       - ".github/upstream-baseline.json"
   merge_group:
   workflow_dispatch:
@@ -92,11 +98,11 @@ jobs:
           while IFS= read -r file; do
             [[ -z "$file" ]] && continue
             case "$file" in
-              .github/workflows/ci.yml)
+              .github/workflows/ci.yml|Makefile|package.json|scripts/*|.vite-hooks/*)
                 api=true
                 web=true
                 ;;
-              scripts/*|.github/upstream-baseline.json)
+              .github/upstream-baseline.json)
                 api=true
                 ;;
               apps/api/*|Dockerfile|Dockerfile.*|docker-compose*.yml|deploy/*)
@@ -118,22 +124,6 @@ jobs:
     needs: changes
     if: needs.changes.outputs.api == 'true'
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_HOST_AUTH_METHOD: trust
-        ports: ["127.0.0.1:5432:5432"]
-        options: >-
-          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
-          --health-interval 2s --health-timeout 5s --health-retries 15
-      redis:
-        image: redis:8-alpine
-        ports: ["127.0.0.1:6379:6379"]
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 2s --health-timeout 5s --health-retries 15
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -152,24 +142,33 @@ jobs:
       - name: Lint API
         run: uv run --project apps/api ruff check .
 
+      - name: Type check API (basedpyright baseline lock)
+        env:
+          PYTHON: ${{ github.workspace }}/apps/api/.venv/bin/python
+          NODE_OPTIONS: --max-old-space-size=2048
+        run: make typecheck-api
+
       - name: Check specification baseline
         run: python3 scripts/check_upstream.py --check-local
 
-      - name: Test API
-        # --dist loadfile：按测试文件分发，同文件的用例仍在同一 worker 内顺序执行
-        run: >-
-          uv run --project apps/api pytest -n auto --dist loadfile
-          --ignore-glob='*test_external_review_*.py' --ignore=apps/api/tests/test_advanced_artifact_postgres.py
+      - name: Prepare disposable test services
+        run: |
+          docker pull postgres:16-alpine
+          docker pull redis:8.6.3
 
-      - name: Test external review with PostgreSQL and Redis
+      - name: Test API and verify pytest selection
         env:
-          ASTRBOT_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/postgres
-          ASTRBOT_TEST_REDIS_URL: redis://127.0.0.1:6379/15
-        run: >-
-          uv run --project apps/api pytest
-          apps/api/tests/test_external_review_*.py
-          apps/api/tests/test_advanced_artifact_postgres.py
-          apps/api/tests/test_owner_admin_approval.py
+          PYTHON: ${{ github.workspace }}/apps/api/.venv/bin/python
+          API_REPORTS: ${{ runner.temp }}/market-api
+          SANDBOX_PREFIX: sudo -n --preserve-env=CI --
+        run: make test-api
+
+      - name: Save API test reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-test-reports
+          path: ${{ runner.temp }}/market-api/
+          if-no-files-found: error
 
   web:
     name: Vue market
@@ -206,3 +205,85 @@ jobs:
       - name: Build web app
         working-directory: apps/market-web
         run: ./node_modules/.bin/vp build
+
+
+  browser:
+    name: Browser cross-stack
+    needs: changes
+    if: needs.changes.outputs.api == 'true' || needs.changes.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/market-web/package-lock.json
+
+      - name: Install API dependencies
+        run: uv sync --project apps/api --locked
+
+      - name: Install web dependencies
+        working-directory: apps/market-web
+        run: |
+          npm install --global vite-plus@1.9.0
+          vp install --frozen-lockfile
+          ./node_modules/.bin/playwright install --with-deps chromium
+
+      - name: Start isolated local API
+        env:
+          CORE_ADMIN_USERNAME: ci-core-admin
+          CORE_ADMIN_PASSWORD: ci-core-password-change-me
+          OAUTH_CREDENTIAL_KEY: ci-oauth-credential-key-change-me
+          MARKET_STORAGE_MODE: local
+          GITHUB_METADATA_SYNC_ENABLED: "false"
+          ARTIFACTS_ENABLED: "false"
+          EMAIL_PROVIDER: disabled
+          EMAIL_VERIFICATION_REQUIRED: "false"
+          EMAIL_REGISTRATION_ENABLED: "true"
+          HOST: 127.0.0.1
+          PORT: "8787"
+          WEB_URL: http://127.0.0.1:4174
+          CORS_ORIGIN: http://127.0.0.1:4174
+        run: |
+          set -euo pipefail
+          state_dir="$RUNNER_TEMP/market-browser-state"
+          mkdir -p "$state_dir"
+          : > "$state_dir/.env"
+          export APP_ENV_FILE="$state_dir/.env"
+          export LOCAL_DATA_PATH="$state_dir/market-state.json"
+          export ARTIFACT_LOCAL_ROOT="$state_dir/artifacts"
+          uv run --project apps/api uvicorn app.main:app --host 127.0.0.1 --port 8787 >"$RUNNER_TEMP/market-api.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/market-api.pid"
+          for _ in $(seq 1 60); do
+            curl --fail --silent http://127.0.0.1:8787/health >/dev/null && exit 0
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/market-api.log"
+          exit 1
+
+      - name: Run Playwright browser tests
+        working-directory: apps/market-web
+        env:
+          CI: "true"
+          VITE_API_BASE_URL: http://127.0.0.1:8787
+          E2E_WEB_PORT: "4174"
+        run: ./node_modules/.bin/playwright test
+
+      - name: Stop local API
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/market-api.pid" ]]; then
+            kill "$(cat "$RUNNER_TEMP/market-api.pid")" 2>/dev/null || true
+          fi

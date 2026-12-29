@@ -3,7 +3,6 @@
 import asyncio
 import base64
 import hashlib
-import os
 import secrets
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -24,6 +23,9 @@ from app.main import create_app, fetch_publication_repository
 from test_artifact_pipeline import _activate_compatible_policy
 from test_git_oauth_postgres import oauth_schema
 from test_git_providers import _make_plugin_zip
+from tests.support.http import mock_public_github
+
+pytestmark = pytest.mark.integration
 
 
 ORG = "example-org"
@@ -106,9 +108,9 @@ class Github:
 
 @asynccontextmanager
 async def market(tmp_path, monkeypatch):
-    redis_url = os.getenv("ASTRBOT_TEST_REDIS_URL")
-    if not redis_url:
-        pytest.skip("Set ASTRBOT_TEST_REDIS_URL for the session's OAuth cache and rate limits")
+    from tests.support.services import redis_url as worker_redis_url
+
+    redis_url = worker_redis_url()
     async with oauth_schema() as (store, db):
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         settings = load_settings(
@@ -137,9 +139,7 @@ async def market(tmp_path, monkeypatch):
             }
         )
         github = Github()
-        monkeypatch.setattr(
-            httpx.AsyncHTTPTransport, "handle_async_request", staticmethod(github.public_request)
-        )
+        mock_public_github(monkeypatch, github.public_request)
         app = create_app(settings, store=store)
         app.state.github_app_transport = httpx.MockTransport(github.app_request)
         runtime = app.state.artifact_runtime

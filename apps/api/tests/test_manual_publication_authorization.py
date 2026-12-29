@@ -14,6 +14,9 @@ from app.github_authorization import verify_publication_access
 from app.main import create_app
 from test_github_authorization import authorized, repo, settings
 from test_publication_authorization import setup_runner
+from tests.support.http import mock_http
+
+pytestmark = pytest.mark.unit
 
 
 async def manual_fixture(tmp_path):
@@ -55,13 +58,7 @@ async def manual_fixture(tmp_path):
     return SimpleNamespace(app=SimpleNamespace(state=state)), store, artifact, decision, proof
 
 
-def test_expired_author_session_does_not_block_active_admin_approval(tmp_path, monkeypatch):
-    monkeypatch.setattr(
-        httpx.AsyncHTTPTransport,
-        "handle_async_request",
-        AsyncMock(side_effect=AssertionError("Unexpected outbound HTTP request")),
-    )
-
+def test_expired_author_session_does_not_block_active_admin_approval(tmp_path):
     async def run():
         request, store, artifact, decision, _ = await manual_fixture(tmp_path)
         identity = store.list_oauth_identities(artifact["submitted_by"])[0]
@@ -187,10 +184,7 @@ def test_site_loader_uses_runtime_token_pool_without_anonymous_fallback(
             status, json=repo(), headers={"location": "https://outside.example/never-follow"}
         )
 
-    original = httpx.AsyncClient
-    monkeypatch.setattr(
-        httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(handle), **kw)
-    )
+    mock_http(monkeypatch, main, handle)
 
     async def run():
         if status == 200:
@@ -218,19 +212,19 @@ def test_internal_endpoint_checks_worker_token_and_returns_scoped_site_receipt(
     app = create_app(
         request.app.state.settings.with_updates(artifact_authorization_token="internal-only"), store
     )
-    app.state.artifact_runtime = request.app.state.artifact_runtime
     loader = AsyncMock(return_value=repo())
     monkeypatch.setattr(main, "fetch_publication_repository", loader)
-    client = TestClient(app)
-    url = "/v1/internal/artifacts/a1/authorize-publication"
-    assert client.post(url).status_code == 403
-    loader.assert_not_awaited()
-    response = client.post(url, headers={"Authorization": "Bearer internal-only"})
-    assert response.status_code == 200
-    assert set(response.json()) == {"artifact_id", "archive_sha256", "repo", "owner_user_id"}
-    assert response.headers["cache-control"] == "private, no-store"
-    assert "internal-only" not in response.text
-    loader.assert_awaited_once()
+    with TestClient(app) as client, monkeypatch.context() as patch:
+        patch.setattr(app.state, "artifact_runtime", request.app.state.artifact_runtime)
+        url = "/v1/internal/artifacts/a1/authorize-publication"
+        assert client.post(url).status_code == 403
+        loader.assert_not_awaited()
+        response = client.post(url, headers={"Authorization": "Bearer internal-only"})
+        assert response.status_code == 200
+        assert set(response.json()) == {"artifact_id", "archive_sha256", "repo", "owner_user_id"}
+        assert response.headers["cache-control"] == "private, no-store"
+        assert "internal-only" not in response.text
+        loader.assert_awaited_once()
 
 
 def test_unconfigured_site_token_fails_closed(tmp_path):

@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import pytest
+
 from app.config import load_settings, resolve_market_review_settings
 from app.main import resolve_market_review_config
+
+pytestmark = pytest.mark.unit
 
 
 def test_explicit_review_modes_control_compatibility_projection() -> None:

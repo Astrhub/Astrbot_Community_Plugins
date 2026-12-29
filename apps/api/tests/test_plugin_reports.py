@@ -11,6 +11,8 @@ from app.plugin_reports import (
 )
 from app.store import InMemoryMarketStore, LocalFileMarketStore
 
+pytestmark = pytest.mark.unit
+
 CREATE = "/v1/plugins/{plugin_id}/reports"
 SUBMIT = CREATE.format(plugin_id="p1")
 QUEUE = "/v1/admin/plugin-reports"

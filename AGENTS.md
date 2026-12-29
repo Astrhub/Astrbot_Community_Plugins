@@ -10,9 +10,13 @@
 - `uv sync --project apps/api` installs API dependencies for Python 3.11+.
 - `npm run dev:web` starts the market UI.
 - `npm run dev:api` starts FastAPI on `127.0.0.1:8787`.
-- `npm run build:web` builds the frontend bundle.
-- `npm test` or `npm run test:api` runs the API pytest suite.
-- `npm --prefix apps/market-web test` runs frontend Vitest tests.
+- `make build-web` builds the frontend bundle.
+- `make test-api-unit` runs API unit tests without services.
+- `make test-api-integration` runs API integration tests with isolated PostgreSQL and Redis.
+- `make test-api` runs both API lanes and checks the selection reports.
+- `make test-web` runs frontend Vitest tests.
+- `make check-api` runs Ruff and basedpyright with the committed baseline locked.
+- `make check-web` runs `vp check`.
 
 Frontend tooling is routed through Vite Plus. Use the npm scripts above, or the package scripts in `apps/market-web/package.json` (`vp dev`, `vp build`, `vp preview`, `vp test --run`); do not call `vite` or `vitest` directly. `apps/market-web/package.json` declares the supported npm version range through `devEngines`, so use a compatible npm version when local npm rejects a frontend command.
 
@@ -22,7 +26,7 @@ Use small, single-purpose modules and prefer existing local patterns. Python cod
 
 ## Testing Guidelines
 
-Backend tests use pytest with `TestClient` for synchronous HTTP flows; name files `apps/api/tests/test_*.py`. Frontend tests use Vitest with `*.test.ts` naming, as in `src/utils/github.test.ts`. Run API tests after backend changes and `npm run build:web` after visible UI or routing changes.
+Backend tests use pytest with `TestClient` for synchronous HTTP flows and explicit `unit` / `integration` marks. Use `make test-api` after backend changes and `make build-web` after visible UI or routing changes.
 
 A test exists to catch a concrete mistake in this codebase and to keep a boundary intact. Never write, run, or keep a test for the sake of "running tests", coverage numbers, or test count. Before adding a test, be able to name the specific accident it prevents (for example cross-owner deletion, concurrent duplicate publication, auto-approve bypass, or privilege escalation). If you cannot name one, or the test cannot turn red when that accident happens in our code, delete it outright — never keep a meaningless test because it is fast or small, and never replace deleted filler with new filler. Removing tests that cannot prevent real failures is expected cleanup, not a coverage regression.
 

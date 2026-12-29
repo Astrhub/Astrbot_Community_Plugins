@@ -15,6 +15,8 @@ from app.artifacts.repository import InMemoryArtifactRepository
 from app.artifacts.storage import LocalArtifactStorage, build_content_key
 from app.store import InMemoryMarketStore
 
+pytestmark = pytest.mark.unit
+
 
 def test_comment_domain_enforces_anchor_roles_events_and_plain_text(tmp_path: Path) -> None:
     async def scenario() -> tuple[dict[str, Any], list[str]]:

@@ -4,19 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from collections.abc import Iterator
+from contextlib import ExitStack
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
 import httpx
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.artifacts.storage import create_artifact_storage
-from app.auth import hash_password
 from app.config import load_settings
-from app.main import create_app
 from app.object_storage import (
     ImgBedObjectStorageDriver,
     LocalFilesystemDriver,
@@ -38,26 +40,31 @@ from app.object_storage import (
 from app.object_storage.models import StorageMigrationStatus
 from app.store import InMemoryMarketStore, LocalFileMarketStore
 
+from tests.support.storage_client import create_storage_app, storage_client
+
+pytestmark = pytest.mark.unit
+
+
+@pytest.fixture
+def clients() -> Iterator[ExitStack]:
+    with ExitStack() as stack:
+        yield stack
+
 
 def _make_app(
+    clients: ExitStack,
     *,
+    manual_migrations: bool = False,
     store: InMemoryMarketStore | None = None,
     env: dict[str, str] | None = None,
     imgbed_servers: dict[str, httpx.AsyncBaseTransport] | None = None,
-) -> tuple[TestClient, Any]:
-    active_store = store or InMemoryMarketStore()
-    active_store.create_internal_admin("coreadmin", hash_password("corepass123"))
-    base_env = {
-        "OAUTH_CREDENTIAL_KEY": "review-fixes-master-key-123456",
-        **(env or {}),
-    }
-    settings = load_settings(base_env)
-    app = create_app(settings=settings, store=active_store)
+) -> tuple[TestClient, FastAPI]:
+    app = create_storage_app("review-fixes-master-key-123456", store=store, env=env)
     if imgbed_servers is not None:
         app.state.storage_manager._imgbed_client_factory = lambda profile, _cfg: httpx.AsyncClient(
             transport=imgbed_servers[profile.id]
         )
-    client = TestClient(app, follow_redirects=False)
+    client = clients.enter_context(storage_client(app, manual_migrations=manual_migrations))
     login = client.post(
         "/v1/auth/internal/login",
         json={"username": "coreadmin", "password": "corepass123"},
@@ -68,6 +75,7 @@ def _make_app(
 
 def test_p1_1_legacy_upgrade_backfills_existing_files_and_keeps_unmigrated_reads_working(
     tmp_path: Path,
+    clients: ExitStack,
 ) -> None:
     """P1-1: Pre-existing legacy disk files backfill on startup, stay readable before migration, and migrate cleanly."""
     legacy_root = tmp_path / "legacy-artifacts"
@@ -83,16 +91,19 @@ def test_p1_1_legacy_upgrade_backfills_existing_files_and_keeps_unmigrated_reads
         path.write_bytes(content)
 
     client, app = _make_app(
+        clients,
+        manual_migrations=True,
         env={
             "ARTIFACTS_ENABLED": "true",
             "ARTIFACT_STORAGE_BACKEND": "local",
             "ARTIFACT_LOCAL_ROOT": str(legacy_root),
             "ARTIFACT_CDN_BASE_URL": "https://plugins.eloina.cn/packages",
-        }
+        },
     )
     manager: StorageManager = app.state.storage_manager
+    assert client.portal is not None
 
-    # Trigger initialization (backfills all 3 legacy objects into market_storage_objects).
+    # Startup backfills all three legacy objects into market_storage_objects.
     profiles_res = client.get("/v1/admin/storage/profiles")
     assert profiles_res.status_code == 200
 
@@ -116,7 +127,7 @@ def test_p1_1_legacy_upgrade_backfills_existing_files_and_keeps_unmigrated_reads
         assert c_rec.sha256 == hashlib.sha256(b"print('legacy scanned text')\n").hexdigest()
         assert p_rec.sha256 == hashlib.sha256(b"PK\x03\x04LEGACY-PUBLISHED-ZIP-BYTES").hexdigest()
 
-    asyncio.run(verify_backfill())
+    client.portal.call(verify_backfill)
 
     # Historical /packages URL is immediately readable even before switching profiles.
     hist_before = client.get("/packages/alice/old/1.0.0/old-1.0.0-11223344.zip")
@@ -155,15 +166,15 @@ def test_p1_1_legacy_upgrade_backfills_existing_files_and_keeps_unmigrated_reads
         scanned = await facade.read_text_content("artifacts/art-old/files/f1.txt", max_bytes=1024)
         assert scanned == b"print('legacy scanned text')\n"
 
-    asyncio.run(verify_unmigrated_facade_reads())
+    client.portal.call(verify_unmigrated_facade_reads)
 
     # Complete quarantine migration, delete old files, and confirm facade reads from sqlite-q.
     mig_q_id = rebind_q.json()["migration"]["id"]
-    mig_q_after = asyncio.run(manager.run_migration(mig_q_id))
+    mig_q_after = client.portal.call(partial(manager.run_migration, mig_q_id))
     assert mig_q_after.status == StorageMigrationStatus.COMPLETED
     q_file.unlink()
     c_file.unlink()
-    asyncio.run(verify_unmigrated_facade_reads())
+    client.portal.call(verify_unmigrated_facade_reads)
 
     # Switch published with run_immediately=True -> delete old file -> /packages serves from sqlite-pub!
     rebind_pub = client.put(
@@ -180,10 +191,12 @@ def test_p1_1_legacy_upgrade_backfills_existing_files_and_keeps_unmigrated_reads
 
 def test_p1_2_and_p1_3_generation_check_cancels_stale_migration_and_blocks_target_retirement(
     tmp_path: Path,
+    clients: ExitStack,
 ) -> None:
     """P1-2 & P1-3: Rebinding A->B then B->C blocks retiring B while M1 is queued, cancels stale M1 without writing to B, and migrates A->C cleanly."""
-    client, app = _make_app()
+    client, app = _make_app(clients, manual_migrations=True)
     manager: StorageManager = app.state.storage_manager
+    assert client.portal is not None
 
     for pid in ("prof-a", "prof-b", "prof-c"):
         res = client.post(
@@ -220,7 +233,7 @@ def test_p1_2_and_p1_3_generation_check_cancels_stale_migration_and_blocks_targe
         assert rec is not None
         return rec.id
 
-    obj_id = asyncio.run(seed_on_a())
+    obj_id = client.portal.call(seed_on_a)
 
     # 1. Rebind A -> B (gen 2, M1 queued, not executed yet).
     rebind_b = client.put(
@@ -247,7 +260,7 @@ def test_p1_2_and_p1_3_generation_check_cancels_stale_migration_and_blocks_targe
     assert delete_b_blocked.json()["code"] == "storage_profile_has_unfinished_migrations"
 
     # P1-2: Running stale M1 MUST detect gen mismatch, cancel M1, write nothing to B, and leave obj on A!
-    m1_after = asyncio.run(manager.run_migration(m1_id))
+    m1_after = client.portal.call(partial(manager.run_migration, m1_id))
     assert m1_after.status == StorageMigrationStatus.CANCELLED
 
     async def verify_b_untouched_and_obj_still_on_a() -> None:
@@ -257,10 +270,10 @@ def test_p1_2_and_p1_3_generation_check_cancels_stale_migration_and_blocks_targe
         b_driver = manager.service.driver_for_profile("prof-b")
         assert await b_driver.list_objects() == []
 
-    asyncio.run(verify_b_untouched_and_obj_still_on_a())
+    client.portal.call(verify_b_untouched_and_obj_still_on_a)
 
     # Now run M2 (gen 3): migrates obj straight from A -> C!
-    m2_after = asyncio.run(manager.run_migration(m2_id))
+    m2_after = client.portal.call(partial(manager.run_migration, m2_id))
     assert m2_after.status == StorageMigrationStatus.COMPLETED
     assert m2_after.completed_count == 1
     pkg_res = client.get(f"/packages/{pkg_key}")
@@ -273,10 +286,13 @@ def test_p1_2_and_p1_3_generation_check_cancels_stale_migration_and_blocks_targe
     assert retire_b_ok.json()["status"] == "retired"
 
 
-def test_p1_4_pending_object_crash_recovery_and_retry_reuse(tmp_path: Path) -> None:
+def test_p1_4_pending_object_crash_recovery_and_retry_reuse(
+    tmp_path: Path, clients: ExitStack
+) -> None:
     """P1-4: Mid-write crash leaving pending rows neither blocks retry nor leaves unretirable orphans."""
-    client, app = _make_app()
+    client, app = _make_app(clients)
     manager: StorageManager = app.state.storage_manager
+    assert client.portal is not None
 
     res = client.post(
         "/v1/admin/storage/profiles",
@@ -372,16 +388,18 @@ def test_p1_4_pending_object_crash_recovery_and_retry_reuse(tmp_path: Path) -> N
         assert promoted.status == StorageObjectStatus.ACTIVE
         assert promoted.sha256 == hashlib.sha256(b"ALREADY-ON-DISK").hexdigest()
 
-    asyncio.run(exercise_pending_recovery())
+    client.portal.call(exercise_pending_recovery)
 
 
-def test_p1_5_atomic_rebind_rolls_back_on_persistence_failure(tmp_path: Path) -> None:
+def test_p1_5_atomic_rebind_rolls_back_on_persistence_failure(
+    tmp_path: Path, clients: ExitStack
+) -> None:
     """P1-5: Persistence failure during rebind leaves old binding and active source profile untouched."""
     state_file = tmp_path / "atomic-state.json"
     store = LocalFileMarketStore(state_file, 3600)
-    store.connect()
-    client, app = _make_app(store=store)
+    client, app = _make_app(clients, store=store)
     manager: StorageManager = app.state.storage_manager
+    assert client.portal is not None
 
     for pid in ("atomic-a", "atomic-b"):
         res = client.post(
@@ -433,7 +451,7 @@ def test_p1_5_atomic_rebind_rolls_back_on_persistence_failure(tmp_path: Path) ->
         assert profile_a.status == StorageProfileStatus.ACTIVE
         assert await manager.repository.list_migrations() == []
 
-    asyncio.run(seed_and_fail_rebind())
+    client.portal.call(seed_and_fail_rebind)
 
 
 class _PaginatedImgBedTransport(httpx.AsyncBaseTransport):
@@ -483,7 +501,9 @@ class _PaginatedImgBedTransport(httpx.AsyncBaseTransport):
         return httpx.Response(404, request=request)
 
 
-def test_p2_1_and_p2_2_imgbed_pagination_size_parsing_and_zero_leak_probe() -> None:
+def test_p2_1_and_p2_2_imgbed_pagination_size_parsing_and_zero_leak_probe(
+    clients: ExitStack,
+) -> None:
     """P2-1 & P2-2: ImgBed paginates beyond 1,000 objects, parses FileSizeBytes & decimal MB, and skips mutating probe when delete scope is absent."""
     transport = _PaginatedImgBedTransport(total_files=1205, allow_delete=False)
     client = httpx.AsyncClient(transport=transport)
@@ -513,7 +533,7 @@ def test_p2_1_and_p2_2_imgbed_pagination_size_parsing_and_zero_leak_probe() -> N
 
     # P2-2: Upload-only ImgBed profile health test leaks ZERO remote files across repeated tests.
     upload_only_transport = _PaginatedImgBedTransport(total_files=0, allow_delete=False)
-    api_client, _ = _make_app(imgbed_servers={"imgbed-upload-only": upload_only_transport})
+    api_client, _ = _make_app(clients, imgbed_servers={"imgbed-upload-only": upload_only_transport})
     create_res = api_client.post(
         "/v1/admin/storage/profiles",
         json={
@@ -543,13 +563,14 @@ def test_p2_1_and_p2_2_imgbed_pagination_size_parsing_and_zero_leak_probe() -> N
 
 def test_p2_3_decommission_persistence_failure_preserves_secret_and_active_driver(
     tmp_path: Path,
+    clients: ExitStack,
 ) -> None:
     """P2-3: Persistence failure during retire/delete leaves active profile, encrypted secret, and driver intact."""
     state_file = tmp_path / "decomm-state.json"
     store = LocalFileMarketStore(state_file, 3600)
-    store.connect()
-    client, app = _make_app(store=store)
+    client, app = _make_app(clients, store=store)
     manager: StorageManager = app.state.storage_manager
+    assert client.portal is not None
 
     # Create a WebDAV profile with an encrypted secret (no real network call needed for create).
     create_res = client.post(
@@ -596,7 +617,7 @@ def test_p2_3_decommission_persistence_failure_preserves_secret_and_active_drive
         assert decrypted["token"] == "secret-token-must-survive"
         assert manager.service.driver_for_profile("dav-rollback") is not None
 
-    asyncio.run(verify_rollback())
+    client.portal.call(verify_rollback)
 
 
 def test_p1_1_refresh_loads_persisted_objects_and_public_urls(tmp_path: Path) -> None:
@@ -704,10 +725,12 @@ def test_p1_4_artifact_facade_switches_legacy_namespace_with_binding(
 def test_p1_2_target_write_wins_and_preserves_public_alias(
     tmp_path: Path,
     target_payload: bytes,
+    clients: ExitStack,
 ) -> None:
     """P1-2: A target write wins over the stale migration snapshot without a locator conflict."""
-    client, app = _make_app()
+    client, app = _make_app(clients, manual_migrations=True)
     manager: StorageManager = app.state.storage_manager
+    assert client.portal is not None
 
     for profile_id in ("migration-source", "migration-target"):
         response = client.post(
@@ -746,7 +769,7 @@ def test_p1_2_target_write_wins_and_preserves_public_alias(
         ).status_code
         == 200
     )
-    source_object_id = asyncio.run(seed_source())
+    source_object_id = client.portal.call(seed_source)
 
     rebind = client.put(
         "/v1/admin/storage/bindings/artifact-published",
@@ -763,8 +786,8 @@ def test_p1_2_target_write_wins_and_preserves_public_alias(
             content_type="application/zip",
         )
 
-    asyncio.run(seed_target())
-    migration = asyncio.run(manager.run_migration(migration_id))
+    client.portal.call(seed_target)
+    migration = client.portal.call(partial(manager.run_migration, migration_id))
     assert migration.status == StorageMigrationStatus.COMPLETED
     assert migration.skipped_count == 1
 
@@ -772,8 +795,9 @@ def test_p1_2_target_write_wins_and_preserves_public_alias(
     assert detail.status_code == 200
     assert detail.json()["items"][0]["status"] == "skipped"
 
-    target_record = asyncio.run(
-        manager.repository.find_active_object(
+    target_record = client.portal.call(
+        partial(
+            manager.repository.find_active_object,
             profile_id="migration-target",
             namespace="",
             key=source_key,
@@ -781,7 +805,7 @@ def test_p1_2_target_write_wins_and_preserves_public_alias(
     )
     assert target_record is not None
     assert target_record.sha256 == hashlib.sha256(target_payload).hexdigest()
-    old_record = asyncio.run(manager.repository.get_object(source_object_id))
+    old_record = client.portal.call(partial(manager.repository.get_object, source_object_id))
     assert old_record is not None and old_record.status == StorageObjectStatus.DELETED
     assert client.get(f"/v1/storage/public/{source_object_id}").content == target_payload
 
@@ -791,9 +815,10 @@ def test_p1_2_target_write_wins_and_preserves_public_alias(
 
 def test_p1_5_deleted_unknown_object_reconciles_and_restores_source(
     tmp_path: Path,
+    clients: ExitStack,
 ) -> None:
     """P1-5: Deleting an unknown source file clears the migration hold and restores active status."""
-    client, app = _make_app()
+    client, _ = _make_app(clients, manual_migrations=True)
     source_root = tmp_path / "unknown-source"
 
     for profile_id, root in (
@@ -892,10 +917,12 @@ def test_p2_1_initialize_requeues_running_migrations() -> None:
 
 def test_p2_2_profile_update_resets_probe_fields_and_preserves_secret_on_failure(
     tmp_path: Path,
+    clients: ExitStack,
 ) -> None:
     """P2-2: Profile edits cannot inject probes and failed rebuilds keep the old secret and driver."""
-    client, app = _make_app()
+    client, app = _make_app(clients)
     manager: StorageManager = app.state.storage_manager
+    assert client.portal is not None
     create_res = client.post(
         "/v1/admin/storage/profiles",
         json={
@@ -922,7 +949,7 @@ def test_p2_2_profile_update_resets_probe_fields_and_preserves_secret_on_failure
         },
     )
     assert probes.status_code == 200, probes.text
-    profile = asyncio.run(manager.repository.get_profile("webdav-edit"))
+    profile = client.portal.call(partial(manager.repository.get_profile, "webdav-edit"))
     assert profile is not None
     assert "conditional_create_supported" not in profile.config
     assert "range_read_supported" not in profile.config
@@ -930,9 +957,9 @@ def test_p2_2_profile_update_resets_probe_fields_and_preserves_secret_on_failure
     assert driver.capabilities().conditional_create is True
     assert driver.capabilities().range_read is True
 
-    profile_model = asyncio.run(manager.repository.get_profile("webdav-edit"))
+    profile_model = client.portal.call(partial(manager.repository.get_profile, "webdav-edit"))
     assert profile_model is not None
-    before_secret = asyncio.run(manager._load_secret(profile_model))
+    before_secret = client.portal.call(partial(manager._load_secret, profile_model))
     invalid = client.patch(
         "/v1/admin/storage/profiles/webdav-edit",
         json={
@@ -941,9 +968,9 @@ def test_p2_2_profile_update_resets_probe_fields_and_preserves_secret_on_failure
         },
     )
     assert invalid.status_code == 400, invalid.text
-    profile_model = asyncio.run(manager.repository.get_profile("webdav-edit"))
+    profile_model = client.portal.call(partial(manager.repository.get_profile, "webdav-edit"))
     assert profile_model is not None
-    after_secret = asyncio.run(manager._load_secret(profile_model))
+    after_secret = client.portal.call(partial(manager._load_secret, profile_model))
     assert after_secret == before_secret
     assert manager.service.driver_for_profile("webdav-edit") is driver
 

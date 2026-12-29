@@ -4,7 +4,7 @@
 
 后端 FastAPI（`apps/api/app/seo_render.py`）在每次页面请求时读取 `apps/market-web/dist/index.html` 模板，按当前页面路由实时替换 `<!-- SSR_HEAD_START -->` / `<!-- SSR_HEAD_END -->` 与 `<!-- SSR_BODY -->` 占位，输出完整的 `<head>` 元数据、JSON-LD 以及轻量语义 `#app` 骨架（唯一 `<h1>`、摘要与可抓取 `<a href>` 链接），同时动态生成 `/sitemap.xml` 与 `/robots.txt`。
 
-- 前端构建（`npm run build:web`）只需执行 `vp build`，不再需要 Chromium、`VITE_BASE_URL` 或在插件变更后重新构建前端。
+- 前端构建（`make build-web`）只需执行 `vp build`，不再需要 Chromium、`VITE_BASE_URL` 或在插件变更后重新构建前端。
 - `/sitemap.xml` 自动汇总静态公开页（`/`、`/submit`、`/docs/rest`）、全部已上架插件的规范 3 段路径 `/plugin/{owner}/{name}`，以及拥有已上架插件的作者页 `/author/{owner}`，并在插件上架、下架、元数据更新、GitHub 同步和系统设置保存后立即失效内存缓存（默认 60 秒短缓存）。
 - 站点规范域名严格取自运行期配置 `WEB_URL`（环境变量或核心管理员后台系统设置），不信任请求头 `Host` 或 `X-Forwarded-Host`，避免 Host Header 投毒污染索引与 CDN 缓存。
 - 开启 JavaScript 的浏览器在首屏挂载前通过 `html.js` 隐藏 `.ssr-shell` 并展示与明暗主题一致的 `#boot-overlay` 启动加载动画，待 Vue 挂载后自动隐藏；若入口模块或懒加载分包加载失败，客户端会动态渲染通用加载失败提示页（按需读取服务端在 `<head>` 透传的可选 `SITE_CONTACT_EMAIL`），静态 HTML 中不写入错误文案，无 JS 浏览器与静态爬虫仍正常读取 `.ssr-shell` 语义内容。

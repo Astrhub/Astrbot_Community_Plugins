@@ -12,7 +12,6 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from app.auth import hash_password
 from app.comment_image_routes import COMMENT_IMAGE_UPLOADS_PER_HOUR
 from app.comment_image_upload import (
     MAX_COMMENT_IMAGE_BYTES,
@@ -24,8 +23,9 @@ from app.config import load_settings
 from app.main import create_app
 from app.object_storage.models import StoragePurpose
 from app.store import InMemoryMarketStore
+from tests.support.accounts import fixture_password_hash
 
-pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
+pytestmark = [pytest.mark.unit, pytest.mark.filterwarnings("ignore::DeprecationWarning")]
 
 
 def _png(width: int, height: int, color=(10, 180, 90)) -> bytes:
@@ -53,8 +53,8 @@ def _webp(width: int, height: int) -> bytes:
 
 def _make_app(tmp_path: Path, *, comments_enabled: bool = True):
     store = InMemoryMarketStore()
-    store.create_internal_admin("owner", hash_password("password123"))
-    store.create_internal_user("alice", hash_password("password123"))
+    store.create_internal_admin("owner", fixture_password_hash("password123"))
+    store.create_internal_user("alice", fixture_password_hash("password123"))
     base = load_settings()
     settings = base.with_updates(
         enable_dev_auth=True,

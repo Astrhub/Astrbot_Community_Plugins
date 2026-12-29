@@ -34,6 +34,8 @@ from test_artifact_pipeline import (
     byte_stream,
 )
 
+pytestmark = pytest.mark.unit
+
 
 COMMIT_SHA = "a" * 40
 

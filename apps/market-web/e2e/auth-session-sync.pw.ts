@@ -4,7 +4,8 @@ import { expect, request, test, type BrowserContext, type Page } from "@playwrig
 
 test.use({ timezoneId: "Asia/Shanghai" });
 
-const apiBaseUrl = process.env.VITE_API_BASE_URL ?? "http://127.0.0.1:8787";
+const apiBaseUrl = process.env.VITE_API_BASE_URL || "";
+if (!apiBaseUrl) throw new Error("VITE_API_BASE_URL is required for account E2E tests");
 const previewKey = "astrhub_user_preview_v1";
 const localApiHosts = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 

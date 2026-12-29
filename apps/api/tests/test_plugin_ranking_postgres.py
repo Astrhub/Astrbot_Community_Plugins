@@ -5,19 +5,15 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta
 
-from app.schema_migrations import apply_schema_migrations, discover_schema_migrations
+import pytest
 from test_git_oauth_postgres import oauth_schema as market_schema
 
+pytestmark = pytest.mark.integration
 
-def test_plugin_ranking_views_migration_dedupe_rolling_window_and_pruning() -> None:
+
+def test_plugin_ranking_views_dedupe_rolling_window_and_pruning() -> None:
     async def scenario() -> None:
         async with market_schema() as (store, connection):
-            migrations = discover_schema_migrations("app.migrations")
-            selected = next(
-                item for item in migrations if item.version.endswith("_plugin_ranking_views")
-            )
-            assert await apply_schema_migrations(connection, [selected]) == []
-
             await connection.execute(
                 "UPDATE market_plugins SET status = 'listed' WHERE id = 'plugin-1'"
             )

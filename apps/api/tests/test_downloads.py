@@ -5,6 +5,8 @@ import hashlib
 
 from dataclasses import replace
 
+import pytest
+
 from app import downloads as download_helpers
 from app.config import load_settings
 from app.downloads import (
@@ -20,6 +22,8 @@ from fastapi import Request
 from fastapi.testclient import TestClient
 
 from test_artifact_pipeline import plugin_zip
+
+pytestmark = pytest.mark.unit
 
 
 def _settings(tmp_path):

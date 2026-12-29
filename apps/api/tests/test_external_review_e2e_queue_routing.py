@@ -16,16 +16,12 @@ from app.artifacts.external_review_contract import CheckId
 from app.artifacts.models import JobType
 from external_review_peer import build_outcome_report, build_progress_report
 from test_external_review_e2e_protocol import (
-    HAS_PG_AND_REDIS,
     PLUGIN_NAME,
     _wall_ts,
     open_e2e_harness,
 )
 
-pytestmark = pytest.mark.skipif(
-    not HAS_PG_AND_REDIS,
-    reason="Set ASTRBOT_TEST_DATABASE_URL and ASTRBOT_TEST_REDIS_URL to run external review E2E tests",
-)
+pytestmark = pytest.mark.integration
 
 _MULTILINE_SAFE_SOURCE = "\n".join(f"VALUE_{idx} = {idx}" for idx in range(1, 25)) + "\n"
 

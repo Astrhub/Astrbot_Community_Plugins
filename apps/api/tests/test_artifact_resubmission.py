@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import asyncio
 from collections.abc import AsyncIterator
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -16,6 +16,8 @@ from app.main import create_app
 from app.store import InMemoryMarketStore
 from test_artifact_pipeline import _activate_compatible_policy, byte_stream, plugin_zip
 from tests.github_access_helpers import install_github_access_double
+
+pytestmark = pytest.mark.unit
 
 
 def test_upload_and_github_resubmission_create_new_artifacts_and_full_precheck(
@@ -64,9 +66,9 @@ def test_upload_and_github_resubmission_create_new_artifacts_and_full_precheck(
         assert submitted.status_code == 202
         original = submitted.json()["artifact"]
         repository = app.state.artifact_runtime.repository
-        asyncio.run(repository.transition_review_status(original["id"], "prechecking"))
-        asyncio.run(repository.transition_review_status(original["id"], "scanning"))
-        asyncio.run(repository.transition_review_status(original["id"], "pending_review"))
+        client.portal.call(repository.transition_review_status, original["id"], "prechecking")
+        client.portal.call(repository.transition_review_status, original["id"], "scanning")
+        client.portal.call(repository.transition_review_status, original["id"], "pending_review")
 
         reviewer = store.upsert_github_user(
             {"id": "reviewer-1", "login": "reviewer", "name": "Reviewer"}
@@ -155,7 +157,7 @@ def test_upload_and_github_resubmission_create_new_artifacts_and_full_precheck(
             job["artifact_id"] for job in repository.jobs.values() if job["type"] == "precheck"
         }
         assert new_ids <= precheck_ids
-        stored_original = asyncio.run(repository.get_artifact(original["id"]))
+        stored_original = client.portal.call(repository.get_artifact, original["id"])
         assert stored_original is not None
         assert stored_original["review_status"] == "changes_requested"
         assert stored_original["archive_sha256"] == original["archive_sha256"]
@@ -242,16 +244,16 @@ def test_direct_submission_defers_version_to_precheck_and_reuses_same_zip(
         assert response.status_code == 202, response.text
         artifact_id = response.json()["artifact"]["id"]
         repository = app.state.artifact_runtime.repository
-        asyncio.run(_activate_compatible_policy(repository))
-        submitted = asyncio.run(repository.get_artifact(artifact_id))
+        client.portal.call(_activate_compatible_policy, repository)
+        submitted = client.portal.call(repository.get_artifact, artifact_id)
         snapshot = submitted["submitted_by_snapshot"]["review_snapshot"]
         assert snapshot["observed_version"] is None
         assert snapshot["package_version"] is None
         assert snapshot["normalized_package_version"] is None
 
         runner = app.state.artifact_runtime.job_runner
-        assert asyncio.run(runner.run_once()) == 1
-        prechecked = asyncio.run(repository.get_artifact(artifact_id))
+        assert client.portal.call(runner.run_once) == 1
+        prechecked = client.portal.call(repository.get_artifact, artifact_id)
         assert prechecked["version"] == package_version
         assert pinned_review_version(prechecked) == prechecked["normalized_version"]
 
@@ -268,8 +270,9 @@ def test_direct_submission_defers_version_to_precheck_and_reuses_same_zip(
 
         owner = store.get_user_by_id(plugin["owner_user_id"])
         with pytest.raises(ArtifactServiceError) as mismatch:
-            asyncio.run(
-                app.state.artifact_runtime.service.submit_github(
+            client.portal.call(
+                partial(
+                    app.state.artifact_runtime.service.submit_github,
                     plugin=plugin,
                     user=owner,
                     source_ref="main",
@@ -293,7 +296,7 @@ def test_direct_submission_defers_version_to_precheck_and_reuses_same_zip(
         )
         assert uploaded.status_code == 202, uploaded.text
         upload_id = uploaded.json()["artifact"]["id"]
-        upload_artifact = asyncio.run(repository.get_artifact(upload_id))
+        upload_artifact = client.portal.call(repository.get_artifact, upload_id)
         upload_snapshot = upload_artifact["submitted_by_snapshot"]["review_snapshot"]
         assert upload_snapshot["observed_version"] is None
         assert upload_snapshot["package_version"] is None
@@ -309,8 +312,9 @@ def test_direct_submission_defers_version_to_precheck_and_reuses_same_zip(
             archive_url="https://github.com/alice/astrbot_plugin_demo/archive/main.zip",
             repo_external_id="repo-fixture",
         )
-        git_submitted = asyncio.run(
-            app.state.artifact_runtime.service.submit_git(
+        git_submitted = client.portal.call(
+            partial(
+                app.state.artifact_runtime.service.submit_git,
                 plugin=plugin,
                 user=owner,
                 source=git_source,
@@ -319,6 +323,6 @@ def test_direct_submission_defers_version_to_precheck_and_reuses_same_zip(
                 ),
             )
         )
-        git_artifact = asyncio.run(repository.get_artifact(git_submitted["id"]))
+        git_artifact = client.portal.call(repository.get_artifact, git_submitted["id"])
         git_snapshot = git_artifact["submitted_by_snapshot"]["review_snapshot"]
         assert git_snapshot["observed_version"] is None

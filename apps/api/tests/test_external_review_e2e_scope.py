@@ -14,7 +14,6 @@ from app.artifacts.external_review_contract import CheckId, ReviewReport
 from app.artifacts.models import JobType
 from external_review_peer import build_outcome_report
 from test_external_review_e2e_protocol import (
-    HAS_PG_AND_REDIS,
     _compatible_policy_payload,
     _wall_ts,
     open_e2e_harness,
@@ -24,10 +23,7 @@ from test_external_review_e2e_storage_publish import (
     _manual_approve_and_publish,
 )
 
-pytestmark = pytest.mark.skipif(
-    not HAS_PG_AND_REDIS,
-    reason="Set ASTRBOT_TEST_DATABASE_URL and ASTRBOT_TEST_REDIS_URL to run E2E tests",
-)
+pytestmark = pytest.mark.integration
 
 _TRUNCATED_V2 = "".join(f"x_{index} = {index}\n" for index in range(5100))
 

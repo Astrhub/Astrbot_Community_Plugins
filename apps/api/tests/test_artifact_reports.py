@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 
+import pytest
+
 from app.artifacts.schemas import (
     ArtifactDetailResponse,
     PublicReviewDecision,
@@ -15,6 +17,8 @@ from app.artifacts.service import (
     public_review_finding,
     public_review_run,
 )
+
+pytestmark = pytest.mark.unit
 
 
 def test_public_report_projections_are_allowlists_and_strip_nested_private_data() -> None:

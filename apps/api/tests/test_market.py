@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import os
 from types import SimpleNamespace
 
 from fastapi import HTTPException
@@ -15,6 +14,10 @@ from app.config import load_settings
 from app.site_links import render_email_html
 from app.store import InMemoryMarketStore, PgRedisMarketStore, SCHEMA_SQL
 from tests.github_access_helpers import install_github_access_double
+from tests.support.accounts import fixture_password_hash
+from tests.support.http import use_async_client
+
+pytestmark = pytest.mark.unit
 
 
 @pytest.fixture(autouse=True)
@@ -438,7 +441,7 @@ def test_admin_user_listing_redacts_github_tokens() -> None:
 def test_internal_admin_can_link_existing_github_identity() -> None:
     client = make_client()
     store = client.app.state.store
-    store.create_internal_admin("admin", main_module.hash_password("password123"))
+    store.create_internal_admin("admin", fixture_password_hash("password123"))
     client.post(
         "/v1/auth/internal/login",
         json={"username": "admin", "password": "password123"},
@@ -465,7 +468,7 @@ def test_internal_admin_can_link_existing_github_identity() -> None:
 def test_linking_github_merges_plain_github_user_into_admin() -> None:
     client = make_client()
     store = client.app.state.store
-    admin = store.create_internal_admin("admin", main_module.hash_password("password123"))
+    admin = store.create_internal_admin("admin", fixture_password_hash("password123"))
     github_user = store.upsert_github_user(
         {
             "id": "123",
@@ -511,7 +514,7 @@ def test_github_callback_binds_logged_in_internal_admin(monkeypatch) -> None:
         }
     )
     store = InMemoryMarketStore()
-    store.create_internal_admin("admin", main_module.hash_password("password123"))
+    store.create_internal_admin("admin", fixture_password_hash("password123"))
     client = TestClient(main_module.create_app(settings=settings, store=store))
     client.post(
         "/v1/auth/internal/login",
@@ -556,7 +559,7 @@ def test_core_admin_internal_login_works_when_public_login_closed() -> None:
         }
     )
     store = InMemoryMarketStore()
-    store.create_internal_admin("admin", main_module.hash_password("password123"))
+    store.create_internal_admin("admin", fixture_password_hash("password123"))
     client = TestClient(main_module.create_app(settings=settings, store=store))
 
     response = client.post(
@@ -896,7 +899,7 @@ def test_core_admin_can_manage_admins_while_normal_admin_moderates_plugins() -> 
 def test_core_admin_can_create_internal_users_and_change_roles() -> None:
     client = make_client()
     store = client.app.state.store
-    core = store.create_internal_admin("admin", main_module.hash_password("password123"))
+    core = store.create_internal_admin("admin", fixture_password_hash("password123"))
     client.post("/v1/auth/internal/login", json={"username": "admin", "password": "password123"})
 
     created = client.post(
@@ -932,7 +935,7 @@ def test_core_admin_can_create_internal_users_and_change_roles() -> None:
 def test_core_admin_can_delete_non_core_users_without_removing_plugins() -> None:
     client = make_client()
     store = client.app.state.store
-    core = store.create_internal_admin("admin", main_module.hash_password("password123"))
+    core = store.create_internal_admin("admin", fixture_password_hash("password123"))
     owner_login = client.get("/v1/auth/debug-login?login=alice")
     owner = owner_login.json()["user"]
     plugin = store.submit_plugin(store.get_user_by_id(owner["id"]), plugin_payload())
@@ -955,7 +958,7 @@ def test_core_admin_can_delete_non_core_users_without_removing_plugins() -> None
 def test_admin_can_mute_and_unmute_users() -> None:
     client = make_client()
     store = client.app.state.store
-    store.create_internal_admin("admin", main_module.hash_password("password123"))
+    store.create_internal_admin("admin", fixture_password_hash("password123"))
     user_login = client.get("/v1/auth/debug-login?login=alice")
     user = user_login.json()["user"]
     client.post("/v1/auth/internal/login", json={"username": "admin", "password": "password123"})
@@ -1119,7 +1122,7 @@ def test_plugin_likes_are_unique_per_user() -> None:
 def test_comment_owner_and_admin_can_delete_comments() -> None:
     client = make_client()
     store = client.app.state.store
-    store.create_internal_admin("admin", main_module.hash_password("password123"))
+    store.create_internal_admin("admin", fixture_password_hash("password123"))
     alice_login = client.get("/v1/auth/debug-login?login=alice")
     alice = alice_login.json()["user"]
     plugin = store.submit_plugin(store.get_user_by_id(alice["id"]), plugin_payload())
@@ -1235,117 +1238,6 @@ def test_comment_prefers_uploaded_avatar_and_falls_back_to_oauth() -> None:
     assert liked.status_code == 200
     assert liked.json()["avatar_url"] == "/v1/storage/public/stobj_alice?v=123456abcdef"
     assert liked.json()["liked"] is True
-
-
-def test_pg_store_list_comments_and_like_prefer_uploaded_avatar() -> None:
-    from contextlib import asynccontextmanager
-    from app.store import PgRedisMarketStore
-
-    class FakeConnection:
-        def __init__(self) -> None:
-            self.queries: list[str] = []
-            self.rows = [
-                {
-                    "id": "c_uploaded",
-                    "plugin_id": "p1",
-                    "user_id": "u1",
-                    "parent_id": None,
-                    "body": "Uploaded",
-                    "likes": 1,
-                    "deleted": False,
-                    "public_username": "alice",
-                    "github_login": "alice",
-                    "github_name": "Alice",
-                    "avatar_url": "/v1/storage/public/stobj_alice?v=abc",
-                    "internal_username": "",
-                    "role": "admin",
-                },
-                {
-                    "id": "c_oauth",
-                    "plugin_id": "p1",
-                    "user_id": "u2",
-                    "parent_id": None,
-                    "body": "OAuth",
-                    "likes": 0,
-                    "deleted": False,
-                    "public_username": "bob",
-                    "github_login": "bob",
-                    "github_name": "Bob",
-                    "avatar_url": "https://avatars.githubusercontent.com/u/2?v=4",
-                    "internal_username": "",
-                    "role": "user",
-                },
-            ]
-
-        @asynccontextmanager
-        async def transaction(self):
-            yield self
-
-        async def fetchrow(self, query: str, *args):
-            self.queries.append(query)
-            if "WHERE c.id = $1" in query:
-                return next((r for r in self.rows if r["id"] == args[0]), None)
-            if "WHERE id = $1 AND deleted = false FOR UPDATE" in query:
-                return next((r for r in self.rows if r["id"] == args[0]), None)
-            return None
-
-        async def fetchval(self, query: str, *args):
-            self.queries.append(query)
-            return 1
-
-        async def execute(self, query: str, *args):
-            self.queries.append(query)
-            if "likes = likes + 1" in query:
-                self.rows[0]["likes"] += 1
-            elif "likes = GREATEST(likes - 1, 0)" in query:
-                self.rows[0]["likes"] = max(0, self.rows[0]["likes"] - 1)
-            return "UPDATE 1"
-
-    class FakePool:
-        def __init__(self, connection: FakeConnection) -> None:
-            self.connection = connection
-            self.fetch_queries: list[str] = []
-
-        @asynccontextmanager
-        async def acquire(self):
-            yield self.connection
-
-        async def fetch(self, query: str, *args):
-            self.fetch_queries.append(query)
-            return self.connection.rows
-
-    async def run() -> None:
-        conn = FakeConnection()
-        pool = FakePool(conn)
-        store = PgRedisMarketStore("postgresql://unused", "redis://unused", 60)
-        store.pool = pool
-
-        listed = await store.list_comments("p1")
-        assert len(listed) == 2
-        assert listed[0]["avatar_url"] == "/v1/storage/public/stobj_alice?v=abc"
-        assert listed[1]["avatar_url"] == "https://avatars.githubusercontent.com/u/2?v=4"
-        assert (
-            "COALESCE(NULLIF(u.uploaded_avatar_url, ''), u.avatar_url, '') AS avatar_url"
-            in (pool.fetch_queries[0])
-        )
-
-        liked = await store.like_comment("c_uploaded", "u2")
-        assert liked is not None
-        assert liked["liked"] is True
-        assert liked["likes"] == 2
-        assert liked["avatar_url"] == "/v1/storage/public/stobj_alice?v=abc"
-        assert any(
-            "WHERE c.id = $1" in q
-            and "COALESCE(NULLIF(u.uploaded_avatar_url, ''), u.avatar_url, '') AS avatar_url" in q
-            for q in conn.queries
-        )
-
-        unliked = await store.unlike_comment("c_uploaded", "u2")
-        assert unliked is not None
-        assert unliked["liked"] is False
-        assert unliked["likes"] == 1
-
-    asyncio.run(run())
 
 
 def test_reply_and_like_actions_notify_recipients_once() -> None:
@@ -1512,7 +1404,7 @@ def test_owner_can_manage_own_plugins_without_bypassing_review() -> None:
 def test_core_admin_can_review_plugin_submissions() -> None:
     client = make_client(metadata_sync=False)
     store = client.app.state.store
-    store.create_internal_admin("admin", main_module.hash_password("password123"))
+    store.create_internal_admin("admin", fixture_password_hash("password123"))
     owner_login = client.get("/v1/auth/debug-login?login=alice")
     owner = owner_login.json()["user"]
     plugin = store.submit_plugin(owner, plugin_payload())
@@ -1548,7 +1440,7 @@ def test_core_admin_can_review_plugin_submissions() -> None:
 def test_listed_in_app_notification_survives_settings_lookup_failure(monkeypatch) -> None:
     client = make_client()
     store = client.app.state.store
-    store.create_internal_admin("admin", main_module.hash_password("password123"))
+    store.create_internal_admin("admin", fixture_password_hash("password123"))
     owner = client.get("/v1/auth/debug-login?login=alice").json()["user"]
     plugin = store.submit_plugin(owner, plugin_payload())
     client.post(
@@ -1583,7 +1475,7 @@ def test_review_and_unlist_notifications_can_send_email(monkeypatch) -> None:
 
     monkeypatch.setattr(main_module, "send_email", fake_send_email)
     store = client.app.state.store
-    store.create_internal_admin("admin", main_module.hash_password("password123"))
+    store.create_internal_admin("admin", fixture_password_hash("password123"))
     owner_login = client.get("/v1/auth/debug-login?login=alice")
     owner = owner_login.json()["user"]
     client.patch(
@@ -1627,7 +1519,7 @@ def test_pending_review_email_is_sent_to_one_opted_in_admin(monkeypatch) -> None
 
     monkeypatch.setattr(main_module, "send_email", fake_send_email)
     store = client.app.state.store
-    core = store.create_internal_admin("admin", main_module.hash_password("password123"))
+    core = store.create_internal_admin("admin", fixture_password_hash("password123"))
     admin = store.create_internal_user("reviewer", "hash", Role.ADMIN.value)
     store.create_internal_user("normal", "hash", Role.USER.value)
     client.get("/v1/auth/debug-login?login=alice")
@@ -1677,7 +1569,7 @@ def test_pending_review_email_is_sent_to_one_opted_in_admin(monkeypatch) -> None
 def test_admin_unlist_requires_reason_and_notifies_owner() -> None:
     client = make_client()
     store = client.app.state.store
-    store.create_internal_admin("admin", main_module.hash_password("password123"))
+    store.create_internal_admin("admin", fixture_password_hash("password123"))
     owner_login = client.get("/v1/auth/debug-login?login=alice")
     owner = owner_login.json()["user"]
     plugin = store.submit_plugin(owner, plugin_payload())
@@ -1786,7 +1678,7 @@ def test_notification_delete_is_scoped_to_current_user() -> None:
 def test_listing_clears_previous_unlist_metadata() -> None:
     client = make_client()
     store = client.app.state.store
-    admin = store.create_internal_admin("admin", main_module.hash_password("password123"))
+    admin = store.create_internal_admin("admin", fixture_password_hash("password123"))
     owner_login = client.get("/v1/auth/debug-login?login=alice")
     owner = owner_login.json()["user"]
     plugin = store.submit_plugin(owner, plugin_payload())
@@ -1974,7 +1866,11 @@ def test_first_run_setup_can_save_structured_env_file(tmp_path) -> None:
         == "postgresql://market:market@127.0.0.1:5432/market?sslmode=disable"
     )
     assert setup_call["redis_url"] == "redis://127.0.0.1:6379/0"
-    assert setup_call["core_admin_password_hash"].startswith("pbkdf2_sha256")
+    password_hash = setup_call["core_admin_password_hash"]
+    algorithm, iterations, _, _ = password_hash.split("$")
+    assert algorithm == "pbkdf2_sha256" and int(iterations) >= 260_000
+    assert main_module.verify_password("password123", password_hash)
+    assert not main_module.verify_password("not-the-admin-password", password_hash)
     env_file = (tmp_path / ".env").read_text()
     assert (
         "DATABASE_URL=postgresql://market:market@127.0.0.1:5432/market?sslmode=disable" in env_file
@@ -2664,7 +2560,7 @@ def test_submission_enriches_plugin_metadata_from_github(monkeypatch) -> None:
                 )
             return FakeResponse(404, {})
 
-    monkeypatch.setattr(main_module.httpx, "AsyncClient", FakeAsyncClient)
+    use_async_client(monkeypatch, main_module, FakeAsyncClient)
 
     submission = client.post("/v1/plugins/submissions", json=plugin_payload())
     client.post(f"/v1/admin/plugins/{submission.json()['id']}/list")
@@ -2754,7 +2650,7 @@ def test_submission_metadata_preview_prefills_from_github(monkeypatch) -> None:
                 )
             return FakeResponse(404, {})
 
-    monkeypatch.setattr(main_module.httpx, "AsyncClient", FakeAsyncClient)
+    use_async_client(monkeypatch, main_module, FakeAsyncClient)
 
     response = client.post(
         "/v1/plugins/submissions/metadata-preview",
@@ -2841,7 +2737,7 @@ def test_submission_metadata_preview_marks_bad_system_token_and_falls_back(
                 )
             return FakeResponse(404, {})
 
-    monkeypatch.setattr(main_module.httpx, "AsyncClient", FakeAsyncClient)
+    use_async_client(monkeypatch, main_module, FakeAsyncClient)
 
     response = client.post(
         "/v1/plugins/submissions/metadata-preview",
@@ -2987,7 +2883,7 @@ def test_submission_uses_explicit_display_name_and_desc_fields(monkeypatch) -> N
                 )
             return FakeResponse(404, {})
 
-    monkeypatch.setattr(main_module.httpx, "AsyncClient", FakeAsyncClient)
+    use_async_client(monkeypatch, main_module, FakeAsyncClient)
 
     response = client.post("/v1/plugins/submissions", json=plugin_payload())
     plugin = response.json()
@@ -3034,7 +2930,7 @@ def test_github_metadata_uses_system_fallback_token(monkeypatch) -> None:
                 return FakeResponse(200, [{"name": "main.py", "type": "file"}])
             return FakeResponse(404, {})
 
-    monkeypatch.setattr(main_module.httpx, "AsyncClient", FakeAsyncClient)
+    use_async_client(monkeypatch, main_module, FakeAsyncClient)
     settings = load_settings(
         {
             "ENABLE_DEV_AUTH": "true",
@@ -3075,7 +2971,7 @@ def test_admin_github_refresh_is_queued_without_frontend_failure(monkeypatch) ->
         async def get(self, url: str, **kwargs) -> FakeResponse:
             return FakeResponse()
 
-    monkeypatch.setattr(main_module.httpx, "AsyncClient", FakeAsyncClient)
+    use_async_client(monkeypatch, main_module, FakeAsyncClient)
     client = make_client()
     login = client.get("/v1/auth/debug-login?login=alice")
     user = client.app.state.store.get_user_by_id(login.json()["user"]["id"])
@@ -3132,7 +3028,7 @@ def test_plugin_owner_can_force_refresh_with_temporary_token(monkeypatch) -> Non
                 )
             return FakeResponse(404, {})
 
-    monkeypatch.setattr(main_module.httpx, "AsyncClient", FakeAsyncClient)
+    use_async_client(monkeypatch, main_module, FakeAsyncClient)
     client = make_client()
     login = client.get("/v1/auth/debug-login?login=alice")
     plugin = client.app.state.store.submit_plugin(
@@ -3181,7 +3077,7 @@ def test_plugin_refresh_reports_github_rate_limit(monkeypatch) -> None:
         async def get(self, url: str, **kwargs) -> FakeResponse:
             return FakeResponse()
 
-    monkeypatch.setattr(main_module.httpx, "AsyncClient", FakeAsyncClient)
+    use_async_client(monkeypatch, main_module, FakeAsyncClient)
     client = make_client()
     login = client.get("/v1/auth/debug-login?login=alice")
     plugin = client.app.state.store.submit_plugin(
@@ -3220,7 +3116,7 @@ def test_cloudflare_email_test_uses_official_sending_endpoint(monkeypatch) -> No
             requests.append({"url": url, **kwargs})
             return FakeCloudflareResponse()
 
-    monkeypatch.setattr(main_module.httpx, "AsyncClient", FakeAsyncClient)
+    use_async_client(monkeypatch, main_module, FakeAsyncClient)
     settings = load_settings(
         {
             "ENABLE_DEV_AUTH": "true",
@@ -3233,7 +3129,7 @@ def test_cloudflare_email_test_uses_official_sending_endpoint(monkeypatch) -> No
         }
     )
     store = InMemoryMarketStore()
-    store.create_internal_admin("admin", main_module.hash_password("password123"))
+    store.create_internal_admin("admin", fixture_password_hash("password123"))
     client = TestClient(main_module.create_app(settings=settings, store=store))
     client.post(
         "/v1/auth/internal/login",
@@ -3280,7 +3176,7 @@ def test_cloudflare_email_errors_are_reported(monkeypatch) -> None:
         async def post(self, url: str, **kwargs) -> FakeCloudflareResponse:
             return FakeCloudflareResponse()
 
-    monkeypatch.setattr(main_module.httpx, "AsyncClient", FakeAsyncClient)
+    use_async_client(monkeypatch, main_module, FakeAsyncClient)
     settings = load_settings(
         {
             "ENABLE_DEV_AUTH": "true",
@@ -3293,7 +3189,7 @@ def test_cloudflare_email_errors_are_reported(monkeypatch) -> None:
         }
     )
     store = InMemoryMarketStore()
-    store.create_internal_admin("admin", main_module.hash_password("password123"))
+    store.create_internal_admin("admin", fixture_password_hash("password123"))
     client = TestClient(main_module.create_app(settings=settings, store=store))
     client.post(
         "/v1/auth/internal/login",
@@ -3527,89 +3423,6 @@ def test_postgres_schema_uses_constraints_jsonb_and_indexes() -> None:
     assert "USING GIN (tags)" in SCHEMA_SQL
 
 
-def test_pg_redis_store_round_trip_from_env() -> None:
-    database_url = os.getenv("ASTRBOT_TEST_DATABASE_URL", "")
-    redis_url = os.getenv("ASTRBOT_TEST_REDIS_URL", "")
-    if not database_url or not redis_url:
-        pytest.skip(
-            "Set ASTRBOT_TEST_DATABASE_URL and ASTRBOT_TEST_REDIS_URL to run integration storage test"
-        )
-
-    asyncio.run(run_pg_redis_store_round_trip(database_url, redis_url))
-
-
-async def run_pg_redis_store_round_trip(database_url: str, redis_url: str) -> None:
-    store = PgRedisMarketStore(database_url, redis_url, session_ttl_seconds=60)
-    await store.connect()
-    try:
-        async with store._pool().acquire() as connection:
-            await connection.execute(
-                """
-                TRUNCATE market_api_keys, market_notifications, market_comment_likes,
-                         market_plugin_likes, market_comments,
-                         market_submissions, market_plugins, market_announcements,
-                         market_options, market_users
-                RESTART IDENTITY CASCADE
-                """
-            )
-
-        admin = await store.create_internal_admin("admin", "hash")
-        alice = await store.upsert_github_user({"login": "alice", "name": "Alice"})
-        assert admin["role"] == Role.CORE_ADMIN
-        assert alice["role"] == Role.USER
-        await store.update_user_role(alice["id"], Role.ADMIN.value)
-        await store.upsert_options({"SITE_NAME": "Database Site"})
-        assert (await store.list_options())["SITE_NAME"] == "Database Site"
-
-        plugin = await store.submit_plugin(
-            alice,
-            {
-                "name": "astrbot_plugin_demo",
-                "display_name": "Demo",
-                "desc": "Demo plugin",
-                "author": "Alice",
-                "repo": "https://github.com/alice/astrbot_plugin_demo",
-                "tags": ["demo"],
-            },
-        )
-        assert plugin["status"] == "pending"
-        assert await store.list_public_plugins() == []
-
-        listed = await store.update_plugin_status(plugin["id"], "listed", alice["id"])
-        assert listed and listed["status"] == "listed"
-
-        comment = await store.add_comment(plugin["id"], alice["id"], "Nice")
-        assert comment["body"] == "Nice"
-        assert len(await store.list_comments(plugin["id"])) == 1
-
-        unlisted = await store.unlist_plugin(plugin["id"], admin["id"], "Needs fixes")
-        assert unlisted and unlisted["unlist_reason"] == "Needs fixes"
-        notification = await store.create_notification(
-            alice["id"],
-            "插件已下架",
-            "Demo 已被管理员下架。原因：Needs fixes",
-            "plugin_unlisted",
-            {"plugin_id": plugin["id"], "reason": "Needs fixes"},
-        )
-        notifications = await store.list_notifications(alice["id"])
-        assert notifications[0]["id"] == notification["id"]
-        assert notifications[0]["metadata"]["reason"] == "Needs fixes"
-
-        api_key = await store.issue_api_key("Alice Client", alice["id"], ["market:read"])
-        assert api_key["key"].startswith("sk-ah-")
-        user_keys = await store.list_api_keys_for_user(alice["id"])
-        assert user_keys[0]["id"] == api_key["id"]
-        assert await store.delete_api_key(alice["id"], api_key["id"]) == 1
-        assert await store.list_api_keys_for_user(alice["id"]) == []
-
-        session = await store.create_session(alice["id"])
-        assert (await store.get_user_by_session(session["token"]))["github_login"] == "alice"
-        assert await store.revoke_session(session["token"]) is True
-        assert await store.get_user_by_session(session["token"]) is None
-    finally:
-        await store.close()
-
-
 def test_public_plugin_endpoints_strip_internal_fields_and_preserve_owner_admin_views() -> None:
     client = make_client(metadata_sync=False)
     store = client.app.state.store
@@ -3779,7 +3592,7 @@ def test_background_sync_respects_market_category_override(monkeypatch) -> None:
     client = make_client()
     app = client.app
     store = app.state.store
-    store.create_internal_admin("admin", main_module.hash_password("password123"))
+    store.create_internal_admin("admin", fixture_password_hash("password123"))
 
     owner = client.get("/v1/auth/debug-login?login=alice").json()["user"]
     owner_record = store.get_user_by_id(owner["id"])

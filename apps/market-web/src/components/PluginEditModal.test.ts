@@ -67,6 +67,12 @@ function mountModal(propsOverride: Record<string, unknown> = {}) {
 }
 
 describe("PluginEditModal", () => {
+  it("shows 未知 when the plugin version is missing", () => {
+    const wrapper = mountModal({ plugin: { ...plugin, version: "" } });
+    expect(wrapper.get(".modal-sub").text()).toContain("未知");
+    wrapper.unmount();
+  });
+
   it("emits CDN toggle and waits for confirmed server state without clobbering unsaved draft", async () => {
     const wrapper = mountModal();
     const displayInput = wrapper.get("input#edit-display-name-demo");

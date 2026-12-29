@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import pytest
 from fastapi.testclient import TestClient
 
-from app.auth import hash_password
 from app.main import create_app
 from app.store import InMemoryMarketStore
+from tests.support.accounts import fixture_password_hash
+
+pytestmark = pytest.mark.unit
 
 
 def _client_with_store() -> tuple[TestClient, InMemoryMarketStore]:
     store = InMemoryMarketStore()
-    store.create_internal_admin("coreadmin", hash_password("testpass123"))
-    store.create_internal_user("regularuser", hash_password("userpass123"), "user")
-    dev_user = store.create_internal_user("devuser", hash_password("devpass123"), "user")
+    store.create_internal_admin("coreadmin", fixture_password_hash("testpass123"))
+    store.create_internal_user("regularuser", fixture_password_hash("userpass123"), "user")
+    dev_user = store.create_internal_user("devuser", fixture_password_hash("devpass123"), "user")
     store.upsert_oauth_identity(
         user_id=dev_user["id"],
         provider="github",
@@ -21,7 +24,7 @@ def _client_with_store() -> tuple[TestClient, InMemoryMarketStore]:
         provider_user_id="9001",
         provider_login="devuser_gh",
     )
-    store.create_internal_user("adminuser", hash_password("adminpass123"), "admin")
+    store.create_internal_user("adminuser", fixture_password_hash("adminpass123"), "admin")
     app = create_app(store=store)
     return TestClient(app, follow_redirects=False), store
 

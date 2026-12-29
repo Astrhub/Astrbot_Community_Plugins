@@ -7,7 +7,6 @@ import hashlib
 import json
 import logging
 import asyncio
-import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -41,15 +40,7 @@ from test_external_review_e2e_queue_routing import (
     _auto_approve_policy_payload,
 )
 
-HAS_PG_AND_REDIS = bool(
-    os.getenv("ASTRBOT_TEST_DATABASE_URL", "").strip()
-    and os.getenv("ASTRBOT_TEST_REDIS_URL", "").strip()
-)
-
-pytestmark = pytest.mark.skipif(
-    not HAS_PG_AND_REDIS,
-    reason="Set ASTRBOT_TEST_DATABASE_URL and ASTRBOT_TEST_REDIS_URL to run E2E tests",
-)
+pytestmark = pytest.mark.integration
 
 
 def _policy_payload(

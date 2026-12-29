@@ -1,9 +1,12 @@
+import pytest
 from fastapi.testclient import TestClient
 
 from app.config import load_settings
 from app.git_sources.routes import normalize_oauth_return_path
 from app.main import create_app
 from app.store import InMemoryMarketStore
+
+pytestmark = pytest.mark.unit
 
 
 def register_plugin(store, user, name):

@@ -19,6 +19,8 @@ from test_artifact_orchestration import (
     _review_fixture,
 )
 
+pytestmark = pytest.mark.unit
+
 CUR_SHA, CUR_TREE, CUR_SIZE = "3" * 64, "4" * 64, 1234
 BASE_SHA, BASE_TREE, BASE_SIZE = "1" * 64, "2" * 64, 1000
 FILE_SHA = "c" * 64

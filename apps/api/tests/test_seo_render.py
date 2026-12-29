@@ -12,7 +12,6 @@ from fastapi.testclient import TestClient
 
 
 import app.main as main_module
-from app.auth import hash_password
 from app.config import load_settings
 from app.seo_render import (
     EXTERNAL_SITEMAPS,
@@ -31,6 +30,9 @@ from app.seo_render import (
     safe_external_http_url,
 )
 from app.store import InMemoryMarketStore
+from tests.support.accounts import fixture_password_hash
+
+pytestmark = pytest.mark.unit
 
 TEMPLATE_HTML = """<!doctype html>
 <html lang="zh-CN">
@@ -120,7 +122,7 @@ def test_public_private_and_error_route_seo_matrix(tmp_path: Path, monkeypatch: 
     empty_author = store.create_email_user(
         username="empty_dev",
         email="empty@example.com",
-        password_hash=hash_password("password123"),
+        password_hash=fixture_password_hash("password123"),
     )
     assert empty_author["public_username"] == "empty_dev"
 
@@ -465,14 +467,14 @@ def test_dynamic_sitemap_only_lists_authors_with_listed_plugins_and_invalidates_
     store = InMemoryMarketStore()
     admin = store.create_internal_user(
         username="coreadmin",
-        password_hash=hash_password("password123"),
+        password_hash=fixture_password_hash("password123"),
         role="core_admin",
     )
     author = store.upsert_github_user({"id": "301", "login": "Alice"})
     store.create_email_user(
         username="empty_user",
         email="empty@example.com",
-        password_hash=hash_password("password123"),
+        password_hash=fixture_password_hash("password123"),
     )
     plugin = store.register_plugin(
         author,
@@ -625,7 +627,7 @@ def test_malformed_urls_fallback_and_return_400_without_500(
     store = InMemoryMarketStore()
     store.create_internal_user(
         username="coreadmin",
-        password_hash=hash_password("password123"),
+        password_hash=fixture_password_hash("password123"),
         role="core_admin",
     )
     author = store.upsert_github_user({"id": "401", "login": "SafeAuthor", "name": "Safe Author"})
@@ -703,7 +705,7 @@ def test_persisted_config_failure_falls_back_to_env_settings(
     store = FailingOptionsStore()
     store.create_internal_user(
         username="coreadmin",
-        password_hash=hash_password("password123"),
+        password_hash=fixture_password_hash("password123"),
         role="core_admin",
     )
     author = store.upsert_github_user({"id": "501", "login": "EnvAuthor"})
@@ -803,7 +805,7 @@ def test_concurrent_invalidation_prevents_stale_sitemap_cache_write(
         store = CoordinatedStore()
         store.create_internal_user(
             username="coreadmin",
-            password_hash=hash_password("password123"),
+            password_hash=fixture_password_hash("password123"),
             role="core_admin",
         )
         author = store.upsert_github_user({"id": "601", "login": "RaceAuthor"})
@@ -879,7 +881,7 @@ def test_author_page_and_api_include_legacy_github_login_plugins_without_duplica
     other = store.create_email_user(
         username="other_user",
         email="other@example.com",
-        password_hash=hash_password("password123"),
+        password_hash=fixture_password_hash("password123"),
     )
 
     canonical_plugin = store.register_plugin(

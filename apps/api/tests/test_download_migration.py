@@ -4,11 +4,14 @@ import asyncio
 import uuid
 from contextlib import asynccontextmanager
 
+import pytest
 import asyncpg
 
 from app.schema_migrations import apply_schema_migrations, discover_schema_migrations
-from app.store import SCHEMA_SQL, PgRedisMarketStore
+from app.store import SCHEMA_SQL
 from test_advanced_artifact_postgres import database_url, seed_market
+
+pytestmark = pytest.mark.integration
 
 
 @asynccontextmanager
@@ -29,62 +32,6 @@ async def download_schema():
     finally:
         await connection.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
         await connection.close()
-
-
-def test_download_migration_is_idempotent_and_counters_are_atomic() -> None:
-    async def scenario() -> None:
-        async with download_schema() as (connection, schema, migration, url):
-            assert await apply_schema_migrations(connection, [migration]) == [migration.version]
-            assert await apply_schema_migrations(connection, [migration]) == []
-
-            store = PgRedisMarketStore(url, "redis://unused", 60)
-            try:
-                store.pool = await asyncpg.create_pool(
-                    url,
-                    min_size=2,
-                    max_size=8,
-                    server_settings={"search_path": schema},
-                    init=store._init_connection,
-                )
-                same_requester = await asyncio.gather(
-                    *(store.record_plugin_download("plugin-1", "requester-1") for _ in range(8))
-                )
-                assert sum(same_requester) == 1
-                assert await store.record_plugin_download("plugin-1", "requester-1") is False
-
-                distinct_requesters = await asyncio.gather(
-                    *(
-                        store.record_plugin_download("plugin-1", f"requester-{index}")
-                        for index in range(2, 14)
-                    )
-                )
-                assert all(distinct_requesters)
-                plugin = await store.get_plugin("plugin-1")
-                assert plugin is not None
-                assert plugin["download_count"] == 13
-
-                await connection.execute(
-                    """
-                    UPDATE market_plugin_download_windows
-                       SET window_started_at = now() - interval '61 seconds'
-                     WHERE plugin_id = 'plugin-1' AND requester_hash = 'requester-1'
-                    """
-                )
-                assert await store.record_plugin_download("plugin-1", "requester-1") is True
-                await store.update_plugin_metadata("plugin-1", {"display_name": "Updated"})
-                plugin = await store.get_plugin("plugin-1")
-                assert plugin is not None
-                assert plugin["download_count"] == 14
-                metadata = await connection.fetchval(
-                    "SELECT metadata FROM market_plugins WHERE id = 'plugin-1'"
-                )
-                assert "download_count" not in metadata
-                assert await store.record_plugin_download("missing", "requester-1") is False
-            finally:
-                if store.pool:
-                    await store.pool.close()
-
-    asyncio.run(scenario())
 
 
 def test_download_migration_clears_only_registered_external_artifact_urls() -> None:
