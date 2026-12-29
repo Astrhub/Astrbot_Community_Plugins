@@ -10,12 +10,15 @@ from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 
 import asyncpg
 import httpx
 import pytest
 
+from fastapi import FastAPI
 from app.artifacts.archive import ArchivePrechecker
 from app.artifacts.github_source import GithubSourceClient, ResolvedGithubSource
 from app.artifacts.jobs import ArtifactJobRunner
@@ -25,7 +28,7 @@ from app.artifacts.repository import PgArtifactRepository
 from app.artifacts.service import ArtifactService, ArtifactServiceError
 from app.artifacts.storage import LocalArtifactStorage, build_quarantine_key
 from app.artifacts.author_rereview_store import quota_retry_after
-from app.config import load_settings
+from app.config import Settings, load_settings
 from app.git_sources.credentials import CredentialStore
 from app.git_sources.models import OAuthTokenSet
 from app.git_sources.registry import get_provider_adapter
@@ -42,7 +45,7 @@ pytestmark = pytest.mark.integration
 class Upstream:
     """Serve provider HTTP responses without substituting the permission or source resolvers."""
 
-    def __init__(self, name, provider, number):
+    def __init__(self, name: str, provider: str, number: int) -> None:
         self.name = name
         self.provider = provider
         self.repo = f"https://{provider}.com/alice/{name}"
@@ -50,11 +53,18 @@ class Upstream:
         self.head = "a" * 40
         self.owner_id = 100
         self.downloads = 0
-        self.requests = []
-        self.on_download = None
+        self.requests: list[str] = []
+        self.on_download: Callable[[], Awaitable[None]] | None = None
         self.archive = self.zip("v1.0.0")
 
-    def zip(self, version, *, source="VALUE = 1\n", comment=b"", wrapped=True):
+    def zip(
+        self,
+        version: str,
+        *,
+        source: str = "VALUE = 1\n",
+        comment: bytes = b"",
+        wrapped: bool = True,
+    ) -> bytes:
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w") as archive:
             for filename, contents in {
@@ -67,7 +77,7 @@ class Upstream:
             archive.comment = comment
         return buf.getvalue()
 
-    async def respond(self, request):
+    async def respond(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
         self.requests.append(path)
         if path.endswith(self.name):
@@ -101,15 +111,47 @@ class Upstream:
 
 
 class Market:
+    db: asyncpg.Connection
+    store: PgRedisMarketStore
+    settings: Settings
+    sessions: dict[str, str]
+    origins: dict[str, Upstream]
+    repo: PgArtifactRepository
+    storage: LocalArtifactStorage
+    checker: ArchivePrechecker
+    app: FastAPI
+    client: httpx.AsyncClient
+    service: ArtifactService
+
+    async def require_artifact(self, artifact_id: str) -> dict[str, Any]:
+        artifact = await self.repo.get_artifact(artifact_id)
+        assert artifact is not None
+        return artifact
+
+    async def require_artifact_by_sha(self, plugin_id: str, archive_sha256: str) -> dict[str, Any]:
+        artifact = await self.repo.get_artifact_by_sha(plugin_id, archive_sha256)
+        assert artifact is not None
+        return artifact
+
+    async def require_plugin(self, plugin_id: str) -> dict[str, Any]:
+        plugin = await self.store.get_plugin(plugin_id)
+        assert plugin is not None
+        return plugin
+
+    async def require_user(self, user_id: str) -> dict[str, Any]:
+        user = await self.store.get_user_by_id(user_id)
+        assert user is not None
+        return user
+
     async def add(
         self,
-        provider="github",
+        provider: str = "github",
         *,
-        bind=True,
+        bind: bool = True,
         source_type: str | None = None,
         source_ref: str | None = None,
         source_commit_sha: str | None = None,
-    ):
+    ) -> tuple[Upstream, str]:
         number = len(self.origins) + 20
         name = f"astrbot_plugin_source_{number}"
         origin = Upstream(name, provider, number)
@@ -190,7 +232,15 @@ class Market:
         )
         return origin, old_id
 
-    async def call(self, artifact, *, key=None, actor="owner-1", extra=None, query=""):
+    async def call(
+        self,
+        artifact: str,
+        *,
+        key: uuid.UUID | None = None,
+        actor: str | None = "owner-1",
+        extra: Mapping[str, object] | None = None,
+        query: str = "",
+    ) -> httpx.Response:
         headers = (
             {"cookie": f"{self.settings.session_cookie_name}={self.sessions[actor]}"}
             if actor
@@ -202,7 +252,7 @@ class Market:
             json={"idempotency_key": str(key or uuid.uuid4()), **(extra or {})},
         )
 
-    async def transport(self, request):
+    async def transport(self, request: httpx.Request) -> httpx.Response:
         for segment in request.url.path.split("/"):
             if segment in self.origins:
                 return await self.origins[segment].respond(request)
@@ -210,7 +260,7 @@ class Market:
 
 
 @asynccontextmanager
-async def market(root: Path):
+async def market(root: Path) -> AsyncIterator[Market]:
     m = Market()
     async with (
         isolated_database() as url,
@@ -371,8 +421,8 @@ def test_default_branch_zip_replaces_only_the_target(
                 result["normalized_version"] == version[1:]
                 and result["source_commit_sha"] == origin.head
             )
-            candidate = await m.repo.get_artifact(result["artifact_id"])
-            plugin = await m.store.get_plugin(candidate["plugin_id"])
+            candidate = await m.require_artifact(result["artifact_id"])
+            plugin = await m.require_plugin(candidate["plugin_id"])
             assert (
                 plugin["repo_version"] == plugin["version"] == version
                 and plugin["status"] == "pending"
@@ -380,6 +430,7 @@ def test_default_branch_zip_replaces_only_the_target(
             subscription = await m.db.fetchrow(
                 "SELECT * FROM plugin_cdn_subscriptions WHERE plugin_id=$1", candidate["plugin_id"]
             )
+            assert subscription is not None
             assert (
                 subscription["requested_version"],
                 subscription["state"],
@@ -407,7 +458,7 @@ def test_default_branch_zip_replaces_only_the_target(
             assert candidate["review_coverage"] == {} and not await m.repo.list_review_runs(
                 candidate["id"]
             )
-            assert (await m.repo.get_artifact(old))["review_status"] == "withdrawn"
+            assert (await m.require_artifact(old))["review_status"] == "withdrawn"
             assert not await m.repo.complete_job(leased["id"], "late")
             assert not await m.repo.complete_review_run(old_run["id"], {"status": "succeeded"})
             with pytest.raises(ValueError, match="artifact_not_reviewable"):
@@ -422,7 +473,7 @@ def test_default_branch_zip_replaces_only_the_target(
                     action="manual_approve",
                     actor={"id": "reviewer-1", "role": "admin"},
                     reason="late",
-                    archive_sha256=(await m.repo.get_artifact(old))["archive_sha256"],
+                    archive_sha256=(await m.require_artifact(old))["archive_sha256"],
                     confirmed=True,
                     idempotency_key="late-approval",
                 )
@@ -447,7 +498,7 @@ def test_default_branch_zip_replaces_only_the_target(
                 poll_seconds=1,
             )
             assert await runner.run_once() == 1
-            assert (await m.repo.get_artifact(candidate["id"]))["review_status"] == "scanning"
+            assert (await m.require_artifact(candidate["id"]))["review_status"] == "scanning"
             assert (await m.repo.list_review_runs(candidate["id"]))[0]["type"] == "precheck"
 
     asyncio.run(run())
@@ -462,7 +513,7 @@ def test_same_tree_is_not_a_zip_or_commit_identity(tmp_path):
                 response = await m.call(target)
                 assert response.status_code == 202, response.text
                 assert response.json()["outcome"] == outcome
-                return await m.repo.get_artifact(response.json()["artifact_id"])
+                return await m.require_artifact(response.json()["artifact_id"])
 
             a = await submit(old, "new_candidate")
             merged = await submit(a["id"], "merged")
@@ -491,7 +542,7 @@ def test_same_tree_is_not_a_zip_or_commit_identity(tmp_path):
             )
             d = await submit(c["id"], "rescanned")
             assert d["archive_root_id"] == b["id"] and not await m.repo.list_review_runs(d["id"])
-            assert (await m.repo.get_artifact_by_sha(d["plugin_id"], d["archive_sha256"]))[
+            assert (await m.require_artifact_by_sha(d["plugin_id"], d["archive_sha256"]))[
                 "id"
             ] == b["id"]
             assert (
@@ -500,8 +551,8 @@ def test_same_tree_is_not_a_zip_or_commit_identity(tmp_path):
             )
             assert len(list(m.storage.quarantine_root.rglob("source.zip"))) == 3
             # Ordinary submissions resolve a review by provenance, not merely the shared ZIP hash.
-            plugin = await m.store.get_plugin(d["plugin_id"])
-            user = await m.store.get_user_by_id("owner-1")
+            plugin = await m.require_plugin(d["plugin_id"])
+            user = await m.require_user("owner-1")
             user["_repository_authorization"] = d["submitted_by_snapshot"][
                 "repository_authorization"
             ]
@@ -551,7 +602,7 @@ def test_inflight_collision_and_manual_approval_during_download(tmp_path):
     async def run():
         async with market(tmp_path) as m:
             origin, old = await m.add()
-            previous = await m.repo.get_artifact(old)
+            previous = await m.require_artifact(old)
             entered, release = asyncio.Event(), asyncio.Event()
 
             async def barrier():
@@ -586,7 +637,7 @@ def test_inflight_collision_and_manual_approval_during_download(tmp_path):
             assert (
                 response.status_code == 409 and response.json()["code"] == "rereview_target_changed"
             )
-            assert (await m.repo.get_artifact(old))["review_status"] == "approved"
+            assert (await m.require_artifact(old))["review_status"] == "approved"
             assert [job["type"] for job in await m.repo.list_artifact_jobs(old)] == ["publish"]
             assert len(list(m.storage.quarantine_root.rglob("source.zip"))) == 1
             assert await m.db.fetchval("SELECT state FROM author_rereview_requests") == "failed"
@@ -598,11 +649,11 @@ def test_failed_download_and_revoked_consent_preserve_target(tmp_path):
     async def run():
         async with market(tmp_path) as m:
             origin, old = await m.add()
-            before = await m.repo.get_artifact(old)
+            before = await m.require_artifact(old)
             origin.archive = b"invalid ZIP"
             failed = await m.call(old)
             assert failed.status_code == 400 and failed.json()["code"] == "invalid_zip"
-            assert await m.repo.get_artifact(old) == before
+            assert await m.require_artifact(old) == before
             origin.archive = origin.zip("v2")
 
             async def revoke():
@@ -611,7 +662,7 @@ def test_failed_download_and_revoked_consent_preserve_target(tmp_path):
             origin.on_download = revoke
             revoked = await m.call(old)
             assert revoked.status_code == 403 and revoked.json()["code"] == "git_binding_changed"
-            assert (await m.repo.get_artifact(old))["review_status"] == before["review_status"]
+            assert (await m.require_artifact(old))["review_status"] == before["review_status"]
             assert not await m.repo.list_review_decisions(old)
             assert await m.db.fetchval("SELECT count(*) FROM outbox_events") == 0
             assert len(list(m.storage.quarantine_root.rglob("source.zip"))) == 1
@@ -634,7 +685,7 @@ def test_quarantine_readback_must_match_observed_zip(tmp_path, monkeypatch):
             monkeypatch.setattr(m.storage, "download_quarantine", corrupt)
             response = await m.call(target)
             assert response.json()["code"] == "sha256_mismatch"
-            assert (await m.repo.get_artifact(target))["review_status"] == "processing_failed"
+            assert (await m.require_artifact(target))["review_status"] == "processing_failed"
             assert len(list(m.storage.quarantine_root.rglob("source.zip"))) == 1
 
     asyncio.run(run())
@@ -681,7 +732,7 @@ def test_role_oauth_input_and_published_boundaries(tmp_path):
                 origin.downloads == 0
                 and await m.db.fetchval("SELECT count(*) FROM author_rereview_requests") == 0
             )
-            assert (await m.repo.get_artifact(target))["published_key"] == "immutable.zip"
+            assert (await m.require_artifact(target))["published_key"] == "immutable.zip"
             await m.db.execute("UPDATE market_users SET role='user' WHERE id='owner-1'")
             await m.db.execute("UPDATE market_plugins SET status='unlisted'")
             await m.db.execute("UPDATE market_oauth_identities SET revoked_at=now()")
@@ -811,7 +862,7 @@ def test_transaction_failure_rolls_back_candidate_withdrawal_and_quiet_flag(tmp_
             assert await m.db.fetchval("SELECT count(*) FROM review_decisions") == 0
             assert await m.db.fetchval("SELECT count(*) FROM artifact_jobs") == 0
             assert await m.db.fetchval("SELECT state FROM author_rereview_requests") == "failed"
-            row = await m.repo.get_artifact(old)
+            row = await m.require_artifact(old)
             assert row["review_status"] == "processing_failed" and not row["quiet_review_email"]
             assert len(list(m.storage.quarantine_root.rglob("source.zip"))) == 1
 
@@ -822,7 +873,7 @@ def test_only_current_approved_publication_is_a_trusted_diff_base(tmp_path):
     async def run():
         async with market(tmp_path) as m:
             origin, old = await m.add()
-            plugin_id = (await m.repo.get_artifact(old))["plugin_id"]
+            plugin_id = (await m.require_artifact(old))["plugin_id"]
             stable_id = new_domain_id("artifact")
             data = origin.zip("v0.9.0")
             stored = await m.storage.put_quarantine(
@@ -860,11 +911,13 @@ def test_only_current_approved_publication_is_a_trusted_diff_base(tmp_path):
             origin.archive = origin.zip("v1.0.0", source="NEW = 1\n")
             response = await m.call(old)
             assert response.status_code == 202, response.text
-            candidate = await m.repo.get_artifact(response.json()["artifact_id"])
+            candidate = await m.require_artifact(response.json()["artifact_id"])
             assert candidate["base_artifact_id"] == candidate["current_artifact_id"] == stable_id
             assert candidate["supersedes_artifact_id"] == old
-            assert (await m.storage.stat_published(publication)).sha256 == stored.sha256
-            assert (await m.store.get_plugin(plugin_id))["status"] == "listed"
+            published = await m.storage.stat_published(publication)
+            assert published is not None
+            assert published.sha256 == stored.sha256
+            assert (await m.require_plugin(plugin_id))["status"] == "listed"
 
     asyncio.run(run())
 
@@ -874,16 +927,14 @@ def test_author_observation_cannot_roll_back_a_concurrent_sync(tmp_path, sync_ch
     async def run():
         async with market(tmp_path) as m:
             origin, old = await m.add()
-            plugin_id = (await m.repo.get_artifact(old))["plugin_id"]
+            plugin_id = (await m.require_artifact(old))["plugin_id"]
             origin.archive = origin.zip("v2.0.0")
 
             async def sync():
                 if sync_change == "new_observation":
-                    patch = {
-                        "github_sync_fetched_at": (
-                            await m.db.fetchval("SELECT clock_timestamp()")
-                        ).isoformat()
-                    }
+                    fetched_at = await m.db.fetchval("SELECT clock_timestamp()")
+                    assert fetched_at is not None
+                    patch = {"github_sync_fetched_at": fetched_at.isoformat()}
                 else:
                     patch = {"repo_version": "v3.0.0", "version": "v3.0.0"}
                 await m.store.update_plugin_metadata(plugin_id, patch)
@@ -899,8 +950,8 @@ def test_author_observation_cannot_roll_back_a_concurrent_sync(tmp_path, sync_ch
                 and response.json()["code"] == "rereview_observation_changed"
             )
             expected = "v3.0.0" if sync_change == "new_version" else "v1.0.0"
-            assert (await m.store.get_plugin(plugin_id))["repo_version"] == expected
-            assert (await m.repo.get_artifact(old))["review_status"] == "processing_failed"
+            assert (await m.require_plugin(plugin_id))["repo_version"] == expected
+            assert (await m.require_artifact(old))["review_status"] == "processing_failed"
             assert await m.db.fetchval("SELECT count(*) FROM artifact_jobs") == 0
 
     asyncio.run(run())
@@ -910,7 +961,7 @@ def test_author_supersedes_earlier_sync_and_links_versioned_request(tmp_path):
     async def run():
         async with market(tmp_path) as m:
             origin, old = await m.add()
-            plugin_id = (await m.repo.get_artifact(old))["plugin_id"]
+            plugin_id = (await m.require_artifact(old))["plugin_id"]
             await m.db.execute(
                 """INSERT INTO plugin_cdn_review_requests
                 (plugin_id,generation,requested_version,observed_version,artifact_id,state)
@@ -919,7 +970,9 @@ def test_author_supersedes_earlier_sync_and_links_versioned_request(tmp_path):
                 old,
             )
             origin.archive = origin.zip("v2.0.0")
-            before = (await m.db.fetchval("SELECT clock_timestamp()")).isoformat()
+            before_timestamp = await m.db.fetchval("SELECT clock_timestamp()")
+            assert before_timestamp is not None
+            before = before_timestamp.isoformat()
             response = await m.call(old)
             assert response.status_code == 202, response.text
             first = response.json()["artifact_id"]
@@ -927,7 +980,7 @@ def test_author_supersedes_earlier_sync_and_links_versioned_request(tmp_path):
                 plugin_id,
                 {"repo_version": "v1.0.0", "version": "v1.0.0", "github_sync_fetched_at": before},
             )
-            assert (await m.store.get_plugin(plugin_id))["repo_version"] == "v2.0.0"
+            assert (await m.require_plugin(plugin_id))["repo_version"] == "v2.0.0"
             origin.head = "f" * 40
             origin.archive = origin.zip("v2.0.0", source="REVISION = 2\n")
             second = await m.call(first)
@@ -965,8 +1018,8 @@ def test_upload_target_requires_explicit_mode_and_reuses_existing_quarantine(tmp
             assert result["normalized_version"] == "1.0.0"
             assert result["source_commit_sha"] == ""
 
-            old_artifact = await m.repo.get_artifact(target)
-            candidate = await m.repo.get_artifact(result["artifact_id"])
+            old_artifact = await m.require_artifact(target)
+            candidate = await m.require_artifact(result["artifact_id"])
             assert old_artifact["review_status"] == "withdrawn"
             assert candidate["source_type"] == "upload"
             assert candidate["archive_root_id"] == target
