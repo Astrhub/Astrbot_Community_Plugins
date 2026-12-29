@@ -3152,7 +3152,7 @@ def test_cloudflare_email_test_uses_official_sending_endpoint(monkeypatch) -> No
         async def post(
             self, url: str, **kwargs: Unpack[CloudflarePostOptions]
         ) -> FakeCloudflareResponse:
-            requests.append({"url": url, **kwargs})
+            requests.append(CloudflareRequest(url=url, **kwargs))
             return FakeCloudflareResponse()
 
     use_async_client(monkeypatch, main_module, FakeAsyncClient)
