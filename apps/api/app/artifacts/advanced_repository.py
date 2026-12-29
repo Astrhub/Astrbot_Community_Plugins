@@ -8,6 +8,7 @@ from typing import Any
 import math
 import asyncpg
 
+from asyncpg.pool import PoolConnectionProxy
 from .manual_review import REVIEW_JOB_TYPES
 from .models import (
     ArtifactErrorCode,
@@ -30,6 +31,8 @@ from .observability import (
     percentile_cont,
     timestamp,
 )
+
+ConnectionLike = asyncpg.Connection | PoolConnectionProxy
 
 
 _EXTERNAL_REVIEW_UPDATE_FIELDS = frozenset(
@@ -795,7 +798,7 @@ class PgAdvancedReviewRepositoryMixin:
 
     async def _validate_review_policy_record(
         self,
-        connection: asyncpg.Connection,
+        connection: ConnectionLike,
         policy_id: str,
         expected_policy_sha256: str,
         validation_summary: Mapping[str, Any] | None,
@@ -827,7 +830,7 @@ class PgAdvancedReviewRepositoryMixin:
 
     async def _transition_review_policy_state(
         self,
-        connection: asyncpg.Connection,
+        connection: ConnectionLike,
         policy_id: str,
         *,
         action: ReviewPolicyEventAction,
@@ -928,7 +931,7 @@ class PgAdvancedReviewRepositoryMixin:
 
     async def _insert_superseded_policy_event(
         self,
-        connection: asyncpg.Connection,
+        connection: ConnectionLike,
         retired: Mapping[str, Any],
         *,
         target: Mapping[str, Any],
@@ -948,7 +951,7 @@ class PgAdvancedReviewRepositoryMixin:
 
     async def _insert_review_policy_event(
         self,
-        connection: asyncpg.Connection,
+        connection: ConnectionLike,
         policy_id: str,
         payload: Mapping[str, Any],
     ) -> asyncpg.Record:
@@ -990,7 +993,7 @@ class PgAdvancedReviewRepositoryMixin:
 
     async def _insert_review_policy_notification(
         self,
-        connection: asyncpg.Connection,
+        connection: ConnectionLike,
         policy: Mapping[str, Any],
         action: ReviewPolicyEventAction,
         event: Mapping[str, Any],
@@ -2726,7 +2729,7 @@ class PgAdvancedReviewRepositoryMixin:
 
     async def _validate_diff_trees(
         self,
-        connection: asyncpg.Connection,
+        connection: ConnectionLike,
         artifact_id: str,
         base_artifact_id: str | None,
         current_tree_sha256: str,
@@ -3554,7 +3557,7 @@ class PgAdvancedReviewRepositoryMixin:
 
     @staticmethod
     async def _pg_upsert_external_dispatch_job(
-        connection: asyncpg.Connection,
+        connection: ConnectionLike,
         *,
         artifact_id: str,
         policy_version_id: str | None,
@@ -3591,7 +3594,7 @@ class PgAdvancedReviewRepositoryMixin:
 
     @staticmethod
     async def _pg_cancel_external_review_jobs(
-        connection: asyncpg.Connection,
+        connection: ConnectionLike,
         *,
         artifact_id: str,
         now_dt: datetime,
@@ -3615,7 +3618,7 @@ class PgAdvancedReviewRepositoryMixin:
 
     @staticmethod
     async def _pg_enqueue_route_review_once(
-        connection: asyncpg.Connection,
+        connection: ConnectionLike,
         *,
         artifact_id: str,
         policy_version_id: str,
@@ -3654,7 +3657,7 @@ class PgAdvancedReviewRepositoryMixin:
 
     @staticmethod
     async def _pg_persist_external_evidence(
-        connection: asyncpg.Connection,
+        connection: ConnectionLike,
         *,
         artifact_id: str,
         policy_version_id: str,
@@ -7014,7 +7017,7 @@ def _actor_name(actor: Mapping[str, Any]) -> str:
     return "core_admin"
 
 
-def _record(row: Mapping[str, Any]) -> dict[str, Any]:
+def _record(row: Mapping[str, Any] | asyncpg.Record) -> dict[str, Any]:
     return {str(key): _serialize(value) for key, value in dict(row).items()}
 
 
