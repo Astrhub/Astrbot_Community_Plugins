@@ -38,21 +38,9 @@ if [[ ! -x "$PYTHON" ]]; then
   echo "[pre-push] Python 工具环境不存在：$PYTHON" >&2
   exit 1
 fi
-python_version=$($PYTHON -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
-if [[ "$python_version" != "3.11" ]]; then
-  echo "[pre-push] basedpyright baseline requires Python 3.11, got $python_version" >&2
-  exit 1
-fi
-
-NODE_OPTIONS=${NODE_OPTIONS:---max-old-space-size=2048} \
-  "$PYTHON" -m ruff check apps/api
-NODE_OPTIONS=${NODE_OPTIONS:---max-old-space-size=2048} \
-  "$PYTHON" -m ruff format --check apps/api
-NODE_OPTIONS=${NODE_OPTIONS:---max-old-space-size=2048} \
-  "$PYTHON" -m basedpyright \
-    --project apps/api/pyrightconfig.json \
-    --pythonpath "$PYTHON" \
-    --baselinemode=lock
+NODE_OPTIONS=${NODE_OPTIONS:---max-old-space-size=2048} "$PYTHON" -m ruff check apps/api
+NODE_OPTIONS=${NODE_OPTIONS:---max-old-space-size=2048} "$PYTHON" -m ruff format --check apps/api
+"$ROOT/scripts/git-hooks/check-python-baseline-container"
 
 VP_BIN=${VP_BIN:-$(command -v vp 2>/dev/null || true)}
 VP_BIN=${VP_BIN:-$HOME/.vite-plus/bin/vp}
