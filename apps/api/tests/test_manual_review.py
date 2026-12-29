@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from typing import TypedDict
 
 import pytest
 from fastapi.testclient import TestClient
@@ -17,6 +18,21 @@ from app.config import load_settings
 from app.main import create_app
 from test_artifact_orchestration import _external_settings
 from test_artifact_repository import artifact_payload, make_repository
+
+
+class _ReviewArgs(TypedDict):
+    actor: dict[str, str]
+    reason: str
+    archive_sha256: str
+    confirmed: bool
+
+
+class _ReviewActionArgs(_ReviewArgs):
+    action: str
+
+
+class _ReviewCommand(_ReviewActionArgs):
+    idempotency_key: str
 
 
 def _compatible_policy_doc() -> dict:
@@ -108,7 +124,7 @@ def test_manual_approve_closes_external_request_and_is_atomic_and_idempotent(sta
                 "deadline_at": datetime.now(UTC) + timedelta(minutes=35),
             }
         )
-        args = dict(
+        args = _ReviewCommand(
             action="manual_approve",
             actor={"id": "admin-1", "role": "admin"},
             reason="已人工核对提交包",
@@ -119,6 +135,8 @@ def test_manual_approve_closes_external_request_and_is_atomic_and_idempotent(sta
         approved, repeated = await asyncio.gather(
             repo.review_action(aid, **args), repo.review_action(aid, **args)
         )
+        assert approved is not None
+        assert repeated is not None
         assert approved["review_status"] == repeated["review_status"] == "approved"
         assert repo.jobs[job["id"]]["status"] == "cancelled"
         closed_req = await repo.get_external_review_request(req["request_id"])
@@ -149,8 +167,10 @@ def test_manual_approve_closes_external_request_and_is_atomic_and_idempotent(sta
                     "idempotency_key": "late-scan",
                 }
             )
+        conflicting_args = args.copy()
+        conflicting_args["reason"] = "different"
         with pytest.raises(ValueError, match="idempotency_key_conflict"):
-            await repo.review_action(aid, **{**args, "reason": "different"})
+            await repo.review_action(aid, **conflicting_args)
 
     asyncio.run(scenario())
 
@@ -176,6 +196,7 @@ def test_admin_and_core_admin_may_self_approve():
                 confirmed=True,
                 idempotency_key=f"self-{role}",
             )
+            assert approved is not None
             assert approved["review_status"] == "approved"
             decision = next(iter(repo.decisions.values()))
             assert decision["reviewer_user_id"] == owner["id"]
@@ -188,16 +209,13 @@ def test_admin_and_core_admin_may_self_approve():
         aid = artifact["id"]
         await _bind_policy(repo, aid)
         repo.artifacts[aid]["review_status"] = "pending_review"
-        base = dict(
-            action="manual_approve",
-            reason="已人工核对提交包",
-            archive_sha256=artifact["archive_sha256"],
-            confirmed=True,
-        )
         with pytest.raises(ValueError, match="review_admin_required"):
             await repo.review_action(
                 aid,
-                **base,
+                action="manual_approve",
+                reason="已人工核对提交包",
+                archive_sha256=artifact["archive_sha256"],
+                confirmed=True,
                 actor={"id": owner["id"], "role": "user"},
                 idempotency_key="owner-user",
             )
@@ -211,7 +229,10 @@ def test_admin_and_core_admin_may_self_approve():
         with pytest.raises(ValueError, match="self_approval_forbidden"):
             await repo.review_action(
                 aid,
-                **base,
+                action="manual_approve",
+                reason="已人工核对提交包",
+                archive_sha256=artifact["archive_sha256"],
+                confirmed=True,
                 actor={"id": collab_admin["id"], "role": "admin"},
                 idempotency_key="collab-admin",
             )
@@ -235,7 +256,7 @@ def test_retry_rejects_active_external_request_and_incompatible_policy_and_enque
         # 1. Retired policy cannot be retried directly.
         await _bind_policy(repo, aid, _retired_policy_doc())
         repo.artifacts[aid]["review_status"] = "pending_review"
-        args = dict(
+        args = _ReviewActionArgs(
             action="retry_review",
             actor={"id": "admin-1", "role": "admin"},
             reason="重审插件包",
@@ -346,7 +367,9 @@ def test_retry_rejects_active_external_request_and_incompatible_policy_and_enque
 
         assert repo.runs[diff_old["id"]]["superseded_at"]
         assert not repo.runs[current_precheck["id"]].get("superseded_at")
-        assert (await repo.get_runtime_dispatch(dispatch["id"]))["status"] == "queued"
+        shadow_dispatch = await repo.get_runtime_dispatch(dispatch["id"])
+        assert shadow_dispatch is not None
+        assert shadow_dispatch["status"] == "queued"
         visible = await repo.list_review_runs(aid, include_shadow=True)
         assert {r["id"] for r in visible} == {current_precheck["id"], shadow["id"]}
         active_jobs = await repo.list_artifact_jobs(aid)
@@ -486,13 +509,14 @@ def test_postgres_first_release_null_and_manual_actions():
                 "UPDATE plugin_artifacts SET review_status='processing_failed' WHERE id=$1", aid
             )
             actual = await repo.get_artifact(aid)
+            assert actual is not None
             assert actual["published_version"] is None
             detail = ArtifactDetailResponse.model_validate(
                 {"artifact": public_artifact(actual), "runs": [], "findings": [], "decisions": []}
             )
             assert detail.artifact.published_version == ""
             await repo.create_review_run({"artifact_id": aid, "type": "diff", "status": "failed"})
-            args = dict(
+            args = _ReviewArgs(
                 actor={"id": "reviewer-1", "role": "admin"},
                 reason="核对完成",
                 archive_sha256=actual["archive_sha256"],
@@ -583,6 +607,7 @@ def test_postgres_first_release_null_and_manual_actions():
             approved = await repo.review_action(
                 aid, action="manual_approve", idempotency_key="approve-pg", **args
             )
+            assert approved is not None
             assert approved["review_status"] == "approved"
             closed_req = await repo.get_external_review_request("xrv_pg_manual_2")
             assert closed_req is not None
@@ -591,7 +616,9 @@ def test_postgres_first_release_null_and_manual_actions():
             assert [r["id"] for r in await repo.list_review_runs(aid, include_shadow=True)] == [
                 shadow["id"]
             ]
-            assert (await repo.get_runtime_dispatch("dispatch-shadow"))["status"] == "queued"
+            shadow_dispatch = await repo.get_runtime_dispatch("dispatch-shadow")
+            assert shadow_dispatch is not None
+            assert shadow_dispatch["status"] == "queued"
             assert (await repo.claim_runtime_dispatches("runner", 1, 60))[0][
                 "id"
             ] == "dispatch-shadow"
@@ -640,7 +667,7 @@ def test_manual_approval_rejects_invalid_commands_without_side_effects(change, c
             {**artifact_payload(plugin, owner), "tree_sha256": "b" * 64}
         )
         repo.artifacts[artifact["id"]]["review_status"] = "processing_failed"
-        args = dict(
+        args = _ReviewCommand(
             action="manual_approve",
             actor={"id": "admin", "role": "admin"},
             reason="人工检查",
@@ -648,8 +675,9 @@ def test_manual_approval_rejects_invalid_commands_without_side_effects(change, c
             confirmed=True,
             idempotency_key="invalid",
         )
+        args.update(change)
         with pytest.raises(ValueError, match=code):
-            await repo.review_action(artifact["id"], **{**args, **change})
+            await repo.review_action(artifact["id"], **args)
         assert not repo.decisions and not repo.jobs
 
     asyncio.run(scenario())
