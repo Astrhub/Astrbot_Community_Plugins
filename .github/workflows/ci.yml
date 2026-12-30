@@ -177,12 +177,12 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version: 26
           cache: npm
           cache-dependency-path: apps/market-web/package-lock.json
 
       - name: Install Vite+ CLI
-        run: npm install --global vite-plus@1.9.0
+        run: npm install --global vite-plus@1.12.0
 
       - name: Install web dependencies
         working-directory: apps/market-web
@@ -194,7 +194,7 @@ jobs:
 
       - name: Test web app
         working-directory: apps/market-web
-        run: ./node_modules/.bin/vp test --run
+        run: ./node_modules/.bin/vp test --run --no-file-parallelism
 
       - name: Build web app
         working-directory: apps/market-web
@@ -221,7 +221,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version: 26
           cache: npm
           cache-dependency-path: apps/market-web/package-lock.json
 
@@ -231,7 +231,7 @@ jobs:
       - name: Install web dependencies
         working-directory: apps/market-web
         run: |
-          npm install --global vite-plus@1.9.0
+          npm install --global vite-plus@1.12.0
           vp install --frozen-lockfile
           ./node_modules/.bin/playwright install --with-deps chromium
 

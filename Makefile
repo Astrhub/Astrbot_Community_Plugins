@@ -43,7 +43,7 @@ check-api:
 	"$(API_PYTHON)" -m ruff check .
 
 test-web:
-	cd apps/market-web && ./node_modules/.bin/vp test --run
+	cd apps/market-web && ./node_modules/.bin/vp test --run --no-file-parallelism
 
 check-web:
 	cd apps/market-web && ./node_modules/.bin/vp check

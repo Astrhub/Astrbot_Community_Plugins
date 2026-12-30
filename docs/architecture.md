@@ -341,7 +341,7 @@ create_app(settings, store)
 
 | 模块 | 技术选型 |
 | --- | --- |
-| 构建与校验 | Vite+（`vp dev` / `vp build` / `vp check` / `vp test --run`），配置见 `apps/market-web/vite.config.ts` |
+| 构建与校验 | Vite+（`vp dev` / `vp build` / `vp check` / `vp test --run --no-file-parallelism`），配置见 `apps/market-web/vite.config.ts` |
 | UI 组件 | Naive UI 2.43 与 `@vicons/ionicons5` 图标 |
 | 路由与 SEO | Vue Router 4（`createWebHistory`）、`@unhead/vue` 与后端运行时 HTML 注入（`apps/api/app/seo_render.py`） |
 | 状态管理 | Pinia 3：`stores/plugins.ts`（市场域）、`stores/auth.ts`（身份认证、会话与跨标签页同步）、`stores/site.ts`（站点配置、安装状态与系统设置）、`stores/artifacts.ts`（插件包）、`stores/reviewWorkspace.ts`（审查工作台）、`stores/reviewPolicy.ts`（策略管理） |
