@@ -3966,7 +3966,7 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
             if plugin is None:
                 return None
             if plugin.get("status") != "unlisted":
-                plugin = self.store.unlist_plugin(plugin_id, by_user_id, reason)
+                self.store.unlist_plugin(plugin_id, by_user_id, reason)
             else:
                 self.store._complete_pending_submissions(plugin_id, "unlisted")
             artifact_ids = [
