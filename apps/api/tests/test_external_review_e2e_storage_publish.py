@@ -511,7 +511,7 @@ def test_e2e_whitelist_fallback_cdn_toggle_and_orphan_quarantine_cleanup(
             # Close wl_art external review cleanly
             await _complete_external_review_clean_pass(h, wl_art["id"])
 
-            # 3. Close and reopen CDN -> cdn_generation increments, old-generation approval returns 409
+            # 3. Close and reopen CDN -> an ordinary Git artifact keeps its non-CDN publication contract
             await _complete_external_review_clean_pass(h, art_gen1["id"])
             gen1_row = await h.worker_repo.get_artifact(art_gen1["id"])
             assert gen1_row is not None and gen1_row["review_status"] == "pending_review"
@@ -549,19 +549,32 @@ def test_e2e_whitelist_fallback_cdn_toggle_and_orphan_quarantine_cleanup(
                     f"/v1/admin/artifacts/{art_gen1['id']}/review-action",
                     json={
                         "action": "manual_approve",
-                        "reason": "Stale generation approval must fail",
+                        "reason": "普通 Git 制品不继承后续 CDN 代次",
                         "archive_sha256": art_gen1["archive_sha256"],
                         "confirmed": True,
                         "idempotency_key": "approve-stale-gen1",
                     },
                 )
-                assert stale_approve.status_code == 409, stale_approve.text
-                assert stale_approve.json()["code"] == "cdn_disabled_or_changed"
+                assert stale_approve.status_code == 200, stale_approve.text
+                stale_artifact = stale_approve.json()["artifact"]
+                assert stale_artifact["review_status"] == "approved"
+                stale_jobs = await h.worker_repo.list_artifact_jobs(art_gen1["id"])
+                publish_jobs = [job for job in stale_jobs if job["type"] == JobType.PUBLISH.value]
+                assert len(publish_jobs) == 1
+                assert "cdn_generation" not in publish_jobs[0]["payload"]
 
-            # New candidate art_gen2 under G2 completes external review and publishes normally
+            await h.run_jobs_until_idle()
+            published_gen1 = await h.worker_repo.get_artifact(art_gen1["id"])
+            assert published_gen1 is not None
+            assert published_gen1["publication_status"] == "published"
+            await h.admin_conn.execute(
+                "UPDATE market_plugins SET repo_version = 'v1.0.1' WHERE id = $1",
+                plugin["id"],
+            )
+            # A later ordinary upload after the CDN toggle completes external review and publishes normally
             _, art_gen2, zip_gen2 = await h.register_and_upload(
                 plugin_name=PLUGIN_NAME,
-                version="v1.0.0",
+                version="v1.0.1",
                 main_source="print('gen2')\n",
                 existing_plugin_id=plugin["id"],
             )

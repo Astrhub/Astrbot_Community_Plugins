@@ -27,7 +27,7 @@ from .models import (
     new_domain_id,
 )
 from .policy import parse_review_policy, policy_is_external_compatible
-from .publication import approved_publish_payload
+from .publication import approved_publish_payload, cdn_binding_is_stale
 
 ConnectionLike = asyncpg.Connection | PoolConnectionProxy
 
@@ -272,7 +272,7 @@ class PgManualReviewMixin:
         async with self._pool().acquire() as connection:
             async with connection.transaction():
                 row = await connection.fetchrow(
-                    """SELECT a.*, p.owner_user_id, p.repo_external_id,
+                    """SELECT a.*, p.owner_user_id, p.repo_external_id, p.hosting_mode,
                          COALESCE(p.metadata->'cdn_enabled', 'true'::jsonb) = 'true'::jsonb AS cdn_enabled,
                          COALESCE((p.metadata->>'cdn_generation')::integer, 0) AS cdn_generation
                          FROM plugin_artifacts a JOIN market_plugins p ON p.id = a.plugin_id
@@ -306,6 +306,22 @@ class PgManualReviewMixin:
                     confirmed,
                     collaborator_grant=collaborator_grant,
                 )
+                if action == "manual_approve" and cdn_binding_is_stale(row):
+                    withdrawn = await getattr(self, "_withdraw_artifact_in_connection")(
+                        connection,
+                        artifact_id,
+                        reason=reason,
+                        reviewer=actor,
+                        idempotency_key=idempotency_key,
+                        audit_action="manual_approve",
+                        metadata={
+                            "request_sha256": digest,
+                            "withdrawn_reason": "cdn_disabled_or_changed",
+                        },
+                    )
+                    if withdrawn is None:
+                        raise ValueError("artifact_not_found")
+                    return dict(withdrawn)
                 payload = approved_publish_payload(row) if action == "manual_approve" else {}
                 if action == "manual_approve":
                     check_version_slot = getattr(self, "_check_version_slot")
@@ -546,6 +562,21 @@ class InMemoryManualReviewMixin:
                 confirmed,
                 collaborator_grant=collaborator_grant,
             )
+            if action == "manual_approve" and cdn_binding_is_stale(row):
+                withdrawn = await getattr(self, "_withdraw_artifact_in_lock")(
+                    artifact_id,
+                    reason=reason,
+                    reviewer=actor,
+                    idempotency_key=idempotency_key,
+                    audit_action="manual_approve",
+                    metadata={
+                        "request_sha256": digest,
+                        "withdrawn_reason": "cdn_disabled_or_changed",
+                    },
+                )
+                if withdrawn is None:
+                    raise ValueError("artifact_not_found")
+                return withdrawn
             payload = approved_publish_payload(row) if action == "manual_approve" else {}
             if action == "manual_approve":
                 check_version_slot = getattr(self, "_check_version_slot")

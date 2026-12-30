@@ -20,6 +20,7 @@ from app.artifacts.policy_service import ReviewPolicyService, ReviewPolicyServic
 from app.artifacts.repository import PgArtifactRepository
 from app.artifacts.storage import LocalArtifactStorage, build_content_key
 from app.config import load_settings
+from app.store import PgRedisMarketStore
 from app.object_storage.manager import StorageManager
 from app.object_storage.models import (
     StorageBackend,
@@ -110,6 +111,280 @@ def test_postgres_accepts_current_artifact_review_and_publication_statuses() -> 
             await connection.close()
 
     asyncio.run(scenario())
+
+
+def test_postgres_unlist_closes_review_and_cdn_state_in_one_transaction() -> None:
+    asyncio.run(run_postgres_unlist_closeout_scenario(database_url()))
+
+
+async def run_postgres_unlist_closeout_scenario(url: str) -> None:
+    connection, transaction = await begin_test_transaction(url)
+    try:
+        await seed_market(connection)
+        store = PgRedisMarketStore("postgresql://unused", "redis://unused", 60)
+        setattr(store, "pool", SingleConnectionPool(connection))
+        repository = PgArtifactRepository(store)
+        await connection.execute(
+            """UPDATE market_plugins
+                  SET status='listed', metadata='{"cdn_enabled": true, "cdn_generation": 1}'::jsonb
+                WHERE id='plugin-1'"""
+        )
+        await connection.execute(
+            """INSERT INTO market_submissions (id, plugin_id, user_id, payload, status)
+                 VALUES ('submission-unlist', 'plugin-1', 'owner-1', '{}'::jsonb, 'pending')"""
+        )
+        await connection.execute(
+            """INSERT INTO review_policies (
+                    id, version, schema_version, status, is_default, policy,
+                    policy_sha256, created_by_user_id
+                ) VALUES (
+                    'policy-unlist', 'policy-unlist-v1', '1', 'draft', false, '{}'::jsonb,
+                    $1, 'owner-1'
+                )""",
+            "a" * 64,
+        )
+
+        active_states = (
+            ReviewStatus.QUARANTINED.value,
+            ReviewStatus.PRECHECKING.value,
+            ReviewStatus.SCANNING.value,
+            ReviewStatus.PENDING_REVIEW.value,
+            ReviewStatus.PROCESSING_FAILED.value,
+        )
+        active_ids: list[str] = []
+        for index, state in enumerate(active_states, start=1):
+            artifact = await repository.create_artifact(artifact_payload(str(index)))
+            active_ids.append(artifact["id"])
+            await connection.execute(
+                "UPDATE plugin_artifacts SET review_status=$2 WHERE id=$1",
+                artifact["id"],
+                state,
+            )
+            await connection.execute(
+                """INSERT INTO artifact_jobs (
+                        id, artifact_id, type, status, payload, lease_owner,
+                        lease_expires_at, idempotency_key
+                    ) VALUES ($1, $2, 'precheck', 'running', '{}'::jsonb, 'worker-1',
+                              now() + interval '5 minutes', $3)""",
+                f"job-unlist-{index}",
+                artifact["id"],
+                f"job-unlist-{index}",
+            )
+
+        await connection.execute(
+            """INSERT INTO review_runs (id, artifact_id, type, status, queued_at)
+                 VALUES ('run-unlist', $1, 'runtime', 'running', now())""",
+            active_ids[0],
+        )
+        await connection.execute(
+            """INSERT INTO runtime_dispatches (
+                    id, artifact_id, run_id, status, request, request_sha256,
+                    lease_owner, lease_expires_at
+                ) VALUES (
+                    'dispatch-unlist', $1, 'run-unlist', 'running',
+                    '{"schema_version":"1"}'::jsonb, $2, 'runner-1',
+                    now() + interval '5 minutes'
+                )""",
+            active_ids[0],
+            "b" * 64,
+        )
+        now = datetime.now(UTC)
+        await connection.execute(
+            """INSERT INTO external_review_requests (
+                    request_id, artifact_id, attempt, reviewer_id, policy_version_id,
+                    source_snapshot, target_snapshot, request_body, request_sha256,
+                    phase, request_state, queue_deadline_at, deadline_at
+                ) VALUES (
+                    'external-unlist', $1, 1, 'reviewer-1', 'policy-unlist',
+                    '{}'::jsonb, '{}'::jsonb, '{}'::bytea, $2,
+                    'queued', 'active', $3, $4
+                )""",
+            active_ids[0],
+            "c" * 64,
+            now + timedelta(minutes=30),
+            now + timedelta(minutes=35),
+        )
+
+        stable = await repository.create_artifact(artifact_payload("f"))
+        await connection.execute(
+            """UPDATE plugin_artifacts
+                  SET review_status='approved', publication_status='published'
+                WHERE id=$1""",
+            stable["id"],
+        )
+        await connection.execute(
+            """INSERT INTO artifact_jobs (
+                    id, artifact_id, type, status, payload, idempotency_key
+                ) VALUES
+                    ('stable-revoke-job', $1, 'revoke', 'queued', '{}'::jsonb, 'stable-revoke-job'),
+                    ('stable-cleanup-job', $1, 'cleanup_orphan', 'running', '{}'::jsonb, 'stable-cleanup-job')""",
+            stable["id"],
+        )
+        await connection.execute(
+            """UPDATE artifact_jobs
+                  SET lease_owner='cleanup-worker', lease_expires_at=now() + interval '5 minutes'
+                WHERE id='stable-cleanup-job'"""
+        )
+        rejected = await repository.create_artifact(artifact_payload("g"))
+        await connection.execute(
+            "UPDATE plugin_artifacts SET review_status='rejected' WHERE id=$1", rejected["id"]
+        )
+
+        await connection.execute(
+            """INSERT INTO plugin_cdn_subscriptions (
+                    plugin_id, "authorization", generation, requested_version, state,
+                    lease_id, lease_until
+                ) VALUES (
+                    'plugin-1', '{}'::jsonb, 1, '1.0.0', 'running',
+                    'subscription-lease', now() + interval '5 minutes'
+                )"""
+        )
+        source_target = {
+            "commit_sha": "d" * 40,
+            "repo_external_id": "repo-1",
+            "ref": "main",
+        }
+        for index, state in enumerate(
+            ("awaiting_observation", "queued", "running", "error"), start=1
+        ):
+            await connection.execute(
+                """INSERT INTO plugin_cdn_review_requests (
+                        plugin_id, generation, requested_version, observed_version,
+                        source_target, state, lease_id, lease_until
+                    ) VALUES ($1, 1, $2, $3, $4::jsonb, $5, $6,
+                              now() + interval '5 minutes')""",
+                "plugin-1",
+                f"1.{index}",
+                f"v1.{index}",
+                source_target if state != "awaiting_observation" else {},
+                state,
+                f"lease-{index}",
+            )
+
+        updated = await repository.unlist_plugin("plugin-1", "reviewer-1", "下架测试")
+        assert updated is not None and updated["status"] == "unlisted"
+        assert (
+            await connection.fetchval(
+                "SELECT status FROM market_submissions WHERE id='submission-unlist'"
+            )
+            == "unlisted"
+        )
+        active_review_statuses = await connection.fetchval(
+            "SELECT array_agg(review_status) FROM plugin_artifacts WHERE id = ANY($1::text[])",
+            active_ids,
+        )
+        assert set(active_review_statuses or []) == {ReviewStatus.WITHDRAWN.value}
+        jobs = await connection.fetch(
+            "SELECT status, lease_owner, lease_expires_at FROM artifact_jobs WHERE artifact_id = ANY($1::text[])",
+            active_ids,
+        )
+        assert jobs and all(
+            row["status"] == "cancelled"
+            and row["lease_owner"] is None
+            and row["lease_expires_at"] is None
+            for row in jobs
+        )
+        stable_jobs = await connection.fetch(
+            """SELECT id, type, status, lease_owner, lease_expires_at
+                 FROM artifact_jobs WHERE id IN ('stable-revoke-job', 'stable-cleanup-job')"""
+        )
+        assert {
+            (row["id"], row["type"], row["status"], row["lease_owner"]) for row in stable_jobs
+        } == {
+            ("stable-revoke-job", "revoke", "queued", None),
+            ("stable-cleanup-job", "cleanup_orphan", "running", "cleanup-worker"),
+        }
+        run = await connection.fetchrow(
+            "SELECT status, error_code FROM review_runs WHERE id='run-unlist'"
+        )
+        assert run and (run["status"], run["error_code"]) == ("cancelled", "plugin_unlisted")
+        dispatch = await connection.fetchrow(
+            "SELECT status, error_code, lease_owner FROM runtime_dispatches WHERE id='dispatch-unlist'"
+        )
+        assert dispatch and (
+            dispatch["status"],
+            dispatch["error_code"],
+            dispatch["lease_owner"],
+        ) == (
+            "cancelled",
+            "plugin_unlisted",
+            None,
+        )
+        request = await connection.fetchrow(
+            """SELECT request_state, phase, terminal_status, terminal_reason, next_reconcile_at
+                 FROM external_review_requests WHERE request_id='external-unlist'"""
+        )
+        assert request and (
+            request["request_state"],
+            request["phase"],
+            request["terminal_status"],
+            request["terminal_reason"],
+            request["next_reconcile_at"],
+        ) == ("cancelled", "cancelled", "cancelled", "plugin_unlisted", None)
+        cdn_requests = await connection.fetch(
+            """SELECT state, last_error_code, lease_id, lease_until
+                 FROM plugin_cdn_review_requests WHERE plugin_id='plugin-1'"""
+        )
+        assert cdn_requests and all(
+            row["state"] == "blocked"
+            and row["last_error_code"] == "plugin_unlisted"
+            and row["lease_id"] == ""
+            and row["lease_until"] is None
+            for row in cdn_requests
+        )
+        subscription = await connection.fetchrow(
+            """SELECT state, last_error_code, lease_id, lease_until
+                 FROM plugin_cdn_subscriptions WHERE plugin_id='plugin-1'"""
+        )
+        assert subscription and (
+            subscription["state"],
+            subscription["last_error_code"],
+            subscription["lease_id"],
+            subscription["lease_until"],
+        ) == ("blocked", "plugin_unlisted", "", None)
+        assert await repository.list_review_queue(review_status="", risk_level="") == []
+
+        late = await repository.apply_external_review_report(
+            request_id="external-unlist",
+            attempt=1,
+            sequence=1,
+            status="completed",
+            raw_body=b"{}",
+            body_sha256="e" * 64,
+            report={"artifact_id": active_ids[0], "policy_version_id": "policy-unlist"},
+        )
+        assert late["applied"] is False and late["reason"] == "stale_request"
+        with pytest.raises(ValueError, match="artifact_not_reviewable"):
+            await repository.enqueue_job(
+                {
+                    "artifact_id": active_ids[0],
+                    "type": "precheck",
+                    "idempotency_key": "late-unlist-job",
+                }
+            )
+        await connection.execute(
+            """INSERT INTO artifact_jobs (
+                    id, artifact_id, type, status, payload, idempotency_key
+                ) VALUES ('revoke-unlist-job', $1, 'revoke', 'queued', '{}'::jsonb,
+                          'revoke-unlist-job')""",
+            stable["id"],
+        )
+        claimed_revoke = await repository.claim_jobs("worker-3", 10, 60)
+        assert {job["id"] for job in claimed_revoke} == {"stable-revoke-job", "revoke-unlist-job"}
+        assert await repository.claim_jobs("worker-2", 10, 60) == []
+        repeated = await repository.unlist_plugin("plugin-1", "reviewer-1", "重复下架")
+        assert repeated is not None and repeated["status"] == "unlisted"
+        preserved = await connection.fetchrow(
+            "SELECT review_status, publication_status FROM plugin_artifacts WHERE id=$1",
+            stable["id"],
+        )
+        assert preserved and (
+            preserved["review_status"],
+            preserved["publication_status"],
+        ) == ("approved", "published")
+    finally:
+        await transaction.rollback()
+        await connection.close()
 
 
 def test_advanced_repository_constraints_and_leases_against_postgres() -> None:

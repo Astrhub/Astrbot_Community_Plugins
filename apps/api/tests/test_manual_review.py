@@ -13,6 +13,7 @@ from app.artifacts.policy import review_policy_sha256
 from app.artifacts.policy_service import ReviewPolicyService
 from app.artifacts.repository import PgArtifactRepository
 from app.artifacts.schemas import ArtifactDetailResponse
+from app.artifacts.models import JobStatus, ReviewStatus
 from app.artifacts.service import public_artifact
 from app.config import load_settings
 from app.main import create_app
@@ -764,5 +765,152 @@ def test_rerun_releases_routing_dedupe_keys_and_dispatches_new_external_attempt(
         second_route = await orchestrator.reconcile(aid)
         assert second_route.route_job_id is not None
         assert second_route.route_job_id != old_route
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.unit
+def test_manual_approve_omits_cdn_generation_for_unbound_git_and_withdraws_stale_cdn() -> None:
+    async def scenario() -> None:
+        repo, owner, plugin = make_repository()
+        repo.store.update_plugin_metadata(plugin["id"], {"cdn_enabled": False, "cdn_generation": 0})
+        ordinary = await repo.create_artifact(artifact_payload(plugin, owner, "a"))
+        repo.artifacts[ordinary["id"]].update(
+            review_status=ReviewStatus.PENDING_REVIEW.value,
+            tree_sha256="b" * 64,
+        )
+        approved = await repo.review_action(
+            ordinary["id"],
+            action="manual_approve",
+            actor={"id": "admin-1", "role": "admin"},
+            reason="普通 Git 包核对通过",
+            archive_sha256=ordinary["archive_sha256"],
+            confirmed=True,
+            idempotency_key="ordinary-git-approve",
+        )
+        assert approved is not None and approved["review_status"] == ReviewStatus.APPROVED.value
+        publish_jobs = [
+            job
+            for job in repo.jobs.values()
+            if job["artifact_id"] == ordinary["id"] and job["type"] == "publish"
+        ]
+        assert len(publish_jobs) == 1
+        assert "cdn_generation" not in publish_jobs[0]["payload"]
+
+        stale_digest = "c" * 64
+        snapshot = {
+            "observed_version": "v1.0.0",
+            "package_version": "v1.0.0",
+            "normalized_package_version": "1.0.0",
+            "source_repo": plugin["repo"],
+            "source_ref": "",
+            "source_commit_sha": "",
+            "source_target": None,
+            "archive_sha256": stale_digest,
+            "cdn_generation": 1,
+        }
+        proof = {
+            "mode": "cdn_subscription",
+            "user_id": owner["id"],
+            "acting_user_id": owner["id"],
+            "plugin_owner_user_id": owner["id"],
+        }
+        stale_payload = {
+            **artifact_payload(plugin, owner, "c"),
+            "tree_sha256": "d" * 64,
+            "submitted_by_snapshot": {
+                "review_snapshot": snapshot,
+                "repository_authorization": proof,
+            },
+        }
+        repo.store.update_plugin_metadata(plugin["id"], {"cdn_enabled": False, "cdn_generation": 2})
+        stale = await repo.create_artifact(stale_payload)
+        repo.artifacts[stale["id"]]["review_status"] = ReviewStatus.PENDING_REVIEW.value
+        running = await repo.enqueue_job(
+            {
+                "artifact_id": stale["id"],
+                "type": "diff_graph",
+                "idempotency_key": "stale-cdn-diff",
+            }
+        )
+        request = await repo.create_external_review_request(
+            {
+                "request_id": "stale-cdn-external",
+                "artifact_id": stale["id"],
+                "attempt": 1,
+                "reviewer_id": "reviewer-1",
+                "policy_version_id": "policy-stale",
+                "source_snapshot": {},
+                "target_snapshot": {},
+                "request_body": b"{}",
+                "request_sha256": "e" * 64,
+                "queue_deadline_at": datetime.now(UTC) + timedelta(minutes=30),
+                "deadline_at": datetime.now(UTC) + timedelta(minutes=35),
+            }
+        )
+        withdrawn = await repo.review_action(
+            stale["id"],
+            action="manual_approve",
+            actor={"id": "admin-1", "role": "admin"},
+            reason="旧 CDN 包已失效",
+            archive_sha256=stale["archive_sha256"],
+            confirmed=True,
+            idempotency_key="stale-cdn-approve",
+        )
+        assert withdrawn is not None and withdrawn["review_status"] == ReviewStatus.WITHDRAWN.value
+        assert [
+            job
+            for job in repo.jobs.values()
+            if job["artifact_id"] == stale["id"] and job["type"] == "publish"
+        ] == []
+        assert repo.jobs[running["id"]]["status"] == JobStatus.CANCELLED.value
+        closed = await repo.get_external_review_request(request["request_id"])
+        assert closed is not None and closed["request_state"] == "cancelled"
+        decision = next(
+            item for item in repo.decisions.values() if item["artifact_id"] == stale["id"]
+        )
+        assert decision["to_status"] == ReviewStatus.WITHDRAWN.value
+        assert decision["metadata"]["request_sha256"]
+        repeated = await repo.review_action(
+            stale["id"],
+            action="manual_approve",
+            actor={"id": "admin-1", "role": "admin"},
+            reason="旧 CDN 包已失效",
+            archive_sha256=stale["archive_sha256"],
+            confirmed=True,
+            idempotency_key="stale-cdn-approve",
+        )
+        assert repeated is not None and repeated["review_status"] == ReviewStatus.WITHDRAWN.value
+        assert (
+            len([item for item in repo.decisions.values() if item["artifact_id"] == stale["id"]])
+            == 1
+        )
+
+        old_approve_payload = {
+            **artifact_payload(plugin, owner, "f"),
+            "tree_sha256": "f" * 64,
+            "submitted_by_snapshot": {
+                "review_snapshot": {**snapshot, "archive_sha256": "f" * 64},
+                "repository_authorization": proof,
+            },
+        }
+        old = await repo.create_artifact(old_approve_payload)
+        repo.artifacts[old["id"]]["review_status"] = ReviewStatus.PENDING_REVIEW.value
+        old_result = await repo.approve_artifact(
+            old["id"],
+            reviewer={"id": "admin-1", "role": "admin"},
+            reason="旧入口核对",
+            expected_version=old["version"],
+            expected_archive_sha256=old["archive_sha256"],
+            idempotency_key="stale-cdn-old-approve",
+        )
+        assert (
+            old_result is not None and old_result["review_status"] == ReviewStatus.WITHDRAWN.value
+        )
+        assert [
+            job
+            for job in repo.jobs.values()
+            if job["artifact_id"] == old["id"] and job["type"] == "publish"
+        ] == []
 
     asyncio.run(scenario())

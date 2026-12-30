@@ -1268,11 +1268,12 @@ def build_artifact_router(
                 idempotency_key=payload.idempotency_key
                 or request.headers.get("idempotency-key", "").strip(),
             )
-            await service.enqueue_status_event(
-                artifact=artifact,
-                event_type="artifact_approved",
-                suffix="approved",
-            )
+            if artifact.get("review_status") == "approved":
+                await service.enqueue_status_event(
+                    artifact=artifact,
+                    event_type="artifact_approved",
+                    suffix="approved",
+                )
             return {"artifact": artifact}
         except Exception as exc:
             _raise_artifact_error(exc)

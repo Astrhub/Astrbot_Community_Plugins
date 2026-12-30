@@ -75,7 +75,26 @@ def matches_latest_version(artifact: Mapping[str, Any]) -> bool:
         return False
 
 
+def artifact_has_cdn_binding(artifact: Mapping[str, Any]) -> bool:
+    if str(artifact.get("hosting_mode") or "git") == "zip":
+        return True
+    proof = (artifact.get("submitted_by_snapshot") or {}).get("repository_authorization") or {}
+    return proof.get("mode") == "cdn_subscription"
+
+
+def cdn_binding_is_stale(artifact: Mapping[str, Any]) -> bool:
+    if not artifact_has_cdn_binding(artifact):
+        return False
+    try:
+        check_package_generation(artifact, cdn_generation(artifact))
+    except ValueError as exc:
+        return str(exc) == "cdn_disabled_or_changed"
+    return False
+
+
 def check_package_generation(artifact: Mapping[str, Any], generation: int) -> None:
+    if not artifact_has_cdn_binding(artifact):
+        return
     check_publication_cdn(artifact, generation)
     if "review_snapshot" in (artifact.get("submitted_by_snapshot") or {}):
         submitted_generation = artifact_review_snapshot(artifact).get("cdn_generation")
@@ -108,16 +127,19 @@ def approved_publish_payload(artifact: Mapping[str, Any]) -> dict[str, Any]:
     check_submission_owner(artifact)
     generation = cdn_generation(artifact)
     check_package_generation(artifact, generation)
-    return {
+    payload = {
         "expected_repo_version": artifact["version"],
         "archive_sha256": artifact["archive_sha256"],
         "tree_sha256": artifact["tree_sha256"],
-        "cdn_generation": generation,
     }
+    if artifact_has_cdn_binding(artifact):
+        payload["cdn_generation"] = generation
+    return payload
 
 
 def check_publish_payload(artifact: Mapping[str, Any], payload: Mapping[str, Any]) -> None:
-    check_package_generation(artifact, int(payload.get("cdn_generation") or 0))
+    if "cdn_generation" in payload or artifact_has_cdn_binding(artifact):
+        check_package_generation(artifact, int(payload.get("cdn_generation") or 0))
     check_submission_owner(artifact)
     if normalize_version(payload.get("expected_repo_version") or "") != reviewed_package_version(
         artifact

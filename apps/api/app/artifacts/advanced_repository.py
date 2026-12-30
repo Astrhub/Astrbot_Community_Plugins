@@ -3139,6 +3139,12 @@ class PgAdvancedReviewRepositoryMixin:
                         "last_applied_sequence": last_seq,
                     }
 
+                if str(request_row["request_state"]) == "cancelled":
+                    return {
+                        "applied": False,
+                        "reason": "stale_request",
+                        "last_applied_sequence": last_seq,
+                    }
                 if ReviewStatus(str(artifact["review_status"])) in TERMINAL_REVIEW_STATUSES:
                     if str(request_row["request_state"]) == "active":
                         await connection.execute(
@@ -4588,6 +4594,12 @@ class InMemoryAdvancedReviewRepositoryMixin:
                     "last_applied_sequence": last_seq,
                 }
 
+            if str(request_row["request_state"]) == "cancelled":
+                return {
+                    "applied": False,
+                    "reason": "stale_request",
+                    "last_applied_sequence": last_seq,
+                }
             if ReviewStatus(str(artifact["review_status"])) in TERMINAL_REVIEW_STATUSES:
                 if str(request_row["request_state"]) == "active":
                     request_row.update(

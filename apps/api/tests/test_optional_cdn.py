@@ -879,6 +879,7 @@ def test_disable_or_toggle_during_publish_cannot_expose_old_job_or_send_failure_
                 )
 
         artifact = repository.artifacts[job["artifact_id"]]
+        artifact["submitted_by_snapshot"]["repository_authorization"]["mode"] = "cdn_subscription"
         saved = await storage.put_quarantine(
             byte_stream(plugin_zip()), artifact["quarantine_key"], 65536
         )
@@ -1034,6 +1035,7 @@ def test_postgres_cdn_leases_and_publication_fence():
                     "user_id": "owner-1",
                     "github_user_id": "100",
                     "plugin_owner_user_id": "owner-1",
+                    "mode": "cdn_subscription",
                     "auth_reference": "expired-session-reference",
                     "verified_at": "2026-09-27T00:00:00Z",
                 }

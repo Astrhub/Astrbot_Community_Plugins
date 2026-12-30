@@ -5,7 +5,15 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from app.artifacts.models import ArtifactStateError, PublicationStatus, ReviewStatus
+from app.artifacts.models import (
+    ArtifactStateError,
+    JobStatus,
+    PublicationStatus,
+    ReviewRunStatus,
+    ReviewStatus,
+    RuntimeDispatchStatus,
+)
+from app.cdn import CdnSubscriptions
 from app.artifacts.repository import InMemoryArtifactRepository
 from app.store import InMemoryMarketStore
 
@@ -279,3 +287,238 @@ def test_revoke_request_atomically_hides_release_and_supports_retry() -> None:
     assert repo.store.get_plugin(plugin["id"])["status"] == "unlisted"
     assert len([job for job in repo.jobs.values() if job["type"] == "revoke"]) == 2
     assert len([item for item in repo.decisions.values() if item["action"] == "revoke"]) == 2
+
+
+def test_unlist_plugin_closes_all_active_work_and_ignores_late_callback() -> None:
+    async def scenario() -> None:
+        repo, user, plugin = make_repository()
+        active_states = [
+            ReviewStatus.QUARANTINED.value,
+            ReviewStatus.PRECHECKING.value,
+            ReviewStatus.SCANNING.value,
+            ReviewStatus.PENDING_REVIEW.value,
+            ReviewStatus.PROCESSING_FAILED.value,
+        ]
+        active_ids: list[str] = []
+        for index, state in enumerate(active_states, start=1):
+            artifact = await repo.create_artifact(artifact_payload(plugin, user, str(index)))
+            artifact_id = artifact["id"]
+            repo.artifacts[artifact_id]["review_status"] = state
+            active_ids.append(artifact_id)
+            job = await repo.enqueue_job(
+                {
+                    "artifact_id": artifact_id,
+                    "type": "precheck",
+                    "idempotency_key": f"unlist-precheck-{index}",
+                }
+            )
+            repo.jobs[job["id"]].update(
+                status=JobStatus.RUNNING.value,
+                lease_owner="worker-1",
+                lease_expires_at=(datetime.now(UTC) + timedelta(minutes=5)).isoformat(),
+            )
+
+        run = await repo.create_review_run(
+            {
+                "artifact_id": active_ids[0],
+                "type": "runtime",
+                "status": ReviewRunStatus.QUEUED.value,
+            }
+        )
+        dispatch = await repo.create_runtime_dispatch(
+            {
+                "artifact_id": active_ids[0],
+                "run_id": run["id"],
+                "request": {"schema_version": "1", "artifact_sha256": "1" * 64},
+                "request_sha256": "2" * 64,
+            }
+        )
+        repo.dispatches[dispatch["id"]].update(
+            status=RuntimeDispatchStatus.RUNNING.value,
+            lease_owner="runner-1",
+            lease_expires_at=datetime.now(UTC) + timedelta(minutes=5),
+        )
+        now = datetime.now(UTC)
+        request = await repo.create_external_review_request(
+            {
+                "request_id": "unlist-external-1",
+                "artifact_id": active_ids[0],
+                "attempt": 1,
+                "reviewer_id": "reviewer-1",
+                "policy_version_id": "policy-1",
+                "source_snapshot": {"archive_sha256": "1" * 64},
+                "target_snapshot": {},
+                "request_body": b"{}",
+                "request_sha256": "3" * 64,
+                "queue_deadline_at": now + timedelta(minutes=30),
+                "deadline_at": now + timedelta(minutes=35),
+            }
+        )
+
+        preserved: dict[str, dict] = {}
+        for index, state in enumerate(
+            (
+                ReviewStatus.CHANGES_REQUESTED.value,
+                ReviewStatus.APPROVED.value,
+                ReviewStatus.REJECTED.value,
+                ReviewStatus.WITHDRAWN.value,
+            ),
+            start=10,
+        ):
+            artifact = await repo.create_artifact(artifact_payload(plugin, user, str(index)))
+            repo.artifacts[artifact["id"]]["review_status"] = state
+            if state == ReviewStatus.APPROVED.value:
+                repo.artifacts[artifact["id"]]["publication_status"] = (
+                    PublicationStatus.PUBLISHED.value
+                )
+            preserved[artifact["id"]] = dict(repo.artifacts[artifact["id"]])
+        published_id = next(
+            artifact_id
+            for artifact_id, before in preserved.items()
+            if before["publication_status"] == PublicationStatus.PUBLISHED.value
+        )
+        revoke_job = await repo.enqueue_job(
+            {
+                "artifact_id": published_id,
+                "type": "revoke",
+                "idempotency_key": "published-revoke-preserved",
+            }
+        )
+        cleanup_job = await repo.enqueue_job(
+            {
+                "artifact_id": published_id,
+                "type": "cleanup_orphan",
+                "payload": {"published_key": "published/preserved.zip"},
+                "idempotency_key": "published-cleanup-preserved",
+            }
+        )
+        repo.jobs[cleanup_job["id"]].update(
+            status=JobStatus.RUNNING.value,
+            lease_owner="cleanup-worker",
+            lease_expires_at=(datetime.now(UTC) + timedelta(minutes=5)).isoformat(),
+        )
+        published_run = await repo.create_review_run(
+            {
+                "artifact_id": published_id,
+                "type": "runtime",
+                "status": ReviewRunStatus.RUNNING.value,
+            }
+        )
+        published_dispatch = {
+            "id": "published-dispatch-preserved",
+            "artifact_id": published_id,
+            "run_id": published_run["id"],
+            "request": {"schema_version": "1", "artifact_sha256": "5" * 64},
+            "request_sha256": "6" * 64,
+            "status": RuntimeDispatchStatus.RUNNING.value,
+            "lease_owner": "runtime-worker",
+            "lease_expires_at": datetime.now(UTC) + timedelta(minutes=5),
+        }
+        repo.dispatches[published_dispatch["id"]] = published_dispatch
+        published_request = await repo.create_external_review_request(
+            {
+                "request_id": "published-external-preserved",
+                "artifact_id": published_id,
+                "attempt": 1,
+                "reviewer_id": "reviewer-1",
+                "policy_version_id": "policy-1",
+                "source_snapshot": {},
+                "target_snapshot": {},
+                "request_body": b"{}",
+                "request_sha256": "7" * 64,
+                "queue_deadline_at": datetime.now(UTC) + timedelta(minutes=30),
+                "deadline_at": datetime.now(UTC) + timedelta(minutes=35),
+            }
+        )
+
+        subscriptions = CdnSubscriptions(repo.store)
+        subscription = {
+            "plugin_id": plugin["id"],
+            "generation": 1,
+            "authorization": {},
+            "requested_version": "1.0.0",
+            "state": "running",
+            "artifact_id": None,
+            "lease_id": "subscription-lease",
+            "lease_until": now + timedelta(minutes=5),
+            "last_error_code": "",
+        }
+        subscriptions.rows[plugin["id"]] = subscription
+        for index, state in enumerate(
+            ("awaiting_observation", "queued", "running", "error"), start=1
+        ):
+            subscriptions.requests[(plugin["id"], 1, f"1.{index}")] = {
+                "plugin_id": plugin["id"],
+                "generation": 1,
+                "requested_version": f"1.{index}",
+                "observed_version": f"v1.{index}",
+                "state": state,
+                "lease_id": f"lease-{index}",
+                "lease_until": now + timedelta(minutes=5),
+                "last_error_code": "",
+                "available_at": now,
+            }
+
+        result = await repo.unlist_plugin(plugin["id"], "admin-1", "下架测试")
+        assert result is not None and result["status"] == "unlisted"
+        for artifact_id in active_ids:
+            assert repo.artifacts[artifact_id]["review_status"] == ReviewStatus.WITHDRAWN.value
+            artifact_jobs = [job for job in repo.jobs.values() if job["artifact_id"] == artifact_id]
+            assert artifact_jobs and all(
+                job["status"] == JobStatus.CANCELLED.value for job in artifact_jobs
+            )
+        assert repo.runs[run["id"]]["status"] == ReviewRunStatus.CANCELLED.value
+        assert repo.dispatches[dispatch["id"]]["status"] == RuntimeDispatchStatus.CANCELLED.value
+        closed = await repo.get_external_review_request(request["request_id"])
+        assert closed is not None
+        assert closed["request_state"] == "cancelled"
+        assert closed["terminal_reason"] == "plugin_unlisted"
+        assert closed["next_reconcile_at"] is None
+        assert all(item["state"] == "blocked" for item in subscriptions.requests.values())
+        assert all(
+            item["last_error_code"] == "plugin_unlisted" for item in subscriptions.requests.values()
+        )
+        assert subscriptions.rows[plugin["id"]]["state"] == "blocked"
+        assert subscriptions.rows[plugin["id"]]["lease_id"] == ""
+        for artifact_id, before in preserved.items():
+            assert repo.artifacts[artifact_id]["review_status"] == before["review_status"]
+            assert repo.artifacts[artifact_id]["publication_status"] == before["publication_status"]
+        assert repo.jobs[revoke_job["id"]]["status"] == JobStatus.QUEUED.value
+        assert repo.jobs[cleanup_job["id"]]["status"] == JobStatus.RUNNING.value
+        assert repo.runs[published_run["id"]]["status"] == ReviewRunStatus.RUNNING.value
+        assert (
+            repo.dispatches[published_dispatch["id"]]["status"]
+            == RuntimeDispatchStatus.RUNNING.value
+        )
+        assert repo.dispatches[published_dispatch["id"]]["lease_owner"] == "runtime-worker"
+        preserved_request = await repo.get_external_review_request(published_request["request_id"])
+        assert preserved_request is not None
+        assert preserved_request["request_state"] == "active"
+        assert await repo.list_review_queue(review_status="", risk_level="") == []
+
+        late = await repo.apply_external_review_report(
+            request_id=request["request_id"],
+            attempt=1,
+            sequence=1,
+            status="completed",
+            raw_body=b"{}",
+            body_sha256="4" * 64,
+            report={"artifact_id": active_ids[0], "policy_version_id": "policy-1"},
+        )
+        assert late["applied"] is False and late["reason"] == "stale_request"
+        with pytest.raises(ValueError, match="artifact_not_reviewable"):
+            await repo.enqueue_job(
+                {
+                    "artifact_id": active_ids[0],
+                    "type": "precheck",
+                    "idempotency_key": "unlist-late-job",
+                }
+            )
+        claimed_after_unlist = await repo.claim_jobs("worker-2", 10, 60)
+        assert [job["id"] for job in claimed_after_unlist] == [revoke_job["id"]]
+
+        repeated = await repo.unlist_plugin(plugin["id"], "admin-1", "重复下架")
+        assert repeated is not None and repeated["status"] == "unlisted"
+        assert all(item["state"] == "blocked" for item in subscriptions.requests.values())
+
+    asyncio.run(scenario())

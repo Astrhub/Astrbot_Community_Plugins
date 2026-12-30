@@ -49,6 +49,8 @@ from .publication import (
     check_submission_owner,
     check_publish_payload,
     check_version_slot,
+    artifact_has_cdn_binding,
+    cdn_binding_is_stale,
     failed_publish_job,
     retry_publish_job,
     matches_latest_version,
@@ -62,8 +64,10 @@ from .models import (
     ArtifactErrorCode,
     ArtifactStateError,
     JobStatus,
+    ReviewRunStatus,
     JobType,
     PublicationStatus,
+    RuntimeDispatchStatus,
     ReviewStatus,
     TERMINAL_REVIEW_STATUSES,
     new_domain_id,
@@ -80,6 +84,15 @@ _CAN_RETRY_PUBLISH_SQL = """(a.review_status = 'approved'
             AND j.superseded_at IS NULL GROUP BY j.artifact_id
         HAVING bool_or(j.status='failed') AND NOT bool_or(j.status IN ('queued','running'))
     ))"""
+_UNLISTABLE_REVIEW_STATUSES = (
+    ReviewStatus.QUARANTINED.value,
+    ReviewStatus.PRECHECKING.value,
+    ReviewStatus.SCANNING.value,
+    ReviewStatus.PENDING_REVIEW.value,
+    ReviewStatus.PROCESSING_FAILED.value,
+)
+
+
 _QUEUE_FILTER_SQL = f"""
     ($1::text = 'all' OR a.review_status = $1 OR (
         $1 = 'exceptions' AND (
@@ -87,7 +100,11 @@ _QUEUE_FILTER_SQL = f"""
             OR a.publication_status IN ('publish_failed', 'revoke_failed')
             OR {_CAN_RETRY_PUBLISH_SQL}
         )
-    )) AND ($2::text IS NULL OR a.risk_level = $2)
+    )) AND EXISTS (
+        SELECT 1 FROM market_plugins queue_plugin
+         WHERE queue_plugin.id = a.plugin_id
+           AND queue_plugin.status <> 'unlisted'
+    ) AND ($2::text IS NULL OR a.risk_level = $2)
 """
 
 
@@ -156,6 +173,12 @@ class ArtifactRepository(Protocol):
         self, user_id: str, limit: int, offset: int
     ) -> list[dict[str, Any]]:
         """List artifacts submitted by the user or belonging to plugins they own, newest first."""
+        raise NotImplementedError
+
+    async def unlist_plugin(
+        self, plugin_id: str, by_user_id: str, reason: str
+    ) -> dict[str, Any] | None:
+        """Unlist a plugin and close its active artifact review work in one transaction."""
         raise NotImplementedError
 
     async def list_review_queue(
@@ -905,6 +928,183 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
     def __init__(self, store: Any) -> None:
         self.store = store
 
+    async def _withdraw_artifact_in_connection(
+        self,
+        connection: ConnectionLike,
+        artifact_id: str,
+        *,
+        reason: str,
+        reviewer: Mapping[str, Any] | None = None,
+        idempotency_key: str | None = None,
+        audit_action: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        current = await self._load_artifact(connection, artifact_id, lock=True)
+        if current is None:
+            return None
+        if (
+            str(current.get("review_status") or "") not in _UNLISTABLE_REVIEW_STATUSES
+            or str(current.get("publication_status") or "") == PublicationStatus.PUBLISHED.value
+        ):
+            return current
+
+        if audit_action is not None:
+            if not idempotency_key:
+                raise ValueError(ArtifactErrorCode.IDEMPOTENCY_KEY_REQUIRED.value)
+            policy_version = await connection.fetchval(
+                "SELECT version FROM review_policies WHERE id=$1",
+                current.get("policy_version_id"),
+            )
+            await connection.execute(
+                """INSERT INTO review_decisions (
+                    id, artifact_id, action, from_status, to_status, reason,
+                    reviewer_user_id, reviewer_nickname, policy_version, idempotency_key,
+                    source, policy_version_id, metadata
+                ) VALUES ($1,$2,$3,$4,'withdrawn',$5,$6,$7,$8,$9,'admin',$10,$11::jsonb)""",
+                new_domain_id("decision"),
+                artifact_id,
+                audit_action,
+                current["review_status"],
+                reason,
+                (reviewer or {}).get("id"),
+                _reviewer_name(reviewer),
+                str(policy_version or "p1"),
+                idempotency_key,
+                current.get("policy_version_id"),
+                dict(metadata or {}),
+            )
+
+        updated = await connection.fetchrow(
+            """UPDATE plugin_artifacts
+                  SET review_status='withdrawn',
+                      download_url=NULL,
+                      published_key=NULL,
+                      reviewed_at=now(),
+                      updated_at=now()
+                WHERE id=$1
+            RETURNING *""",
+            artifact_id,
+        )
+        await connection.execute(
+            """UPDATE artifact_jobs
+                  SET status='cancelled',
+                      lease_owner=NULL,
+                      lease_expires_at=NULL,
+                      last_error_code='plugin_unlisted',
+                      last_error='插件已下架',
+                      completed_at=now(),
+                      updated_at=now()
+                WHERE artifact_id=$1 AND status IN ('queued','running')""",
+            artifact_id,
+        )
+        await connection.execute(
+            """UPDATE review_runs
+                  SET status='cancelled',
+                      error_code='plugin_unlisted',
+                      summary='插件已下架，取消审查',
+                      completed_at=now()
+                WHERE artifact_id=$1 AND status IN ('queued','running')""",
+            artifact_id,
+        )
+        await connection.execute(
+            """UPDATE runtime_dispatches
+                  SET status='cancelled',
+                      error_code='plugin_unlisted',
+                      error_message='插件已下架',
+                      lease_owner=NULL,
+                      lease_expires_at=NULL,
+                      completed_at=now(),
+                      updated_at=now()
+                WHERE artifact_id=$1 AND status IN ('queued','running')""",
+            artifact_id,
+        )
+        await connection.execute(
+            """UPDATE external_review_requests
+                  SET request_state='cancelled',
+                      phase='cancelled',
+                      terminal_status='cancelled',
+                      terminal_reason='plugin_unlisted',
+                      finished_at=now(),
+                      next_reconcile_at=NULL,
+                      updated_at=now()
+                WHERE artifact_id=$1 AND request_state='active'""",
+            artifact_id,
+        )
+        if updated is None:
+            return None
+        return await self._load_artifact(connection, artifact_id) or _record(updated)
+
+    async def unlist_plugin(
+        self, plugin_id: str, by_user_id: str, reason: str
+    ) -> dict[str, Any] | None:
+        async with self._pool().acquire() as connection:
+            async with connection.transaction():
+                plugin = await connection.fetchrow(
+                    "SELECT * FROM market_plugins WHERE id=$1 FOR UPDATE", plugin_id
+                )
+                if plugin is None:
+                    return None
+                if str(plugin["status"]) != "unlisted":
+                    plugin = await connection.fetchrow(
+                        """UPDATE market_plugins
+                              SET status='unlisted',
+                                  moderated_by=$2,
+                                  metadata=metadata || $3::jsonb,
+                                  updated_at=now()
+                            WHERE id=$1
+                        RETURNING *""",
+                        plugin_id,
+                        by_user_id,
+                        {
+                            "unlist_reason": reason,
+                            "unlisted_at": _utc_now(),
+                            "unlisted_by": by_user_id,
+                        },
+                    )
+                await connection.execute(
+                    """UPDATE market_submissions
+                          SET status='unlisted'
+                        WHERE plugin_id=$1 AND status='pending'""",
+                    plugin_id,
+                )
+                artifact_rows = await connection.fetch(
+                    """SELECT id
+                           FROM plugin_artifacts
+                          WHERE plugin_id=$1
+                            AND review_status = ANY($2::text[])
+                            AND publication_status <> 'published'
+                          FOR UPDATE""",
+                    plugin_id,
+                    list(_UNLISTABLE_REVIEW_STATUSES),
+                )
+                for artifact_row in artifact_rows:
+                    await self._withdraw_artifact_in_connection(
+                        connection,
+                        str(artifact_row["id"]),
+                        reason="plugin_unlisted",
+                    )
+                await connection.execute(
+                    """UPDATE plugin_cdn_review_requests
+                          SET state='blocked',
+                              last_error_code='plugin_unlisted',
+                              lease_id='',
+                              lease_until=NULL
+                        WHERE plugin_id=$1
+                          AND state IN ('awaiting_observation','queued','running','error')""",
+                    plugin_id,
+                )
+                await connection.execute(
+                    """UPDATE plugin_cdn_subscriptions
+                          SET state='blocked',
+                              last_error_code='plugin_unlisted',
+                              lease_id='',
+                              lease_until=NULL,
+                              updated_at=now()
+                        WHERE plugin_id=$1 AND state IN ('queued','running','error')""",
+                    plugin_id,
+                )
+        return self.store._plugin_from_record(plugin)
+
     def rebind_store(self, store: Any) -> None:
         self.store = store
 
@@ -1089,24 +1289,27 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
     @staticmethod
     async def _check_version_slot(connection: ConnectionLike, artifact: Mapping[str, Any]) -> None:
         plugin_id, version = artifact["plugin_id"], artifact["normalized_version"]
-        generation = cdn_generation(artifact)
-        request = await connection.fetchrow(
-            """SELECT artifact_id, source_target FROM plugin_cdn_review_requests
-                 WHERE plugin_id=$1 AND generation=$2 AND requested_version=$3 FOR SHARE""",
-            plugin_id,
-            generation,
-            version,
-        )
-        owner_selection = await connection.fetchval(
-            """SELECT d.metadata FROM review_decisions d JOIN plugin_artifacts a ON a.id=d.artifact_id
-                WHERE a.plugin_id=$1 AND a.normalized_version=$2 AND a.review_status<>'withdrawn'
-                  AND d.action='author_rereview' AND d.metadata->>'artifact_id'=a.id
-                  AND a.submitted_by_snapshot #>> '{review_snapshot,cdn_generation}'=$3
-                ORDER BY d.created_at DESC, d.id DESC LIMIT 1""",
-            plugin_id,
-            version,
-            str(generation),
-        )
+        generation = cdn_generation(artifact) if artifact_has_cdn_binding(artifact) else None
+        request = None
+        owner_selection = None
+        if generation is not None:
+            request = await connection.fetchrow(
+                """SELECT artifact_id, source_target FROM plugin_cdn_review_requests
+                     WHERE plugin_id=$1 AND generation=$2 AND requested_version=$3 FOR SHARE""",
+                plugin_id,
+                generation,
+                version,
+            )
+            owner_selection = await connection.fetchval(
+                """SELECT d.metadata FROM review_decisions d JOIN plugin_artifacts a ON a.id=d.artifact_id
+                    WHERE a.plugin_id=$1 AND a.normalized_version=$2 AND a.review_status<>'withdrawn'
+                      AND d.action='author_rereview' AND d.metadata->>'artifact_id'=a.id
+                      AND a.submitted_by_snapshot #>> '{review_snapshot,cdn_generation}'=$3
+                    ORDER BY d.created_at DESC, d.id DESC LIMIT 1""",
+                plugin_id,
+                version,
+                str(generation),
+            )
         occupied = await connection.fetchrow(
             """SELECT bool_or(published_at IS NOT NULL OR published_key IS NOT NULL OR
                               publication_status IN ('published','revoking','revoked','revoke_failed')) AS published,
@@ -1430,7 +1633,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
               FROM plugin_artifacts a
               JOIN market_plugins p ON p.id = a.plugin_id
          LEFT JOIN plugin_artifacts current ON current.id = p.current_artifact_id
-             WHERE ($1 = '' OR a.review_status = $1)
+             WHERE p.status <> 'unlisted' AND ($1 = '' OR a.review_status = $1)
                AND ($2 = '' OR a.risk_level = $2)
           ORDER BY a.created_at ASC
              LIMIT $3 OFFSET $4
@@ -2063,7 +2266,8 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                 artifact: asyncpg.Record | None = None
                 if artifact_id:
                     artifact = await connection.fetchrow(
-                        """SELECT a.policy_version_id, a.review_status, p.metadata AS cdn_settings
+                        """SELECT a.policy_version_id, a.review_status, a.submitted_by_snapshot,
+                               p.metadata AS cdn_settings, p.hosting_mode
                              FROM plugin_artifacts a JOIN market_plugins p ON p.id=a.plugin_id
                             WHERE a.id=$1 FOR SHARE OF a, p""",
                         artifact_id,
@@ -2102,7 +2306,11 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                     payload.get("id") or new_domain_id("job"),
                     artifact_id,
                     payload["type"],
-                    publication_payload(artifact["cdn_settings"], payload.get("payload") or {})
+                    publication_payload(
+                        artifact["cdn_settings"],
+                        payload.get("payload") or {},
+                        include_cdn_generation=artifact_has_cdn_binding(dict(artifact)),
+                    )
                     if artifact is not None and payload["type"] == "publish"
                     else dict(payload.get("payload") or {}),
                     int(payload.get("max_attempts") or 3),
@@ -2527,6 +2735,19 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                     expected_archive_sha256,
                 ):
                     raise ValueError("artifact_identity_changed")
+                if cdn_binding_is_stale(current):
+                    withdrawn = await self._withdraw_artifact_in_connection(
+                        connection,
+                        artifact_id,
+                        reason=reason,
+                        reviewer=reviewer,
+                        idempotency_key=idempotency_key,
+                        audit_action="manual_approve",
+                        metadata={"withdrawn_reason": "cdn_disabled_or_changed"},
+                    )
+                    if withdrawn is None:
+                        return None
+                    return withdrawn
                 payload = approved_publish_payload(current)
                 await self._check_version_slot(connection, current)
 
@@ -3626,6 +3847,164 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
         self.external_review_reports: dict[tuple[str, int], dict[str, Any]] = {}
         self._lock = asyncio.Lock()
 
+    async def _withdraw_artifact_in_lock(
+        self,
+        artifact_id: str,
+        *,
+        reason: str,
+        reviewer: Mapping[str, Any] | None = None,
+        idempotency_key: str | None = None,
+        audit_action: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        current = self.artifacts.get(artifact_id)
+        if current is None:
+            return None
+        if (
+            str(current.get("review_status") or "") not in _UNLISTABLE_REVIEW_STATUSES
+            or str(current.get("publication_status") or "") == PublicationStatus.PUBLISHED.value
+        ):
+            return deepcopy(self._with_plugin(current))
+
+        now_dt = datetime.now(UTC)
+        now = now_dt.isoformat()
+        if audit_action is not None:
+            if not idempotency_key:
+                raise ValueError(ArtifactErrorCode.IDEMPOTENCY_KEY_REQUIRED.value)
+            policy_id = current.get("policy_version_id")
+            policy_version = (
+                self.policies.get(str(policy_id), {}).get("version", "p1") if policy_id else "p1"
+            )
+            decision_id = new_domain_id("decision")
+            self.decisions[decision_id] = {
+                "id": decision_id,
+                "artifact_id": artifact_id,
+                "action": audit_action,
+                "from_status": current["review_status"],
+                "to_status": ReviewStatus.WITHDRAWN.value,
+                "reason": reason,
+                "reviewer_user_id": (reviewer or {}).get("id"),
+                "reviewer_nickname": _reviewer_name(reviewer),
+                "policy_version": policy_version,
+                "policy_version_id": policy_id,
+                "source": "admin",
+                "input_run_ids": [],
+                "input_fingerprints": [],
+                "coverage_sha256": "",
+                "metadata": dict(metadata or {}),
+                "idempotency_key": idempotency_key,
+                "created_at": now,
+            }
+
+        current.update(
+            review_status=ReviewStatus.WITHDRAWN.value,
+            download_url=None,
+            published_key=None,
+            reviewed_at=now,
+            updated_at=now,
+        )
+        for job in self.jobs.values():
+            if job.get("artifact_id") == artifact_id and job.get("status") in {
+                JobStatus.QUEUED.value,
+                JobStatus.RUNNING.value,
+            }:
+                job.update(
+                    status=JobStatus.CANCELLED.value,
+                    lease_owner=None,
+                    lease_expires_at=None,
+                    last_error_code="plugin_unlisted",
+                    last_error="插件已下架",
+                    completed_at=now,
+                    updated_at=now,
+                )
+        for run in self.runs.values():
+            if run.get("artifact_id") == artifact_id and run.get("status") in {
+                ReviewRunStatus.QUEUED.value,
+                ReviewRunStatus.RUNNING.value,
+            }:
+                run.update(
+                    status=ReviewRunStatus.CANCELLED.value,
+                    error_code="plugin_unlisted",
+                    summary="插件已下架，取消审查",
+                    completed_at=now,
+                )
+        for dispatch in self.dispatches.values():
+            if dispatch.get("artifact_id") == artifact_id and dispatch.get("status") in {
+                RuntimeDispatchStatus.QUEUED.value,
+                RuntimeDispatchStatus.RUNNING.value,
+            }:
+                dispatch.update(
+                    status=RuntimeDispatchStatus.CANCELLED.value,
+                    error_code="plugin_unlisted",
+                    error_message="插件已下架",
+                    lease_owner=None,
+                    lease_expires_at=None,
+                    completed_at=now,
+                    updated_at=now,
+                )
+        for request in self.external_review_requests.values():
+            if (
+                request.get("artifact_id") == artifact_id
+                and request.get("request_state") == "active"
+            ):
+                request.update(
+                    request_state="cancelled",
+                    phase="cancelled",
+                    terminal_status="cancelled",
+                    terminal_reason="plugin_unlisted",
+                    finished_at=now_dt,
+                    next_reconcile_at=None,
+                    updated_at=now_dt,
+                )
+        return deepcopy(self._with_plugin(current))
+
+    async def unlist_plugin(
+        self, plugin_id: str, by_user_id: str, reason: str
+    ) -> dict[str, Any] | None:
+        async with self._lock:
+            plugin = self.store.get_plugin(plugin_id)
+            if plugin is None:
+                return None
+            if plugin.get("status") != "unlisted":
+                plugin = self.store.unlist_plugin(plugin_id, by_user_id, reason)
+            else:
+                self.store._complete_pending_submissions(plugin_id, "unlisted")
+            artifact_ids = [
+                artifact["id"]
+                for artifact in self.artifacts.values()
+                if artifact.get("plugin_id") == plugin_id
+                and artifact.get("review_status") in _UNLISTABLE_REVIEW_STATUSES
+                and artifact.get("publication_status") != PublicationStatus.PUBLISHED.value
+            ]
+            for artifact_id in artifact_ids:
+                await self._withdraw_artifact_in_lock(
+                    artifact_id,
+                    reason="plugin_unlisted",
+                )
+            subscriptions = CdnSubscriptions(self.store)
+            for request in subscriptions.requests.values():
+                if request.get("plugin_id") == plugin_id and request.get("state") in {
+                    "awaiting_observation",
+                    "queued",
+                    "running",
+                    "error",
+                }:
+                    request.update(
+                        state="blocked",
+                        last_error_code="plugin_unlisted",
+                        lease_id="",
+                        lease_until=None,
+                    )
+            subscription = subscriptions.rows.get(plugin_id)
+            if subscription and subscription.get("state") in {"queued", "running", "error"}:
+                subscription.update(
+                    state="blocked",
+                    last_error_code="plugin_unlisted",
+                    lease_id="",
+                    lease_until=None,
+                )
+            return self.store.get_plugin(plugin_id)
+
     def rebind_store(self, store: Any) -> None:
         self.store = store
 
@@ -3885,7 +4264,8 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
         items = [
             self._with_plugin(artifact)
             for artifact in self.artifacts.values()
-            if (not review_status or artifact["review_status"] == review_status)
+            if (self._plugin(str(artifact["plugin_id"])) or {}).get("status") != "unlisted"
+            and (not review_status or artifact["review_status"] == review_status)
             and (not risk_level or artifact["risk_level"] == risk_level)
         ]
         items.sort(key=lambda item: item["created_at"])
@@ -3896,6 +4276,8 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
     ) -> list[dict[str, Any]]:
         items = []
         for artifact in self.artifacts.values():
+            if (self._plugin(str(artifact["plugin_id"])) or {}).get("status") == "unlisted":
+                continue
             if plugin_id is not None and artifact["plugin_id"] != plugin_id:
                 continue
             if query.risk_level is not None and artifact["risk_level"] != query.risk_level:
@@ -4398,6 +4780,8 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
                 and not is_shadow_collect(payload)
             ):
                 raise ValueError("review_already_approved")
+            if artifact["review_status"] == "withdrawn" and payload["type"] in REVIEW_JOB_TYPES:
+                raise ValueError("artifact_not_reviewable")
             policy_version_id = _resolved_policy_snapshot(
                 artifact.get("policy_version_id"),
                 policy_version_id,
@@ -4411,6 +4795,7 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
                 ):
                     raise ValueError(ArtifactErrorCode.IDEMPOTENCY_KEY_CONFLICT.value)
                 return deepcopy(job)
+        publication_artifact = self._with_plugin(artifact) if artifact is not None else None
         now = _utc_now()
         job = {
             "id": str(payload.get("id") or new_domain_id("job")),
@@ -4418,7 +4803,11 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
             "type": str(payload["type"]),
             "status": JobStatus.QUEUED.value,
             "payload": publication_payload(
-                self._plugin(str(artifact["plugin_id"])) or {}, payload.get("payload") or {}
+                publication_artifact or {},
+                payload.get("payload") or {},
+                include_cdn_generation=bool(
+                    publication_artifact and artifact_has_cdn_binding(publication_artifact)
+                ),
             )
             if artifact is not None and payload["type"] == "publish"
             else dict(payload.get("payload") or {}),
@@ -4751,6 +5140,18 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
             ):
                 raise ValueError("artifact_identity_changed")
             current = self._with_plugin(artifact)
+            if cdn_binding_is_stale(current):
+                withdrawn = await self._withdraw_artifact_in_lock(
+                    artifact_id,
+                    reason=reason,
+                    reviewer=reviewer,
+                    idempotency_key=idempotency_key,
+                    audit_action="manual_approve",
+                    metadata={"withdrawn_reason": "cdn_disabled_or_changed"},
+                )
+                if withdrawn is None:
+                    return None
+                return withdrawn
             payload = approved_publish_payload(current)
             self._check_version_slot(current)
             effective_policy_id = str(artifact.get("policy_version_id") or "") or None
@@ -5657,10 +6058,12 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
 
     def _check_version_slot(self, artifact: Mapping[str, Any]) -> None:
         plugin_id, version = artifact["plugin_id"], artifact["normalized_version"]
-        generation = cdn_generation(artifact)
-        request = getattr(self.store, "_cdn_review_requests", {}).get(
-            (plugin_id, generation, version)
-        )
+        generation = cdn_generation(artifact) if artifact_has_cdn_binding(artifact) else None
+        request = None
+        if generation is not None:
+            request = getattr(self.store, "_cdn_review_requests", {}).get(
+                (plugin_id, generation, version)
+            )
         owner_selection = None
         for decision in reversed(self.decisions.values()):
             if decision["action"] != "author_rereview":
@@ -5669,6 +6072,7 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
             evidence = decision["metadata"]
             if (
                 candidate
+                and generation is not None
                 and candidate["plugin_id"] == plugin_id
                 and candidate["normalized_version"] == version
                 and candidate["review_status"] != "withdrawn"

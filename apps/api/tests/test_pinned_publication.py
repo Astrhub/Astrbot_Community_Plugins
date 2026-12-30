@@ -337,11 +337,18 @@ def test_review_snapshot_conflicts_leave_no_approval_or_publish_job(tmp_path: Pa
                     item["id"],
                     {"review_snapshot": {**original, field: value}},
                 )
-                with pytest.raises(ValueError) as failure:
+                if field == "cdn_generation":
                     await approve(repo, item, "manual")
-                assert getattr(failure.value, "code", str(failure.value)) == code
-                assert (await repo.get_artifact(item["id"]))["review_status"] == "pending_review"
-                assert not await repo.list_review_decisions(item["id"])
+                    current = await repo.get_artifact(item["id"])
+                    assert current["review_status"] == "withdrawn"
+                else:
+                    with pytest.raises(ValueError) as failure:
+                        await approve(repo, item, "manual")
+                    assert getattr(failure.value, "code", str(failure.value)) == code
+                    assert (await repo.get_artifact(item["id"]))[
+                        "review_status"
+                    ] == "pending_review"
+                    assert not await repo.list_review_decisions(item["id"])
                 assert not any(
                     j["type"] == "publish" for j in await repo.list_artifact_jobs(item["id"])
                 )
