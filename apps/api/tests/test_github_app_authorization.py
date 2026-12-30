@@ -2,7 +2,8 @@ import asyncio
 import hashlib
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from typing import NoReturn
+from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 import asyncpg
@@ -11,6 +12,9 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import HTTPException
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.types import Scope
 
 from app.artifacts.author_rereview import request_author_rereview
 from app.artifacts.repository import InMemoryArtifactRepository
@@ -93,14 +97,34 @@ async def install(store, user, raw, extras=(), *, installation_id="40"):
     )
 
 
-def request_for(store, cfg, remote, repository=None):
-    state = SimpleNamespace(
-        store=store,
-        settings=cfg,
-        github_app_transport=remote.transport,
-        artifact_runtime=SimpleNamespace(repository=repository, config=cfg.artifacts),
-    )
-    return SimpleNamespace(app=SimpleNamespace(state=state), cookies={})
+def _error_code(detail: object) -> str:
+    assert isinstance(detail, dict)
+    code = detail["code"]
+    assert isinstance(code, str)
+    return code
+
+
+def request_for(store, cfg, remote, repository=None) -> Request:
+    app = Starlette()
+    app.state.store = store
+    app.state.settings = cfg
+    app.state.github_app_transport = remote.transport
+    app.state.artifact_runtime = SimpleNamespace(repository=repository, config=cfg.artifacts)
+    scope: Scope = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/",
+        "raw_path": b"/",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [],
+        "client": ("testclient", 50000),
+        "server": ("testserver", 80),
+        "app": app,
+    }
+    return Request(scope)
 
 
 def email_user(store):
@@ -190,43 +214,45 @@ def test_submission_uses_app_first_and_never_borrows_oauth_for_an_app_check(tmp_
         remote = Github(raw)
         req = request_for(store, cfg, remote)
         req.cookies[cfg.session_cookie_name] = session["token"]
-        req.app.state.github_access_factory = lambda *args: GithubRepositoryAccess(
-            *args, transport=oauth_access.transport
-        )
+
+        def oauth_factory(*args):
+            return GithubRepositoryAccess(*args, transport=oauth_access.transport)
+
         url = "https://github.com/" + raw["full_name"]
-        old = await require_repository_access(req, user, url)
-        await install(store, user, raw)
-        oauth_calls.clear()
-        remote.members.clear()
-        with pytest.raises(HTTPException) as missing:
-            await require_repository_access(req, user, url)
-        assert missing.value.detail["code"] == "github_app_installation_forbidden"
-        assert (
-            store.get_active_git_repository_binding(url)["binding_generation"]
-            == old["binding_generation"]
-        )
-        remote.members = [raw]
-        with pytest.raises(HTTPException) as changed:
-            await require_repository_access(req, user, url, expected_repository_id="70")
-        assert changed.value.detail["code"] == "github_repository_changed"
-        current = await require_repository_access(req, user, url)
-        assert (
-            current["auth_source"] == "github_app"
-            and current["binding_generation"] > old["binding_generation"]
-        )
-        assert not oauth_calls
-        store.revoke_github_app_installation("40")
-        fresh = await require_repository_access(req, user, url)
-        assert (
-            fresh["auth_source"] == "oauth"
-            and fresh["binding_generation"] > current["binding_generation"]
-        )
-        assert oauth_calls == ["/repos/" + raw["full_name"]]
+        with patch.object(req.app.state, "github_access_factory", new=oauth_factory, create=True):
+            old = await require_repository_access(req, user, url)
+            await install(store, user, raw)
+            oauth_calls.clear()
+            remote.members.clear()
+            with pytest.raises(HTTPException) as missing:
+                await require_repository_access(req, user, url)
+            assert _error_code(missing.value.detail) == "github_app_installation_forbidden"
+            assert (
+                store.get_active_git_repository_binding(url)["binding_generation"]
+                == old["binding_generation"]
+            )
+            remote.members = [raw]
+            with pytest.raises(HTTPException) as changed:
+                await require_repository_access(req, user, url, expected_repository_id="70")
+            assert _error_code(changed.value.detail) == "github_repository_changed"
+            current = await require_repository_access(req, user, url)
+            assert (
+                current["auth_source"] == "github_app"
+                and current["binding_generation"] > old["binding_generation"]
+            )
+            assert not oauth_calls
+            store.revoke_github_app_installation("40")
+            fresh = await require_repository_access(req, user, url)
+            assert (
+                fresh["auth_source"] == "oauth"
+                and fresh["binding_generation"] > current["binding_generation"]
+            )
+            assert oauth_calls == ["/repos/" + raw["full_name"]]
 
     asyncio.run(run())
 
 
-async def no_pat(_):
+async def no_pat(_: str) -> NoReturn:
     pytest.fail("App verification must not call the site PAT loader")
 
 
@@ -241,6 +267,7 @@ async def approved_app_case(tmp_path, private_key, *, cdn, policy=False):
     url = "https://github.com/" + remote.raw["full_name"]
     proof = await require_repository_access(request, user, url, expected_repository_id="21")
     binding = store.get_active_git_repository_binding(url)
+    assert binding is not None
     assert proof["binding_generation"] == binding["binding_generation"]
     assert binding["verification_method"] == "github_app" and binding["installation_id"] == "40"
     assert not proof.get("github_user_id") and not proof.get("auth_reference")
@@ -259,7 +286,9 @@ async def approved_app_case(tmp_path, private_key, *, cdn, policy=False):
     plugin = await CdnSubscriptions(store).configure(
         "plugin", enabled=True, actor=user, authorization=proof
     )
-    bound = (await CdnSubscriptions(store).get("plugin"))["authorization"]
+    bound_subscription = await CdnSubscriptions(store).get("plugin")
+    assert bound_subscription is not None
+    bound = bound_subscription["authorization"]
     assert not matches_whitelist_repository(
         {**bound, "github_user_id": "100"}, url, user["id"], "21"
     )
@@ -319,8 +348,10 @@ def test_publication_rechecks_installation_and_saved_evidence(tmp_path, private_
         repository = request.app.state.artifact_runtime.repository
         store = request.app.state.store
         artifact = await repository.get_artifact(aid)
+        assert artifact is not None
         digest, url = artifact["archive_sha256"], artifact["source_repo"]
         binding = store.get_active_git_repository_binding(url)
+        assert binding is not None
         result = await verify_publication_access(request, aid, oauth_repository_loader=no_pat)
         assert result["archive_sha256"] == digest and "/installation/repositories" in remote.calls
         if change == "scope":
@@ -348,7 +379,7 @@ def test_publication_rechecks_installation_and_saved_evidence(tmp_path, private_
         with pytest.raises(HTTPException) as denied:
             await verify_publication_access(request, aid, oauth_repository_loader=no_pat)
         assert (
-            denied.value.detail["code"]
+            _error_code(denied.value.detail)
             == {
                 "scope": "github_app_installation_forbidden",
                 "owner": "github_app_authorization_changed",
@@ -375,6 +406,7 @@ def test_foreign_app_grant_cannot_configure_or_publish(tmp_path, private_key, cd
         await install(store, other, remote.raw, installation_id="41")
         subscriptions = CdnSubscriptions(store)
         before = await subscriptions.get("plugin")
+        assert before is not None
         proof = dict(before["authorization"])
         other_grant = store.find_active_github_app_repo_for_user(other["id"], proof["repo"])
         assert (
@@ -392,7 +424,7 @@ def test_foreign_app_grant_cannot_configure_or_publish(tmp_path, private_key, cd
         plugin = store.get_plugin("plugin")
         with pytest.raises(HTTPException) as denied:
             await subscriptions.configure("plugin", enabled=True, actor=core, authorization=proof)
-        assert (denied.value.status_code, denied.value.detail["code"]) == (403, error)
+        assert (denied.value.status_code, _error_code(denied.value.detail)) == (403, error)
         assert await subscriptions.get("plugin") == before and store.get_plugin("plugin") == plugin
 
         # Older subscriptions and approved artifacts can already contain the mismatched snapshot.
@@ -404,23 +436,28 @@ def test_foreign_app_grant_cannot_configure_or_publish(tmp_path, private_key, cd
             installation_id=proof["installation_id"],
         )
         with pytest.raises(HTTPException) as subscription_denied:
+            subscription = await subscriptions.get("plugin")
+            assert subscription is not None
             await verify_subscription(
                 store,
                 plugin,
-                await subscriptions.get("plugin"),
+                subscription,
                 no_pat,
                 settings=request.app.state.settings,
                 installation_repository_loader=no_pat,
             )
         assert (
             subscription_denied.value.status_code,
-            subscription_denied.value.detail["code"],
+            _error_code(subscription_denied.value.detail),
         ) == (403, error)
         with pytest.raises(HTTPException) as publication_denied:
             await verify_publication_access(
                 request, aid, site_repository_loader=no_pat, oauth_repository_loader=no_pat
             )
-        assert (publication_denied.value.status_code, publication_denied.value.detail["code"]) == (
+        assert (
+            publication_denied.value.status_code,
+            _error_code(publication_denied.value.detail),
+        ) == (
             403,
             error,
         )
@@ -449,7 +486,7 @@ def test_explicit_app_loader_replaces_only_the_upstream_read(tmp_path, private_k
         result = await publish()
         assert result["owner_user_id"] == user["id"]
         loader.assert_awaited_once_with(url)
-        for patch in (
+        for repository_patch in (
             {"id": 90},
             {"owner": {"id": 900}},
             {"full_name": "other/astrbot_plugin_demo"},
@@ -459,10 +496,10 @@ def test_explicit_app_loader_replaces_only_the_upstream_read(tmp_path, private_k
             {"archived": None},
             {"disabled": True},
         ):
-            loader.return_value = {**raw, **patch}
+            loader.return_value = {**raw, **repository_patch}
             with pytest.raises(HTTPException) as invalid:
                 await publish()
-            assert (invalid.value.status_code, invalid.value.detail["code"]) == (
+            assert (invalid.value.status_code, _error_code(invalid.value.detail)) == (
                 403,
                 "github_app_authorization_changed",
             )
@@ -475,7 +512,10 @@ def test_explicit_app_loader_replaces_only_the_upstream_read(tmp_path, private_k
         loader.return_value = raw
         with pytest.raises(HTTPException) as stale:
             await publish()
-        assert (stale.value.status_code, stale.value.detail["code"]) == (403, "git_binding_changed")
+        assert (stale.value.status_code, _error_code(stale.value.detail)) == (
+            403,
+            "git_binding_changed",
+        )
         assert not remote.calls
 
     asyncio.run(run())
@@ -511,6 +551,7 @@ def test_author_rereview_and_review_claim_postgres(tmp_path, private_key, revoke
                 "plugin-20", enabled=True, actor=owner, authorization=proof
             )
             plugin = await m.store.get_plugin("plugin-20")
+            assert plugin is not None
             subscriptions = CdnSubscriptions(m.store)
             await subscriptions.queue_version(
                 plugin,
@@ -527,13 +568,16 @@ def test_author_rereview_and_review_claim_postgres(tmp_path, private_key, revoke
             remote.members.clear()
             assert await process_cdn_reviews(request.app, repository_loader=no_pat, limit=1) == 1
             failed = await subscriptions.get(plugin["id"])
+            assert failed is not None
             assert (failed["state"], failed["last_error_code"]) == (
                 "blocked",
                 "github_app_installation_forbidden",
             )
             assert not origin.downloads
             remote.members = [raw]
-            async with m.store.pool.acquire() as db, db.transaction():
+            pool = m.store.pool
+            assert pool is not None
+            async with pool.acquire() as db, db.transaction():
                 await CdnSubscriptions.lock_binding(db, failed["authorization"], origin.repo)
                 for statement in (
                     "SELECT * FROM market_github_app_installations WHERE installation_id='40' FOR UPDATE NOWAIT",
@@ -551,19 +595,21 @@ def test_author_rereview_and_review_claim_postgres(tmp_path, private_key, revoke
                 origin.on_download = revoke_on_download
             origin.archive = origin.zip("v2.0.0", source="VERSION = 2\n")
             remote.calls.clear()
+            other_owner_user = await m.store.get_user_by_id("owner-1")
+            assert other_owner_user is not None
             with pytest.raises(HTTPException) as other_owner:
-                await request_author_rereview(
-                    request, m.service, await m.store.get_user_by_id("owner-1"), target, uuid4()
-                )
-            assert other_owner.value.detail["code"] == "plugin_owner_required"
+                await request_author_rereview(request, m.service, other_owner_user, target, uuid4())
+            assert _error_code(other_owner.value.detail) == "plugin_owner_required"
             if revoke:
                 with pytest.raises(HTTPException) as denied:
                     await request_author_rereview(request, m.service, owner, target, uuid4())
-                assert denied.value.detail["code"] in {
+                assert _error_code(denied.value.detail) in {
                     "github_app_authorization_changed",
                     "git_binding_changed",
                 }
-                assert (await m.repo.get_artifact(target))["review_status"] == "processing_failed"
+                failed_artifact = await m.repo.get_artifact(target)
+                assert failed_artifact is not None
+                assert failed_artifact["review_status"] == "processing_failed"
                 assert (
                     await m.db.fetchval(
                         "SELECT count(*) FROM plugin_artifacts WHERE supersedes_artifact_id=$1",
@@ -574,6 +620,7 @@ def test_author_rereview_and_review_claim_postgres(tmp_path, private_key, revoke
             else:
                 result = await request_author_rereview(request, m.service, owner, target, uuid4())
                 candidate = await m.repo.get_artifact(result["artifact_id"])
+                assert candidate is not None
                 assert (
                     result["outcome"] == "new_candidate"
                     and candidate["archive_sha256"] == hashlib.sha256(origin.archive).hexdigest()
