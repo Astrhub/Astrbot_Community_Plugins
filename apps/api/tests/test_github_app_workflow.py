@@ -4,10 +4,12 @@ import asyncio
 import base64
 import hashlib
 import secrets
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from uuid import uuid4
+from typing import TypedDict
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -37,6 +39,17 @@ ORG_ID = "301"
 INSTALLATION = "901"
 
 
+class _ErrorPayload(TypedDict):
+    code: str
+
+
+def _error_payload(value: object) -> _ErrorPayload:
+    assert isinstance(value, dict)
+    code = value.get("code")
+    assert isinstance(code, str)
+    return {"code": code}
+
+
 class Github:
     def __init__(self):
         self.repository = {
@@ -50,7 +63,7 @@ class Github:
             "default_branch": "main",
         }
         self.token = secrets.token_urlsafe()
-        self.on_download = None
+        self.on_download: Callable[[], Awaitable[None]] | None = None
         self.downloads = []
         self.set_version(1)
 
@@ -59,7 +72,7 @@ class Github:
         self.sha = f"{number:040x}"
         self.archive = _make_plugin_zip(name=NAME, version=self.version, repo=REPO, author=ORG)
 
-    def app_request(self, request):
+    def app_request(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
         assert request.url.host == "api.github.com"
         if request.method == "POST" and path == f"/app/installations/{INSTALLATION}/access_tokens":
@@ -78,7 +91,7 @@ class Github:
             return httpx.Response(200, json={"repositories": [self.repository], "total_count": 1})
         raise AssertionError(f"Unexpected installation request: {path}")
 
-    async def public_request(self, request):
+    async def public_request(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
         assert request.method == "GET"
         if request.url.host == "codeload.github.com" and path == f"/{FULL_NAME}/zip/{self.sha}":
@@ -143,8 +156,11 @@ async def market(tmp_path, monkeypatch):
         app = create_app(settings, store=store)
         app.state.github_app_transport = httpx.MockTransport(github.app_request)
         runtime = app.state.artifact_runtime
-        async with redis.from_url(redis_url, decode_responses=True) as store.redis:
-            await store.redis.ping()
+        async with redis.from_url(redis_url, decode_responses=True) as redis_client:
+            store.redis = redis_client
+            ping_result = redis_client.ping()
+            if isinstance(ping_result, Awaitable):
+                await ping_result
             await runtime.start(store)
             try:
                 assert runtime.available, runtime.configuration_errors
@@ -244,7 +260,7 @@ async def submit_and_enable_cdn(client, store, user_id):
     return plugin["id"]
 
 
-async def rereview(client, target, key):
+async def rereview(client: httpx.AsyncClient, target: str, key: UUID) -> httpx.Response:
     return await client.post(
         f"/v1/artifacts/{target}/author-rereview", json={"idempotency_key": str(key)}
     )
@@ -259,6 +275,7 @@ def test_email_developer_github_app_workflow(tmp_path, monkeypatch, revoke):
             plugin_id = await submit_and_enable_cdn(client, store, user_id)
             subscriptions = CdnSubscriptions(store)
             sub = await subscriptions.get(plugin_id)
+            assert sub is not None
             proof = sub["authorization"]
             assert (proof["user_id"], proof["installation_id"], proof["id"], proof["owner_id"]) == (
                 user_id,
@@ -283,7 +300,9 @@ def test_email_developer_github_app_workflow(tmp_path, monkeypatch, revoke):
                 github_app_transport=app.state.github_app_transport,
                 loader=None,
             )
-            actor, current = await verify(await store.get_plugin(plugin_id), sub)
+            plugin = await store.get_plugin(plugin_id)
+            assert plugin is not None
+            actor, current = await verify(plugin, sub)
             assert actor["id"] == user_id and str(current["id"]) == REPO_ID
             process = partial(
                 process_cdn_reviews,
@@ -294,8 +313,10 @@ def test_email_developer_github_app_workflow(tmp_path, monkeypatch, revoke):
             assert sub["state"] == "queued" and sub["source_target"]["commit_sha"] == github.sha
             assert await process() == 1
             first = await subscriptions.get(plugin_id)
+            assert first is not None
             assert first["state"] == "submitted", first["last_error_code"]
             old = await repository.get_artifact(first["artifact_id"])
+            assert old is not None
             assert old["archive_sha256"] == hashlib.sha256(github.archive).hexdigest()
             automatic = old["submitted_by_snapshot"]["repository_authorization"]
             assert (automatic["origin"], automatic["installation_id"]) == (
@@ -312,6 +333,7 @@ def test_email_developer_github_app_workflow(tmp_path, monkeypatch, revoke):
                 result["outcome"] == "new_candidate" and result["source_commit_sha"] == github.sha
             )
             candidate = await repository.get_artifact(result["artifact_id"])
+            assert candidate is not None
             assert candidate["supersedes_artifact_id"] == old["id"]
             assert candidate["archive_sha256"] == hashlib.sha256(github.archive).hexdigest()
             assert (
@@ -326,12 +348,15 @@ def test_email_developer_github_app_workflow(tmp_path, monkeypatch, revoke):
                 "SELECT state FROM author_rereview_requests WHERE actor_id=$1 AND request_key=$2"
             )
             assert await db.fetchval(ledger, user_id, key) == "completed"
-            assert (await subscriptions.get(plugin_id))["artifact_id"] == candidate["id"]
+            current_subscription = await subscriptions.get(plugin_id)
+            assert current_subscription is not None
+            assert current_subscription["artifact_id"] == candidate["id"]
 
             github.set_version(3)
             refreshed = await client.post(f"/v1/plugins/{plugin_id}/refresh-github")
             assert refreshed.status_code == 200, refreshed.text
             queued = await subscriptions.get(plugin_id)
+            assert queued is not None
             assert (
                 queued["state"],
                 queued["requested_version"],
@@ -373,10 +398,12 @@ def test_email_developer_github_app_workflow(tmp_path, monkeypatch, revoke):
                 await verify(await store.get_plugin(plugin_id), queued)
             assert (
                 denied.value.status_code == 403
-                and denied.value.detail["code"] == "github_app_authorization_changed"
+                and _error_payload(denied.value.detail)["code"]
+                == "github_app_authorization_changed"
             )
             assert await process() == 1
             blocked = await subscriptions.get(plugin_id)
+            assert blocked is not None
             assert (blocked["state"], blocked["last_error_code"], blocked["artifact_id"]) == (
                 "blocked",
                 "github_app_authorization_changed",
@@ -422,6 +449,7 @@ def test_approved_package_requires_live_installation_until_publication(tmp_path,
                 == 1
             )
             sub = await CdnSubscriptions(store).get(plugin_id)
+            assert sub is not None
             assert sub["state"] == "submitted", sub["last_error_code"]
             aid = sub["artifact_id"]
             await _activate_compatible_policy(runtime.repository)
