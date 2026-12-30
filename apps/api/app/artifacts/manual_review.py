@@ -1,47 +1,103 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Protocol
+
+import asyncpg
+from asyncpg.pool import PoolConnectionProxy
 
 from ..github_app_recheck import store_call
 from .archive import PRECHECK_RULESET_VERSION
-from .models import new_domain_id
+from .models import (
+    ExternalReviewPhase,
+    ExternalReviewRequestState,
+    ExternalReviewTerminalStatus,
+    JobStatus,
+    JobType,
+    PublicationStatus,
+    ReviewRunStatus,
+    ReviewRunType,
+    ReviewStatus,
+    RuntimeDispatchStatus,
+    new_domain_id,
+)
 from .policy import parse_review_policy, policy_is_external_compatible
 from .publication import approved_publish_payload
 
-REVIEWABLE = frozenset({"scanning", "pending_review", "processing_failed"})
+ConnectionLike = asyncpg.Connection | PoolConnectionProxy
+
+if TYPE_CHECKING:
+    from ..store import InMemoryMarketStore
+
+    class _PgManualReviewHost(Protocol):
+        def _pool(self) -> asyncpg.Pool:
+            raise NotImplementedError
+
+    class _InMemoryReviewHost(Protocol):
+        _lock: asyncio.Lock
+        artifacts: dict[str, _MemoryRecord]
+        decisions: dict[str, _MemoryRecord]
+        external_review_requests: dict[str, _MemoryRecord]
+        jobs: dict[str, _MemoryRecord]
+        dispatches: dict[str, _MemoryRecord]
+        runs: dict[str, _MemoryRecord]
+        policies: dict[str, _MemoryRecord]
+        files: dict[str, list[_MemoryRecord]]
+        review_comments: dict[str, _MemoryRecord]
+        store: InMemoryMarketStore | None
+
+
+_MemoryRecord = dict[str, object]
+
+
+def _as_mapping(value: object) -> Mapping[str, object]:
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise TypeError("expected_mapping")
+    return value
+
+
+REVIEWABLE = frozenset(
+    {
+        ReviewStatus.SCANNING.value,
+        ReviewStatus.PENDING_REVIEW.value,
+        ReviewStatus.PROCESSING_FAILED.value,
+    }
+)
 REVIEW_JOB_TYPES = frozenset(
     {
-        "precheck",
-        "static_scan",
-        "diff_graph",
-        "clamav_scan",
-        "yara_scan",
-        "runtime_dispatch",
-        "runtime_collect",
-        "dependency_scan",
-        "category",
-        "llm_package",
-        "llm_file",
-        "llm_summary",
-        "route_review",
-        "external_review_dispatch",
-        "external_review_reconcile",
+        JobType.PRECHECK.value,
+        JobType.STATIC_SCAN.value,
+        JobType.DIFF_GRAPH.value,
+        JobType.CLAMAV_SCAN.value,
+        JobType.YARA_SCAN.value,
+        JobType.RUNTIME_DISPATCH.value,
+        JobType.RUNTIME_COLLECT.value,
+        JobType.DEPENDENCY_SCAN.value,
+        JobType.CATEGORY.value,
+        JobType.LLM_PACKAGE.value,
+        JobType.LLM_FILE.value,
+        JobType.LLM_SUMMARY.value,
+        JobType.ROUTE_REVIEW.value,
+        JobType.EXTERNAL_REVIEW_DISPATCH.value,
+        JobType.EXTERNAL_REVIEW_RECONCILE.value,
     }
 )
 
 
-def request_digest(action: str, actor: Mapping[str, Any], reason: str, sha256: str) -> str:
+def request_digest(action: str, actor: Mapping[str, object], reason: str, sha256: str) -> str:
     value = [action, str(actor.get("id") or ""), reason, sha256]
     return hashlib.sha256(json.dumps(value, ensure_ascii=True).encode()).hexdigest()
 
 
 async def _pg_has_collaborator_grant(
-    connection: Any, artifact: Mapping[str, Any], actor: Mapping[str, Any]
+    connection: ConnectionLike, artifact: Mapping[str, object], actor: Mapping[str, object]
 ) -> bool:
     if not actor.get("id"):
         return False
@@ -65,7 +121,7 @@ async def _pg_has_collaborator_grant(
 
 
 async def _has_collaborator_grant(
-    store: Any, artifact: Mapping[str, Any], actor: Mapping[str, Any]
+    store: object | None, artifact: Mapping[str, object], actor: Mapping[str, object]
 ) -> bool:
     if store is None or actor.get("role") == "core_admin" or not actor.get("id"):
         return False
@@ -84,9 +140,9 @@ async def _has_collaborator_grant(
 
 
 def validate_action(
-    artifact: Mapping[str, Any],
+    artifact: Mapping[str, object],
     action: str,
-    actor: Mapping[str, Any],
+    actor: Mapping[str, object],
     reason: str,
     sha256: str,
     confirmed: bool,
@@ -105,7 +161,7 @@ def validate_action(
         return
     if (
         artifact.get("review_status") not in REVIEWABLE
-        or artifact.get("publication_status") != "unpublished"
+        or artifact.get("publication_status") != PublicationStatus.UNPUBLISHED.value
     ):
         raise ValueError("artifact_not_reviewable")
     if not confirmed:
@@ -115,8 +171,8 @@ def validate_action(
 
 
 def decision_metadata(
-    artifact: Mapping[str, Any], runs: list[Mapping[str, Any]], digest: str
-) -> dict[str, Any]:
+    artifact: Mapping[str, object], runs: Sequence[Mapping[str, object]], digest: str
+) -> dict[str, object]:
     return {
         "request_sha256": digest,
         "archive_sha256": artifact["archive_sha256"],
@@ -130,8 +186,8 @@ def decision_metadata(
 
 
 def approval_notification(
-    artifact: Mapping[str, Any], decision_id: str, reason: str
-) -> dict[str, Any]:
+    artifact: Mapping[str, object], decision_id: str, reason: str
+) -> dict[str, object]:
     return {
         "id": new_domain_id("outbox"),
         "event_type": "artifact_approved",
@@ -143,11 +199,14 @@ def approval_notification(
     }
 
 
-def _validate_retry_policy(policy_row: Mapping[str, Any] | None) -> None:
+def _validate_retry_policy(policy_row: Mapping[str, object] | None) -> None:
     if policy_row is None:
         raise ValueError("review_policy_unavailable")
     try:
-        parsed = parse_review_policy(policy_row.get("policy") or {})
+        policy_payload = policy_row.get("policy")
+        if not isinstance(policy_payload, Mapping):
+            raise TypeError("review_policy_not_mapping")
+        parsed = parse_review_policy(policy_payload)
     except Exception as exc:
         raise ValueError("review_policy_invalid") from exc
     compatible, _ = policy_is_external_compatible(parsed)
@@ -156,20 +215,23 @@ def _validate_retry_policy(policy_row: Mapping[str, Any] | None) -> None:
 
 
 def _retry_needs_precheck(
-    artifact: Mapping[str, Any],
-    runs: list[Mapping[str, Any]],
+    artifact: Mapping[str, object],
+    runs: Sequence[Mapping[str, object]],
     *,
     has_files: bool,
 ) -> bool:
     if not str(artifact.get("tree_sha256") or "") or not has_files:
         return True
     succeeded_prechecks = [
-        run for run in runs if run.get("type") == "precheck" and run.get("status") == "succeeded"
+        run
+        for run in runs
+        if run.get("type") == ReviewRunType.PRECHECK.value
+        and run.get("status") == ReviewRunStatus.SUCCEEDED.value
     ]
     if not succeeded_prechecks:
         return True
     latest_precheck = succeeded_prechecks[-1]
-    if (latest_precheck.get("raw_result") or {}).get("runtime_selection"):
+    if _as_mapping(latest_precheck.get("raw_result")).get("runtime_selection"):
         # A new manual attempt must bind the current probe image and release index.
         return True
     if str(latest_precheck.get("ruleset_version") or "") != PRECHECK_RULESET_VERSION:
@@ -181,7 +243,9 @@ def _retry_needs_precheck(
     return False
 
 
-def _retry_diff_job_payload(artifact: Mapping[str, Any], policy_version_id: str) -> dict[str, Any]:
+def _retry_diff_job_payload(
+    artifact: Mapping[str, object], policy_version_id: str
+) -> dict[str, object]:
     from .diff import DIFF_TOOL_VERSION
     from .stages.diff_graph import diff_job_input_sha256
 
@@ -194,16 +258,16 @@ def _retry_diff_job_payload(artifact: Mapping[str, Any], policy_version_id: str)
 
 class PgManualReviewMixin:
     async def review_action(
-        self,
+        self: _PgManualReviewHost,
         artifact_id: str,
         *,
         action: str,
-        actor: Mapping[str, Any],
+        actor: Mapping[str, object],
         reason: str,
         archive_sha256: str,
         confirmed: bool,
         idempotency_key: str,
-    ) -> dict[str, Any] | None:
+    ) -> dict[str, object] | None:
         digest = request_digest(action, actor, reason, archive_sha256)
         async with self._pool().acquire() as connection:
             async with connection.transaction():
@@ -224,7 +288,7 @@ class PgManualReviewMixin:
                 if existing:
                     if (
                         existing["artifact_id"] != artifact_id
-                        or existing["metadata"].get("request_sha256") != digest
+                        or _as_mapping(existing.get("metadata")).get("request_sha256") != digest
                     ):
                         raise ValueError("idempotency_key_conflict")
                     return dict(row)
@@ -244,7 +308,8 @@ class PgManualReviewMixin:
                 )
                 payload = approved_publish_payload(row) if action == "manual_approve" else {}
                 if action == "manual_approve":
-                    await self._check_version_slot(connection, row)
+                    check_version_slot = getattr(self, "_check_version_slot")
+                    await check_version_slot(connection, row)
                 active_external = await connection.fetchrow(
                     """SELECT request_id FROM external_review_requests
                         WHERE artifact_id = $1 AND request_state = 'active'
@@ -264,8 +329,12 @@ class PgManualReviewMixin:
                     artifact_id,
                 )
                 if action == "retry_review" and (
-                    any(j["status"] == "running" for j in jobs)
-                    or any(d["status"] in {"queued", "running"} for d in dispatches)
+                    any(j["status"] == JobStatus.RUNNING.value for j in jobs)
+                    or any(
+                        d["status"]
+                        in {RuntimeDispatchStatus.QUEUED.value, RuntimeDispatchStatus.RUNNING.value}
+                        for d in dispatches
+                    )
                 ):
                     raise ValueError("review_still_running")
                 runs = await connection.fetch(
@@ -290,11 +359,15 @@ class PgManualReviewMixin:
                         )
                     )
                     needs_precheck = _retry_needs_precheck(row, list(runs), has_files=has_files)
-                target = row["review_status"]
+                target = str(row["review_status"])
                 if action == "manual_approve":
-                    target = "approved"
+                    target = ReviewStatus.APPROVED.value
                 elif action == "retry_review":
-                    target = "prechecking" if needs_precheck else "scanning"
+                    target = (
+                        ReviewStatus.PRECHECKING.value
+                        if needs_precheck
+                        else ReviewStatus.SCANNING.value
+                    )
                 metadata = {**decision_metadata(row, list(runs), digest), **payload}
                 decision_id = new_domain_id("decision")
                 await connection.execute(
@@ -391,15 +464,15 @@ class PgManualReviewMixin:
                     decision_id,
                 )
                 if action == "manual_approve":
-                    job_type = "publish"
+                    job_type = JobType.PUBLISH.value
                     job_stage_name = "publish"
                     job_payload = payload
                 elif needs_precheck:
-                    job_type = "precheck"
+                    job_type = JobType.PRECHECK.value
                     job_stage_name = "precheck"
                     job_payload = {}
                 else:
-                    job_type = "diff_graph"
+                    job_type = JobType.DIFF_GRAPH.value
                     job_stage_name = "diff"
                     job_payload = _retry_diff_job_payload(row, str(row["policy_version_id"]))
                 await connection.execute(
@@ -427,21 +500,23 @@ class PgManualReviewMixin:
                         event["payload"],
                         event["dedupe_key"],
                     )
+                if updated is None:
+                    raise RuntimeError("manual_review_update_failed")
                 return dict(updated)
 
 
 class InMemoryManualReviewMixin:
     async def review_action(
-        self,
+        self: _InMemoryReviewHost,
         artifact_id: str,
         *,
         action: str,
-        actor: Mapping[str, Any],
+        actor: Mapping[str, object],
         reason: str,
         archive_sha256: str,
         confirmed: bool,
         idempotency_key: str,
-    ) -> dict[str, Any] | None:
+    ) -> dict[str, object] | None:
         digest = request_digest(action, actor, reason, archive_sha256)
         async with self._lock:
             artifact = self.artifacts.get(artifact_id)
@@ -451,11 +526,12 @@ class InMemoryManualReviewMixin:
                 if existing["idempotency_key"] == idempotency_key:
                     if (
                         existing["artifact_id"] != artifact_id
-                        or existing["metadata"].get("request_sha256") != digest
+                        or _as_mapping(existing.get("metadata")).get("request_sha256") != digest
                     ):
                         raise ValueError("idempotency_key_conflict")
                     return deepcopy(artifact)
-            row = self._with_plugin(artifact)
+            with_plugin = getattr(self, "_with_plugin")
+            row = with_plugin(artifact)
             collaborator_grant = (
                 action == "manual_approve"
                 and actor.get("role") != "core_admin"
@@ -472,12 +548,14 @@ class InMemoryManualReviewMixin:
             )
             payload = approved_publish_payload(row) if action == "manual_approve" else {}
             if action == "manual_approve":
-                self._check_version_slot(row)
+                check_version_slot = getattr(self, "_check_version_slot")
+                check_version_slot(row)
             active_external = next(
                 (
                     req
                     for req in self.external_review_requests.values()
-                    if req["artifact_id"] == artifact_id and req["request_state"] == "active"
+                    if req["artifact_id"] == artifact_id
+                    and req["request_state"] == ExternalReviewRequestState.ACTIVE.value
                 ),
                 None,
             )
@@ -492,11 +570,15 @@ class InMemoryManualReviewMixin:
                 d
                 for d in self.dispatches.values()
                 if d["artifact_id"] == artifact_id
-                and self.runs[d["run_id"]].get("tool_name") != "runtime-shadow"
+                and self.runs[str(d["run_id"])].get("tool_name") != "runtime-shadow"
             ]
             if action == "retry_review" and (
-                any(j["status"] == "running" for j in jobs)
-                or any(d["status"] in {"queued", "running"} for d in dispatches)
+                any(j["status"] == JobStatus.RUNNING.value for j in jobs)
+                or any(
+                    d["status"]
+                    in {RuntimeDispatchStatus.QUEUED.value, RuntimeDispatchStatus.RUNNING.value}
+                    for d in dispatches
+                )
             ):
                 raise ValueError("review_still_running")
             runs = sorted(
@@ -518,12 +600,22 @@ class InMemoryManualReviewMixin:
                 needs_precheck = _retry_needs_precheck(artifact, runs, has_files=has_files)
             now_dt = datetime.now(UTC)
             now = now_dt.isoformat()
-            target = artifact["review_status"]
+            target = str(artifact["review_status"])
             if action == "manual_approve":
-                target = "approved"
+                target = ReviewStatus.APPROVED.value
             elif action == "retry_review":
-                target = "prechecking" if needs_precheck else "scanning"
+                target = (
+                    ReviewStatus.PRECHECKING.value
+                    if needs_precheck
+                    else ReviewStatus.SCANNING.value
+                )
             decision_id = new_domain_id("decision")
+            policy_version_id = artifact.get("policy_version_id")
+            policy_version = (
+                self.policies.get(policy_version_id, {}).get("version", "p1")
+                if isinstance(policy_version_id, str)
+                else "p1"
+            )
             self.decisions[decision_id] = {
                 "id": decision_id,
                 "artifact_id": artifact_id,
@@ -538,9 +630,7 @@ class InMemoryManualReviewMixin:
                     or actor.get("username")
                     or "管理员"
                 ),
-                "policy_version": self.policies.get(artifact.get("policy_version_id"), {}).get(
-                    "version", "p1"
-                ),
+                "policy_version": policy_version,
                 "policy_version_id": artifact.get("policy_version_id"),
                 "source": "admin",
                 "input_run_ids": [],
@@ -555,9 +645,13 @@ class InMemoryManualReviewMixin:
             for job in jobs:
                 if job["type"] not in REVIEW_JOB_TYPES:
                     continue
-                if job["status"] in {"queued", "running", "failed"}:
+                if job["status"] in {
+                    JobStatus.QUEUED.value,
+                    JobStatus.RUNNING.value,
+                    JobStatus.FAILED.value,
+                }:
                     job.update(
-                        status="cancelled",
+                        status=JobStatus.CANCELLED.value,
                         lease_owner=None,
                         lease_expires_at=None,
                         completed_at=now,
@@ -565,31 +659,42 @@ class InMemoryManualReviewMixin:
                     )
                 if action == "retry_review" and not job.get("superseded_at"):
                     job["superseded_at"] = now
-                    job["idempotency_key"] += ":superseded:" + job["id"]
+                    job["idempotency_key"] = (
+                        str(job["idempotency_key"]) + ":superseded:" + str(job["id"])
+                    )
             if action == "manual_approve":
                 for req in self.external_review_requests.values():
-                    if req["artifact_id"] == artifact_id and req["request_state"] == "active":
+                    if (
+                        req["artifact_id"] == artifact_id
+                        and req["request_state"] == ExternalReviewRequestState.ACTIVE.value
+                    ):
                         req.update(
-                            request_state="terminal",
-                            phase="cancelled",
-                            terminal_status="manual_decided",
+                            request_state=ExternalReviewRequestState.TERMINAL.value,
+                            phase=ExternalReviewPhase.CANCELLED.value,
+                            terminal_status=ExternalReviewTerminalStatus.MANUAL_DECIDED.value,
                             terminal_reason="manual_approve",
                             finished_at=now_dt,
                             next_reconcile_at=None,
                             updated_at=now_dt,
                         )
                 for run in runs:
-                    if run["status"] in {"queued", "running"}:
+                    if run["status"] in {
+                        ReviewRunStatus.QUEUED.value,
+                        ReviewRunStatus.RUNNING.value,
+                    }:
                         run.update(
-                            status="cancelled",
+                            status=ReviewRunStatus.CANCELLED.value,
                             error_code="manual_review_completed",
                             summary="管理员已完成人工审查，取消自动检查",
                             completed_at=now,
                         )
                 for dispatch in dispatches:
-                    if dispatch["status"] in {"queued", "running"}:
+                    if dispatch["status"] in {
+                        RuntimeDispatchStatus.QUEUED.value,
+                        RuntimeDispatchStatus.RUNNING.value,
+                    }:
                         dispatch.update(
-                            status="cancelled",
+                            status=RuntimeDispatchStatus.CANCELLED.value,
                             error_code="manual_review_completed",
                             completed_at=now,
                             lease_owner=None,
@@ -600,32 +705,34 @@ class InMemoryManualReviewMixin:
                         thread["locked_at"] = thread.get("locked_at") or now
             else:
                 for run in runs:
-                    if needs_precheck or run["type"] != "precheck":
+                    if needs_precheck or run["type"] != ReviewRunType.PRECHECK.value:
                         run["superseded_at"] = now
                         if run.get("idempotency_key"):
-                            run["idempotency_key"] += ":superseded:" + run["id"]
+                            run["idempotency_key"] = (
+                                str(run["idempotency_key"]) + ":superseded:" + str(run["id"])
+                            )
                 artifact["review_coverage"] = {}
                 artifact["automated_review_completed_at"] = None
             if action == "manual_approve":
                 artifact["review_coverage"] = {
-                    **artifact.get("review_coverage", {}),
+                    **_as_mapping(artifact.get("review_coverage")),
                     "manual_approval": decision_id,
                 }
             artifact.update(
                 review_status=target,
                 updated_at=now,
-                reviewed_at=now if target == "approved" else None,
+                reviewed_at=now if target == ReviewStatus.APPROVED.value else None,
             )
             if action == "manual_approve":
-                job_type = "publish"
+                job_type = JobType.PUBLISH.value
                 job_stage_name = "publish"
                 job_payload = payload
             elif needs_precheck:
-                job_type = "precheck"
+                job_type = JobType.PRECHECK.value
                 job_stage_name = "precheck"
                 job_payload = {}
             else:
-                job_type = "diff_graph"
+                job_type = JobType.DIFF_GRAPH.value
                 job_stage_name = "diff"
                 job_payload = _retry_diff_job_payload(artifact, str(artifact["policy_version_id"]))
             job_id = new_domain_id("job")
@@ -633,7 +740,7 @@ class InMemoryManualReviewMixin:
                 "id": job_id,
                 "artifact_id": artifact_id,
                 "type": job_type,
-                "status": "queued",
+                "status": JobStatus.QUEUED.value,
                 "payload": job_payload,
                 "attempts": 0,
                 "max_attempts": 5,
@@ -651,5 +758,6 @@ class InMemoryManualReviewMixin:
                 "completed_at": None,
             }
             if action == "manual_approve":
-                await self.enqueue_outbox(approval_notification(row, decision_id, reason))
+                outbox = getattr(self, "enqueue_outbox")
+                await outbox(approval_notification(row, decision_id, reason))
             return deepcopy(artifact)
