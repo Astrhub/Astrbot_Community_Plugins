@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
-from typing import Any, Protocol
+from typing import AsyncContextManager, Protocol, TypeAlias, TypeGuard, TypedDict
 
 from .models import (
     StorageBackend,
@@ -24,45 +24,131 @@ from .models import (
 )
 
 
+RawRecord: TypeAlias = dict[str, object]
+
+
+class _ObjectStorageBucket(TypedDict):
+    secrets: dict[str, RawRecord]
+    profiles: dict[str, RawRecord]
+    bindings: dict[str, RawRecord]
+    objects: dict[str, RawRecord]
+    objects_revision: int
+    urlAliases: dict[str, RawRecord]
+    migrations: dict[str, RawRecord]
+    migrationItems: dict[str, RawRecord]
+
+
+class _LocalStore(Protocol):
+    state: dict[str, object]
+
+    def persist_object_storage(self) -> None:
+        raise NotImplementedError
+
+
+class _DatabaseRow(Protocol):
+    def items(self) -> Iterable[tuple[str, object]]:
+        raise NotImplementedError
+
+
+class _DatabaseConnection(Protocol):
+    async def fetchrow(self, query: str, *args: object) -> _DatabaseRow | None:
+        raise NotImplementedError
+
+    async def execute(self, query: str, *args: object) -> str:
+        raise NotImplementedError
+
+    def transaction(self) -> AsyncContextManager[object]:
+        raise NotImplementedError
+
+
+class _DatabasePool(Protocol):
+    async def fetchrow(self, query: str, *args: object) -> _DatabaseRow | None:
+        raise NotImplementedError
+
+    async def fetch(self, query: str, *args: object) -> Sequence[_DatabaseRow]:
+        raise NotImplementedError
+
+    async def execute(self, query: str, *args: object) -> str:
+        raise NotImplementedError
+
+    def acquire(self) -> AsyncContextManager[_DatabaseConnection]:
+        raise NotImplementedError
+
+
+class _PostgresStore(Protocol):
+    def _pool(self) -> _DatabasePool:
+        raise NotImplementedError
+
+
+def _is_object_storage_bucket(value: object) -> TypeGuard[_ObjectStorageBucket]:
+    if not isinstance(value, dict):
+        return False
+    return all(
+        isinstance(value.get(name), dict)
+        for name in (
+            "secrets",
+            "profiles",
+            "bindings",
+            "objects",
+            "urlAliases",
+            "migrations",
+            "migrationItems",
+        )
+    ) and isinstance(value.get("objects_revision"), int)
+
+
 class ObjectStorageRepository(Protocol):
     async def save_secret(self, secret_ref: str, *, profile_id: str, ciphertext: str) -> None:
         """Store the profile ID and ciphertext under the secret reference."""
+        raise NotImplementedError
 
     async def get_secret(self, secret_ref: str) -> tuple[str, str] | None:
         """Return the profile ID and ciphertext for a secret reference, or None if absent."""
+        raise NotImplementedError
 
     async def delete_secret(self, secret_ref: str) -> bool:
         """Delete the secret record and report whether it existed."""
+        raise NotImplementedError
 
     async def upsert_profile(self, profile: StorageProfile) -> StorageProfile:
         """Create or update the storage profile and return its stored record."""
+        raise NotImplementedError
 
     async def get_profile(self, profile_id: str) -> StorageProfile | None:
         """Return the storage profile with this ID, or None if it does not exist."""
+        raise NotImplementedError
 
     async def list_profiles(self, *, include_removed: bool = True) -> list[StorageProfile]:
         """List storage profiles, excluding removed profiles when requested."""
+        raise NotImplementedError
 
     async def upsert_binding(self, binding: StorageBinding) -> StorageBinding:
         """Create or update the profile binding for the given storage purpose."""
+        raise NotImplementedError
 
     async def get_binding(self, purpose: StoragePurpose) -> StorageBinding | None:
         """Return the binding for the storage purpose, or None if no binding is recorded."""
+        raise NotImplementedError
 
     async def delete_binding(self, purpose: StoragePurpose) -> bool:
         """Remove the binding for the storage purpose and report whether one existed."""
+        raise NotImplementedError
 
     async def list_bindings(self) -> list[StorageBinding]:
         """Return all recorded purpose-to-profile bindings."""
+        raise NotImplementedError
 
     async def upsert_object(self, record: StorageObjectRecord) -> StorageObjectRecord:
         """Create or update an object's metadata record and return the stored record."""
+        raise NotImplementedError
 
     async def get_object(self, object_id: str) -> StorageObjectRecord | None:
         """Return the object record for this ID, or None if it does not exist."""
+        raise NotImplementedError
 
     async def delete_object_record(self, object_id: str) -> None:
         """Delete the object's metadata record without deleting its stored content."""
+        raise NotImplementedError
 
     async def find_active_object(
         self,
@@ -72,6 +158,7 @@ class ObjectStorageRepository(Protocol):
         key: str,
     ) -> StorageObjectRecord | None:
         """Find a non-deleted object record by profile, namespace, and key."""
+        raise NotImplementedError
 
     async def find_active_object_by_purpose_and_key(
         self,
@@ -81,6 +168,7 @@ class ObjectStorageRepository(Protocol):
         namespace: str | None = None,
     ) -> StorageObjectRecord | None:
         """Find the most recently updated active match by purpose, key, and optional namespace."""
+        raise NotImplementedError
 
     async def commit_rebind(
         self,
@@ -91,6 +179,7 @@ class ObjectStorageRepository(Protocol):
         items: list[StorageMigrationItem] | tuple[StorageMigrationItem, ...] = (),
     ) -> tuple[StorageBinding, StorageMigration | None]:
         """Commit the binding together with any draining profile, migration, and migration items."""
+        raise NotImplementedError
 
     async def decommission_profile(
         self,
@@ -99,6 +188,7 @@ class ObjectStorageRepository(Protocol):
         secret_ref_to_delete: str = "",
     ) -> StorageProfile:
         """Persist the retired profile and delete the specified secret in one operation."""
+        raise NotImplementedError
 
     async def add_migration_items(
         self,
@@ -106,6 +196,7 @@ class ObjectStorageRepository(Protocol):
         new_items: list[StorageMigrationItem],
     ) -> StorageMigration:
         """Save the updated migration and its new items together."""
+        raise NotImplementedError
 
     async def list_objects(
         self,
@@ -115,9 +206,11 @@ class ObjectStorageRepository(Protocol):
         status: StorageObjectStatus | None = None,
     ) -> list[StorageObjectRecord]:
         """List object records matching the supplied purpose, profile, and status filters."""
+        raise NotImplementedError
 
     async def get_objects_revision(self) -> int:
         """Return the monotonic revision of object metadata records."""
+        raise NotImplementedError
 
     async def count_objects(
         self,
@@ -126,15 +219,19 @@ class ObjectStorageRepository(Protocol):
         status: StorageObjectStatus,
     ) -> int:
         """Count object records with the given profile and status."""
+        raise NotImplementedError
 
     async def upsert_url_alias(self, alias: StorageUrlAlias) -> StorageUrlAlias:
         """Create or update the mapping from an alias path to an object."""
+        raise NotImplementedError
 
     async def get_url_alias(self, alias_path: str) -> StorageUrlAlias | None:
         """Return the alias for the given path, or None if it does not exist."""
+        raise NotImplementedError
 
     async def list_url_aliases(self, *, object_id: str = "") -> list[StorageUrlAlias]:
         """List URL aliases, optionally restricting them to a single object."""
+        raise NotImplementedError
 
     async def create_migration(
         self,
@@ -142,12 +239,15 @@ class ObjectStorageRepository(Protocol):
         items: list[StorageMigrationItem],
     ) -> StorageMigration:
         """Create a migration and store its initial items."""
+        raise NotImplementedError
 
     async def update_migration(self, migration: StorageMigration) -> StorageMigration:
         """Persist changes to a migration and return its stored record."""
+        raise NotImplementedError
 
     async def get_migration(self, migration_id: str) -> StorageMigration | None:
         """Return the migration with this ID, or None if it does not exist."""
+        raise NotImplementedError
 
     async def list_migrations(
         self,
@@ -156,6 +256,7 @@ class ObjectStorageRepository(Protocol):
         limit: int = 100,
     ) -> list[StorageMigration]:
         """List the newest migrations first, applying the status filter and result limit."""
+        raise NotImplementedError
 
     async def list_migration_items(
         self,
@@ -164,23 +265,28 @@ class ObjectStorageRepository(Protocol):
         status: StorageMigrationItemStatus | None = None,
     ) -> list[StorageMigrationItem]:
         """List items belonging to the migration, optionally filtered by status."""
+        raise NotImplementedError
 
     async def update_migration_item(self, item: StorageMigrationItem) -> StorageMigrationItem:
         """Save changes to one migration item and return its stored record."""
+        raise NotImplementedError
 
     async def reset_failed_migration_items(self, migration_id: str) -> int:
         """Return failed items to pending, clear their errors, and report how many were reset."""
+        raise NotImplementedError
 
 
 class LocalObjectStorageRepository:
     """Repository persisting object storage state in InMemoryMarketStore / LocalFileMarketStore."""
 
-    def __init__(self, store: Any) -> None:
+    def __init__(self, store: _LocalStore) -> None:
         self.store = store
         self._ensure_bucket()
 
-    def _ensure_bucket(self) -> dict[str, Any]:
+    def _ensure_bucket(self) -> _ObjectStorageBucket:
         bucket = self.store.state.setdefault("objectStorage", {})
+        if not isinstance(bucket, dict):
+            raise TypeError("objectStorage state must be a mapping")
         bucket.setdefault("secrets", {})
         bucket.setdefault("profiles", {})
         bucket.setdefault("bindings", {})
@@ -189,6 +295,8 @@ class LocalObjectStorageRepository:
         bucket.setdefault("urlAliases", {})
         bucket.setdefault("migrations", {})
         bucket.setdefault("migrationItems", {})
+        if not _is_object_storage_bucket(bucket):
+            raise TypeError("objectStorage state has an invalid shape")
         return bucket
 
     def _persist(self) -> None:
@@ -230,7 +338,7 @@ class LocalObjectStorageRepository:
             name=profile.name,
             backend=profile.backend,
             status=profile.status,
-            config=deepcopy(dict(profile.config)),
+            config=deepcopy(_mapping_to_raw(profile.config)),
             secret_ref=profile.secret_ref,
             legacy=profile.legacy,
             health_status=profile.health_status,
@@ -581,10 +689,10 @@ class LocalObjectStorageRepository:
 class PgObjectStorageRepository:
     """PostgreSQL repository backed by migration 20261125_013_object_storage.sql."""
 
-    def __init__(self, store: Any) -> None:
+    def __init__(self, store: _PostgresStore) -> None:
         self.store = store
 
-    def _pool(self) -> Any:
+    def _pool(self) -> _DatabasePool:
         return self.store._pool()
 
     async def save_secret(self, secret_ref: str, *, profile_id: str, ciphertext: str) -> None:
@@ -609,7 +717,8 @@ class PgObjectStorageRepository:
         )
         if row is None:
             return None
-        return str(row["profile_id"]), str(row["ciphertext"])
+        data = _row_mapping(row)
+        return str(data["profile_id"]), str(data["ciphertext"])
 
     async def delete_secret(self, secret_ref: str) -> bool:
         result = await self._pool().execute(
@@ -646,7 +755,7 @@ class PgObjectStorageRepository:
             profile.name,
             profile.backend.value,
             profile.status.value,
-            json.dumps(dict(profile.config)),
+            json.dumps(_mapping_to_raw(profile.config)),
             profile.secret_ref,
             profile.legacy,
             profile.health_status,
@@ -655,14 +764,14 @@ class PgObjectStorageRepository:
             profile.created_by,
             profile.updated_by,
         )
-        return _raw_to_profile(dict(row))
+        return _raw_to_profile(_row_mapping(row))
 
     async def get_profile(self, profile_id: str) -> StorageProfile | None:
         row = await self._pool().fetchrow(
             "SELECT * FROM market_storage_profiles WHERE id = $1",
             profile_id,
         )
-        return _raw_to_profile(dict(row)) if row is not None else None
+        return _raw_to_profile(_row_mapping(row)) if row is not None else None
 
     async def list_profiles(self, *, include_removed: bool = True) -> list[StorageProfile]:
         sql = "SELECT * FROM market_storage_profiles"
@@ -670,7 +779,7 @@ class PgObjectStorageRepository:
             sql += " WHERE status <> 'removed'"
         sql += " ORDER BY backend ASC, created_at ASC, id ASC"
         rows = await self._pool().fetch(sql)
-        return [_raw_to_profile(dict(row)) for row in rows]
+        return [_raw_to_profile(_row_mapping(row)) for row in rows]
 
     async def upsert_binding(self, binding: StorageBinding) -> StorageBinding:
         row = await self._pool().fetchrow(
@@ -689,14 +798,14 @@ class PgObjectStorageRepository:
             binding.generation,
             binding.updated_by,
         )
-        return _raw_to_binding(dict(row))
+        return _raw_to_binding(_row_mapping(row))
 
     async def get_binding(self, purpose: StoragePurpose) -> StorageBinding | None:
         row = await self._pool().fetchrow(
             "SELECT * FROM market_storage_bindings WHERE purpose = $1",
             purpose.value,
         )
-        return _raw_to_binding(dict(row)) if row is not None else None
+        return _raw_to_binding(_row_mapping(row)) if row is not None else None
 
     async def delete_binding(self, purpose: StoragePurpose) -> bool:
         result = await self._pool().execute(
@@ -709,7 +818,7 @@ class PgObjectStorageRepository:
         rows = await self._pool().fetch(
             "SELECT * FROM market_storage_bindings ORDER BY purpose ASC"
         )
-        return [_raw_to_binding(dict(row)) for row in rows]
+        return [_raw_to_binding(_row_mapping(row)) for row in rows]
 
     async def upsert_object(self, record: StorageObjectRecord) -> StorageObjectRecord:
         row = await self._pool().fetchrow(
@@ -748,14 +857,14 @@ class PgObjectStorageRepository:
             record.owner_type,
             record.owner_id,
         )
-        return _raw_to_object(dict(row))
+        return _raw_to_object(_row_mapping(row))
 
     async def get_object(self, object_id: str) -> StorageObjectRecord | None:
         row = await self._pool().fetchrow(
             "SELECT * FROM market_storage_objects WHERE id = $1",
             object_id,
         )
-        return _raw_to_object(dict(row)) if row is not None else None
+        return _raw_to_object(_row_mapping(row)) if row is not None else None
 
     async def delete_object_record(self, object_id: str) -> None:
         await self._pool().execute("DELETE FROM market_storage_objects WHERE id = $1", object_id)
@@ -781,7 +890,7 @@ class PgObjectStorageRepository:
             namespace,
             key,
         )
-        return _raw_to_object(dict(row)) if row is not None else None
+        return _raw_to_object(_row_mapping(row)) if row is not None else None
 
     async def find_active_object_by_purpose_and_key(
         self,
@@ -816,7 +925,7 @@ class PgObjectStorageRepository:
                 namespace,
                 key,
             )
-        return _raw_to_object(dict(row)) if row is not None else None
+        return _raw_to_object(_row_mapping(row)) if row is not None else None
 
     async def list_objects(
         self,
@@ -826,7 +935,7 @@ class PgObjectStorageRepository:
         status: StorageObjectStatus | None = None,
     ) -> list[StorageObjectRecord]:
         clauses: list[str] = []
-        args: list[Any] = []
+        args: list[object] = []
         if purpose is not None:
             args.append(purpose.value)
             clauses.append(f"purpose = ${len(args)}")
@@ -841,7 +950,7 @@ class PgObjectStorageRepository:
             f"SELECT * FROM market_storage_objects{where} ORDER BY created_at ASC, id ASC",
             *args,
         )
-        return [_raw_to_object(dict(row)) for row in rows]
+        return [_raw_to_object(_row_mapping(row)) for row in rows]
 
     async def get_objects_revision(self) -> int:
         """Return the monotonic revision of object metadata records."""
@@ -852,7 +961,9 @@ class PgObjectStorageRepository:
              WHERE singleton = TRUE
             """
         )
-        return int(row["revision"]) if row is not None else 0
+        if row is None:
+            return 0
+        return _int_required(_row_mapping(row)["revision"])
 
     async def count_objects(
         self,
@@ -869,7 +980,7 @@ class PgObjectStorageRepository:
             profile_id,
             status.value,
         )
-        return int(row["object_count"] or 0)
+        return _int_value(_row_mapping(row).get("object_count"), 0)
 
     async def upsert_url_alias(self, alias: StorageUrlAlias) -> StorageUrlAlias:
         row = await self._pool().fetchrow(
@@ -886,14 +997,14 @@ class PgObjectStorageRepository:
             alias.object_id,
             alias.purpose.value,
         )
-        return _raw_to_alias(dict(row))
+        return _raw_to_alias(_row_mapping(row))
 
     async def get_url_alias(self, alias_path: str) -> StorageUrlAlias | None:
         row = await self._pool().fetchrow(
             "SELECT * FROM market_storage_url_aliases WHERE alias_path = $1",
             alias_path,
         )
-        return _raw_to_alias(dict(row)) if row is not None else None
+        return _raw_to_alias(_row_mapping(row)) if row is not None else None
 
     async def list_url_aliases(self, *, object_id: str = "") -> list[StorageUrlAlias]:
         if object_id:
@@ -905,7 +1016,7 @@ class PgObjectStorageRepository:
             rows = await self._pool().fetch(
                 "SELECT * FROM market_storage_url_aliases ORDER BY created_at ASC"
             )
-        return [_raw_to_alias(dict(row)) for row in rows]
+        return [_raw_to_alias(_row_mapping(row)) for row in rows]
 
     async def create_migration(
         self,
@@ -935,7 +1046,7 @@ class PgObjectStorageRepository:
                     migration.completed_count,
                     migration.failed_count,
                     migration.skipped_count,
-                    json.dumps([dict(entry) for entry in migration.unknown_objects]),
+                    json.dumps([_mapping_to_raw(entry) for entry in migration.unknown_objects]),
                     migration.last_error,
                     migration.created_by,
                 )
@@ -967,7 +1078,7 @@ class PgObjectStorageRepository:
                         item.attempts,
                         item.last_error,
                     )
-        return _raw_to_migration(dict(row))
+        return _raw_to_migration(_row_mapping(row))
 
     async def commit_rebind(
         self,
@@ -1032,7 +1143,7 @@ class PgObjectStorageRepository:
                         migration.completed_count,
                         migration.failed_count,
                         migration.skipped_count,
-                        json.dumps([dict(entry) for entry in migration.unknown_objects]),
+                        json.dumps([_mapping_to_raw(entry) for entry in migration.unknown_objects]),
                         migration.last_error,
                         migration.created_by,
                         migration.completed_at,
@@ -1065,8 +1176,8 @@ class PgObjectStorageRepository:
                             item.attempts,
                             item.last_error,
                         )
-                    saved_migration = _raw_to_migration(dict(mig_row))
-        return _raw_to_binding(dict(binding_row)), saved_migration
+                    saved_migration = _raw_to_migration(_row_mapping(mig_row))
+        return _raw_to_binding(_row_mapping(binding_row)), saved_migration
 
     async def decommission_profile(
         self,
@@ -1091,7 +1202,7 @@ class PgObjectStorageRepository:
                     """,
                     profile.id,
                     profile.status.value,
-                    json.dumps(dict(profile.config)),
+                    json.dumps(_mapping_to_raw(profile.config)),
                     profile.health_status,
                     profile.health_message,
                     profile.updated_by,
@@ -1101,7 +1212,7 @@ class PgObjectStorageRepository:
                         "DELETE FROM market_storage_secrets WHERE secret_ref = $1",
                         secret_ref_to_delete,
                     )
-        return _raw_to_profile(dict(row))
+        return _raw_to_profile(_row_mapping(row))
 
     async def add_migration_items(
         self,
@@ -1131,7 +1242,7 @@ class PgObjectStorageRepository:
                     migration.completed_count,
                     migration.failed_count,
                     migration.skipped_count,
-                    json.dumps([dict(entry) for entry in migration.unknown_objects]),
+                    json.dumps([_mapping_to_raw(entry) for entry in migration.unknown_objects]),
                     migration.last_error,
                     migration.completed_at,
                 )
@@ -1163,7 +1274,7 @@ class PgObjectStorageRepository:
                         item.attempts,
                         item.last_error,
                     )
-        return _raw_to_migration(dict(row))
+        return _raw_to_migration(_row_mapping(row))
 
     async def update_migration(self, migration: StorageMigration) -> StorageMigration:
         row = await self._pool().fetchrow(
@@ -1187,18 +1298,18 @@ class PgObjectStorageRepository:
             migration.completed_count,
             migration.failed_count,
             migration.skipped_count,
-            json.dumps([dict(entry) for entry in migration.unknown_objects]),
+            json.dumps([_mapping_to_raw(entry) for entry in migration.unknown_objects]),
             migration.last_error,
             migration.completed_at,
         )
-        return _raw_to_migration(dict(row))
+        return _raw_to_migration(_row_mapping(row))
 
     async def get_migration(self, migration_id: str) -> StorageMigration | None:
         row = await self._pool().fetchrow(
             "SELECT * FROM market_storage_migrations WHERE id = $1",
             migration_id,
         )
-        return _raw_to_migration(dict(row)) if row is not None else None
+        return _raw_to_migration(_row_mapping(row)) if row is not None else None
 
     async def list_migrations(
         self,
@@ -1222,7 +1333,7 @@ class PgObjectStorageRepository:
                 "SELECT * FROM market_storage_migrations ORDER BY created_at DESC LIMIT $1",
                 max(1, limit),
             )
-        return [_raw_to_migration(dict(row)) for row in rows]
+        return [_raw_to_migration(_row_mapping(row)) for row in rows]
 
     async def list_migration_items(
         self,
@@ -1249,7 +1360,7 @@ class PgObjectStorageRepository:
                 """,
                 migration_id,
             )
-        return [_raw_to_migration_item(dict(row)) for row in rows]
+        return [_raw_to_migration_item(_row_mapping(row)) for row in rows]
 
     async def update_migration_item(self, item: StorageMigrationItem) -> StorageMigrationItem:
         row = await self._pool().fetchrow(
@@ -1271,7 +1382,7 @@ class PgObjectStorageRepository:
             item.attempts,
             item.last_error,
         )
-        return _raw_to_migration_item(dict(row))
+        return _raw_to_migration_item(_row_mapping(row))
 
     async def reset_failed_migration_items(self, migration_id: str) -> int:
         rows = await self._pool().fetch(
@@ -1288,35 +1399,80 @@ class PgObjectStorageRepository:
         return len(rows)
 
 
-def create_object_storage_repository(store: Any) -> ObjectStorageRepository:
-    if hasattr(store, "_pool"):
+def _row_mapping(row: _DatabaseRow | None) -> Mapping[str, object]:
+    if row is None:
+        raise RuntimeError("PostgreSQL query did not return a row")
+    return {str(key): value for key, value in row.items()}
+
+
+def _is_postgres_store(value: object) -> TypeGuard[_PostgresStore]:
+    return callable(getattr(value, "_pool", None))
+
+
+def _is_local_store(value: object) -> TypeGuard[_LocalStore]:
+    return isinstance(getattr(value, "state", None), dict)
+
+
+def create_object_storage_repository(store: object) -> ObjectStorageRepository:
+    if _is_postgres_store(store):
         return PgObjectStorageRepository(store)
-    return LocalObjectStorageRepository(store)
+    if _is_local_store(store):
+        return LocalObjectStorageRepository(store)
+    raise TypeError("Unsupported object storage store")
 
 
-def _iso_str(value: Any) -> str:
+def _iso_str(value: object) -> str:
     if value is None:
         return ""
-    if hasattr(value, "isoformat"):
-        return str(value.isoformat()).replace("+00:00", "Z")
+    isoformat = getattr(value, "isoformat", None)
+    if callable(isoformat):
+        return str(isoformat()).replace("+00:00", "Z")
     return str(value)
 
 
-def _json_value(value: Any, default: Any) -> Any:
+def _json_value(value: object, default: object) -> object:
     if value is None:
         return default
-    if isinstance(value, str):
+    if isinstance(value, (str, bytes, bytearray)):
         return json.loads(value or json.dumps(default))
     return value
 
 
-def _profile_to_raw(profile: StorageProfile) -> dict[str, Any]:
+def _is_string_mapping(value: object) -> TypeGuard[Mapping[str, object]]:
+    return isinstance(value, Mapping) and all(isinstance(key, str) for key in value)
+
+
+def _mapping_to_raw(value: Mapping[str, object]) -> RawRecord:
+    return {str(key): item for key, item in value.items()}
+
+
+def _require_mapping(value: object, field: str) -> RawRecord:
+    if not _is_string_mapping(value):
+        raise TypeError(f"{field} must be a mapping")
+    return _mapping_to_raw(value)
+
+
+def _int_required(value: object) -> int:
+    if isinstance(value, (int, float, str, bytes, bytearray)):
+        return int(value)
+    raise TypeError("Expected an integer-compatible value")
+
+
+def _int_value(value: object, default: int) -> int:
+    if not value:
+        return default
+    if isinstance(value, (int, float, str, bytes, bytearray)):
+        return int(value)
+    raise TypeError("Expected an integer-compatible value")
+
+
+def _profile_to_raw(profile: StorageProfile) -> RawRecord:
     return {
         "id": profile.id,
         "name": profile.name,
         "backend": profile.backend.value,
         "status": profile.status.value,
-        "config": deepcopy(dict(profile.config)),
+        "config": deepcopy(_mapping_to_raw(profile.config)),
         "secret_ref": profile.secret_ref,
         "legacy": profile.legacy,
         "health_status": profile.health_status,
@@ -1329,13 +1485,13 @@ def _profile_to_raw(profile: StorageProfile) -> dict[str, Any]:
     }
 
 
-def _raw_to_profile(raw: Mapping[str, Any]) -> StorageProfile:
+def _raw_to_profile(raw: Mapping[str, object]) -> StorageProfile:
     return StorageProfile(
         id=str(raw["id"]),
         name=str(raw["name"]),
         backend=StorageBackend(str(raw["backend"])),
         status=StorageProfileStatus(str(raw.get("status") or "active")),
-        config=dict(_json_value(raw.get("config"), {})),
+        config=_require_mapping(_json_value(raw.get("config"), {}), "storage profile config"),
         secret_ref=str(raw.get("secret_ref") or ""),
         legacy=bool(raw.get("legacy", False)),
         health_status=str(raw.get("health_status") or "unknown"),
@@ -1348,17 +1504,17 @@ def _raw_to_profile(raw: Mapping[str, Any]) -> StorageProfile:
     )
 
 
-def _raw_to_binding(raw: Mapping[str, Any]) -> StorageBinding:
+def _raw_to_binding(raw: Mapping[str, object]) -> StorageBinding:
     return StorageBinding(
         purpose=StoragePurpose(str(raw["purpose"])),
         profile_id=str(raw["profile_id"]),
-        generation=int(raw.get("generation") or 1),
+        generation=_int_value(raw.get("generation"), 1),
         updated_by=str(raw.get("updated_by") or ""),
         updated_at=_iso_str(raw.get("updated_at")),
     )
 
 
-def _object_to_raw(record: StorageObjectRecord) -> dict[str, Any]:
+def _object_to_raw(record: StorageObjectRecord) -> RawRecord:
     return {
         "id": record.id,
         "purpose": record.purpose.value,
@@ -1378,7 +1534,7 @@ def _object_to_raw(record: StorageObjectRecord) -> dict[str, Any]:
     }
 
 
-def _raw_to_object(raw: Mapping[str, Any]) -> StorageObjectRecord:
+def _raw_to_object(raw: Mapping[str, object]) -> StorageObjectRecord:
     return StorageObjectRecord(
         id=str(raw["id"]),
         purpose=StoragePurpose(str(raw["purpose"])),
@@ -1386,7 +1542,7 @@ def _raw_to_object(raw: Mapping[str, Any]) -> StorageObjectRecord:
         backend=str(raw["backend"]),
         namespace=str(raw.get("namespace") or ""),
         key=str(raw.get("object_key") or raw.get("key") or ""),
-        size_bytes=int(raw.get("size_bytes") or 0),
+        size_bytes=_int_value(raw.get("size_bytes"), 0),
         sha256=str(raw.get("sha256") or ""),
         content_type=str(raw.get("content_type") or "application/octet-stream"),
         status=StorageObjectStatus(str(raw.get("status") or "pending")),
@@ -1398,7 +1554,7 @@ def _raw_to_object(raw: Mapping[str, Any]) -> StorageObjectRecord:
     )
 
 
-def _raw_to_alias(raw: Mapping[str, Any]) -> StorageUrlAlias:
+def _raw_to_alias(raw: Mapping[str, object]) -> StorageUrlAlias:
     return StorageUrlAlias(
         id=str(raw["id"]),
         alias_path=str(raw["alias_path"]),
@@ -1408,26 +1564,29 @@ def _raw_to_alias(raw: Mapping[str, Any]) -> StorageUrlAlias:
     )
 
 
-def _migration_to_raw(migration: StorageMigration) -> dict[str, Any]:
-    return migration.to_dict()
+def _migration_to_raw(migration: StorageMigration) -> RawRecord:
+    return _mapping_to_raw(migration.to_dict())
 
 
-def _raw_to_migration(raw: Mapping[str, Any]) -> StorageMigration:
+def _raw_to_migration(raw: Mapping[str, object]) -> StorageMigration:
     unknown = _json_value(raw.get("unknown_objects"), [])
+    unknown_objects: tuple[RawRecord, ...] = ()
+    if isinstance(unknown, (list, tuple)):
+        unknown_objects = tuple(
+            _mapping_to_raw(entry) for entry in unknown if _is_string_mapping(entry)
+        )
     return StorageMigration(
         id=str(raw["id"]),
         purpose=StoragePurpose(str(raw["purpose"])),
         source_profile_id=str(raw["source_profile_id"]),
         target_profile_id=str(raw["target_profile_id"]),
-        binding_generation=int(raw.get("binding_generation") or 1),
+        binding_generation=_int_value(raw.get("binding_generation"), 1),
         status=StorageMigrationStatus(str(raw.get("status") or "queued")),
-        total_count=int(raw.get("total_count") or 0),
-        completed_count=int(raw.get("completed_count") or 0),
-        failed_count=int(raw.get("failed_count") or 0),
-        skipped_count=int(raw.get("skipped_count") or 0),
-        unknown_objects=tuple(
-            dict(entry) for entry in (unknown or []) if isinstance(entry, Mapping)
-        ),
+        total_count=_int_value(raw.get("total_count"), 0),
+        completed_count=_int_value(raw.get("completed_count"), 0),
+        failed_count=_int_value(raw.get("failed_count"), 0),
+        skipped_count=_int_value(raw.get("skipped_count"), 0),
+        unknown_objects=unknown_objects,
         last_error=str(raw.get("last_error") or ""),
         created_by=str(raw.get("created_by") or ""),
         created_at=_iso_str(raw.get("created_at")),
@@ -1436,11 +1595,11 @@ def _raw_to_migration(raw: Mapping[str, Any]) -> StorageMigration:
     )
 
 
-def _migration_item_to_raw(item: StorageMigrationItem) -> dict[str, Any]:
-    return item.to_dict()
+def _migration_item_to_raw(item: StorageMigrationItem) -> RawRecord:
+    return _mapping_to_raw(item.to_dict())
 
 
-def _raw_to_migration_item(raw: Mapping[str, Any]) -> StorageMigrationItem:
+def _raw_to_migration_item(raw: Mapping[str, object]) -> StorageMigrationItem:
     return StorageMigrationItem(
         id=str(raw["id"]),
         migration_id=str(raw["migration_id"]),
@@ -1455,7 +1614,7 @@ def _raw_to_migration_item(raw: Mapping[str, Any]) -> StorageMigrationItem:
         target_public_url=str(raw.get("target_public_url") or ""),
         expected_sha256=str(raw.get("expected_sha256") or ""),
         status=StorageMigrationItemStatus(str(raw.get("status") or "pending")),
-        attempts=int(raw.get("attempts") or 0),
+        attempts=_int_value(raw.get("attempts"), 0),
         last_error=str(raw.get("last_error") or ""),
         created_at=_iso_str(raw.get("created_at")),
         updated_at=_iso_str(raw.get("updated_at")),
