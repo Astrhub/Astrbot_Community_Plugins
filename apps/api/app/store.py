@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
@@ -17,17 +17,18 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from functools import wraps
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import asyncpg
-from redis import asyncio as redis_asyncio
+from asyncpg.pool import PoolConnectionProxy
+import redis.asyncio as redis_asyncio
 from redis.exceptions import RedisError
 
 from .auth import Role, normalize_role
 from .cdn import CdnObservation, CdnSubscriptions
 from . import github_app_store as app_grants
 from . import plugin_grant_store as plugin_grants
-from .github_app_pg_store import PostgresGithubAppStore
+from .github_app_pg_store import ACTIVE_REPOS, PostgresGithubAppStore
 from .plugin_grant_pg_store import PostgresPluginGrantStore
 from .git_sources.models import GitSourceError, parse_repository_ref
 from .metadata_version_history import normalize_commit_timestamp
@@ -55,6 +56,28 @@ from .sessions import (
 
 LOGGER = logging.getLogger(__name__)
 SESSION_LAST_SEEN_SYNC_SECONDS = 900
+ConnectionLike = asyncpg.Connection | PoolConnectionProxy
+
+
+def _unique_violation_constraint_name(exc: asyncpg.UniqueViolationError) -> str:
+    return str(getattr(exc, "constraint_name", ""))
+
+
+_RedisResultT = TypeVar("_RedisResultT")
+
+
+async def _await_redis_result(result: _RedisResultT | Awaitable[_RedisResultT]) -> _RedisResultT:
+    if isinstance(result, Awaitable):
+        return await result
+    return result
+
+
+async def _redis_call(
+    method: Callable[..., _RedisResultT | Awaitable[_RedisResultT]],
+    *args: object,
+    **kwargs: object,
+) -> _RedisResultT:
+    return await _await_redis_result(method(*args, **kwargs))
 
 
 class AnnouncementConflict(ValueError):
@@ -150,9 +173,9 @@ def plugin_identity_write(method: Any) -> Any:
         try:
             return await method(*args, **kwargs)
         except asyncpg.UniqueViolationError as exc:
-            if exc.constraint_name == "market_plugins_author_name_key":
+            if _unique_violation_constraint_name(exc) == "market_plugins_author_name_key":
                 raise PluginIdentityConflict("已存在相同作者与插件名组合的插件") from exc
-            if exc.constraint_name in {
+            if _unique_violation_constraint_name(exc) in {
                 "market_plugins_owner_name_key",
                 "market_plugins_namespace_key",
                 "market_plugins_owner_username_name_key",
@@ -238,7 +261,155 @@ USER_PROFILE_FIELDS = (
 )
 
 
-class InMemoryMarketStore(app_grants.MemoryGithubAppStore, plugin_grants.MemoryPluginGrantStore):
+class _StoreRecordNormalizer:
+    session_ttl_seconds: int
+
+    def _normalize_user(self, user: dict[str, Any]) -> dict[str, Any]:
+        github_login = user.get("github_login") or user.get("login") or ""
+        internal_username = user.get("internal_username") or ""
+        public_username = user.get("public_username") or github_login or internal_username or ""
+        return {
+            **user,
+            "role": normalize_role(user.get("role")).value,
+            "github_login": github_login,
+            "internal_username": internal_username,
+            "public_username": public_username,
+            "email": user.get("email") or "",
+            "email_verified_at": user.get("email_verified_at") or None,
+            "session_version": int(user.get("session_version") or 1),
+            "uploaded_avatar_url": user.get("uploaded_avatar_url") or "",
+            "uploaded_avatar_profile_id": user.get("uploaded_avatar_profile_id") or "",
+            "uploaded_avatar_object_id": user.get("uploaded_avatar_object_id") or "",
+            "uploaded_avatar_sha256": user.get("uploaded_avatar_sha256") or "",
+            "uploaded_avatar_updated_at": user.get("uploaded_avatar_updated_at") or None,
+            "password_hash": user.get("password_hash") or "",
+            "auth_source": user.get("auth_source") or "github",
+            "github_token": user.get("github_token") or "",
+            "github_email": user.get("github_email") or "",
+            "github_refresh_interval_seconds": int(
+                user.get("github_refresh_interval_seconds") or 3600
+            ),
+            "notification_email": user.get("notification_email") or "",
+            "notify_plugin_review": coerce_bool(user.get("notify_plugin_review"), True),
+            "notify_comments": coerce_bool(user.get("notify_comments"), True),
+            "notify_replies": coerce_bool(user.get("notify_replies"), True),
+            "notify_likes": coerce_bool(user.get("notify_likes"), True),
+            "notify_unlist": coerce_bool(user.get("notify_unlist"), True),
+            "email_notify_plugin_review": coerce_bool(user.get("email_notify_plugin_review"), True),
+            "email_notify_pending_review": coerce_bool(
+                user.get("email_notify_pending_review"), True
+            ),
+            "email_notify_comments": coerce_bool(user.get("email_notify_comments"), False),
+            "email_notify_replies": coerce_bool(user.get("email_notify_replies"), False),
+            "email_notify_likes": coerce_bool(user.get("email_notify_likes"), False),
+            "email_notify_unlist": coerce_bool(user.get("email_notify_unlist"), True),
+            "github_name": user.get("github_name")
+            or user.get("name")
+            or github_login
+            or public_username
+            or internal_username
+            or user.get("login")
+            or "",
+            "bio": str(user.get("bio") or ""),
+            "muted_until": user.get("muted_until") or None,
+            "muted_reason": user.get("muted_reason") or "",
+        }
+
+    def _normalize_plugin(self, plugin: dict[str, Any]) -> dict[str, Any]:
+        hosting_mode = str(plugin.get("hosting_mode") or "git").strip().lower()
+        if hosting_mode not in {"git", "zip"}:
+            hosting_mode = "git"
+        raw_repo = "" if hosting_mode == "zip" else str(plugin.get("repo") or "")
+        raw_provider = "zip" if hosting_mode == "zip" else str(plugin.get("repo_provider") or "")
+        raw_external_id = "" if hosting_mode == "zip" else str(plugin.get("repo_external_id") or "")
+        repo_provider, repo_external_id, normalized_repo = _canonical_repo_fields(
+            raw_repo, raw_provider, raw_external_id
+        )
+        return {
+            **plugin,
+            "hosting_mode": hosting_mode,
+            "repo": raw_repo,
+            "download_count": int(plugin.get("download_count") or 0),
+            "repo_provider": "zip"
+            if hosting_mode == "zip"
+            else str(plugin.get("repo_provider") or repo_provider),
+            "repo_external_id": ""
+            if hosting_mode == "zip"
+            else str(plugin.get("repo_external_id") or repo_external_id),
+            "normalized_repo": ""
+            if hosting_mode == "zip"
+            else str(plugin.get("normalized_repo") or normalized_repo).lower(),
+            "owner_username": str(plugin.get("owner_username") or ""),
+            "tags": plugin.get("tags") if isinstance(plugin.get("tags"), list) else [],
+            "stars": int(plugin.get("stars") or 0),
+            "likes": int(plugin.get("likes") or 0),
+            "comments_count": int(plugin.get("comments_count") or 0),
+            "status": plugin.get("status") or "pending",
+            "suggested_category": str(plugin.get("suggested_category") or ""),
+            "category_confidence": (
+                float(plugin["category_confidence"])
+                if plugin.get("category_confidence") is not None
+                else None
+            ),
+            "category_reason": str(plugin.get("category_reason") or ""),
+        }
+
+    @staticmethod
+    def _session_token_hash(session: dict[str, Any]) -> str:
+        token_hash = str(session.get("token_hash") or "").strip()
+        if token_hash:
+            return token_hash
+        raw_token = str(session.get("token") or "").strip()
+        return hash_session_token(raw_token) if raw_token else ""
+
+    def _normalize_session_record(self, session: dict[str, Any]) -> dict[str, Any]:
+        record = deepcopy(session)
+        token_hash = self._session_token_hash(record)
+        record.pop("token", None)
+        user_agent = str(record.get("user_agent") or "").strip()[:MAX_USER_AGENT_LENGTH]
+        created_at = str(record.get("created_at") or utc_now())
+        last_seen_at = str(record.get("last_seen_at") or created_at)
+        expires_at = record.get("expires_at")
+        if not expires_at:
+            created_dt = _parse_utc_timestamp(created_at)
+            if created_dt is not None:
+                expires_at = _format_utc(created_dt + timedelta(seconds=self.session_ttl_seconds))
+        normalized = {
+            "id": str(record.get("id") or new_id("sess")),
+            "token_hash": token_hash,
+            "user_id": str(record.get("user_id") or ""),
+            "trusted": bool(record.get("trusted", False)),
+            "session_version": int(record.get("session_version") or 1),
+            "device_label": str(record.get("device_label") or "").strip()
+            or parse_device_label(user_agent),
+            "user_agent": user_agent,
+            "ip_address": str(record.get("ip_address") or "").strip()[:MAX_IP_ADDRESS_LENGTH],
+            "created_at": created_at,
+            "last_seen_at": last_seen_at,
+            "expires_at": expires_at,
+            "revoked_at": record.get("revoked_at"),
+        }
+        return normalized
+
+    def _session_expires_at_dt(self, session: dict[str, Any]) -> datetime | None:
+        explicit = _parse_utc_timestamp(session.get("expires_at"))
+        if explicit is not None:
+            return explicit
+        created = _parse_utc_timestamp(session.get("created_at"))
+        if created is None:
+            return None
+        return created + timedelta(seconds=self.session_ttl_seconds)
+
+    def _is_session_expired(self, session: dict[str, Any], now: datetime | None = None) -> bool:
+        if session.get("revoked_at") is not None:
+            return True
+        expires_at = self._session_expires_at_dt(session)
+        return expires_at is None or expires_at <= (now or datetime.now(UTC))
+
+
+class InMemoryMarketStore(
+    _StoreRecordNormalizer, app_grants.MemoryGithubAppStore, plugin_grants.MemoryPluginGrantStore
+):
     """Development store. Production will persist data in PostgreSQL and Redis."""
 
     def __init__(
@@ -1516,7 +1687,7 @@ class InMemoryMarketStore(app_grants.MemoryGithubAppStore, plugin_grants.MemoryP
             plugins = self.state["plugins"]
             submissions = self.state["submissions"]
             reserved = None
-            if reservation:
+            if reservation is not None:
                 reserved = self._zip_reservation(reservation)
                 if reserved is None or reserved["user_id"] != user["id"]:
                     raise _reservation_lost()
@@ -1549,6 +1720,7 @@ class InMemoryMarketStore(app_grants.MemoryGithubAppStore, plugin_grants.MemoryP
                         submissions.remove(created)
                     if (
                         reserved is not None
+                        and reservation is not None
                         and reserved.get("plugin_id") == plugin["id"]
                         and reserved["reservation_token"] == reservation.reservation_token
                     ):
@@ -2641,58 +2813,6 @@ class InMemoryMarketStore(app_grants.MemoryGithubAppStore, plugin_grants.MemoryP
         ]
         return before - len(self.state["apiKeys"])
 
-    @staticmethod
-    def _session_token_hash(session: dict[str, Any]) -> str:
-        token_hash = str(session.get("token_hash") or "").strip()
-        if token_hash:
-            return token_hash
-        raw_token = str(session.get("token") or "").strip()
-        return hash_session_token(raw_token) if raw_token else ""
-
-    def _normalize_session_record(self, session: dict[str, Any]) -> dict[str, Any]:
-        record = deepcopy(session)
-        token_hash = self._session_token_hash(record)
-        record.pop("token", None)
-        user_agent = str(record.get("user_agent") or "").strip()[:MAX_USER_AGENT_LENGTH]
-        created_at = str(record.get("created_at") or utc_now())
-        last_seen_at = str(record.get("last_seen_at") or created_at)
-        expires_at = record.get("expires_at")
-        if not expires_at:
-            created_dt = _parse_utc_timestamp(created_at)
-            if created_dt is not None:
-                expires_at = _format_utc(created_dt + timedelta(seconds=self.session_ttl_seconds))
-        normalized = {
-            "id": str(record.get("id") or new_id("sess")),
-            "token_hash": token_hash,
-            "user_id": str(record.get("user_id") or ""),
-            "trusted": bool(record.get("trusted", False)),
-            "session_version": int(record.get("session_version") or 1),
-            "device_label": str(record.get("device_label") or "").strip()
-            or parse_device_label(user_agent),
-            "user_agent": user_agent,
-            "ip_address": str(record.get("ip_address") or "").strip()[:MAX_IP_ADDRESS_LENGTH],
-            "created_at": created_at,
-            "last_seen_at": last_seen_at,
-            "expires_at": expires_at,
-            "revoked_at": record.get("revoked_at"),
-        }
-        return normalized
-
-    def _session_expires_at_dt(self, session: dict[str, Any]) -> datetime | None:
-        explicit = _parse_utc_timestamp(session.get("expires_at"))
-        if explicit is not None:
-            return explicit
-        created = _parse_utc_timestamp(session.get("created_at"))
-        if created is None:
-            return None
-        return created + timedelta(seconds=self.session_ttl_seconds)
-
-    def _is_session_expired(self, session: dict[str, Any], now: datetime | None = None) -> bool:
-        if session.get("revoked_at") is not None:
-            return True
-        expires_at = self._session_expires_at_dt(session)
-        return expires_at is None or expires_at <= (now or datetime.now(UTC))
-
     def _find_session_by_token_hash(self, token_hash: str) -> dict[str, Any] | None:
         for session in self.state["sessions"]:
             if session.get("revoked_at") is not None:
@@ -3106,96 +3226,6 @@ class InMemoryMarketStore(app_grants.MemoryGithubAppStore, plugin_grants.MemoryP
             existing.update(plugin)
             return
         self.state["plugins"].append(plugin)
-
-    def _normalize_user(self, user: dict[str, Any]) -> dict[str, Any]:
-        github_login = user.get("github_login") or user.get("login") or ""
-        internal_username = user.get("internal_username") or ""
-        public_username = user.get("public_username") or github_login or internal_username or ""
-        return {
-            **user,
-            "role": normalize_role(user.get("role")).value,
-            "github_login": github_login,
-            "internal_username": internal_username,
-            "public_username": public_username,
-            "email": user.get("email") or "",
-            "email_verified_at": user.get("email_verified_at") or None,
-            "session_version": int(user.get("session_version") or 1),
-            "uploaded_avatar_url": user.get("uploaded_avatar_url") or "",
-            "uploaded_avatar_profile_id": user.get("uploaded_avatar_profile_id") or "",
-            "uploaded_avatar_object_id": user.get("uploaded_avatar_object_id") or "",
-            "uploaded_avatar_sha256": user.get("uploaded_avatar_sha256") or "",
-            "uploaded_avatar_updated_at": user.get("uploaded_avatar_updated_at") or None,
-            "password_hash": user.get("password_hash") or "",
-            "auth_source": user.get("auth_source") or "github",
-            "github_token": user.get("github_token") or "",
-            "github_email": user.get("github_email") or "",
-            "github_refresh_interval_seconds": int(
-                user.get("github_refresh_interval_seconds") or 3600
-            ),
-            "notification_email": user.get("notification_email") or "",
-            "notify_plugin_review": coerce_bool(user.get("notify_plugin_review"), True),
-            "notify_comments": coerce_bool(user.get("notify_comments"), True),
-            "notify_replies": coerce_bool(user.get("notify_replies"), True),
-            "notify_likes": coerce_bool(user.get("notify_likes"), True),
-            "notify_unlist": coerce_bool(user.get("notify_unlist"), True),
-            "email_notify_plugin_review": coerce_bool(user.get("email_notify_plugin_review"), True),
-            "email_notify_pending_review": coerce_bool(
-                user.get("email_notify_pending_review"), True
-            ),
-            "email_notify_comments": coerce_bool(user.get("email_notify_comments"), False),
-            "email_notify_replies": coerce_bool(user.get("email_notify_replies"), False),
-            "email_notify_likes": coerce_bool(user.get("email_notify_likes"), False),
-            "email_notify_unlist": coerce_bool(user.get("email_notify_unlist"), True),
-            "github_name": user.get("github_name")
-            or user.get("name")
-            or github_login
-            or public_username
-            or internal_username
-            or user.get("login")
-            or "",
-            "bio": str(user.get("bio") or ""),
-            "muted_until": user.get("muted_until") or None,
-            "muted_reason": user.get("muted_reason") or "",
-        }
-
-    def _normalize_plugin(self, plugin: dict[str, Any]) -> dict[str, Any]:
-        hosting_mode = str(plugin.get("hosting_mode") or "git").strip().lower()
-        if hosting_mode not in {"git", "zip"}:
-            hosting_mode = "git"
-        raw_repo = "" if hosting_mode == "zip" else str(plugin.get("repo") or "")
-        raw_provider = "zip" if hosting_mode == "zip" else str(plugin.get("repo_provider") or "")
-        raw_external_id = "" if hosting_mode == "zip" else str(plugin.get("repo_external_id") or "")
-        repo_provider, repo_external_id, normalized_repo = _canonical_repo_fields(
-            raw_repo, raw_provider, raw_external_id
-        )
-        return {
-            **plugin,
-            "hosting_mode": hosting_mode,
-            "repo": raw_repo,
-            "download_count": int(plugin.get("download_count") or 0),
-            "repo_provider": "zip"
-            if hosting_mode == "zip"
-            else str(plugin.get("repo_provider") or repo_provider),
-            "repo_external_id": ""
-            if hosting_mode == "zip"
-            else str(plugin.get("repo_external_id") or repo_external_id),
-            "normalized_repo": ""
-            if hosting_mode == "zip"
-            else str(plugin.get("normalized_repo") or normalized_repo).lower(),
-            "owner_username": str(plugin.get("owner_username") or ""),
-            "tags": plugin.get("tags") if isinstance(plugin.get("tags"), list) else [],
-            "stars": int(plugin.get("stars") or 0),
-            "likes": int(plugin.get("likes") or 0),
-            "comments_count": int(plugin.get("comments_count") or 0),
-            "status": plugin.get("status") or "pending",
-            "suggested_category": str(plugin.get("suggested_category") or ""),
-            "category_confidence": (
-                float(plugin["category_confidence"])
-                if plugin.get("category_confidence") is not None
-                else None
-            ),
-            "category_reason": str(plugin.get("category_reason") or ""),
-        }
 
     def _comment_with_user(self, comment: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
         return {
@@ -4386,15 +4416,50 @@ CREATE INDEX IF NOT EXISTS idx_plugin_management_grant_plugins_plugin
 """
 
 
-class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMemoryMarketStore):
+class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, _StoreRecordNormalizer):
     """Production store backed by PostgreSQL for durable data and Redis for sessions."""
 
     def __init__(self, database_url: str, redis_url: str, session_ttl_seconds: int) -> None:
-        super().__init__(session_ttl_seconds=session_ttl_seconds)
+        self.session_ttl_seconds = max(1, int(session_ttl_seconds))
         self.database_url = database_url
         self.redis_url = redis_url
         self.pool: asyncpg.Pool | None = None
         self.redis: redis_asyncio.Redis | None = None
+
+    async def _check_pg_retained_installations(
+        self, connection: ConnectionLike, user_id: str
+    ) -> None:
+        if await connection.fetchval(
+            "SELECT true FROM market_github_app_installations WHERE linked_user_id=$1 LIMIT 1",
+            user_id,
+        ):
+            raise app_grants.conflict(
+                "github_app_installation_retained", "不能删除留有 GitHub App 安装记录的账号"
+            )
+
+    async def _check_app_binding(
+        self,
+        connection: ConnectionLike,
+        iid: str,
+        user_id: str,
+        key: str,
+        external_id: str,
+        owner_id: str,
+    ) -> None:
+        present = await connection.fetchval(
+            "SELECT true FROM market_github_app_installations WHERE installation_id=$1 FOR UPDATE",
+            iid,
+        )
+        if not present:
+            app_grants.check_binding(None, external_id, owner_id)
+        repo = await connection.fetchrow(
+            ACTIVE_REPOS
+            + " AND i.installation_id=$1 AND i.linked_user_id=$2 AND lower(r.normalized_repo)=$3",
+            iid,
+            user_id,
+            key,
+        )
+        app_grants.check_binding(repo, external_id, owner_id)
 
     async def connect(self) -> None:
         self.pool = await asyncpg.create_pool(
@@ -4403,9 +4468,10 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
             max_size=10,
             init=self._init_connection,
         )
-        self.redis = redis_asyncio.from_url(self.redis_url, decode_responses=True)
+        redis_client = redis_asyncio.from_url(self.redis_url, decode_responses=True)
+        self.redis = redis_client
         await self._ensure_schema()
-        await self.redis.ping()
+        await _redis_call(redis_client.ping)
 
     async def close(self) -> None:
         if self.redis:
@@ -4413,7 +4479,7 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
         if self.pool:
             await self.pool.close()
 
-    async def _init_connection(self, connection: asyncpg.Connection) -> None:
+    async def _init_connection(self, connection: ConnectionLike) -> None:
         for type_name in ("json", "jsonb"):
             await connection.set_type_codec(
                 type_name,
@@ -4549,7 +4615,7 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
 
     async def _apply_email_notification_defaults_migration(
         self,
-        connection: asyncpg.Connection,
+        connection: ConnectionLike,
     ) -> None:
         migration_key = "migration_email_notification_defaults_20260704"
         applied = await connection.fetchval(
@@ -4579,7 +4645,7 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
 
     async def _allocate_pg_public_username(
         self,
-        connection: asyncpg.Connection,
+        connection: ConnectionLike,
         preferred: str,
         *,
         exclude_user_id: str = "",
@@ -4642,7 +4708,7 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
 
     async def _upsert_pg_oauth_identity(
         self,
-        connection: asyncpg.Connection,
+        connection: ConnectionLike,
         user_id: str,
         *,
         provider: str,
@@ -4695,6 +4761,8 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
                 str(credential_ref or ""),
                 _oauth_timestamp(expires_at),
             )
+            if row is None:
+                raise RuntimeError("OAuth identity update did not return a row")
             return serialize_value(dict(row))
         row = await connection.fetchrow(
             """
@@ -4718,6 +4786,8 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
             str(credential_ref or ""),
             _oauth_timestamp(expires_at),
         )
+        if row is None:
+            raise RuntimeError("OAuth identity insert did not return a row")
         return serialize_value(dict(row))
 
     async def upsert_github_user(self, profile: dict[str, Any]) -> dict[str, Any]:
@@ -4931,9 +5001,9 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
                 normalize_role(role).value,
             )
         except asyncpg.UniqueViolationError as exc:
-            if exc.constraint_name == "market_users_email_lower_idx":
+            if _unique_violation_constraint_name(exc) == "market_users_email_lower_idx":
                 raise UserIdentityConflict("邮箱已被注册", "email_already_exists") from exc
-            if exc.constraint_name in {
+            if _unique_violation_constraint_name(exc) in {
                 "market_users_internal_username_lower_idx",
                 "market_users_public_username_lower_idx",
             }:
@@ -4971,9 +5041,9 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
                 normalize_role(role).value,
             )
         except asyncpg.UniqueViolationError as exc:
-            if exc.constraint_name == "market_users_email_lower_idx":
+            if _unique_violation_constraint_name(exc) == "market_users_email_lower_idx":
                 raise UserIdentityConflict("邮箱已被注册", "email_already_exists") from exc
-            if exc.constraint_name in {
+            if _unique_violation_constraint_name(exc) in {
                 "market_users_internal_username_lower_idx",
                 "market_users_public_username_lower_idx",
             }:
@@ -5121,7 +5191,7 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
                             if item.get("token_hash")
                         ]
         except asyncpg.UniqueViolationError as exc:
-            if exc.constraint_name == "market_users_email_lower_idx":
+            if _unique_violation_constraint_name(exc) == "market_users_email_lower_idx":
                 raise UserIdentityConflict(
                     "该邮箱已被其他账号使用", "email_already_exists"
                 ) from exc
@@ -5153,7 +5223,7 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
                 _pg_timestamp(email_verified_at),
             )
         except asyncpg.UniqueViolationError as exc:
-            if exc.constraint_name == "market_users_email_lower_idx":
+            if _unique_violation_constraint_name(exc) == "market_users_email_lower_idx":
                 raise UserIdentityConflict(
                     "该邮箱已被其他账号使用", "email_already_exists"
                 ) from exc
@@ -5977,7 +6047,7 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
         payload: dict[str, Any],
         limit: int,
         reservation: ZipSubmissionReservation | None,
-    ) -> AsyncIterator[tuple[dict[str, Any], asyncpg.Connection]]:
+    ) -> AsyncIterator[tuple[dict[str, Any], ConnectionLike]]:
         async with self._pool().acquire() as db, db.transaction():
             await db.fetchval("SELECT id FROM market_users WHERE id=$1 FOR UPDATE", user["id"])
             if reservation and not await db.fetchval(
@@ -6002,7 +6072,7 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
 
     async def set_submission_result(
         self,
-        connection: asyncpg.Connection,
+        connection: ConnectionLike,
         reservation: ZipSubmissionReservation,
         payload: dict[str, Any],
         result: dict[str, Any],
@@ -6099,7 +6169,7 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
     @plugin_identity_write
     async def _submit_plugin(
         self,
-        connection: asyncpg.Connection,
+        connection: ConnectionLike,
         user: dict[str, Any],
         payload: dict[str, Any],
         *,
@@ -6652,7 +6722,7 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
 
     async def _fetch_comment_with_user(
         self,
-        connection: asyncpg.Connection,
+        connection: ConnectionLike,
         comment_id: str,
     ) -> dict[str, Any] | None:
         row = await connection.fetchrow(
@@ -7904,7 +7974,7 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
 
     async def get_email_challenge_salt(self, challenge_id: str) -> str | None:
         key = f"astrbot_market:email_challenge:{challenge_id}"
-        value = await self._redis().hget(key, "salt")
+        value = await _redis_call(self._redis().hget, key, "salt")
         if isinstance(value, bytes):
             value = value.decode("utf-8")
         return str(value) if value else None
@@ -7917,7 +7987,8 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
         max_attempts: int,
     ) -> tuple[str, dict[str, Any] | None]:
         key = f"astrbot_market:email_challenge:{challenge_id}"
-        result = await self._redis().eval(
+        result = await _redis_call(
+            self._redis().eval,
             self._RESERVE_CHALLENGE_LUA,
             1,
             key,
@@ -7935,14 +8006,14 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
 
     async def release_email_challenge(self, challenge_id: str) -> None:
         key = f"astrbot_market:email_challenge:{challenge_id}"
-        if await self._redis().hget(key, "state") == "in_progress":
-            await self._redis().hset(key, "state", "pending")
+        if await _redis_call(self._redis().hget, key, "state") == "in_progress":
+            await _redis_call(self._redis().hset, key, "state", "pending")
 
     async def delete_email_challenge(self, challenge_id: str) -> None:
-        await self._redis().delete(f"astrbot_market:email_challenge:{challenge_id}")
+        await _redis_call(self._redis().delete, f"astrbot_market:email_challenge:{challenge_id}")
 
     async def get_rate_limit_count(self, key: str) -> int:
-        value = await self._redis().get(f"astrbot_market:rl:{key}")
+        value = await _redis_call(self._redis().get, f"astrbot_market:rl:{key}")
         if isinstance(value, bytes):
             value = value.decode("utf-8")
         try:
@@ -7952,14 +8023,15 @@ class PgRedisMarketStore(PostgresGithubAppStore, PostgresPluginGrantStore, InMem
 
     async def increment_rate_limit(self, key: str, ttl_seconds: int) -> int:
         redis_key = f"astrbot_market:rl:{key}"
-        count = int(await self._redis().incr(redis_key))
+        count = int(await _redis_call(self._redis().incr, redis_key))
         if count == 1:
-            await self._redis().expire(redis_key, max(1, int(ttl_seconds)))
+            await _redis_call(self._redis().expire, redis_key, max(1, int(ttl_seconds)))
         return count
 
     async def reserve_rate_limit(self, key: str, limit: int, ttl_seconds: int) -> bool:
         redis_key = f"astrbot_market:rl:{key}"
-        result = await self._redis().eval(
+        result = await _redis_call(
+            self._redis().eval,
             """
 local current = tonumber(redis.call('GET', KEYS[1]) or '0')
 if current >= tonumber(ARGV[1]) then
@@ -7979,7 +8051,8 @@ return 1
         return bool(result)
 
     async def decrement_rate_limit(self, key: str) -> None:
-        await self._redis().eval(
+        await _redis_call(
+            self._redis().eval,
             """
 local current = tonumber(redis.call('GET', KEYS[1]) or '0')
 if current > 0 then
@@ -7993,38 +8066,50 @@ return 0
 
     async def check_and_set_cooldown(self, key: str, ttl_seconds: int) -> int:
         redis_key = f"astrbot_market:cd:{key}"
-        acquired = await self._redis().set(redis_key, "1", ex=max(1, int(ttl_seconds)), nx=True)
+        acquired = await _redis_call(
+            self._redis().set,
+            redis_key,
+            "1",
+            ex=max(1, int(ttl_seconds)),
+            nx=True,
+        )
         if acquired:
             return 0
-        ttl = int(await self._redis().ttl(redis_key) or 1)
+        ttl = int(await _redis_call(self._redis().ttl, redis_key) or 1)
         return max(1, ttl)
 
     async def clear_cooldown(self, key: str) -> None:
-        await self._redis().delete(f"astrbot_market:cd:{key}")
+        await _redis_call(self._redis().delete, f"astrbot_market:cd:{key}")
 
     async def set_github_authorization(
         self, reference: str, ciphertext: str, ttl_seconds: int
     ) -> None:
-        await self._redis().set(
-            f"astrbot_market:github_oauth:{reference}", ciphertext, ex=ttl_seconds
+        await _redis_call(
+            self._redis().set,
+            f"astrbot_market:github_oauth:{reference}",
+            ciphertext,
+            ex=ttl_seconds,
         )
 
     async def get_github_authorization(self, reference: str) -> str | None:
-        value = await self._redis().get(f"astrbot_market:github_oauth:{reference}")
+        value = await _redis_call(self._redis().get, f"astrbot_market:github_oauth:{reference}")
         return value.decode() if isinstance(value, bytes) else value
 
     async def delete_github_authorization(self, reference: str) -> None:
-        await self._redis().delete(f"astrbot_market:github_oauth:{reference}")
+        await _redis_call(self._redis().delete, f"astrbot_market:github_oauth:{reference}")
 
     async def set_latest_github_authorization(
         self, user_id: str, reference: str, ttl_seconds: int
     ) -> None:
-        await self._redis().set(
-            f"astrbot_market:github_oauth_user:{user_id}", reference, ex=ttl_seconds
+        await _redis_call(
+            self._redis().set,
+            f"astrbot_market:github_oauth_user:{user_id}",
+            reference,
+            ex=ttl_seconds,
         )
 
     async def get_latest_github_authorization(self, user_id: str) -> str | None:
-        value = await self._redis().get(f"astrbot_market:github_oauth_user:{user_id}")
+        value = await _redis_call(self._redis().get, f"astrbot_market:github_oauth_user:{user_id}")
         return value.decode() if isinstance(value, bytes) else value
 
     async def list_github_authorization_references(self, user_id: str) -> list[str]:
@@ -8074,7 +8159,7 @@ return 0
         return list(dict.fromkeys(references))
 
     async def clear_latest_github_authorization(self, user_id: str) -> None:
-        await self._redis().delete(f"astrbot_market:github_oauth_user:{user_id}")
+        await _redis_call(self._redis().delete, f"astrbot_market:github_oauth_user:{user_id}")
 
     async def list_comments(self, plugin_id: str) -> list[dict[str, Any]]:
         rows = await self._pool().fetch(
@@ -8129,12 +8214,12 @@ return 0
                 (SELECT count(*) FROM market_announcements) AS announcements
             """
         )
-        return {key: int(row[key]) for key in row.keys()}
+        return {key: int(str(row[key] or 0)) for key in row.keys()}
 
-    async def _user_count(self, connection: asyncpg.Connection) -> int:
-        return int(await connection.fetchval("SELECT count(*) FROM market_users"))
+    async def _user_count(self, connection: ConnectionLike) -> int:
+        return int(str(await connection.fetchval("SELECT count(*) FROM market_users") or 0))
 
-    async def _refresh_comments_count(self, connection: asyncpg.Connection, plugin_id: str) -> None:
+    async def _refresh_comments_count(self, connection: ConnectionLike, plugin_id: str) -> None:
         await connection.execute(
             """
             UPDATE market_plugins
