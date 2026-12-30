@@ -76,6 +76,7 @@ from .models import TERMINAL_REVIEW_STATUSES, new_domain_id
 from .policy import ReviewPolicyStage, ReviewPolicyV1, parse_review_policy
 from .runner_contract import ASTRBOT_4266_SOURCE_COMMIT
 from .storage import ArtifactStorageError
+from .repository import ArtifactRepository
 
 PRIVATE_NO_STORE_HEADERS = {"Cache-Control": "private, no-store"}
 
@@ -272,18 +273,13 @@ def build_external_review_request_record(
     policy_version_id = str(policy_row.get("id") or artifact.get("policy_version_id") or "")
     policy = parse_review_policy(policy_row.get("policy") or {})
 
-    precheck_raw = (
-        precheck_run.get("raw_result")
-        if isinstance(precheck_run.get("raw_result"), Mapping)
-        else {}
-    )
-    raw_meta = (
-        precheck_raw.get("metadata") if isinstance(precheck_raw.get("metadata"), Mapping) else {}
-    )
-    selection_raw = (
-        precheck_raw.get("runtime_selection")
-        if isinstance(precheck_raw.get("runtime_selection"), Mapping)
-        else None
+    raw_result = precheck_run.get("raw_result")
+    precheck_raw: Mapping[str, object] = raw_result if isinstance(raw_result, Mapping) else {}
+    raw_metadata = precheck_raw.get("metadata")
+    raw_meta: Mapping[str, object] = raw_metadata if isinstance(raw_metadata, Mapping) else {}
+    raw_selection = precheck_raw.get("runtime_selection")
+    selection_raw: Mapping[str, object] | None = (
+        raw_selection if isinstance(raw_selection, Mapping) else None
     )
 
     plugin_id = str(
@@ -844,6 +840,7 @@ async def handle_review_callback(
     next_attempt_payload: dict[str, Any] | None = None
     moment = _utc_dt(now) or datetime.now(UTC)
 
+    category_minimum_confidence = 0.8
     if (
         report.status in TERMINAL_REPORT_STATUSES
         and str(request_row.get("request_state") or "") == "active"
@@ -877,6 +874,7 @@ async def handle_review_callback(
                     artifact_files=artifact_files,
                     precheck_selection_data=precheck_selection_data,
                 )
+                category_minimum_confidence = policy.category.minimum_confidence
             except ValueError as exc:
                 raise ExternalReviewProtocolError(
                     409,
@@ -896,9 +894,7 @@ async def handle_review_callback(
             body_sha256=body_sha256(raw_body),
             report=report.model_dump(mode="json"),
             evidence=evidence,
-            category_minimum_confidence=(
-                policy.category.minimum_confidence if evidence is not None else 0.8
-            ),
+            category_minimum_confidence=category_minimum_confidence,
             next_attempt_payload=next_attempt_payload,
             now=moment,
         )
@@ -923,11 +919,13 @@ async def handle_review_callback(
         retry_after_seconds = (
             int(raw_retry) if raw_retry is not None and int(raw_retry) >= 1 else None
         )
-        result = CallbackResult(
-            applied=bool(applied.get("applied")),
-            reason=str(applied.get("reason") or ""),  # type: ignore[arg-type]
-            last_applied_sequence=last_applied_sequence,
-            retry_after_seconds=retry_after_seconds,
+        result = CallbackResult.model_validate(
+            {
+                "applied": bool(applied.get("applied")),
+                "reason": str(applied.get("reason") or ""),
+                "last_applied_sequence": last_applied_sequence,
+                "retry_after_seconds": retry_after_seconds,
+            }
         )
     return JSONResponse(
         status_code=200,
@@ -983,13 +981,18 @@ async def handle_reviewer_heartbeat(
         result = ReviewerHeartbeatResult(applied=True, reason="")
     else:
         reason = str(stored.get("reason") or "")
-        if reason not in {"replayed", "stale_sample"}:
-            reason = await _infer_heartbeat_rejection_reason(
+        rejection_reason: Literal["replayed", "stale_sample"]
+        if reason == "replayed":
+            rejection_reason = "replayed"
+        elif reason == "stale_sample":
+            rejection_reason = "stale_sample"
+        else:
+            rejection_reason = await _infer_heartbeat_rejection_reason(
                 repository,
                 reviewer_id=heartbeat.reviewer_id,
                 heartbeat_id=heartbeat.heartbeat_id,
             )
-        result = ReviewerHeartbeatResult(applied=False, reason=reason)  # type: ignore[arg-type]
+        result = ReviewerHeartbeatResult(applied=False, reason=rejection_reason)
 
     return JSONResponse(
         status_code=200,
@@ -1113,21 +1116,19 @@ def _parse_heartbeat_payload(raw_body: bytes) -> ReviewerHeartbeat:
 
 
 async def _infer_heartbeat_rejection_reason(
-    repository: Any,
+    repository: ArtifactRepository,
     *,
     reviewer_id: str,
     heartbeat_id: str,
 ) -> Literal["replayed", "stale_sample"]:
-    list_fn = getattr(repository, "list_review_worker_heartbeats", None)
-    if callable(list_fn):
-        rows = await list_fn(100)
-        for row in rows:
-            if (
-                str(row.get("worker_kind") or "") == "external_reviewer"
-                and str(row.get("worker_id") or "") == reviewer_id
-                and str(row.get("heartbeat_id") or "") == heartbeat_id
-            ):
-                return "replayed"
+    rows = await repository.list_review_worker_heartbeats(100)
+    for row in rows:
+        if (
+            str(row.get("worker_kind") or "") == "external_reviewer"
+            and str(row.get("worker_id") or "") == reviewer_id
+            and str(row.get("heartbeat_id") or "") == heartbeat_id
+        ):
+            return "replayed"
     return "stale_sample"
 
 
