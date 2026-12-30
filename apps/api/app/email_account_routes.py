@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import logging
 import secrets
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
-from typing import Any
+from typing import NoReturn, Protocol, TypedDict
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 
 from .auth import hash_password, verify_password
@@ -59,6 +59,39 @@ LOGGER = logging.getLogger(__name__)
 MIN_PASSWORD_LENGTH = 8
 
 
+Record = dict[str, object]
+
+
+class HTTPErrorDetail(TypedDict):
+    code: str
+    error: str
+
+
+SettingsLoader = Callable[[FastAPI], Awaitable[Settings]]
+StoreCaller = Callable[..., Awaitable[Record | None]]
+RequireUser = Callable[[Request], Awaitable[Record]]
+PrivateUserEnricher = Callable[[Request, Record], Awaitable[Record]]
+EmailSender = Callable[[FastAPI, Settings, str, str, str], Awaitable[None]]
+
+
+class CookieSetter(Protocol):
+    def __call__(
+        self,
+        response: Response,
+        name: str,
+        value: str,
+        settings: Settings,
+        max_age: int | None = None,
+    ) -> None:
+        raise NotImplementedError
+
+
+def _require_record(value: Record | None) -> Record:
+    if value is None:
+        raise RuntimeError("Store returned no record")
+    return value
+
+
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
@@ -77,12 +110,12 @@ def _http_error(
     headers = {"Retry-After": str(retry_after)} if retry_after is not None else None
     return HTTPException(
         status_code=status_code,
-        detail={"code": code, "error": message},
+        detail=HTTPErrorDetail(code=code, error=message),
         headers=headers,
     )
 
 
-def _raise_challenge_error(exc: EmailChallengeError) -> None:
+def _raise_challenge_error(exc: EmailChallengeError) -> NoReturn:
     raise _http_error(
         exc.status_code,
         exc.code,
@@ -93,13 +126,13 @@ def _raise_challenge_error(exc: EmailChallengeError) -> None:
 
 def build_email_account_router(
     *,
-    runtime_settings_for_app: Callable[[Any], Awaitable[Settings]],
-    call_store: Callable[..., Awaitable[Any]],
-    require_user: Callable[[Request], Awaitable[dict[str, Any]]],
-    enrich_private_user: Callable[[Request, dict[str, Any]], Awaitable[dict[str, Any]]],
-    set_cookie: Callable[..., None],
+    runtime_settings_for_app: SettingsLoader,
+    call_store: StoreCaller,
+    require_user: RequireUser,
+    enrich_private_user: PrivateUserEnricher,
+    set_cookie: CookieSetter,
     is_valid_email: Callable[[str], bool],
-    send_email: Callable[[Any, Settings, str, str, str], Awaitable[None]],
+    send_email: EmailSender,
 ) -> APIRouter:
     router = APIRouter()
 
@@ -167,33 +200,41 @@ def build_email_account_router(
         )
         _validate_password(payload.password)
 
-        user = await call_store(
-            request,
-            "create_email_user",
-            username=clean_username,
-            email=cleaned_email,
-            password_hash=hash_password(payload.password),
-            email_verified_at=None,
+        user = _require_record(
+            await call_store(
+                request,
+                "create_email_user",
+                username=clean_username,
+                email=cleaned_email,
+                password_hash=hash_password(payload.password),
+                email_verified_at=None,
+            )
         )
         ttl = session_ttl_for(settings, trusted=payload.trust_device)
-        session = await call_store(
-            request,
-            "create_session",
-            user["id"],
-            trusted=payload.trust_device,
-            ttl_seconds=ttl,
-            user_agent=extract_request_user_agent(request),
-            ip_address=extract_request_client_ip(request),
+        session = _require_record(
+            await call_store(
+                request,
+                "create_session",
+                user["id"],
+                trusted=payload.trust_device,
+                ttl_seconds=ttl,
+                user_agent=extract_request_user_agent(request),
+                ip_address=extract_request_client_ip(request),
+            )
         )
         enriched = await enrich_private_user(request, user)
         response = JSONResponse(
             {
                 "user": enriched,
-                "session": public_session_info(session, current_token_hash=session["token_hash"]),
+                "session": public_session_info(
+                    session, current_token_hash=str(session["token_hash"])
+                ),
             },
             status_code=201,
         )
-        set_cookie(response, settings.session_cookie_name, session["token"], settings, max_age=ttl)
+        set_cookie(
+            response, settings.session_cookie_name, str(session["token"]), settings, max_age=ttl
+        )
         return response
 
     @router.post(
@@ -206,7 +247,7 @@ def build_email_account_router(
     async def email_register_request(
         request: Request,
         payload: EmailRegisterRequestPayload,
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         settings = await runtime_settings_for_app(request.app)
         if not settings.email_registration_enabled:
             raise _http_error(403, "email_registration_disabled", "当前站点未开启邮箱自助注册")
@@ -228,6 +269,7 @@ def build_email_account_router(
         )
         _validate_password(payload.password)
 
+        reservation_key: str | None = None
         try:
             reservation_key = await enforce_verification_request_limits(
                 request.app.state.store,
@@ -299,6 +341,7 @@ def build_email_account_router(
         if not settings.email_registration_enabled:
             raise _http_error(403, "email_registration_disabled", "当前站点未开启邮箱自助注册")
 
+        challenge_payload: Mapping[str, object]
         try:
             challenge_payload = await reserve_email_challenge(
                 request.app.state.store,
@@ -310,13 +353,15 @@ def build_email_account_router(
             _raise_challenge_error(exc)
 
         try:
-            user = await call_store(
-                request,
-                "create_email_user",
-                username=str(challenge_payload["username"]),
-                email=str(challenge_payload["email"]),
-                password_hash=str(challenge_payload["password_hash"]),
-                email_verified_at=_utc_now(),
+            user = _require_record(
+                await call_store(
+                    request,
+                    "create_email_user",
+                    username=str(challenge_payload["username"]),
+                    email=str(challenge_payload["email"]),
+                    password_hash=str(challenge_payload["password_hash"]),
+                    email_verified_at=_utc_now(),
+                )
             )
         except UserIdentityConflict:
             await complete_email_challenge(request.app.state.store, payload.registration_id)
@@ -327,24 +372,30 @@ def build_email_account_router(
 
         await complete_email_challenge(request.app.state.store, payload.registration_id)
         ttl = session_ttl_for(settings, trusted=payload.trust_device)
-        session = await call_store(
-            request,
-            "create_session",
-            user["id"],
-            trusted=payload.trust_device,
-            ttl_seconds=ttl,
-            user_agent=extract_request_user_agent(request),
-            ip_address=extract_request_client_ip(request),
+        session = _require_record(
+            await call_store(
+                request,
+                "create_session",
+                user["id"],
+                trusted=payload.trust_device,
+                ttl_seconds=ttl,
+                user_agent=extract_request_user_agent(request),
+                ip_address=extract_request_client_ip(request),
+            )
         )
         enriched = await enrich_private_user(request, user)
         response = JSONResponse(
             {
                 "user": enriched,
-                "session": public_session_info(session, current_token_hash=session["token_hash"]),
+                "session": public_session_info(
+                    session, current_token_hash=str(session["token_hash"])
+                ),
             },
             status_code=201,
         )
-        set_cookie(response, settings.session_cookie_name, session["token"], settings, max_age=ttl)
+        set_cookie(
+            response, settings.session_cookie_name, str(session["token"]), settings, max_age=ttl
+        )
         return response
 
     @router.post(
@@ -357,7 +408,7 @@ def build_email_account_router(
     async def password_reset_request(
         request: Request,
         payload: PasswordResetRequestPayload,
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         settings = await runtime_settings_for_app(request.app)
         if settings.email_provider == "disabled":
             raise _http_error(
@@ -369,6 +420,7 @@ def build_email_account_router(
         if not cleaned_email or not is_valid_email(cleaned_email):
             raise _http_error(400, "invalid_email", "请输入有效的邮箱地址")
 
+        reservation_key: str | None = None
         try:
             reservation_key = await enforce_verification_request_limits(
                 request.app.state.store,
@@ -423,8 +475,9 @@ def build_email_account_router(
     async def password_reset_verify(
         request: Request,
         payload: PasswordResetVerifyPayload,
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         _validate_password(payload.new_password)
+        challenge_payload: Mapping[str, object]
         try:
             challenge_payload = await reserve_email_challenge(
                 request.app.state.store,
@@ -504,18 +557,22 @@ def build_email_account_router(
         if not updated:
             raise _http_error(404, "user_not_found", "用户不存在")
         ttl = session_ttl_for(settings, trusted=was_trusted)
-        session = await call_store(
-            request,
-            "create_session",
-            updated["id"],
-            trusted=was_trusted,
-            ttl_seconds=ttl,
-            user_agent=extract_request_user_agent(request),
-            ip_address=extract_request_client_ip(request),
+        session = _require_record(
+            await call_store(
+                request,
+                "create_session",
+                updated["id"],
+                trusted=was_trusted,
+                ttl_seconds=ttl,
+                user_agent=extract_request_user_agent(request),
+                ip_address=extract_request_client_ip(request),
+            )
         )
         enriched = await enrich_private_user(request, updated)
         response = JSONResponse({"updated": True, "user": enriched})
-        set_cookie(response, settings.session_cookie_name, session["token"], settings, max_age=ttl)
+        set_cookie(
+            response, settings.session_cookie_name, str(session["token"]), settings, max_age=ttl
+        )
         return response
 
     @router.post(
@@ -527,7 +584,7 @@ def build_email_account_router(
     async def email_change_request(
         request: Request,
         payload: EmailChangeRequestPayload,
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         user = await require_user(request)
         settings = await runtime_settings_for_app(request.app)
         if not str(user.get("password_hash") or "").strip():
@@ -542,7 +599,7 @@ def build_email_account_router(
         new_email = clean_email(payload.new_email)
         if not new_email or not is_valid_email(new_email):
             raise _http_error(400, "invalid_email", "请输入有效的邮箱地址")
-        old_email = clean_email(user.get("email"))
+        old_email = clean_email(str(user.get("email") or ""))
         if (
             old_email
             and normalize_email(old_email) == normalize_email(new_email)
@@ -577,6 +634,7 @@ def build_email_account_router(
                 "邮件服务尚未启用，暂时无法通过验证码换绑邮箱",
             )
 
+        reservation_key: str | None = None
         try:
             reservation_key = await enforce_verification_request_limits(
                 request.app.state.store,
@@ -639,10 +697,11 @@ def build_email_account_router(
     async def email_change_verify(
         request: Request,
         payload: EmailChangeVerifyPayload,
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         user = await require_user(request)
         settings = await runtime_settings_for_app(request.app)
 
+        challenge_payload: Mapping[str, object]
         try:
             challenge_payload = await reserve_email_challenge(
                 request.app.state.store,
@@ -688,7 +747,7 @@ def build_email_account_router(
         summary="获取已绑定的 OAuth 身份",
         description="返回当前账号已绑定的第三方 OAuth 身份列表及可解绑状态。",
     )
-    async def my_oauth_identities(request: Request) -> dict[str, Any]:
+    async def my_oauth_identities(request: Request) -> dict[str, object]:
         user = await require_user(request)
         identities = await list_active_oauth_identities(request.app.state.store, str(user["id"]))
         has_password = bool(str(user.get("password_hash") or "").strip())
@@ -707,7 +766,7 @@ def build_email_account_router(
     async def unbind_my_oauth_identity(
         request: Request,
         identity_id: str,
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         user = await require_user(request)
         identities = await list_active_oauth_identities(request.app.state.store, str(user["id"]))
         allowed, reason = can_unbind_oauth_identity(user, identities, identity_id)
