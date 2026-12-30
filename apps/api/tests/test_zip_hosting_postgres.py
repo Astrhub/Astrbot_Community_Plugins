@@ -7,8 +7,11 @@ from uuid import uuid4
 import pytest
 
 from app.artifacts.jobs import ArtifactJobRunner, JobExecutionError
-from app.artifacts.publication_authorization import PublicationAuthorizationError
-from app.store import ZipSubmissionConflict
+from app.artifacts.publication_authorization import (
+    PublicationAuthorizationClient,
+    PublicationAuthorizationError,
+)
+from app.store import ZipSubmissionConflict, ZipSubmissionReservation
 from test_artifact_pipeline import _activate_compatible_policy
 from test_author_rereview_postgres import market
 from test_zip_plugin_hosting import _zip_assets
@@ -116,13 +119,16 @@ def test_pg_zip_reclaim_fences_stale_writes_and_protects_referenced_archives(tmp
             assert response.status_code == 202, response.text
             result = response.json()
             key = await m.db.fetchval("SELECT quarantine_key FROM plugin_artifacts")
+            assert isinstance(key, str)
             old = await m.store.reserve_zip_submission(
                 "owner-1", "expired", "digest", quarantine_key=key
             )
+            assert isinstance(old, ZipSubmissionReservation)
             await m.db.execute(
                 "UPDATE market_submissions SET lease_expires_at=now() WHERE id=$1", old.id
             )
             current = await m.store.reserve_zip_submission("owner-1", "expired", "digest")
+            assert isinstance(current, ZipSubmissionReservation)
             assert current.id == old.id and current.reservation_token != old.reservation_token
             assert not await m.store.pending_zip_cleanup()
             await m.store.record_zip_submission_quarantine(current, "current")
@@ -132,6 +138,7 @@ def test_pg_zip_reclaim_fences_stale_writes_and_protects_referenced_archives(tmp
                 await m.store.set_submission_result(m.db, old, {}, result)
             await m.store.release_zip_submission(old)
             row = await m.db.fetchrow("SELECT * FROM market_submissions WHERE id=$1", old.id)
+            assert row is not None
             assert row["reservation_token"] == current.reservation_token
             assert row["status"] == "processing" and row["result_json"] is None
             assert row["payload"]["quarantine_key"] == "current"
@@ -151,6 +158,7 @@ def test_pg_zip_reserve_waits_for_inflight_completion(tmp_path):
             assert response.status_code == 202, response.text
             result = response.json()
             reservation = await m.store.reserve_zip_submission("owner-1", "concurrent", "digest")
+            assert isinstance(reservation, ZipSubmissionReservation)
             await m.db.execute(
                 "UPDATE market_submissions SET lease_expires_at=now() WHERE id=$1", reservation.id
             )
@@ -172,6 +180,7 @@ def test_pg_zip_registration_never_persists_git_fields(tmp_path):
     async def run():
         async with market(tmp_path) as m:
             user = await m.store.get_user_by_id("owner-1")
+            assert user is not None
             for method in (m.store.register_plugin, m.store.submit_plugin):
                 payload = {
                     "name": f"astrbot_plugin_{method.__name__}",
@@ -189,13 +198,15 @@ def test_pg_zip_registration_never_persists_git_fields(tmp_path):
                         "SELECT repo, normalized_repo, repo_external_id, repo_provider, hosting_mode FROM market_plugins WHERE id=$1",
                         plugin["id"],
                     )
+                    assert row is not None
                     assert tuple(row) == ("", "", "", "zip", "zip")
 
     asyncio.run(run())
 
 
-class _LocalAuthorization:
+class _LocalAuthorization(PublicationAuthorizationClient):
     def __init__(self, m):
+        super().__init__("", "")
         self.market = m
 
     async def verify(self, artifact):
@@ -260,6 +271,7 @@ def test_pg_zip_collaborator_rereview_approval_and_publication(tmp_path, mode, r
             assert response.status_code == 202, response.text
             candidate_id = response.json()["artifact_id"]
             candidate = await m.repo.get_artifact(candidate_id)
+            assert candidate is not None
             proof = candidate["submitted_by_snapshot"]["repository_authorization"]
             assert proof["mode"] == "zip" and proof["user_id"] == proof["acting_user_id"] == uid
             assert proof["management_grant_id"] == grant["id"]
@@ -280,7 +292,9 @@ def test_pg_zip_collaborator_rereview_approval_and_publication(tmp_path, mode, r
                     if j["type"] == "precheck"
                 )
             )
-            assert (await m.repo.get_artifact(candidate_id))["review_status"] == "scanning"
+            reviewed_candidate = await m.repo.get_artifact(candidate_id)
+            assert reviewed_candidate is not None
+            assert reviewed_candidate["review_status"] == "scanning"
             await m.repo.review_action(
                 candidate_id,
                 action="manual_approve",
@@ -298,11 +312,16 @@ def test_pg_zip_collaborator_rereview_approval_and_publication(tmp_path, mode, r
                 with pytest.raises(JobExecutionError) as err:
                     await runner._run_publish(job)
                 assert err.value.code == "plugin_management_grant_revoked"
-                assert not (await m.store.get_plugin(plugin_id))["current_artifact_id"]
-                assert not (await m.repo.get_artifact(candidate_id))["published_key"]
+                revoked_plugin = await m.store.get_plugin(plugin_id)
+                assert revoked_plugin is not None
+                assert not revoked_plugin["current_artifact_id"]
+                revoked_candidate = await m.repo.get_artifact(candidate_id)
+                assert revoked_candidate is not None
+                assert not revoked_candidate["published_key"]
                 return
             await runner._run_publish(job)
             result = await m.store.get_plugin(plugin_id)
+            assert result is not None
             assert result["current_artifact_id"] == candidate_id and result["status"] == "listed"
             assert not await m.store.list_submissions()
             assert (
@@ -321,8 +340,8 @@ def test_pg_zip_collaborator_rereview_approval_and_publication(tmp_path, mode, r
             assert (await m.client.get(f"/v1/plugins/{plugin_id}/readme")).json()[
                 "content"
             ] == "# ZIP release\n"
-            assert await m.storage.stat_published(
-                (await m.repo.get_artifact(candidate_id))["published_key"]
-            )
+            published_candidate = await m.repo.get_artifact(candidate_id)
+            assert published_candidate is not None
+            assert await m.storage.stat_published(published_candidate["published_key"])
 
     asyncio.run(run())
