@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Awaitable, Callable
 import tempfile
-from pathlib import Path
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
-from typing import Any, Mapping
+from pathlib import Path
+from typing import Any
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -379,8 +379,8 @@ class GithubRepositoryAccess:
                     "Authorization": "Bearer " + credential["access_token"],
                 },
             ) as client:
-                for _ in range(4):
-                    response = await client.get(url, params=params)
+                response = await client.get(url, params=params)
+                for _ in range(3):
                     if response.status_code not in {301, 302, 307, 308}:
                         break
                     target = urlsplit(response.headers.get("location", ""))
@@ -389,6 +389,7 @@ class GithubRepositoryAccess:
                             503, "github_unavailable", "GitHub 仓库地址发生了无法验证的跳转"
                         )
                     url, params = target.geturl(), None
+                    response = await client.get(url, params=params)
         except httpx.HTTPError:
             raise auth_error(
                 503, "github_unavailable", "暂时无法验证 GitHub 权限，请稍后重试"
@@ -515,7 +516,9 @@ class GithubRepositoryAccess:
         try:
             oauth_items, has_next = await self._oauth_page(page, restricted)
         except HTTPException as exc:
-            if not installations or exc.detail.get("code") not in {
+            detail = exc.detail
+            code = detail.get("code") if isinstance(detail, Mapping) else None
+            if not installations or code not in {
                 "github_authorization_required",
                 "github_authorization_denied",
             }:
@@ -1074,7 +1077,12 @@ async def verify_publication_access(
     artifact = await repository.get_artifact(artifact_id)
     if not artifact:
         raise auth_error(404, "artifact_not_found", "插件版本不存在")
-    proof = (artifact.get("submitted_by_snapshot") or {}).get("repository_authorization")
+    submitted_snapshot = artifact.get("submitted_by_snapshot")
+    snapshot: Mapping[str, object] = (
+        submitted_snapshot if isinstance(submitted_snapshot, Mapping) else {}
+    )
+    raw_proof = snapshot.get("repository_authorization")
+    proof: Mapping[str, object] | None = raw_proof if isinstance(raw_proof, Mapping) else None
     if not proof and artifact.get("hosting_mode") != "zip":
         raise auth_error(403, "github_authorization_required", "该版本缺少仓库权限凭据")
 
@@ -1095,7 +1103,9 @@ async def verify_publication_access(
             raise auth_error(403, "cdn_authorization_required", "缺少有效的插件包批准记录")
         if str(artifact.get("submitted_by") or "") != str(user.get("id") or ""):
             raise auth_error(403, "plugin_owner_changed", "提交身份已变化")
-        zip_proof = proof or {}
+        if proof is None:
+            raise auth_error(403, "plugin_owner_changed", "提交身份已变化")
+        zip_proof = proof
         actor_id = str(user["id"])
         if (
             zip_proof.get("mode") != "zip"
@@ -1139,6 +1149,9 @@ async def verify_publication_access(
             "repo": "",
             "owner_user_id": str(plugin["owner_user_id"]),
         }
+    if proof is None:
+        raise auth_error(403, "github_authorization_required", "该版本缺少仓库权限凭据")
+
     if (
         not user
         or not plugin
@@ -1281,10 +1294,14 @@ async def verify_publication_access(
             store, user, artifact, plugin, proof, admin_approval, oauth_loader
         )
     else:
+        auth_reference = proof.get("auth_reference")
+        repository_id = proof.get("id")
+        if not isinstance(auth_reference, str) or not isinstance(repository_id, str):
+            raise auth_error(403, "github_authorization_required", "缺少提交时的仓库权限证据")
         factory = getattr(request.app.state, "github_access_factory", GithubRepositoryAccess)
-        access = factory(store, settings, user, proof["auth_reference"])
+        access = factory(store, settings, user, auth_reference)
         try:
-            current = await access.verify(plugin["repo"], proof["id"])
+            current = await access.verify(plugin["repo"], repository_id)
         except HTTPException as exc:
             if (
                 not isinstance(exc.detail, dict)
@@ -1292,10 +1309,10 @@ async def verify_publication_access(
             ):
                 raise
             reference = await store_call(store, "get_latest_github_authorization", str(user["id"]))
-            if not reference or reference == proof["auth_reference"]:
+            if not reference or reference == auth_reference:
                 raise
             current = await factory(store, settings, user, reference).verify(
-                plugin["repo"], proof["id"]
+                plugin["repo"], repository_id
             )
         if (
             current["github_user_id"] != proof["github_user_id"]
