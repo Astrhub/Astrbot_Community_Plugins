@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from anyio.from_thread import BlockingPortal
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -44,11 +45,23 @@ def _artifact_app(tmp_path: Path) -> FastAPI:
     return app
 
 
-def _enable_single_track(client: TestClient, tmp_path: Path) -> None:
+def _app(client: TestClient) -> FastAPI:
     app = client.app
+    assert isinstance(app, FastAPI)
+    return app
+
+
+def _portal(client: TestClient) -> BlockingPortal:
+    portal = client.portal
+    assert portal is not None
+    return portal
+
+
+def _enable_single_track(client: TestClient, tmp_path: Path) -> None:
+    app = _app(client)
     runtime = app.state.artifact_runtime
     repository = runtime.repository
-    client.portal.call(_activate_compatible_policy, repository)
+    _portal(client).call(_activate_compatible_policy, repository)
     market_pem, peer_pub_pem, _, peer_priv = _pem_pair()
     ext_settings = _external_settings(
         tmp_path / "external",
@@ -64,21 +77,21 @@ def _enable_single_track(client: TestClient, tmp_path: Path) -> None:
 
 
 def _drive_to_pending_review(client: TestClient, artifact_id: str) -> None:
-    app = client.app
+    app = _app(client)
     runtime = app.state.artifact_runtime
     runner = runtime.job_runner
     repository = runtime.repository
     # 1: precheck, 2: diff_graph, 3: external_review_dispatch
     for _ in range(3):
-        assert client.portal.call(runner.run_once) == 1
-    active = client.portal.call(repository.get_active_external_review_request, artifact_id)
+        assert _portal(client).call(runner.run_once) == 1
+    active = _portal(client).call(repository.get_active_external_review_request, artifact_id)
     assert active is not None
     repository.external_review_requests[active["request_id"]]["next_reconcile_at"] = (
         datetime.now(UTC) - timedelta(seconds=1)
     ).isoformat()
     # 4: external_review_reconcile, 5: route_review
     for _ in range(2):
-        assert client.portal.call(runner.run_once) == 1
+        assert _portal(client).call(runner.run_once) == 1
 
 
 def test_artifact_routes_enforce_ownership_and_publish_feed(tmp_path: Path) -> None:
@@ -146,7 +159,7 @@ def test_artifact_routes_enforce_ownership_and_publish_feed(tmp_path: Path) -> N
         assert submitted.status_code == 202
         artifact_id = submitted.json()["artifact"]["id"]
         repository = app.state.artifact_runtime.repository
-        client.portal.call(
+        _portal(client).call(
             repository.create_review_run,
             {
                 "artifact_id": artifact_id,
@@ -263,7 +276,7 @@ def test_artifact_routes_enforce_ownership_and_publish_feed(tmp_path: Path) -> N
         assert self_approval.status_code == 200
         assert self_approval.json()["artifact"]["review_status"] == "approved"
         # 先发布 v1.0.0 清空任务队列；保留 owner 的 admin 角色供发布前复核。
-        assert client.portal.call(app.state.artifact_runtime.job_runner.run_once) == 1
+        assert _portal(client).call(app.state.artifact_runtime.job_runner.run_once) == 1
         owner_detail = client.get(f"/v1/artifacts/{artifact_id}", headers=owner_headers).json()
         assert owner_detail["artifact"]["publication_status"] == "published"
 
@@ -300,7 +313,7 @@ def test_artifact_routes_enforce_ownership_and_publish_feed(tmp_path: Path) -> N
             [artifact_id, reviewer_artifact_id]
         )
         store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.1.0"})
-        client.portal.call(app.state.artifact_runtime.job_runner.run_once)
+        _portal(client).call(app.state.artifact_runtime.job_runner.run_once)
 
         feed = client.get("/plugins.json").json()
         plugin_key = f"{plugin['author']}/{plugin['name']}"
@@ -344,7 +357,7 @@ def test_artifact_routes_enforce_ownership_and_publish_feed(tmp_path: Path) -> N
             raise RuntimeError("CDN origin unavailable")
 
         runtime.storage.revoke_published = fail_revoke
-        client.portal.call(runtime.job_runner.run_once)
+        _portal(client).call(runtime.job_runner.run_once)
         failed_revoke = client.get(
             f"/v1/artifacts/{reviewer_artifact_id}", headers=owner_headers
         ).json()
@@ -358,7 +371,7 @@ def test_artifact_routes_enforce_ownership_and_publish_feed(tmp_path: Path) -> N
             json={"reason": "retry confirmed critical risk"},
         )
         assert retry_revoke.status_code == 200
-        client.portal.call(runtime.job_runner.run_once)
+        _portal(client).call(runtime.job_runner.run_once)
         revoked = client.get(f"/v1/artifacts/{reviewer_artifact_id}", headers=owner_headers).json()
         assert revoked["artifact"]["publication_status"] == "revoked"
         assert any(item["action"] == "revoke" for item in revoked["decisions"])
@@ -371,7 +384,7 @@ def test_history_page_serves_selected_zip_and_revocation_never_retargets_current
     from app import main
     from test_git_providers import _make_plugin_zip
 
-    async def no_upstream_releases(*args, **kwargs):
+    async def no_upstream_releases(*args: object, **kwargs: object) -> list[dict[str, object]]:
         return []
 
     monkeypatch.setattr(main, "fetch_plugin_releases", no_upstream_releases)
@@ -420,7 +433,7 @@ def test_history_page_serves_selected_zip_and_revocation_never_retargets_current
                 json={"reason": "Checked original package"},
             )
             assert approved.status_code == 200
-            assert client.portal.call(worker.run_once) == 1
+            assert _portal(client).call(worker.run_once) == 1
 
         old, current = (item[0] for item in packages.values())
         versions = client.get(f"/v1/plugins/{plugin_id}/versions").json()
@@ -456,7 +469,7 @@ def test_history_page_serves_selected_zip_and_revocation_never_retargets_current
             revoked.status_code == 200 and revoked.headers["cache-control"] == "private, no-store"
         )
         assert client.get(f"/packages/{plugin_id}/{old}").status_code == 404
-        assert client.portal.call(worker.run_once) == 1
+        assert _portal(client).call(worker.run_once) == 1
         assert client.get(f"/packages/{plugin_id}/{current}").content == packages["v2.0.0"][1]
         assert store.get_plugin(plugin_id)["status"] == "listed"
         assert store.get_plugin(plugin_id)["current_artifact_id"] == current
@@ -492,10 +505,10 @@ def test_artifact_detail_uses_latest_successful_precheck_or_market_listing(tmp_p
 
         runtime = app.state.artifact_runtime
         repository = runtime.repository
-        client.portal.call(_activate_compatible_policy, repository)
+        _portal(client).call(_activate_compatible_policy, repository)
 
         def add_run(run_type: str, status: str, metadata: dict[str, object]) -> str:
-            run = client.portal.call(
+            run = _portal(client).call(
                 repository.create_review_run,
                 {
                     "artifact_id": artifact_id,
@@ -508,7 +521,7 @@ def test_artifact_detail_uses_latest_successful_precheck_or_market_listing(tmp_p
             return run["id"]
 
         add_run("precheck", "succeeded", {"desc": "上一次预检"})
-        client.portal.call(runtime.job_runner.run_once)
+        _portal(client).call(runtime.job_runner.run_once)
         add_run("precheck", "failed", {"desc": "失败的预检"})
         replaced = add_run("precheck", "succeeded", {"desc": "被替代的预检"})
         repository.runs[replaced]["superseded_at"] = datetime.now(UTC).isoformat()
@@ -541,7 +554,7 @@ def test_artifact_detail_uses_latest_successful_precheck_or_market_listing(tmp_p
         )
         reviewer = app.state.store.upsert_github_user({"id": "201", "login": "reviewer"})
         app.state.store.update_user_role(reviewer["id"], "admin")
-        job = client.portal.call(
+        job = _portal(client).call(
             repository.enqueue_job,
             {
                 "artifact_id": artifact_id,
@@ -612,8 +625,8 @@ def test_admin_can_idempotently_request_artifact_changes(tmp_path: Path) -> None
         )
         artifact_id = submitted.json()["artifact"]["id"]
         repository = app.state.artifact_runtime.repository
-        client.portal.call(repository.transition_review_status, artifact_id, "prechecking")
-        client.portal.call(repository.transition_review_status, artifact_id, "scanning")
+        _portal(client).call(repository.transition_review_status, artifact_id, "prechecking")
+        _portal(client).call(repository.transition_review_status, artifact_id, "scanning")
 
         owner_forbidden = client.post(
             f"/v1/admin/artifacts/{artifact_id}/request-changes",
@@ -639,7 +652,7 @@ def test_admin_can_idempotently_request_artifact_changes(tmp_path: Path) -> None
             json={"reason": "wait for automated review"},
         )
         assert invalid_state.status_code == 409
-        client.portal.call(repository.transition_review_status, artifact_id, "pending_review")
+        _portal(client).call(repository.transition_review_status, artifact_id, "pending_review")
         missing_reason = client.post(
             f"/v1/admin/artifacts/{artifact_id}/request-changes",
             headers=headers,
