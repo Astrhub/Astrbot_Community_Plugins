@@ -4,6 +4,8 @@ import asyncio
 import base64
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from typing import AsyncIterator, TypeVar
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -34,6 +36,14 @@ from test_artifact_pipeline import byte_stream
 from test_github_release_source import _versioned_plugin_zip
 from test_optional_cdn import submit
 from tests.support.http import mock_http, mock_public_github
+
+
+ValueT = TypeVar("ValueT")
+
+
+def require_value(value: ValueT | None) -> ValueT:
+    assert value is not None
+    return value
 
 
 REPO = "https://github.com/alice/astrbot_plugin_demo"
@@ -70,7 +80,7 @@ def test_sync_pins_release_and_branch_before_download_and_survives_retries(tmp_p
                 200,
                 json={
                     "id": "repo-fixture",
-                    "owner": {"id": store.get_user_by_github_login("alice")["id"]},
+                    "owner": {"id": require_value(store.get_user_by_github_login("alice"))["id"]},
                     "full_name": "alice/astrbot_plugin_demo",
                     "default_branch": "main",
                     "private": False,
@@ -134,7 +144,7 @@ def test_sync_pins_release_and_branch_before_download_and_survives_retries(tmp_p
         async def run():
             nonlocal head
             subscriptions = CdnSubscriptions(store)
-            first = await subscriptions.get(plugin["id"])
+            first = require_value(await subscriptions.get(plugin["id"]))
             assert first["source_target"]["asset_id"] == 41
             assert first["source_target"]["commit_sha"] == "1" * 40
 
@@ -146,19 +156,21 @@ def test_sync_pins_release_and_branch_before_download_and_survives_retries(tmp_p
                 )
 
             assert await process(1) == 1
-            assert (await subscriptions.get(plugin["id"]))["state"] == "error"
+            failed = require_value(await subscriptions.get(plugin["id"]))
+            assert failed["state"] == "error"
             head = "b" * 40
-            updated = await main.refresh_plugin_github_metadata_for_plugin(
-                app, plugin, token="fixture-owner-token"
+            updated = require_value(
+                await main.refresh_plugin_github_metadata_for_plugin(
+                    app, plugin, token="fixture-owner-token"
+                )
             )
-            second = await subscriptions.get(plugin["id"])
+            second = require_value(await subscriptions.get(plugin["id"]))
             assert second["source_target"]["kind"] == "default_branch"
             assert second["source_target"]["commit_sha"] == head
             head = "c" * 40
             await main.refresh_plugin_github_metadata_for_plugin(app, updated)
-            assert (await subscriptions.get(plugin["id"]))["source_target"] == second[
-                "source_target"
-            ]
+            current = require_value(await subscriptions.get(plugin["id"]))
+            assert current["source_target"] == second["source_target"]
             subscriptions.requests[subscriptions.key(first)]["available_at"] = datetime.now(
                 UTC
             ) - timedelta(seconds=1)
@@ -169,7 +181,7 @@ def test_sync_pins_release_and_branch_before_download_and_survives_retries(tmp_p
             for row, data in ((first, release_zip), (second, branch_zip)):
                 completed = subscriptions.requests[subscriptions.key(row)]
                 assert completed["state"] == "submitted", completed["last_error_code"]
-                artifact = await repo.get_artifact(completed["artifact_id"])
+                artifact = require_value(await repo.get_artifact(completed["artifact_id"]))
                 assert artifact["version"] == "" and artifact["repo_version"] == "v2.0.0"
                 snapshot = artifact_review_snapshot(artifact)
                 assert (
@@ -190,7 +202,9 @@ def test_sync_pins_release_and_branch_before_download_and_survives_retries(tmp_p
                     assert conflict.value.code == "review_source_conflict"
             assert len(repo.artifacts) == len(repo.jobs) == 2
 
-        client.portal.call(run)
+        portal = client.portal
+        assert portal is not None
+        portal.call(run)
 
 
 @pytest.mark.parametrize("provider", ["github", "gitea"])
@@ -264,15 +278,15 @@ def test_failed_sha_requires_fresh_metadata_at_the_new_commit(
             actor=owner,
             authorization={"repo": repo, "id": "42", "user_id": owner["id"]},
         )
-        first = await main.refresh_plugin_github_metadata_for_plugin(app, configured)
-        waiting = await subs.get(plugin["id"])
+        first = require_value(await main.refresh_plugin_github_metadata_for_plugin(app, configured))
+        waiting = require_value(await subs.get(plugin["id"]))
         assert waiting["state"] == "awaiting_observation" and waiting["source_target"] == {}
         head = "b" * 40
         assert not await subs.claim(1)
-        second = await main.refresh_plugin_github_metadata_for_plugin(app, first)
+        second = require_value(await main.refresh_plugin_github_metadata_for_plugin(app, first))
         assert reads == ["main", head]
         assert second["repo_version"] == new_version
-        pinned = await subs.get(plugin["id"])
+        pinned = require_value(await subs.get(plugin["id"]))
         assert pinned["state"] == "queued" and pinned["observed_at"] > waiting["observed_at"]
         assert pinned["source_target"]["commit_sha"] == head
         release_available = True
@@ -493,7 +507,7 @@ def test_cdn_release_tag_archive_reuses_tag_artifact_and_allows_manual_approve(
                 200,
                 json={
                     "id": "repo-fixture",
-                    "owner": {"id": store.get_user_by_github_login("alice")["id"]},
+                    "owner": {"id": require_value(store.get_user_by_github_login("alice"))["id"]},
                     "full_name": "alice/astrbot_plugin_demo",
                     "default_branch": "main",
                     "private": False,
@@ -510,77 +524,90 @@ def test_cdn_release_tag_archive_reuses_tag_artifact_and_allows_manual_approve(
 
         async def run():
             subs = CdnSubscriptions(store)
-            sub = await subs.get(plugin["id"])
-            owner = store.get_user_by_id(plugin["owner_user_id"])
+            sub = require_value(await subs.get(plugin["id"]))
+            owner = require_value(store.get_user_by_id(plugin["owner_user_id"]))
             actor = {**owner, "_repository_authorization": sub["authorization"]}
             service = app.state.artifact_runtime.service
             repo = app.state.artifact_runtime.repository
-            service.github.stream_archive = lambda _: byte_stream(archive)
 
-            saved = await service.submit_github(
-                plugin=plugin,
-                user=actor,
-                source_ref="v1.1.8",
-                resolved_source=ResolvedGithubSource(
+            async def stream_archive(
+                source: ResolvedGithubSource, *, chunk_size: int = 1024 * 1024
+            ) -> AsyncIterator[bytes]:
+                del source, chunk_size
+                async for chunk in byte_stream(archive):
+                    yield chunk
+
+            with patch.object(service.github, "stream_archive", new=stream_archive):
+                saved = await service.submit_github(
+                    plugin=plugin,
+                    user=actor,
+                    source_ref="v1.1.8",
+                    resolved_source=ResolvedGithubSource(
+                        REPO,
+                        "alice",
+                        "astrbot_plugin_demo",
+                        "v1.1.8",
+                        commit,
+                        ref_kind="git_ref",
+                        repo_external_id=str(sub["authorization"]["id"]),
+                    ),
+                    observed_version="1.1.8",
+                )
+                existing = repo.artifacts[saved["id"]]
+                existing["version"] = "1.1.8"
+                existing["normalized_version"] = "1.1.8"
+                existing["tree_sha256"] = "b" * 64
+                existing["review_status"] = "pending_review"
+                if legacy_snapshot:
+                    existing["submitted_by_snapshot"] = {
+                        "repository_authorization": existing["submitted_by_snapshot"][
+                            "repository_authorization"
+                        ],
+                        "github_login": existing["submitted_by_snapshot"].get("github_login", ""),
+                        "nickname": existing["submitted_by_snapshot"].get("nickname", ""),
+                    }
+
+                updated_plugin = require_value(
+                    store.update_plugin_metadata(plugin["id"], {"repo_version": "1.1.8"})
+                )
+                target = ReviewSource(
                     REPO,
-                    "alice",
-                    "astrbot_plugin_demo",
+                    "release_tag_archive",
                     "v1.1.8",
                     commit,
-                    ref_kind="git_ref",
                     repo_external_id=str(sub["authorization"]["id"]),
-                ),
-                observed_version="1.1.8",
-            )
-            existing = repo.artifacts[saved["id"]]
-            existing["version"] = "1.1.8"
-            existing["normalized_version"] = "1.1.8"
-            existing["tree_sha256"] = "b" * 64
-            existing["review_status"] = "pending_review"
-            if legacy_snapshot:
-                existing["submitted_by_snapshot"] = {
-                    "repository_authorization": existing["submitted_by_snapshot"][
-                        "repository_authorization"
-                    ],
-                    "github_login": existing["submitted_by_snapshot"].get("github_login", ""),
-                    "nickname": existing["submitted_by_snapshot"].get("nickname", ""),
-                }
+                )
+                await subs.queue_version(updated_plugin, target)
 
-            updated_plugin = store.update_plugin_metadata(plugin["id"], {"repo_version": "1.1.8"})
-            target = ReviewSource(
-                REPO,
-                "release_tag_archive",
-                "v1.1.8",
-                commit,
-                repo_external_id=str(sub["authorization"]["id"]),
-            )
-            await subs.queue_version(updated_plugin, target)
+                processed = await process_cdn_reviews(
+                    app,
+                    repository_loader=lambda repo_url: main.fetch_publication_repository(
+                        app, repo_url
+                    ),
+                    limit=1,
+                )
+                assert processed == 1
+                assert len(repo.artifacts) == 1
+                req = subs.requests[(plugin["id"], sub["generation"], "1.1.8")]
+                assert req["state"] == "submitted", req["last_error_code"]
+                assert req["artifact_id"] == existing["id"]
+                assert req["last_error_code"] == ""
 
-            processed = await process_cdn_reviews(
-                app,
-                repository_loader=lambda repo_url: main.fetch_publication_repository(app, repo_url),
-                limit=1,
-            )
-            assert processed == 1
-            assert len(repo.artifacts) == 1
-            req = subs.requests[(plugin["id"], sub["generation"], "1.1.8")]
-            assert req["state"] == "submitted", req["last_error_code"]
-            assert req["artifact_id"] == existing["id"]
-            assert req["last_error_code"] == ""
+                approved = await repo.review_action(
+                    existing["id"],
+                    action="manual_approve",
+                    actor={"id": "admin-1", "role": "admin"},
+                    reason="Verified tag archive",
+                    archive_sha256=existing["archive_sha256"],
+                    confirmed=True,
+                    idempotency_key=f"approve:{existing['id']}",
+                )
+                assert approved is not None
+                assert approved["review_status"] == "approved"
 
-            approved = await repo.review_action(
-                existing["id"],
-                action="manual_approve",
-                actor={"id": "admin-1", "role": "admin"},
-                reason="Verified tag archive",
-                archive_sha256=existing["archive_sha256"],
-                confirmed=True,
-                idempotency_key=f"approve:{existing['id']}",
-            )
-            assert approved is not None
-            assert approved["review_status"] == "approved"
-
-        client.portal.call(run)
+        portal = client.portal
+        assert portal is not None
+        portal.call(run)
 
 
 @pytest.mark.integration
@@ -590,14 +617,15 @@ def test_postgres_pinned_zip_admission_fences_versions_leases_and_consent(tmp_pa
     async def run():
         connection, transaction = await begin_test_transaction(database_url())
         github = GithubSourceClient()
+        store = PgRedisMarketStore("postgresql://unused", "redis://unused", 60)
+        store_pool = patch.object(store, "pool", SingleConnectionPool(connection))
         try:
             await seed_market(connection)
-            store = PgRedisMarketStore("postgresql://unused", "redis://unused", 60)
-            store.pool = SingleConnectionPool(connection)
+            store_pool.start()
             plugin = await store.update_plugin_metadata(
                 "plugin-1", {"repo": REPO, "repo_version": "v1.0.0"}
             )
-            owner = await store.get_user_by_id("owner-1")
+            owner = require_value(await store.get_user_by_id("owner-1"))
             proof = {
                 "id": "123",
                 "owner_id": "100",
@@ -637,7 +665,13 @@ def test_postgres_pinned_zip_admission_fences_versions_leases_and_consent(tmp_pa
             )
             actor = {**owner, "_repository_authorization": {**proof, "mode": "cdn_subscription"}}
             archive = _versioned_plugin_zip()
-            github.stream_archive = lambda _: byte_stream(archive)
+
+            async def stream_archive(
+                source: ResolvedGithubSource, *, chunk_size: int = 1024 * 1024
+            ) -> AsyncIterator[bytes]:
+                del source, chunk_size
+                async for chunk in byte_stream(archive):
+                    yield chunk
 
             async def admit(claim, target):
                 return await service.submit_review_source(
@@ -648,14 +682,16 @@ def test_postgres_pinned_zip_admission_fences_versions_leases_and_consent(tmp_pa
                     review_claim=claim,
                 )
 
-            artifact = await admit(old, v1)
+            with patch.object(github, "stream_archive", new=stream_archive):
+                artifact = await admit(old, v1)
             await subs.finish(old, artifact_id=artifact["id"])
-            latest = await subs.get(plugin["id"])
+            latest = require_value(await subs.get(plugin["id"]))
             assert latest["lease_id"] == current["lease_id"] and latest["artifact_id"] is None
-            before = await repo.get_artifact(artifact["id"])
+            before = require_value(await repo.get_artifact(artifact["id"]))
             assert before["repo_version"] == "v2.0.0" and pinned_review_version(before) == "1.0.0"
             with pytest.raises(ArtifactServiceError) as mismatch:
-                await admit(current, v2)
+                with patch.object(github, "stream_archive", new=stream_archive):
+                    await admit(current, v2)
             assert mismatch.value.code == "review_version_mismatch"
             await connection.execute(
                 "UPDATE plugin_cdn_review_requests SET lease_until='-infinity' WHERE lease_id=$1",
@@ -667,20 +703,21 @@ def test_postgres_pinned_zip_admission_fences_versions_leases_and_consent(tmp_pa
             )
             archive = _versioned_plugin_zip(version="v2.0.0")
             with pytest.raises(ArtifactServiceError) as expired:
-                await admit(current, v2)
+                with patch.object(github, "stream_archive", new=stream_archive):
+                    await admit(current, v2)
             assert expired.value.code == "cdn_disabled_or_changed"
             await subs.configure(plugin["id"], enabled=False, actor=owner)
             with pytest.raises(ArtifactServiceError) as disabled:
-                await admit(retry, v2)
+                with patch.object(github, "stream_archive", new=stream_archive):
+                    await admit(retry, v2)
             assert disabled.value.code == "cdn_disabled"
-            assert (
-                before["submitted_by_snapshot"]
-                == (await repo.get_artifact(artifact["id"]))["submitted_by_snapshot"]
-            )
+            current_artifact = require_value(await repo.get_artifact(artifact["id"]))
+            assert before["submitted_by_snapshot"] == current_artifact["submitted_by_snapshot"]
             assert await connection.fetchval("SELECT count(*) FROM plugin_artifacts") == 1
             assert await connection.fetchval("SELECT count(*) FROM artifact_jobs") == 1
             assert len(list(tmp_path.rglob("source.zip"))) == 1
         finally:
+            store_pool.stop()
             await github.close()
             await transaction.rollback()
             await connection.close()
