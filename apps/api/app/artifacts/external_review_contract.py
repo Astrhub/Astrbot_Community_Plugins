@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import PurePosixPath
-from typing import Annotated, Any, Literal, Self
+from typing import Annotated, Generic, Literal, Self, TypeVar
 from urllib.parse import urlsplit
 
 from pydantic import (
@@ -372,7 +372,7 @@ class OcrPolicy(ContractModel):
 
     @field_validator("max_tokens_budget", mode="before")
     @classmethod
-    def reject_boolean_budget(cls, value: Any) -> Any:
+    def reject_boolean_budget(cls, value: object) -> object:
         if isinstance(value, bool):
             raise ValueError("max_tokens_budget must be an integer")
         return value
@@ -896,14 +896,14 @@ class DecisionModelEvidence(EvidenceBase):
 
     @field_validator("needs_ocr_probability", "confidence", "category_confidence", mode="before")
     @classmethod
-    def reject_boolean_probability(cls, value: Any) -> Any:
+    def reject_boolean_probability(cls, value: object) -> object:
         if isinstance(value, bool):
             raise ValueError("probabilities cannot be boolean")
         return value
 
     @field_validator("category_probabilities", mode="before")
     @classmethod
-    def reject_boolean_category_probabilities(cls, value: Any) -> Any:
+    def reject_boolean_category_probabilities(cls, value: object) -> object:
         if isinstance(value, Mapping) and any(isinstance(item, bool) for item in value.values()):
             raise ValueError("category probabilities cannot be boolean")
         return value
@@ -912,8 +912,9 @@ class DecisionModelEvidence(EvidenceBase):
     def validate_decision(self) -> Self:
         if (self.needs_ocr is None) != (self.needs_ocr_probability is None):
             raise ValueError("decision OCR answer and probability must be paired")
-        if self.needs_ocr is not None and self.needs_ocr != (self.needs_ocr_probability >= 0.5):
-            raise ValueError("decision OCR answer does not match probability")
+        if self.needs_ocr is not None and self.needs_ocr_probability is not None:
+            if self.needs_ocr != (self.needs_ocr_probability >= 0.5):
+                raise ValueError("decision OCR answer does not match probability")
         if (self.needs_ocr is None) != (self.confidence is None):
             raise ValueError("decision OCR confidence must match its answer")
         if (self.suggested_category is None) != (self.category_confidence is None):
@@ -978,13 +979,17 @@ class PyrightTypecheckEvidence(EvidenceBase):
         return value
 
 
-class CheckResultBase(ContractModel):
-    id: CheckId
+CheckIdT = TypeVar("CheckIdT", bound=CheckId)
+EvidenceT = TypeVar("EvidenceT", bound=EvidenceBase)
+
+
+class CheckResultBase(ContractModel, Generic[CheckIdT, EvidenceT]):
+    id: CheckIdT
     status: CheckStatus
     duration_ms: int = Field(default=0, ge=0, le=7_200_000)
     version: str = Field(min_length=1, max_length=64)
     reason: ErrorCode = ""
-    evidence: EvidenceBase
+    evidence: EvidenceT
 
     @model_validator(mode="after")
     def validate_status(self) -> Self:
@@ -993,10 +998,7 @@ class CheckResultBase(ContractModel):
         return self
 
 
-class ArchiveVerifyCheck(CheckResultBase):
-    id: Literal[CheckId.ARCHIVE_VERIFY]
-    evidence: ArchiveVerifyEvidence
-
+class ArchiveVerifyCheck(CheckResultBase[Literal[CheckId.ARCHIVE_VERIFY], ArchiveVerifyEvidence]):
     @model_validator(mode="after")
     def verify_completed(self) -> Self:
         if self.status is CheckStatus.COMPLETED and (
@@ -1009,11 +1011,10 @@ class ArchiveVerifyCheck(CheckResultBase):
         return self
 
 
-class StaticAstGraphCheck(CheckResultBase):
+class StaticAstGraphCheck(
+    CheckResultBase[Literal[CheckId.STATIC_AST_GRAPH], StaticAstGraphEvidence]
+):
     """Static rules and the Python import graph are reported as two separate evidences."""
-
-    id: Literal[CheckId.STATIC_AST_GRAPH]
-    evidence: StaticAstGraphEvidence
 
     @model_validator(mode="after")
     def verify_completed(self) -> Self:
@@ -1022,10 +1023,7 @@ class StaticAstGraphCheck(CheckResultBase):
         return self
 
 
-class YaraOfflineCheck(CheckResultBase):
-    id: Literal[CheckId.YARA_OFFLINE]
-    evidence: YaraOfflineEvidence
-
+class YaraOfflineCheck(CheckResultBase[Literal[CheckId.YARA_OFFLINE], YaraOfflineEvidence]):
     @model_validator(mode="after")
     def verify_completed(self) -> Self:
         if self.status is CheckStatus.COMPLETED and not (
@@ -1037,11 +1035,9 @@ class YaraOfflineCheck(CheckResultBase):
         return self
 
 
-class RuntimeCheck(CheckResultBase):
+class RuntimeCheck(CheckResultBase[Literal[CheckId.RUNTIME], RuntimeEvidence]):
     """Install, smoke and network evidence of one runtime target."""
 
-    id: Literal[CheckId.RUNTIME]
-    evidence: RuntimeEvidence
     target: RuntimeTargetRef
 
     @model_validator(mode="after")
@@ -1059,11 +1055,9 @@ class RuntimeCheck(CheckResultBase):
         return self
 
 
-class OsvDependencyCheck(CheckResultBase):
+class OsvDependencyCheck(CheckResultBase[Literal[CheckId.OSV_DEPENDENCY], OsvDependencyEvidence]):
     """Dependency audit of one runtime target against a pinned advisory snapshot."""
 
-    id: Literal[CheckId.OSV_DEPENDENCY]
-    evidence: OsvDependencyEvidence
     target: RuntimeTargetRef
 
     @model_validator(mode="after")
@@ -1078,17 +1072,13 @@ class OsvDependencyCheck(CheckResultBase):
         return self
 
 
-class EgressObservationCheck(CheckResultBase):
+class EgressObservationCheck(
+    CheckResultBase[Literal[CheckId.EGRESS_OBSERVATION], EgressObservationEvidence]
+):
     """Observed network egress; declared domains never grant access by themselves."""
 
-    id: Literal[CheckId.EGRESS_OBSERVATION]
-    evidence: EgressObservationEvidence
 
-
-class DecisionModelCheck(CheckResultBase):
-    id: Literal[CheckId.DECISION_MODEL]
-    evidence: DecisionModelEvidence
-
+class DecisionModelCheck(CheckResultBase[Literal[CheckId.DECISION_MODEL], DecisionModelEvidence]):
     @model_validator(mode="after")
     def verify_completed(self) -> Self:
         if self.status is CheckStatus.COMPLETED and self.evidence.needs_ocr is None:
@@ -1101,15 +1091,13 @@ class DecisionModelCheck(CheckResultBase):
         return self
 
 
-class TriageSmallLlmCheck(CheckResultBase):
-    id: Literal[CheckId.TRIAGE_SMALL_LLM]
-    evidence: TriageSmallLlmEvidence
+class TriageSmallLlmCheck(
+    CheckResultBase[Literal[CheckId.TRIAGE_SMALL_LLM], TriageSmallLlmEvidence]
+):
+    pass
 
 
-class OcrDeepReviewCheck(CheckResultBase):
-    id: Literal[CheckId.OCR_DEEP_REVIEW]
-    evidence: OcrDeepReviewEvidence
-
+class OcrDeepReviewCheck(CheckResultBase[Literal[CheckId.OCR_DEEP_REVIEW], OcrDeepReviewEvidence]):
     @model_validator(mode="after")
     def verify_completed(self) -> Self:
         if self.status is CheckStatus.COMPLETED and (
@@ -1124,9 +1112,10 @@ class OcrDeepReviewCheck(CheckResultBase):
         return self
 
 
-class PyrightTypecheckCheck(CheckResultBase):
-    id: Literal[CheckId.PYRIGHT_TYPECHECK]
-    evidence: PyrightTypecheckEvidence
+class PyrightTypecheckCheck(
+    CheckResultBase[Literal[CheckId.PYRIGHT_TYPECHECK], PyrightTypecheckEvidence]
+):
+    pass
 
 
 CheckResult = Annotated[
@@ -1245,7 +1234,7 @@ class ReviewReport(ContractModel):
 
     @field_validator("category_confidence", mode="before")
     @classmethod
-    def reject_boolean_category_confidence(cls, value: Any) -> Any:
+    def reject_boolean_category_confidence(cls, value: object) -> object:
         if isinstance(value, bool):
             raise ValueError("category_confidence cannot be boolean")
         return value
@@ -1314,6 +1303,11 @@ class ReviewReport(ContractModel):
             raise ValueError(
                 "terminal reports carry times, checks, coverage, findings and a verdict"
             )
+        coverage = self.coverage
+        if coverage is None:
+            raise ValueError(
+                "terminal reports carry times, checks, coverage, findings and a verdict"
+            )
         if self.progress is not None:
             raise ValueError("terminal reports do not carry a progress object")
         unstarted_queue_timeout = (
@@ -1375,12 +1369,10 @@ class ReviewReport(ContractModel):
         ):
             raise ValueError("degraded reports name a degraded check or an error code")
         self._validate_check_uniqueness(checks)
-        self._validate_coverage_buckets(checks, self.coverage)
-        self._validate_target_coverage(checks, self.coverage)
+        self._validate_coverage_buckets(checks, coverage)
+        self._validate_target_coverage(checks, coverage)
         self._validate_egress_findings(self.findings or (), checks)
         if self.started_at is None:
-            coverage = self.coverage
-            assert coverage is not None
             if (
                 any(
                     check.status is not CheckStatus.SKIPPED or check.reason != "queue_timeout"
@@ -1414,7 +1406,7 @@ class ReviewReport(ContractModel):
                     "unstarted queue_timeout reports must not carry measured source fields"
                 )
         if self.status is ReportStatus.COMPLETED:
-            required = set(self.coverage.required_checks)
+            required = set(coverage.required_checks)
             for check in checks:
                 if check.id in required and check.status is not CheckStatus.COMPLETED:
                     raise ValueError("completed reports complete every required check")
@@ -1521,7 +1513,7 @@ class ReviewReport(ContractModel):
                 raise ValueError("unstarted queue_timeout checks must carry unexecuted evidence")
 
     @staticmethod
-    def _validate_check_uniqueness(checks: tuple[BaseModel, ...]) -> None:
+    def _validate_check_uniqueness(checks: tuple[CheckResult, ...]) -> None:
         keys: set[tuple[str, str]] = set()
         for check in checks:
             target = getattr(check, "target", None)
@@ -1531,7 +1523,9 @@ class ReviewReport(ContractModel):
             keys.add(key)
 
     @staticmethod
-    def _validate_coverage_buckets(checks: tuple[BaseModel, ...], coverage: BaseModel) -> None:
+    def _validate_coverage_buckets(
+        checks: tuple[CheckResult, ...], coverage: ReportCoverage
+    ) -> None:
         worst: dict[str, CheckStatus] = {}
         for check in checks:
             name = str(check.id)
@@ -1718,10 +1712,10 @@ CONTRACT_SCHEMAS: tuple[tuple[str, type[BaseModel]], ...] = (
 )
 
 
-def contract_schemas() -> dict[str, dict[str, Any]]:
+def contract_schemas() -> dict[str, dict[str, object]]:
     """Build the JSON Schema documents of every wire model, keyed by schema file name."""
 
-    schemas: dict[str, dict[str, Any]] = {}
+    schemas: dict[str, dict[str, object]] = {}
     for name, model in CONTRACT_SCHEMAS:
         document = model.model_json_schema(mode="validation")
         document = {
@@ -1733,7 +1727,7 @@ def contract_schemas() -> dict[str, dict[str, Any]]:
     return schemas
 
 
-def canonical_json_bytes(value: Any) -> bytes:
+def canonical_json_bytes(value: BaseModel | Mapping[str, object]) -> bytes:
     """Serialize a contract model deterministically for hashing, signing and storage."""
 
     payload = value.model_dump(mode="json") if isinstance(value, BaseModel) else value
