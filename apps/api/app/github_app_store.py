@@ -3,26 +3,67 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable, Iterable, Mapping
+from contextlib import AbstractContextManager
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from functools import wraps
 from types import EllipsisType
-from typing import Any
+from typing import Concatenate, ParamSpec, Protocol, TypeVar, TypedDict
 
 from fastapi import HTTPException
 
 from .git_sources.models import parse_repository_ref
 
 
-Record = dict[str, Any]
+Record = dict[str, object]
 ExpectedUpdatedAt = str | None | EllipsisType
+
+
+class GithubAppState(TypedDict):
+    githubAppInstallations: dict[str, Record]
+    githubAppRepos: dict[str, dict[str, Record]]
+    githubAppDeliveries: dict[str, float]
+    gitBindings: list[Record]
+
+
+class _LockingStore(Protocol):
+    _lock: AbstractContextManager[object]
+
+
+class _WritingStore(_LockingStore, Protocol):
+    def _github_app_write(self) -> AbstractContextManager[object]: ...
+
+
+StoreT = TypeVar("StoreT", bound=_LockingStore)
+WritingStoreT = TypeVar("WritingStoreT", bound=_WritingStore)
+P = ParamSpec("P")
+ResultT = TypeVar("ResultT")
+
+
+def _text(record: Mapping[str, object], key: str, default: str = "") -> str:
+    if key not in record:
+        return default
+    value = record[key]
+    return "" if value is None else str(value)
+
+
+def _optional_text(record: Mapping[str, object], key: str) -> str | None:
+    value = record.get(key)
+    return None if value is None else str(value)
+
+
+def _mapping(value: object | None) -> dict[str, object]:
+    if not isinstance(value, Mapping):
+        return {}
+    return {key: item for key, item in value.items() if isinstance(key, str)}
 
 
 def conflict(code: str, message: str) -> HTTPException:
     return HTTPException(409, {"code": code, "error": message})
 
 
-def required_id(value: Any) -> str:
+def required_id(value: object | None) -> str:
     result = str(value or "").strip()
     if not result:
         raise ValueError("GitHub App identifier is required")
@@ -37,61 +78,70 @@ def timestamp(previous: str | None = None) -> str:
 
 
 def claim_matches(
-    record: Record, current: Record | None, expected_updated_at: ExpectedUpdatedAt
+    record: Mapping[str, object],
+    current: Mapping[str, object] | None,
+    expected_updated_at: ExpectedUpdatedAt,
 ) -> bool:
-    if current and current["linked_user_id"] != required_id(record.get("linked_user_id")):
-        if current["status"] == "active" or (
-            current["status"] == "suspended" and expected_updated_at is ...
+    if current and _text(current, "linked_user_id") != required_id(record.get("linked_user_id")):
+        if _text(current, "status") == "active" or (
+            _text(current, "status") == "suspended" and expected_updated_at is ...
         ):
             raise conflict("github_app_installation_conflict", "该安装已关联其他市场账号")
     if expected_updated_at is ...:
         return True
-    return expected_updated_at == (current["updated_at"] if current else None)
+    return expected_updated_at == (_optional_text(current, "updated_at") if current else None)
 
 
-def installation_record(record: Record, current: Record | None) -> Record:
+def installation_record(
+    record: Mapping[str, object], current: Mapping[str, object] | None
+) -> Record:
     user = required_id(record.get("linked_user_id"))
-    if current and current["status"] == "deleted":
+    if current and _text(current, "status") == "deleted":
         raise conflict("github_app_installation_deleted", "GitHub 已删除该安装")
-    retained = current if current and current["linked_user_id"] == user else {}
+    retained = current if current and _text(current, "linked_user_id") == user else {}
     values = {**retained, **record}
-    default_status = retained.get("status", "active")
-    status = record.get("status", "active" if default_status == "revoked" else default_status)
-    selection = values.get("repository_selection", "selected")
+    default_status = _text(retained, "status", "active")
+    status = _text(record, "status", "active" if default_status == "revoked" else default_status)
+    selection = _text(values, "repository_selection", "selected")
     if status not in {"active", "suspended", "deleted", "revoked"} or selection not in {
         "all",
         "selected",
     }:
         raise ValueError("Invalid GitHub App installation status or repository selection")
-    if values.get("account_type") not in {"Organization", "User"}:
+    account_type = _text(values, "account_type")
+    if account_type not in {"Organization", "User"}:
         raise ValueError("Invalid GitHub App installation account type")
-    now = timestamp(current["updated_at"] if current else None)
+    now = timestamp(_optional_text(current, "updated_at") if current else None)
     return {
         "installation_id": required_id(record["installation_id"]),
-        "app_id": str(values.get("app_id") or ""),
+        "app_id": _text(values, "app_id"),
         "account_id": required_id(values.get("account_id")),
-        "account_login": str(values.get("account_login") or ""),
-        "account_type": str(values.get("account_type") or ""),
+        "account_login": _text(values, "account_login"),
+        "account_type": account_type,
         "linked_user_id": user,
-        "installed_by_github_id": str(values.get("installed_by_github_id") or ""),
-        "installed_by_github_login": str(values.get("installed_by_github_login") or ""),
+        "installed_by_github_id": _text(values, "installed_by_github_id"),
+        "installed_by_github_login": _text(values, "installed_by_github_login"),
         "synced_at": retained.get("synced_at"),
         "revoked_at": None if status == "active" else now,
         "repository_selection": selection,
-        "permissions": deepcopy(dict(values.get("permissions") or {})),
+        "permissions": deepcopy(_mapping(values.get("permissions"))),
         "status": status,
-        "revoke_reason": "" if status == "active" else str(values.get("revoke_reason") or ""),
-        "created_at": current["created_at"] if current else now,
+        "revoke_reason": "" if status == "active" else _text(values, "revoke_reason"),
+        "created_at": _optional_text(current, "created_at") if current else now,
         "updated_at": now,
     }
 
 
-def snapshot_matches(current: Record | None, record: Record, expected_updated_at: str) -> bool:
+def snapshot_matches(
+    current: Mapping[str, object] | None,
+    record: Mapping[str, object],
+    expected_updated_at: str,
+) -> bool:
     return bool(
         current
-        and current["status"] not in {"revoked", "deleted"}
-        and current["updated_at"] == expected_updated_at
-        and current["linked_user_id"] == str(record.get("linked_user_id"))
+        and _text(current, "status") not in {"revoked", "deleted"}
+        and _optional_text(current, "updated_at") == expected_updated_at
+        and _text(current, "linked_user_id") == required_id(record.get("linked_user_id"))
     )
 
 
@@ -102,21 +152,24 @@ def repo_key(value: str) -> str:
     return ref.normalized_repo
 
 
-def repository_records(installation_id: str, repos: list[Record]) -> dict[str, Record]:
-    result = {}
-    names = set()
+def repository_records(
+    installation_id: str, repos: Iterable[Mapping[str, object]]
+) -> dict[str, Record]:
+    result: dict[str, Record] = {}
+    names: set[str] = set()
     for repo in repos:
         if (
             repo.get("installation_id") is not None
             and str(repo["installation_id"]) != installation_id
         ):
             raise ValueError("Repository belongs to another GitHub App installation")
-        url = repo.get("repo_url")
-        if not url and repo.get("full_name"):
-            url = "https://github.com/" + repo["full_name"]
-        ref = parse_repository_ref(url or repo.get("normalized_repo"))
+        url = _text(repo, "repo_url")
+        if not url and _text(repo, "full_name"):
+            url = "https://github.com/" + _text(repo, "full_name")
+        ref = parse_repository_ref(url or _text(repo, "normalized_repo"))
+        normalized_repo = repo.get("normalized_repo")
         if ref.provider != "github" or (
-            repo.get("normalized_repo") and repo_key(repo["normalized_repo"]) != ref.normalized_repo
+            normalized_repo and repo_key(str(normalized_repo)) != ref.normalized_repo
         ):
             raise ValueError("Inconsistent GitHub repository URLs")
         rid = required_id(repo.get("repo_external_id"))
@@ -141,12 +194,16 @@ def repository_records(installation_id: str, repos: list[Record]) -> dict[str, R
     return result
 
 
-def usable(installation: Record, repo: Record) -> bool:
+def usable(installation: Mapping[str, object], repo: Mapping[str, object]) -> bool:
     return (
-        installation["status"] == "active"
-        and repo["active"]
-        and installation["account_id"] == repo["owner_id"]
-        and not (repo["is_private"] or repo["is_archived"] or repo["disabled"])
+        _text(installation, "status") == "active"
+        and bool(repo.get("active"))
+        and _text(installation, "account_id") == _text(repo, "owner_id")
+        and not (
+            bool(repo.get("is_private"))
+            or bool(repo.get("is_archived"))
+            or bool(repo.get("disabled"))
+        )
     )
 
 
@@ -160,27 +217,31 @@ def binding_key(method: str, installation_id: str | None, provider: str, url: st
     raise conflict("github_app_binding_invalid", "仓库验证方式、安装或地址不匹配")
 
 
-def check_binding(repo: Record | None, external_id: str, owner_id: str) -> None:
+def check_binding(repo: Mapping[str, object] | None, external_id: str, owner_id: str) -> None:
     if (
         not repo
-        or repo["repo_external_id"] != str(external_id)
-        or repo["owner_id"] != str(owner_id)
+        or _text(repo, "repo_external_id") != str(external_id)
+        or _text(repo, "owner_id") != str(owner_id)
     ):
         raise conflict("github_app_repository_unavailable", "当前安装未授权该市场账号使用此仓库")
 
 
-def locked(method: Any) -> Any:
+def locked(
+    method: Callable[Concatenate[StoreT, P], ResultT],
+) -> Callable[Concatenate[StoreT, P], ResultT]:
     @wraps(method)
-    def wrapped(self, *args, **kwargs):
+    def wrapped(self: StoreT, *args: P.args, **kwargs: P.kwargs) -> ResultT:
         with self._lock:
             return method(self, *args, **kwargs)
 
     return wrapped
 
 
-def app_write(method: Any) -> Any:
+def app_write(
+    method: Callable[Concatenate[WritingStoreT, P], ResultT],
+) -> Callable[Concatenate[WritingStoreT, P], ResultT]:
     @wraps(method)
-    def wrapped(self, *args, **kwargs):
+    def wrapped(self: WritingStoreT, *args: P.args, **kwargs: P.kwargs) -> ResultT:
         with self._github_app_write():
             return method(self, *args, **kwargs)
 
@@ -188,6 +249,12 @@ def app_write(method: Any) -> Any:
 
 
 class MemoryGithubAppStore:
+    state: GithubAppState
+    _lock: AbstractContextManager[object]
+
+    def get_user_by_id(self, user_id: str) -> Mapping[str, object] | None:
+        raise NotImplementedError
+
     def _check_retained_installations(self, user_id: str) -> None:
         if any(
             i["linked_user_id"] == user_id for i in self.state["githubAppInstallations"].values()
@@ -196,7 +263,7 @@ class MemoryGithubAppStore:
                 "github_app_installation_retained", "不能删除留有 GitHub App 安装记录的账号"
             )
 
-    def _github_app_write(self):
+    def _github_app_write(self) -> AbstractContextManager[object]:
         return self._lock
 
     def _save_installation(
@@ -205,9 +272,9 @@ class MemoryGithubAppStore:
         repos: dict[str, Record] | None,
         removed: list[str] | None = None,
     ) -> Record:
-        iid = installation["installation_id"]
-        now = installation["updated_at"]
-        if installation["status"] != "active":
+        iid = _text(installation, "installation_id")
+        now = _text(installation, "updated_at")
+        if _text(installation, "status") != "active":
             repos, removed = {}, None
         elif repos is not None:
             installation["synced_at"] = now
@@ -216,30 +283,35 @@ class MemoryGithubAppStore:
             inactive = previous.keys() - repos.keys() if removed is None else set(removed)
             merged = dict(previous)
             for rid in inactive:
-                if rid in previous and previous[rid]["active"]:
+                if rid in previous and bool(previous[rid].get("active")):
                     merged[rid] = {**previous[rid], "active": False, "updated_at": now}
             merged.update({rid: {**repo, "updated_at": now} for rid, repo in repos.items()})
-            active_keys = [r["normalized_repo"] for r in merged.values() if r["active"]]
+            active_keys = [
+                _text(repo, "normalized_repo")
+                for repo in merged.values()
+                if bool(repo.get("active"))
+            ]
             if len(active_keys) != len(set(active_keys)):
                 raise ValueError("Duplicate active repository in GitHub App snapshot")
             self.state["githubAppRepos"][iid] = merged
         self.state["githubAppInstallations"][iid] = installation
         granted = self.state["githubAppRepos"].get(iid, {})
         for binding in self.state["gitBindings"]:
-            if binding.get("installation_id") != iid or binding.get("revoked_at") is not None:
+            if _text(binding, "installation_id") != iid or binding.get("revoked_at") is not None:
                 continue
-            repo = granted.get(binding["repo_external_id"])
+            repo = granted.get(_text(binding, "repo_external_id"))
             if (
                 not repo
                 or not usable(installation, repo)
-                or repo["owner_id"] != binding["owner_id"]
-                or repo["normalized_repo"] != binding["normalized_repo"]
-                or installation["linked_user_id"] != binding["user_id"]
+                or _text(repo, "owner_id") != _text(binding, "owner_id")
+                or _text(repo, "normalized_repo") != _text(binding, "normalized_repo")
+                or _text(installation, "linked_user_id") != _text(binding, "user_id")
             ):
                 binding.update(
-                    revoked_at=installation["updated_at"],
-                    updated_at=installation["updated_at"],
-                    revoke_reason=installation["revoke_reason"] or "github_app_repository_removed",
+                    revoked_at=now,
+                    updated_at=now,
+                    revoke_reason=_text(installation, "revoke_reason")
+                    or "github_app_repository_removed",
                 )
         return deepcopy(installation)
 
@@ -256,7 +328,7 @@ class MemoryGithubAppStore:
         if not claim_matches(record, current, expected_updated_at):
             return None
         installation = installation_record(record, current)
-        if not self.get_user_by_id(installation["linked_user_id"]):
+        if not self.get_user_by_id(required_id(installation.get("linked_user_id"))):
             raise ValueError("Unknown market user for GitHub App installation")
         return self._save_installation(
             installation, repository_records(iid, repos) if repos is not None else None
@@ -299,14 +371,14 @@ class MemoryGithubAppStore:
             raise ValueError("Invalid GitHub App revocation status")
         current = self.state["githubAppInstallations"].get(str(installation_id))
         if not current or (
-            linked_user_id is not None and current["linked_user_id"] != linked_user_id
+            linked_user_id is not None and _text(current, "linked_user_id") != linked_user_id
         ):
             return None
         if current["status"] == "deleted" or (
             current["status"] == "revoked" and status != "deleted"
         ):
             return deepcopy(current)
-        now = timestamp(current["updated_at"])
+        now = timestamp(_optional_text(current, "updated_at"))
         return self._save_installation(
             {
                 **current,
@@ -323,11 +395,16 @@ class MemoryGithubAppStore:
     ) -> list[Record]:
         iid = str(installation_id)
         current = self.state["githubAppInstallations"].get(iid)
-        if not current or current["status"] != "active":
+        if not current or _text(current, "status") != "active":
             return []
         repos = repository_records(iid, added)
         self._save_installation(
-            {**current, "updated_at": timestamp(current["updated_at"])}, repos, removed
+            {
+                **current,
+                "updated_at": timestamp(_optional_text(current, "updated_at")),
+            },
+            repos,
+            removed,
         )
         return self.list_github_app_installation_repos(iid)
 
@@ -347,7 +424,8 @@ class MemoryGithubAppStore:
     def list_github_app_installation_repos(self, installation_id: str) -> list[Record]:
         rows = self.state["githubAppRepos"].get(str(installation_id), {}).values()
         return sorted(
-            (deepcopy(r) for r in rows if r["active"]), key=lambda r: r["normalized_repo"]
+            (deepcopy(r) for r in rows if bool(r.get("active"))),
+            key=lambda r: _text(r, "normalized_repo"),
         )
 
     def _active_repos(self, user_id: str | None = None, key: str | None = None) -> list[Record]:
@@ -396,7 +474,7 @@ class MemoryGithubAppStore:
                 binding.get("verification_method") == "github_app"
                 and binding.get("installation_id") == iid
                 and binding.get("revoked_at") is None
-                and (names is None or binding["normalized_repo"] in names)
+                and (names is None or _text(binding, "normalized_repo") in names)
             ):
                 binding.update(revoked_at=now, updated_at=now, revoke_reason=reason)
                 count += 1
