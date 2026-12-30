@@ -485,7 +485,7 @@ PLUGIN_CATEGORY_ENGLISH_LABELS = {
 
 def create_app(
     settings: Settings | None = None,
-    store: InMemoryMarketStore | None = None,
+    store: InMemoryMarketStore | LocalFileMarketStore | PgRedisMarketStore | None = None,
 ) -> FastAPI:
     app = FastAPI(
         title="AstrBot Community Plugins API",
