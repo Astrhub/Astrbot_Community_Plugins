@@ -53,7 +53,7 @@ from app.artifacts.schemas import (
     ReviewOperationsResponse,
 )
 from app.artifacts.service import public_review_finding, public_review_run
-from app.config import load_settings
+from app.config import Settings, load_settings
 from external_review_peer import (
     LocalExternalReviewPeer,
     _build_coverage,
@@ -71,6 +71,15 @@ CUR_SIZE = 1234
 FILE_SHA = "c" * 64
 POLICY_ID = "pol_ext_1"
 ARTIFACT_ID = "art_ext_1"
+
+
+def _external_runtime_settings(*, auto_approve_enabled: bool = False) -> Settings:
+    return replace(
+        load_settings({}),
+        market_review_mode="external",
+        market_review_mode_explicit=False,
+        market_review_auto_approve_enabled=auto_approve_enabled,
+    )
 
 
 def _policy_payload(
@@ -335,6 +344,12 @@ def _clean_report_with_extensions(
     return ReviewReport.model_validate(data)
 
 
+def _required_checks(report: ReviewReport) -> tuple[CheckId, ...]:
+    coverage = report.coverage
+    assert coverage is not None
+    return coverage.required_checks
+
+
 # ==============================================================================
 # 心跳与组件时间戳映射
 # ==============================================================================
@@ -487,8 +502,9 @@ def _instance_row(
     return {**heartbeat_to_worker_payload(hb, ttl_seconds=60), "live": live}
 
 
-class _StaticHeartbeatRepo:
+class _StaticHeartbeatRepo(InMemoryArtifactRepository):
     def __init__(self, rows: list[dict[str, Any]]) -> None:
+        super().__init__()
         self._rows = rows
 
     async def list_review_worker_heartbeats(self, limit: int = 100) -> list[dict[str, Any]]:
@@ -1097,7 +1113,7 @@ def _failed_report_with_osv(
     from app.artifacts.external_review_contract import CheckResult
 
     parsed_checks = [TypeAdapter(CheckResult).validate_python(item) for item in data["checks"]]
-    data["coverage"] = _build_coverage(base.coverage.required_checks, parsed_checks).model_dump(
+    data["coverage"] = _build_coverage(_required_checks(base), parsed_checks).model_dump(
         mode="json"
     )
     return ReviewReport.model_validate(data)
@@ -1292,13 +1308,19 @@ def test_p1_02_readiness_and_runtime_bind_to_target_reviewer_only() -> None:
     ]
     assert stale_codes == ["osv_dependency_data_stale"]
 
-    cfg = SimpleNamespace(
-        external_review=SimpleNamespace(reviewer_id="rev-target-a", runtime_image_digest=""),
-        review=SimpleNamespace(enabled=True),
+    settings = _external_runtime_settings()
+    cfg = replace(
+        settings.artifacts,
+        external_review=replace(
+            settings.artifacts.external_review,
+            reviewer_id="rev-target-a",
+            runtime_image_digest="",
+        ),
+        review=replace(settings.artifacts.review, enabled=True),
     )
     runtime = ArtifactRuntime(
         config=cfg,
-        settings=None,
+        settings=settings,
         database_url="",
         store=None,
         repository=stale_repo,
@@ -1414,11 +1436,22 @@ def test_p1_04_peer_default_heartbeat_satisfies_e2e_auto_approve_policy() -> Non
     )
     captured: dict[str, bytes] = {}
 
-    async def fake_send(method: str, path: str, body: bytes, **kwargs: Any) -> httpx.Response:
+    async def fake_send(
+        method: str,
+        path: str,
+        body: bytes = b"",
+        *,
+        key_id: str | None = None,
+        sender: str | None = None,
+        timestamp_override: int | str | datetime | None = None,
+        nonce_override: str | None = None,
+        idempotency_key: str | None = None,
+        extra_query: str = "",
+    ) -> httpx.Response:
         captured["body"] = body
         return httpx.Response(200, json={"applied": True})
 
-    peer.send_signed_raw = fake_send  # type: ignore[method-assign]
+    peer.send_signed_raw = fake_send
     now = datetime.now(UTC)
     response = asyncio.run(
         peer.send_heartbeat(
@@ -1668,7 +1701,7 @@ def test_p2_03_review_operations_pyright_projection_is_non_gating() -> None:
     for pyright_state in (False, None):
         runtime = ArtifactRuntime(
             config=cfg,
-            settings=None,
+            settings=_external_runtime_settings(auto_approve_enabled=True),
             database_url="",
             store=None,
             repository=_OpsRepo([_row_with_components(pyright_state)]),
@@ -1704,7 +1737,7 @@ def test_p2_04_and_p2_05_pyright_degradation_scope_and_config_warning_redaction(
     parsed_checks = [TypeAdapter(CheckResult).validate_python(item) for item in raw["checks"]]
     raw["status"] = "degraded"
     raw["error_code"] = "osv_data_stale"
-    raw["coverage"] = _build_coverage(report.coverage.required_checks, parsed_checks).model_dump(
+    raw["coverage"] = _build_coverage(_required_checks(report), parsed_checks).model_dump(
         mode="json"
     )
     degraded_report = ReviewReport.model_validate(raw)
@@ -2514,7 +2547,7 @@ def test_p1_n01_started_runtime_failure_fail_closed_keeps_auto_reject(
         {
             "status": "failed",
             "error_code": error_code,
-            "coverage": _build_coverage(base.coverage.required_checks, parsed_checks).model_dump(
+            "coverage": _build_coverage(_required_checks(base), parsed_checks).model_dump(
                 mode="json"
             ),
             "findings": [],
@@ -2971,9 +3004,9 @@ def test_p2_n01_legacy_osv_attribution_omission_roundtrip_and_coverage() -> None
         {"package_count": 42, "vulnerability_count": 1},
         omit_attribution=True,
     )
-    evidence_model = next(
-        c.evidence for c in legacy_report.checks if c.id is CheckId.OSV_DEPENDENCY
-    )
+    checks = legacy_report.checks
+    assert checks is not None
+    evidence_model = next(c.evidence for c in checks if c.id is CheckId.OSV_DEPENDENCY)
     for key in _OSV_ATTRIBUTION_KEYS:
         assert getattr(evidence_model, key) is None
         assert key not in evidence_model.model_dump()
@@ -3065,7 +3098,7 @@ def test_p1_r02_blocked_osv_count_mismatch_keeps_block_and_no_retry(
     raw["recommendation"] = "manual_review"
     adapter = TypeAdapter(CheckResult)
     adapter_checks = [adapter.validate_python(item) for item in raw["checks"]]
-    raw["coverage"] = _build_coverage(report.coverage.required_checks, adapter_checks).model_dump(
+    raw["coverage"] = _build_coverage(_required_checks(report), adapter_checks).model_dump(
         mode="json"
     )
     blocked_report = ReviewReport.model_validate(raw)
@@ -3204,7 +3237,7 @@ def _unstarted_queue_timeout_report(row: Mapping[str, Any]) -> ReviewReport:
             "completed_at": _iso(NOW + timedelta(minutes=5)),
             "source_verification": {"scope": "unverified"},
             "checks": checks,
-            "coverage": _build_coverage(base.coverage.required_checks, parsed_checks).model_dump(
+            "coverage": _build_coverage(_required_checks(base), parsed_checks).model_dump(
                 mode="json"
             ),
             "findings": [],
@@ -3240,7 +3273,7 @@ def _started_queue_timeout_failed_runtime_report(row: Mapping[str, Any]) -> Revi
             failed_runtime = True
     assert failed_runtime
     parsed_checks = [TypeAdapter(CheckResult).validate_python(c) for c in data["checks"]]
-    data["coverage"] = _build_coverage(base.coverage.required_checks, parsed_checks).model_dump(
+    data["coverage"] = _build_coverage(_required_checks(base), parsed_checks).model_dump(
         mode="json"
     )
     return ReviewReport.model_validate(data)
@@ -3293,7 +3326,9 @@ def test_p1_n01_terminal_report_persists_started_at_without_overwrite() -> None:
     prior = NOW + timedelta(seconds=30)
     assert asyncio.run(apply_to_repo(prior, report)) == prior
 
-    later_queued = report.started_at + timedelta(seconds=10)
+    started_at = report.started_at
+    assert started_at is not None
+    later_queued = started_at + timedelta(seconds=10)
     assert asyncio.run(apply_to_repo(None, report, later_queued)) == later_queued
 
     unstarted = _unstarted_queue_timeout_report(row)
@@ -3509,7 +3544,7 @@ def _make_health_runtime(
         }
     return ArtifactRuntime(
         config=cfg,
-        settings=None,
+        settings=_external_runtime_settings(auto_approve_enabled=True),
         database_url="",
         store=None,
         repository=_HealthOpsRepo(heartbeats, latest_runs=latest_runs, active_policy=active),
