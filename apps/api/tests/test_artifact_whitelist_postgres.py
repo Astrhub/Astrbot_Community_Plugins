@@ -6,21 +6,26 @@ from email import policy
 from email.parser import BytesParser
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import asyncpg
 import pytest
 import httpx
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 
 from app.artifacts.archive import ArchivePrechecker
 from app.artifacts.external_review import ExternalReviewClient
+from app.artifacts.github_source import GithubSourceClient
 from app.artifacts.jobs import ArtifactJobRunner
 from app.artifacts.models import new_domain_id
 from app.artifacts.notifications import ArtifactNotificationDispatcher
-from app.artifacts.publication_authorization import PublicationAuthorizationError
+from app.artifacts.publication_authorization import (
+    PublicationAuthorizationClient,
+    PublicationAuthorizationError,
+)
 from app.artifacts.repository import PgArtifactRepository
 from app.artifacts.service import ArtifactService
-from app.artifacts.storage import LocalArtifactStorage, build_quarantine_key
+from app.artifacts.storage import LocalArtifactStorage, StoredObject, build_quarantine_key
 from app.artifacts.whitelist import inspect_whitelist_archive
 from app.cdn import CdnSubscriptions
 from app.config import load_settings
@@ -118,7 +123,7 @@ async def whitelist_market(
         state = SimpleNamespace(
             store=store, artifact_runtime=SimpleNamespace(repository=repo), settings=settings
         )
-        request = SimpleNamespace(app=SimpleNamespace(state=state))
+        request = Request({"type": "http", "app": SimpleNamespace(state=state)})
 
         async def load_repository(requested_repo):
             assert requested_repo == repo_url.lower()
@@ -136,30 +141,39 @@ async def whitelist_market(
                     request, artifact["id"], site_repository_loader=load_repository
                 )
             except HTTPException as exc:
-                raise PublicationAuthorizationError(
-                    exc.detail["code"], exc.detail["error"]
-                ) from exc
+                detail = exc.detail
+                if not isinstance(detail, dict):
+                    raise TypeError("HTTPException detail must be a mapping") from exc
+                code = detail.get("code")
+                message = detail.get("error")
+                if not isinstance(code, str) or not isinstance(message, str):
+                    raise TypeError("HTTPException detail fields must be strings") from exc
+                raise PublicationAuthorizationError(code, message) from exc
 
-        worker = ArtifactJobRunner(
-            repository=repo,
-            storage=storage,
-            prechecker=prechecker,
-            worker_id="test-whitelist",
-            lease_seconds=60,
-            poll_seconds=1,
-            publication_authorizer=SimpleNamespace(verify=authorize),
-        )
-        try:
-            yield db, repo, storage, worker
-        finally:
-            await worker.close()
+        publication_authorizer = PublicationAuthorizationClient("", "")
+        with patch.object(publication_authorizer, "verify", new=authorize):
+            worker = ArtifactJobRunner(
+                repository=repo,
+                storage=storage,
+                prechecker=prechecker,
+                worker_id="test-whitelist",
+                lease_seconds=60,
+                poll_seconds=1,
+                publication_authorizer=publication_authorizer,
+            )
+            try:
+                yield db, repo, storage, worker
+            finally:
+                await worker.close()
 
 
 async def queue_package(
     repo, storage, *, release_tag="v1.0.0", source_repo=REPO, archive=None, proof_patch=None
 ):
     subscription = await CdnSubscriptions(repo.store).get("plugin-1")
+    assert subscription is not None
     plugin = await repo.store.get_plugin("plugin-1")
+    assert plugin is not None
     artifact_id = new_domain_id("artifact")
     stored = await storage.put_quarantine(
         byte_stream(archive if archive is not None else plugin_zip()),
@@ -260,7 +274,10 @@ def test_whitelist_publish_and_redelivery_against_postgres(tmp_path):
             worker.configure_advanced_review(True)
             assert await repo.get_active_review_policy() is None
             service = ArtifactService(
-                repository=repo, storage=storage, github=None, max_upload_bytes=65536
+                repository=repo,
+                storage=storage,
+                github=GithubSourceClient(),
+                max_upload_bytes=65536,
             )
             plugin = await repo.store.get_plugin("plugin-1")
             user = await repo.store.get_user_by_id("owner-1")
@@ -282,6 +299,7 @@ def test_whitelist_publish_and_redelivery_against_postgres(tmp_path):
                 user=user,
                 stream=byte_stream(archive),
             )
+            await service.close()
             assert duplicate["id"] == artifact["id"]
             assert not await repo.list_pending_outbox(10)
             (job,) = await repo.list_artifact_jobs(artifact["id"])
@@ -290,9 +308,11 @@ def test_whitelist_publish_and_redelivery_against_postgres(tmp_path):
             assert await worker.run_once() == 1
             await worker._run_publish(job)
             current = await repo.get_artifact(artifact["id"])
+            assert current is not None
             assert current["publication_status"] == "published"
             assert current["current_artifact_id"] == artifact["id"]
             published = await storage.stat_published(current["published_key"])
+            assert published is not None
             assert (
                 published.sha256 == artifact["archive_sha256"]
                 and published.size_bytes == artifact["size_bytes"]
@@ -333,12 +353,13 @@ def test_empty_market_id_uses_current_server_subscription(tmp_path, legacy_githu
             assert job["type"] == "publish" and artifact["review_status"] == "quarantined"
             assert await worker.run_once() == 1
             current = await repo.get_artifact(artifact["id"])
+            assert current is not None
             assert (
                 current["publication_status"] == "published" and current["repo_external_id"] == ""
             )
-            assert (await storage.stat_published(current["published_key"])).sha256 == artifact[
-                "archive_sha256"
-            ]
+            published = await storage.stat_published(current["published_key"])
+            assert published is not None
+            assert published.sha256 == artifact["archive_sha256"]
             (decision,) = await repo.list_review_decisions(artifact["id"])
             assert decision["metadata"]["repo_external_id"] == str(REPOSITORY_ID)
             assert decision["metadata"]["repo_owner_id"] == str(REPOSITORY_OWNER_ID)
@@ -387,17 +408,25 @@ def test_whitelist_worker_validates_quarantine_before_publish(tmp_path, case, co
                 )
             if case in {"sha", "size"}:
                 expected = await repo.get_artifact(artifact["id"])
+                assert expected is not None
                 download = storage.download_quarantine
 
-                async def download_with_recorded_metadata(key, path):
-                    await download(key, path)
-                    return SimpleNamespace(
-                        sha256=expected["archive_sha256"], size_bytes=expected["size_bytes"]
+                async def download_with_recorded_metadata(key: str, path: Path) -> StoredObject:
+                    stored = await download(key, path)
+                    return StoredObject(
+                        key=stored.key,
+                        sha256=expected["archive_sha256"],
+                        size_bytes=expected["size_bytes"],
                     )
 
-                storage.download_quarantine = download_with_recorded_metadata
-            assert await worker.run_once() == 1
+                with patch.object(
+                    storage, "download_quarantine", new=download_with_recorded_metadata
+                ):
+                    assert await worker.run_once() == 1
+            else:
+                assert await worker.run_once() == 1
             current = await repo.get_artifact(artifact["id"])
+            assert current is not None
             assert (current["review_status"], current["rejection_code"]) == ("rejected", code)
             assert current["current_artifact_id"] is None and current["published_key"] is None
             assert not list(storage.published_root.rglob("*.zip"))
@@ -443,8 +472,17 @@ def test_whitelist_publish_transaction_rechecks_after_storage_write(tmp_path, ch
             subscriptions = CdnSubscriptions(repo.store)
             owner = await repo.store.get_user_by_id("owner-1")
 
-            async def change_after_copy(*args):
-                stored = await publish(*args)
+            async def change_after_copy(
+                path: Path,
+                published_key: str,
+                expected_sha256: str,
+                size_bytes: int,
+                *,
+                content_type: str = "application/zip",
+            ) -> StoredObject:
+                stored = await publish(
+                    path, published_key, expected_sha256, size_bytes, content_type=content_type
+                )
                 if change == "whitelist":
                     for flag in (False, True):
                         updated = await subscriptions.configure(
@@ -491,9 +529,10 @@ def test_whitelist_publish_transaction_rechecks_after_storage_write(tmp_path, ch
                     )
                 return stored
 
-            storage.publish_verified_file = change_after_copy
-            assert await worker.run_once() == 1
+            with patch.object(storage, "publish_verified_file", new=change_after_copy):
+                assert await worker.run_once() == 1
             current = await repo.get_publication_artifact(artifact["id"])
+            assert current is not None
             assert current["review_status"] == "approved" and current["whitelist_approval"]
             assert current["publication_status"] == "publish_failed"
             assert current["current_artifact_id"] is None and current["published_key"] is None
@@ -507,7 +546,6 @@ def test_whitelist_publish_transaction_rechecks_after_storage_write(tmp_path, ch
             assert sorted(j["type"] for j in jobs) == ["cleanup_orphan", "publish"]
             assert await worker.run_once() == 1
             assert not list(storage.published_root.rglob("*.zip"))
-            storage.publish_verified_file = publish
             retry = await repo.enqueue_job(
                 {
                     "type": "publish",
@@ -518,7 +556,9 @@ def test_whitelist_publish_transaction_rechecks_after_storage_write(tmp_path, ch
             )
             assert "inspect_whitelist_archive" not in retry["payload"]
             assert await worker.run_once() == 1
-            assert (await repo.get_artifact(artifact["id"]))["current_artifact_id"] is None
+            current = await repo.get_artifact(artifact["id"])
+            assert current is not None
+            assert current["current_artifact_id"] is None
             assert not await repo.list_current_publications(["plugin-1"])
             assert not list(storage.published_root.rglob("*.zip"))
 
@@ -553,6 +593,7 @@ def test_whitelist_remote_repository_id_change_stops_before_public_copy(
             (job,) = await repo.list_artifact_jobs(artifact["id"])
             assert job["last_error_code"] == "cdn_repository_changed"
             current = await repo.get_artifact(artifact["id"])
+            assert current is not None
             assert current["publication_status"] == "publish_failed"
             assert current["current_artifact_id"] is None and current["published_key"] is None
             assert not list(storage.published_root.rglob("*.zip"))
@@ -756,6 +797,7 @@ def test_whitelist_revoked_before_approval_returns_to_ordinary_review(tmp_path):
             await enable_single_track(db, repo, worker, tmp_path)
             artifact = await queue_package(repo, storage)
             queued = await repo.get_artifact(artifact["id"])
+            assert queued is not None
             path = tmp_path / "inspection.zip"
             await storage.download_quarantine(artifact["quarantine_key"], path)
             inspection = inspect_whitelist_archive(worker.prechecker, path, queued, "v1.0.0")
@@ -769,7 +811,9 @@ def test_whitelist_revoked_before_approval_returns_to_ordinary_review(tmp_path):
                 )
             assert not await repo.list_review_decisions(artifact["id"])
             await drive_to_pending_review(db, worker, artifact["id"], initial_limit=2)
-            assert (await repo.get_artifact(artifact["id"]))["review_status"] == "pending_review"
+            current = await repo.get_artifact(artifact["id"])
+            assert current is not None
+            assert current["review_status"] == "pending_review"
             events = await repo.list_pending_outbox(10)
             assert [e["event_type"] for e in events] == [
                 "artifact_submitted",
@@ -784,7 +828,9 @@ def test_whitelist_revoked_before_approval_returns_to_ordinary_review(tmp_path):
                 idempotency_key="manual-review",
             )
             assert await worker.run_once() == 1
-            assert (await repo.get_artifact(artifact["id"]))["publication_status"] == "published"
+            current = await repo.get_artifact(artifact["id"])
+            assert current is not None
+            assert current["publication_status"] == "published"
             jobs = await repo.list_artifact_jobs(artifact["id"])
             assert {j["type"] for j in jobs} == {
                 "publish",
@@ -830,6 +876,7 @@ def test_ordinary_approval_keeps_real_publish_policy_conflict(tmp_path):
                     idempotency_key="approve-with-conflict",
                 )
             current = await repo.get_artifact(artifact["id"])
+            assert current is not None
             assert (
                 current["review_status"] == "pending_review"
                 and current["policy_version_id"] == policy["id"]
@@ -859,16 +906,19 @@ def test_whitelist_commit_requires_matching_platform_receipt(tmp_path, receipt):
             await db.execute("UPDATE market_plugins SET repo_external_id='' WHERE id='plugin-1'")
             artifact = await queue_package(repo, storage)
             candidate = await repo.get_publication_artifact(artifact["id"])
+            assert candidate is not None
             path = tmp_path / "inspection.zip"
             await storage.download_quarantine(candidate["quarantine_key"], path)
             inspection = inspect_whitelist_archive(worker.prechecker, path, candidate, "v1.0.0")
             assert await repo.prepare_whitelist_publication(
                 candidate, inspection, expected_repo_version="v1.0.0", expected_cdn_generation=7
             )
+            expected_candidate = await repo.get_publication_artifact(artifact["id"])
+            assert expected_candidate is not None
             with pytest.raises(ValueError, match="^cdn_whitelist_ineligible$"):
                 await repo.publish_artifact(
                     artifact["id"],
-                    expected_artifact=await repo.get_publication_artifact(artifact["id"]),
+                    expected_artifact=expected_candidate,
                     expected_cdn_generation=7,
                     published_key="uncommitted.zip",
                     download_url="",
@@ -878,7 +928,9 @@ def test_whitelist_commit_requires_matching_platform_receipt(tmp_path, receipt):
                     verified_repository=receipt,
                 )
             assert not await repo.list_current_publications(["plugin-1"])
-            assert (await repo.get_artifact(artifact["id"]))["published_key"] is None
+            current = await repo.get_artifact(artifact["id"])
+            assert current is not None
+            assert current["published_key"] is None
 
     asyncio.run(run())
 
@@ -889,6 +941,7 @@ def test_concurrent_whitelist_approval_writes_one_decision_and_job(tmp_path):
             artifact = await queue_package(repo, storage)
             await repo.create_artifact(artifact, submission_generation=7)
             candidate = await repo.get_artifact(artifact["id"])
+            assert candidate is not None
             path = tmp_path / "inspection.zip"
             await storage.download_quarantine(candidate["quarantine_key"], path)
             inspection = inspect_whitelist_archive(worker.prechecker, path, candidate, "v1.0.0")
@@ -902,7 +955,9 @@ def test_concurrent_whitelist_approval_writes_one_decision_and_job(tmp_path):
             assert len(await repo.list_review_decisions(artifact["id"])) == 1
             assert len(await repo.list_artifact_jobs(artifact["id"])) == 1
             assert await worker.run_once() == 1
-            assert (await repo.get_artifact(artifact["id"]))["publication_status"] == "published"
+            current = await repo.get_artifact(artifact["id"])
+            assert current is not None
+            assert current["publication_status"] == "published"
 
     asyncio.run(run())
 
@@ -913,6 +968,7 @@ def test_stale_whitelist_job_preserves_terminal_decision(tmp_path, terminal):
         async with whitelist_market(tmp_path) as (_, repo, storage, worker):
             artifact = await queue_package(repo, storage)
             queued = await repo.get_artifact(artifact["id"])
+            assert queued is not None
             path = tmp_path / "inspection.zip"
             await storage.download_quarantine(artifact["quarantine_key"], path)
             inspection = inspect_whitelist_archive(worker.prechecker, path, queued, "v1.0.0")
@@ -922,6 +978,7 @@ def test_stale_whitelist_job_preserves_terminal_decision(tmp_path, terminal):
             )
             assert await worker.run_once() == 1
             current = await repo.get_artifact(artifact["id"])
+            assert current is not None
             assert (
                 current["review_status"] == terminal
                 and current["publication_status"] == "unpublished"
