@@ -11,6 +11,7 @@ from decimal import Decimal
 from typing import Any, Protocol
 
 import asyncpg
+from asyncpg.pool import PoolConnectionProxy
 
 from ..auth import is_admin
 from ..cdn import (
@@ -72,6 +73,7 @@ from .models import (
 )
 from .schemas import ArtifactGroup, ArtifactGroupQuery, ArtifactQueuePage, ArtifactQueueQuery
 
+ConnectionLike = asyncpg.Connection | PoolConnectionProxy
 _CAN_RETRY_PUBLISH_SQL = """(a.review_status = 'approved'
     AND a.publication_status IN ('unpublished', 'publish_failed') AND EXISTS (
         SELECT 1 FROM artifact_jobs j WHERE j.artifact_id=a.id AND j.type='publish'
@@ -953,7 +955,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
 
     async def create_artifact_in_transaction(
         self,
-        connection: asyncpg.Connection,
+        connection: ConnectionLike,
         payload: Mapping[str, Any],
         *,
         submission_generation: int | None = None,
@@ -1037,7 +1039,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
 
     @staticmethod
     async def _submission_duplicate(
-        db: asyncpg.Connection, payload: Mapping[str, Any], generation: int | None
+        db: ConnectionLike, payload: Mapping[str, Any], generation: int | None
     ) -> dict[str, Any]:
         snapshot = payload.get("submitted_by_snapshot") or {}
         proof = snapshot.get("repository_authorization") or {}
@@ -1085,9 +1087,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
         return _record(row)
 
     @staticmethod
-    async def _check_version_slot(
-        connection: asyncpg.Connection, artifact: Mapping[str, Any]
-    ) -> None:
+    async def _check_version_slot(connection: ConnectionLike, artifact: Mapping[str, Any]) -> None:
         plugin_id, version = artifact["plugin_id"], artifact["normalized_version"]
         generation = cdn_generation(artifact)
         request = await connection.fetchrow(
@@ -1116,6 +1116,8 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
             version,
             artifact["id"],
         )
+        if occupied is None:
+            raise RuntimeError("version occupancy query returned no row")
         check_version_slot(
             artifact,
             request,
@@ -1126,7 +1128,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
 
     @staticmethod
     async def _insert_initial_job(
-        connection: asyncpg.Connection, job: Mapping[str, Any], policy_version_id: str | None
+        connection: ConnectionLike, job: Mapping[str, Any], policy_version_id: str | None
     ) -> str:
         job_id = new_domain_id("job")
         await connection.execute(
@@ -1145,7 +1147,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
 
     @staticmethod
     async def _insert_artifact(
-        connection: asyncpg.Connection, artifact_id: str, payload: Mapping[str, Any]
+        connection: ConnectionLike, artifact_id: str, payload: Mapping[str, Any]
     ) -> asyncpg.Record | None:
         path_suffix = str(payload.get("path_suffix") or secrets.token_hex(5))
         return await connection.fetchrow(
@@ -1205,7 +1207,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
 
     @staticmethod
     async def _load_artifact(
-        connection: asyncpg.Pool | asyncpg.Connection,
+        connection: asyncpg.Pool | ConnectionLike,
         artifact_id: str,
         *,
         publication_context: bool = False,
@@ -2058,6 +2060,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
             async with connection.transaction():
                 artifact_id = payload.get("artifact_id")
                 policy_version_id = payload.get("policy_version_id")
+                artifact: asyncpg.Record | None = None
                 if artifact_id:
                     artifact = await connection.fetchrow(
                         """SELECT a.policy_version_id, a.review_status, p.metadata AS cdn_settings
@@ -2100,7 +2103,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                     artifact_id,
                     payload["type"],
                     publication_payload(artifact["cdn_settings"], payload.get("payload") or {})
-                    if artifact_id and payload["type"] == "publish"
+                    if artifact is not None and payload["type"] == "publish"
                     else dict(payload.get("payload") or {}),
                     int(payload.get("max_attempts") or 3),
                     _as_datetime(payload.get("available_at")),
@@ -2690,12 +2693,8 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                 )
                 if not policy_row:
                     raise ValueError(ArtifactErrorCode.REVIEW_POLICY_INVALID.value)
-                policy_doc = (
-                    policy_row["policy"] if isinstance(policy_row["policy"], Mapping) else {}
-                )
-                ocr_cfg = (
-                    policy_doc.get("ocr") if isinstance(policy_doc.get("ocr"), Mapping) else {}
-                )
+                policy_doc = _mapping_or_empty(policy_row["policy"])
+                ocr_cfg = _mapping_or_empty(policy_doc.get("ocr"))
                 optional_ocr_allowed = str(ocr_cfg.get("mode") or "") == "optional" or (
                     is_declaration_free_policy_doc(policy_doc)
                 )
@@ -3432,13 +3431,13 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
         return _record(row)
 
     async def enqueue_outbox(
-        self, payload: Mapping[str, Any], *, connection: asyncpg.Connection | None = None
+        self, payload: Mapping[str, Any], *, connection: ConnectionLike | None = None
     ) -> dict[str, Any]:
         return await self._insert_outbox(connection or self._pool(), payload)
 
     @staticmethod
     async def _insert_outbox(
-        connection: asyncpg.Pool | asyncpg.Connection, payload: Mapping[str, Any]
+        connection: asyncpg.Pool | ConnectionLike, payload: Mapping[str, Any]
     ) -> dict[str, Any]:
         row = await connection.fetchrow(
             """
@@ -4388,6 +4387,7 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
     async def enqueue_job(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         artifact_id = payload.get("artifact_id")
         policy_version_id = payload.get("policy_version_id")
+        artifact: Mapping[str, object] | None = None
         if artifact_id:
             artifact = self.artifacts.get(str(artifact_id))
             if not artifact:
@@ -4418,9 +4418,9 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
             "type": str(payload["type"]),
             "status": JobStatus.QUEUED.value,
             "payload": publication_payload(
-                self._plugin(artifact["plugin_id"]) or {}, payload.get("payload") or {}
+                self._plugin(str(artifact["plugin_id"])) or {}, payload.get("payload") or {}
             )
-            if artifact_id and payload["type"] == "publish"
+            if artifact is not None and payload["type"] == "publish"
             else dict(payload.get("payload") or {}),
             "attempts": 0,
             "max_attempts": int(payload.get("max_attempts") or 3),
@@ -4887,8 +4887,8 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
             current = self._with_plugin(artifact)
             payload = approved_publish_payload(current)
             self._check_version_slot(current)
-            policy_doc = policy.get("policy") if isinstance(policy.get("policy"), Mapping) else {}
-            ocr_cfg = policy_doc.get("ocr") if isinstance(policy_doc.get("ocr"), Mapping) else {}
+            policy_doc = _mapping_or_empty(policy.get("policy"))
+            ocr_cfg = _mapping_or_empty(policy_doc.get("ocr"))
             optional_ocr_allowed = str(ocr_cfg.get("mode") or "") == "optional" or (
                 is_declaration_free_policy_doc(policy_doc)
             )
@@ -5427,7 +5427,7 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
                     {
                         **artifact,
                         "plugin_id": plugin_id,
-                        "repo_version": plugin.get("repo_version", ""),
+                        "repo_version": plugin.get("repo_version", "") if plugin else "",
                     }
                 )
         return publications
@@ -5889,7 +5889,7 @@ def _published_plugin_patch(
             "download_url": str(download_url or ""),
         }
     )
-    plugin_meta = plugin.get("metadata") if isinstance(plugin.get("metadata"), Mapping) else {}
+    plugin_meta = _mapping_or_empty(plugin.get("metadata"))
     category_explicit = bool(
         plugin.get("category_explicit")
         if "category_explicit" in plugin
@@ -6018,8 +6018,16 @@ def _submitted_event(artifact: Mapping[str, Any]) -> dict[str, Any]:
     return artifact_status_event(artifact, "artifact_submitted", "submitted")
 
 
-def _record(row: Mapping[str, Any]) -> dict[str, Any]:
-    return {str(key): _serialize(value) for key, value in dict(row).items()}
+def _record(row: asyncpg.Record | Mapping[str, Any] | None) -> dict[str, Any]:
+    if row is None:
+        raise RuntimeError("expected a PostgreSQL row")
+    if isinstance(row, asyncpg.Record):
+        return {str(key): _serialize(row[key]) for key in row.keys()}
+    return {str(key): _serialize(value) for key, value in row.items()}
+
+
+def _mapping_or_empty(value: object) -> Mapping[str, object]:
+    return value if isinstance(value, Mapping) else {}
 
 
 def _serialize(value: Any) -> Any:
@@ -6128,6 +6136,11 @@ def _same_finding_link_request(existing: Mapping[str, Any], payload: Mapping[str
 def _same_finding_snapshot(existing: Mapping[str, Any], value: Any) -> bool:
     if not isinstance(value, Mapping):
         return False
+    correlation = value.get("correlation")
+    if correlation is None:
+        correlation = {}
+    elif not isinstance(correlation, Mapping):
+        return False
     return (
         str(existing.get("fingerprint") or "") == str(value.get("fingerprint") or "")
         and str(existing.get("run_id") or "") == str(value.get("run_id") or "")
@@ -6139,7 +6152,7 @@ def _same_finding_snapshot(existing: Mapping[str, Any], value: Any) -> bool:
         and str(existing.get("file_path") or "") == str(value.get("file_path") or "")
         and (str(existing.get("file_sha256") or "") or None)
         == (str(value.get("file_sha256") or "") or None)
-        and dict(existing.get("correlation") or {}) == dict(value.get("correlation") or {})
+        and dict(existing.get("correlation") or {}) == dict(correlation)
     )
 
 
@@ -6156,7 +6169,7 @@ def _same_outbox_request(existing: Mapping[str, Any], payload: Mapping[str, Any]
 
 
 async def _pg_close_external_review_for_decision(
-    connection: asyncpg.Connection,
+    connection: ConnectionLike,
     *,
     artifact_id: str,
     terminal_status: str,
@@ -6232,7 +6245,7 @@ def _is_valid_auto_approve_run(
         return True
     if not optional_ocr_allowed:
         return False
-    coverage = run.get("coverage") if isinstance(run.get("coverage"), Mapping) else {}
+    coverage = _mapping_or_empty(run.get("coverage"))
     return (
         str(run.get("type") or "") == "ocr_deep_review"
         and status == "cancelled"
