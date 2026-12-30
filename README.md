@@ -367,7 +367,7 @@ npm install
 npm run dev       # vp dev
 npm run build     # vp build
 vp check          # 格式、Lint 与类型检查
-vp test --run     # 前端单元测试
+vp test --run --no-file-parallelism     # 前端单元测试
 ```
 
 升级 Vite+ 时，先在 `apps/market-web` 安装现有锁定依赖，再运行 `vp migrate --no-interactive --no-agent --no-editor --no-hooks`，按新版依赖固定 `overrides.vitest`，用 npm 更新并提交该目录的 `package-lock.json`，同时将 CI 的 Vite+ CLI 升到同一版本。
