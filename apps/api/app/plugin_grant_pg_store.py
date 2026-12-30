@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Any
+from collections.abc import Mapping
+from typing import TYPE_CHECKING
 
 import asyncpg
+from asyncpg.pool import PoolConnectionProxy
 
 from .github_app_pg_store import unpack
 from .plugin_grant_store import (
@@ -41,7 +43,22 @@ GRANT_SELECT = """
 """
 
 
-def _grant_user_summary(row: Record, prefix: str) -> dict[str, str]:
+ConnectionLike = asyncpg.Connection | PoolConnectionProxy
+QuerySource = ConnectionLike | asyncpg.Pool
+
+
+def _required_record(row: asyncpg.Record | None) -> Record:
+    record = unpack(row)
+    if record is None:
+        raise RuntimeError("Expected a PostgreSQL record")
+    return record
+
+
+def _unique_violation_constraint_name(exc: asyncpg.UniqueViolationError) -> str:
+    return str(getattr(exc, "constraint_name", ""))
+
+
+def _grant_user_summary(row: Mapping[str, object], prefix: str) -> dict[str, str]:
     return user_summary(
         {
             "public_username": row.get(f"{prefix}_public_username"),
@@ -62,9 +79,20 @@ def _pending_expired(grant: Record) -> bool:
 
 
 class PostgresPluginGrantStore:
+    if TYPE_CHECKING:
+
+        def _pool(self) -> asyncpg.Pool:
+            raise NotImplementedError
+
+        def _plugin_from_record(self, row: asyncpg.Record) -> Record:
+            raise NotImplementedError
+
+        async def get_plugin(self, plugin_id: str) -> Record | None:
+            raise NotImplementedError
+
     async def _pg_grant_expire_pending(
         self,
-        connection: asyncpg.Connection,
+        connection: ConnectionLike,
         *,
         user_id: str | None = None,
         grant_id: str | None = None,
@@ -88,7 +116,7 @@ class PostgresPluginGrantStore:
         )
 
     async def _pg_grant_require_plugins(
-        self, connection: asyncpg.Connection, owner_user_id: str, plugin_ids: list[str]
+        self, connection: ConnectionLike, owner_user_id: str, plugin_ids: list[str]
     ) -> None:
         if not plugin_ids:
             return
@@ -105,9 +133,9 @@ class PostgresPluginGrantStore:
             )
 
     async def _pg_grant_records(
-        self, connection: asyncpg.Connection, rows: list[Any]
+        self, connection: QuerySource, rows: list[asyncpg.Record | None]
     ) -> list[Record]:
-        records = [unpack(row) for row in rows]
+        records = [_required_record(row) for row in rows]
         if not records:
             return []
         grant_ids = [record["id"] for record in records]
@@ -132,7 +160,7 @@ class PostgresPluginGrantStore:
                 all_plugin_ids,
             )
             for plugin_row in plugin_rows:
-                data = unpack(plugin_row)
+                data = _required_record(plugin_row)
                 metadata = data.pop("metadata", None) or {}
                 data.update(metadata)
                 summaries[data["id"]] = plugin_grant_summary(data)
@@ -165,7 +193,7 @@ class PostgresPluginGrantStore:
         return records
 
     async def _pg_grant_lock_pair(
-        self, connection: asyncpg.Connection, owner_user_id: str, grantee_user_id: str
+        self, connection: ConnectionLike, owner_user_id: str, grantee_user_id: str
     ) -> None:
         await connection.execute(
             "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
@@ -173,7 +201,7 @@ class PostgresPluginGrantStore:
         )
 
     async def _pg_grant_replace_plugins(
-        self, connection: asyncpg.Connection, grant_id: str, plugin_ids: list[str]
+        self, connection: ConnectionLike, grant_id: str, plugin_ids: list[str]
     ) -> None:
         await connection.execute(
             "DELETE FROM plugin_management_grant_plugins WHERE grant_id=$1", grant_id
@@ -246,7 +274,7 @@ class PostgresPluginGrantStore:
                     expiry,
                 )
             except asyncpg.UniqueViolationError as exc:
-                if exc.constraint_name == "uq_plugin_management_grants_live":
+                if _unique_violation_constraint_name(exc) == "uq_plugin_management_grants_live":
                     raise grant_error(
                         409,
                         "plugin_grant_conflict",
@@ -410,7 +438,7 @@ class PostgresPluginGrantStore:
         )
 
     async def _pg_grant_covering_plugins(
-        self, connection: asyncpg.Connection, records: list[Record]
+        self, connection: ConnectionLike, records: list[Record]
     ) -> list[Record]:
         owner_ids = sorted({record["owner_user_id"] for record in records})
         if not owner_ids:
