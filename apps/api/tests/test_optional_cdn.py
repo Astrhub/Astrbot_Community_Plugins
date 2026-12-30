@@ -4,12 +4,13 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from hashlib import sha256
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 
 from app import main
 from app.artifacts.archive import PrecheckError
@@ -17,7 +18,7 @@ from app.artifacts.github_source import GithubSourceError, ResolvedGithubSource
 from app.artifacts.jobs import JobExecutionError
 from app.artifacts.review_source import ReviewSource, pinned_review_version
 from app.artifacts.service import ArtifactServiceError
-from app.artifacts.storage import ArtifactStorageError, LocalArtifactStorage
+from app.artifacts.storage import ArtifactStorageError, LocalArtifactStorage, StoredObject
 from app.cdn import CdnPublicationError, CdnSubscriptions, process_cdn_reviews
 from app.config import load_settings
 from app.github_authorization import verify_publication_access
@@ -195,15 +196,16 @@ def test_postgres_due_github_sync_includes_submitted_cdn_request():
                    VALUES ('plugin-1',1,'1.0.0','submitted')"""
             )
             store = PgRedisMarketStore("postgresql://unused", "redis://unused", 60)
-            store.pool = SingleConnectionPool(connection)
 
-            due = await store.list_due_github_sync_plugins(10)
+            with patch.object(store, "pool", SingleConnectionPool(connection)):
+                due = await store.list_due_github_sync_plugins(10)
             assert [item["id"] for item in due] == ["plugin-1"]
 
             await connection.execute(
                 "UPDATE plugin_cdn_subscriptions SET state='queued' WHERE plugin_id='plugin-1'"
             )
-            due = await store.list_due_github_sync_plugins(10)
+            with patch.object(store, "pool", SingleConnectionPool(connection)):
+                due = await store.list_due_github_sync_plugins(10)
             assert [item["id"] for item in due] == ["plugin-1"]
 
             await connection.execute(
@@ -217,17 +219,20 @@ def test_postgres_due_github_sync_includes_submitted_cdn_request():
                     '{"github_next_sync_at":"2000-01-02T00:00:00Z"}'::jsonb
                 )"""
             )
-            due = await store.list_due_github_sync_plugins(1)
+            with patch.object(store, "pool", SingleConnectionPool(connection)):
+                due = await store.list_due_github_sync_plugins(1)
             assert [item["id"] for item in due] == ["plugin-1"]
-            due = await store.list_due_github_sync_plugins(1, include_cdn=False)
+            with patch.object(store, "pool", SingleConnectionPool(connection)):
+                due = await store.list_due_github_sync_plugins(1, include_cdn=False)
             assert [item["id"] for item in due] == ["plugin-2"]
 
             await connection.execute(
                 "UPDATE plugin_cdn_subscriptions SET state='error' WHERE plugin_id='plugin-1'"
             )
-            assert [item["id"] for item in await store.list_due_github_sync_plugins(10)] == [
-                "plugin-2"
-            ]
+            with patch.object(store, "pool", SingleConnectionPool(connection)):
+                assert [item["id"] for item in await store.list_due_github_sync_plugins(10)] == [
+                    "plugin-2"
+                ]
         finally:
             await transaction.rollback()
             await connection.close()
@@ -346,6 +351,7 @@ def test_cdn_preference_allows_owner_or_core_admin_not_other_admins(market):
 async def process(app, store, *, source_error=None, stream_archive=None):
     plugin = store.get_plugin("astrbot_plugin_demo")
     subscription = await CdnSubscriptions(store).get(plugin["id"])
+    assert subscription is not None
     proof = subscription["authorization"]
     loader = AsyncMock(
         return_value={
@@ -412,13 +418,16 @@ def test_cdn_retry_uses_first_resolved_sha_and_rechecks_access(market):
         await process(app, store, stream_archive=stream)
         subs = CdnSubscriptions(store)
         row = await subs.get(plugin["id"])
+        assert row is not None
         assert row["state"] == "error" and row["source_target"]["commit_sha"] == "a" * 40
         subs.requests[subs.key(row)]["available_at"] = datetime.now(UTC)
         _, auth, download = await process(app, store, stream_archive=stream)
         auth.assert_awaited_once()
         download.assert_called_once()
         assert calls == ["a" * 40] * 2
-        assert (await subs.get(plugin["id"]))["state"] == "submitted"
+        current = await subs.get(plugin["id"])
+        assert current is not None
+        assert current["state"] == "submitted"
 
     client.portal.call(run)
 
@@ -434,6 +443,7 @@ def test_automatic_review_cannot_replace_or_relabel_an_existing_version(market, 
     async def run():
         subs = CdnSubscriptions(store)
         row = await subs.get(plugin["id"])
+        assert row is not None
         user = {
             **store.get_user_by_id(plugin["owner_user_id"]),
             "_repository_authorization": row["authorization"],
@@ -452,6 +462,7 @@ def test_automatic_review_cannot_replace_or_relabel_an_existing_version(market, 
         data = archive if same_bytes else plugin_zip(main_source="NEW = True\n")
         await process(app, store, stream_archive=lambda _: byte_stream(data))
         result = await subs.get(plugin["id"])
+        assert result is not None
         assert (
             result["state"] == "blocked" and result["last_error_code"] == "review_source_conflict"
         )
@@ -524,6 +535,7 @@ def test_direct_github_precheck_sync_reuses_artifact_and_jobs(market):
 
     async def run():
         updated = await main.refresh_plugin_github_metadata_for_plugin(app, plugin)
+        assert updated is not None
         assert updated["repo_version"] == package_version
         count, _, download = await process(
             app, store, stream_archive=lambda _: byte_stream(package)
@@ -535,6 +547,7 @@ def test_direct_github_precheck_sync_reuses_artifact_and_jobs(market):
     client.portal.call(run)
 
     subscription = client.portal.call(CdnSubscriptions(store).get, plugin["id"])
+    assert subscription is not None
     assert subscription["state"] == "submitted"
     assert subscription["artifact_id"] == artifact_id
     assert subscription["requested_version"] == "2.0.0"
@@ -561,10 +574,9 @@ def test_automatic_review_downloads_once_pins_commit_and_requeues_only_new_versi
         artifact = next(iter(repo.artifacts.values()))
         assert artifact["source_commit_sha"] == "a" * 40
         snapshot = artifact["submitted_by_snapshot"]["review_snapshot"]
-        assert (
-            snapshot["source_target"]
-            == (await CdnSubscriptions(store).get(plugin["id"]))["source_target"]
-        )
+        saved_subscription = await CdnSubscriptions(store).get(plugin["id"])
+        assert saved_subscription is not None
+        assert snapshot["source_target"] == saved_subscription["source_target"]
         assert (
             snapshot["source_repo"] == snapshot["source_target"]["repo"] == plugin["repo"].lower()
         )
@@ -582,14 +594,18 @@ def test_automatic_review_downloads_once_pins_commit_and_requeues_only_new_versi
             ),
         }
         updated = await main.refresh_plugin_github_metadata_for_plugin(app, plugin)
+        assert updated is not None
         row = await CdnSubscriptions(store).get(plugin["id"])
+        assert row is not None
         assert row["requested_version"] == "2.0.0" and row["state"] == "queued"
         await CdnSubscriptions(store).queue_version(updated)
         claims = await CdnSubscriptions(store).claim(2)
         assert len(claims) == 1
         assert not await CdnSubscriptions(store).claim(2)
         await CdnSubscriptions(store).queue_version(plugin)
-        assert (await CdnSubscriptions(store).get(plugin["id"]))["requested_version"] == "2.0.0"
+        latest = await CdnSubscriptions(store).get(plugin["id"])
+        assert latest is not None
+        assert latest["requested_version"] == "2.0.0"
 
     client.portal.call(run)
 
@@ -612,6 +628,7 @@ def test_mixed_case_github_cdn_resolves_builds_and_reuses_publication(market, mo
 
     async def run():
         row = await subscriptions.get(plugin["id"])
+        assert row is not None
         proof = {**row["authorization"], "repo": canonical}
         current = await subscriptions.configure(
             plugin["id"], enabled=True, actor=owner, authorization=proof
@@ -644,6 +661,7 @@ def test_mixed_case_github_cdn_resolves_builds_and_reuses_publication(market, mo
             )
             assert count == 1
             result = await subscriptions.get(plugin["id"])
+            assert result is not None
             assert result["state"] == "submitted", result["last_error_code"]
             return result["artifact_id"]
 
@@ -727,6 +745,7 @@ def test_fetch_failure_is_durable_and_expired_leases_recover_without_stale_compl
         unavailable = AsyncMock(side_effect=HTTPException(503, {"code": "github_unavailable"}))
         assert await process_cdn_reviews(app, repository_loader=unavailable) == 1
         row = await subscriptions.get(plugin["id"])
+        assert row is not None
         assert row["state"] == "error" and row["last_error_code"] == "github_unavailable"
         assert not app.state.artifact_runtime.repository.artifacts
         subscriptions.requests[subscriptions.key(row)]["available_at"] = datetime.now(
@@ -738,12 +757,16 @@ def test_fetch_failure_is_durable_and_expired_leases_recover_without_stale_compl
         ) - timedelta(seconds=1)
         second = (await subscriptions.claim(1))[0]
         await subscriptions.finish(first, error_code="old_failure")
-        assert (await subscriptions.get(plugin["id"]))["lease_id"] == second["lease_id"]
+        current = await subscriptions.get(plugin["id"])
+        assert current is not None
+        assert current["lease_id"] == second["lease_id"]
         await subscriptions.configure(
             plugin["id"], enabled=False, actor=store.get_user_by_id(plugin["owner_user_id"])
         )
         await subscriptions.finish(second)
-        assert (await subscriptions.get(plugin["id"]))["state"] == "disabled"
+        current = await subscriptions.get(plugin["id"])
+        assert current is not None
+        assert current["state"] == "disabled"
 
     client.portal.call(run)
 
@@ -794,6 +817,7 @@ def test_cdn_review_classifies_permanent_and_transient_failures(market, failure,
         assert count == 1
         subscriptions = CdnSubscriptions(store)
         row = await subscriptions.get(plugin["id"])
+        assert row is not None
         assert row["state"] == state and row["last_error_code"] == code
         subscriptions.requests[subscriptions.key(row)]["available_at"] = datetime.now(
             UTC
@@ -814,7 +838,9 @@ def test_new_version_requeues_blocked_cdn_review(market):
     async def run():
         subscriptions = CdnSubscriptions(store)
         assert (await process(app, store))[0] == 1
-        assert (await subscriptions.get(plugin["id"]))["state"] == "blocked"
+        current = await subscriptions.get(plugin["id"])
+        assert current is not None
+        assert current["state"] == "blocked"
         updated = store.update_plugin_metadata(plugin["id"], {"repo_version": "v2.0.0"})
         await subscriptions.queue_version(
             updated,
@@ -823,6 +849,7 @@ def test_new_version_requeues_blocked_cdn_review(market):
             ),
         )
         row = await subscriptions.get(plugin["id"])
+        assert row is not None
         assert row["state"] == "queued" and row["requested_version"] == "2.0.0"
         assert len(await subscriptions.claim(1)) == 1
 
@@ -859,25 +886,32 @@ def test_disable_or_toggle_during_publish_cannot_expose_old_job_or_send_failure_
         copied = []
         publish = storage.publish_if_absent
 
-        async def copy_then_disable(source_key, published_key, digest, **kwargs):
-            assert kwargs.get("expected_size_bytes") == saved.size_bytes
-            result = await publish(source_key, published_key, digest, **kwargs)
+        async def copy_then_disable(
+            source_key: str,
+            published_key: str,
+            expected_sha256: str,
+            expected_size_bytes: int | None = None,
+        ) -> StoredObject:
+            assert expected_size_bytes == saved.size_bytes
+            result = await publish(source_key, published_key, expected_sha256, expected_size_bytes)
             copied.append(result.key)
             await disable()
             return result
 
-        storage.publish_if_absent = copy_then_disable
-        if when == "before":
-            await disable()
-        with pytest.raises(JobExecutionError) as denied:
-            await runner._run_publish(job)
+        with patch.object(storage, "publish_if_absent", new=copy_then_disable):
+            if when == "before":
+                await disable()
+            with pytest.raises(JobExecutionError) as denied:
+                await runner._run_publish(job)
         assert denied.value.code == "cdn_disabled_or_changed" and not denied.value.retryable
         assert artifact["publication_status"] == "publish_failed"
         if when == "before":
             assert not copied
         else:
             (key,) = copied
-            assert (await storage.stat_published(key)).sha256 == saved.sha256
+            published = await storage.stat_published(key)
+            assert published is not None
+            assert published.sha256 == saved.sha256
             (cleanup,) = [
                 item for item in repository.jobs.values() if item["type"] == "cleanup_orphan"
             ]
@@ -892,8 +926,10 @@ def test_disable_or_toggle_during_publish_cannot_expose_old_job_or_send_failure_
 @pytest.mark.unit
 def test_subscription_allows_expired_oauth_only_for_approved_bound_package(tmp_path):
     async def run():
-        request, store, artifact, decision, proof = await manual_fixture(tmp_path)
+        fixture_request, store, artifact, decision, proof = await manual_fixture(tmp_path)
+        request = Request({"type": "http", "app": fixture_request.app})
         actor = store.get_user_by_id(artifact["submitted_by"])
+        assert actor is not None
         await CdnSubscriptions(store).configure(
             artifact["plugin_id"], enabled=True, actor=actor, authorization=proof
         )
@@ -911,7 +947,9 @@ def test_subscription_allows_expired_oauth_only_for_approved_bound_package(tmp_p
         await CdnSubscriptions(store).configure(artifact["plugin_id"], enabled=False, actor=actor)
         with pytest.raises(HTTPException) as disabled:
             await verify_publication_access(request, "a1", site_repository_loader=loader)
-        assert disabled.value.detail["code"] == "cdn_disabled_or_changed"
+        detail = disabled.value.detail
+        assert isinstance(detail, dict)
+        assert detail["code"] == "cdn_disabled_or_changed"
 
     asyncio.run(run())
 
@@ -1035,6 +1073,7 @@ def test_postgres_cdn_leases_and_publication_fence():
                     queue_review=False,
                 )
                 current = await subscriptions.get("plugin-1")
+                assert current is not None
                 assert enabled["cdn_enabled"] is True
                 assert enabled["cdn_generation"] == 1
                 assert current["generation"] == enabled["cdn_generation"]
@@ -1056,7 +1095,9 @@ def test_postgres_cdn_leases_and_publication_fence():
                 )
                 assert reopened["cdn_enabled"] is True
                 assert reopened["cdn_generation"] == 3
-                assert (await subscriptions.get("plugin-1"))["state"] == "idle"
+                current = await subscriptions.get("plugin-1")
+                assert current is not None
+                assert current["state"] == "idle"
 
                 with pytest.raises(CdnPublicationError):
                     await repository.publish_artifact(
@@ -1129,6 +1170,7 @@ def test_postgres_cdn_leases_and_publication_fence():
                     second["generation"],
                     second["requested_version"],
                 )
+                assert after_stale_finish is not None
                 assert after_stale_finish["state"] == "running"
                 assert after_stale_finish["lease_id"] == second["lease_id"]
 
@@ -1153,6 +1195,7 @@ def test_postgres_cdn_leases_and_publication_fence():
                     },
                 )
                 final = await subscriptions.get("plugin-1")
+                assert final is not None
                 assert final["state"] == "disabled"
                 assert final["generation"] == closed["cdn_generation"]
                 assert await seed_connection.fetchval("SELECT count(*) FROM outbox_events") == 0
@@ -1174,6 +1217,7 @@ def test_muted_owner_cannot_enable_or_automatically_submit_but_can_disable(marke
     async def run():
         assert (await process(app, store))[0] == 1
         subscription = await CdnSubscriptions(store).get(plugin["id"])
+        assert subscription is not None
         assert subscription["state"] == "blocked"
         assert subscription["last_error_code"] == "user_muted"
         assert not app.state.artifact_runtime.repository.artifacts
