@@ -4,20 +4,110 @@ from __future__ import annotations
 
 import inspect
 import uuid
-from collections.abc import Mapping
-from operator import itemgetter
+from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
+from contextlib import AbstractContextManager
 from datetime import UTC, datetime, timedelta
 from functools import wraps
 from typing import Any
+from typing import Concatenate, Literal, ParamSpec, Protocol, TypedDict, TypeVar
 
 from fastapi import HTTPException
 
 from .github_app_recheck import uses_installation
 
 Record = dict[str, Any]
-GRANT_SCOPES = frozenset({"selected", "all_future"})
-LIVE_GRANT_STATUSES = frozenset({"pending", "active"})
+GrantScope = Literal["selected", "all_future"]
+GrantStatus = Literal["pending", "active", "expired", "declined", "revoked", "left"]
+GrantActorField = Literal["owner_user_id", "grantee_user_id"]
+
+
+class _StoredGrant(TypedDict):
+    id: str
+    owner_user_id: str
+    grantee_user_id: str
+    scope: GrantScope
+    status: GrantStatus
+    note: str
+    invited_at: str
+    expires_at: str | None
+    accepted_at: str | None
+    ended_at: str | None
+    updated_at: str
+
+
+class _PluginRecord(TypedDict):
+    id: str
+    owner_user_id: str
+
+
+class _GrantState(TypedDict):
+    pluginManagementGrants: dict[str, _StoredGrant]
+    pluginManagementGrantPlugins: dict[str, list[str]]
+    plugins: list[_PluginRecord]
+
+
+class _MemoryGrantStoreProtocol(Protocol):
+    state: _GrantState
+    _lock: AbstractContextManager[object]
+
+    def get_plugin(self, plugin_id: str) -> Mapping[str, object] | None:
+        raise NotImplementedError
+
+    def get_user_by_id(self, user_id: str) -> Mapping[str, object] | None:
+        raise NotImplementedError
+
+    def _mem_grant_expire_locked(self, grant: _StoredGrant, now: str) -> bool:
+        raise NotImplementedError
+
+    def _mem_grant_require_plugins_locked(self, owner_user_id: str, plugin_ids: list[str]) -> None:
+        raise NotImplementedError
+
+    def _mem_grant_record_locked(self, grant: Mapping[str, object]) -> Record:
+        raise NotImplementedError
+
+    def _mem_grant_transition(
+        self,
+        grant_id: str,
+        actor_user_id: str,
+        *,
+        actor_field: GrantActorField,
+        allowed_statuses: set[GrantStatus],
+        target_status: GrantStatus,
+        expired_code: bool = False,
+        not_found_message: str = "协作授权不存在",
+    ) -> Record:
+        raise NotImplementedError
+
+
+class _GrantLookup(Protocol):
+    def __call__(
+        self,
+        grantee_user_id: str,
+        *,
+        owner_user_id: str | None = None,
+        plugin_id: str | None = None,
+        grant_id: str | None = None,
+    ) -> Record | None | Awaitable[Record | None]:
+        raise NotImplementedError
+
+
+P = ParamSpec("P")
+R = TypeVar("R")
+
+
+def _mapping_text(source: Mapping[str, object], key: str) -> str:
+    return str(source.get(key) or "")
+
+
+def _string_list(value: object) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, str)]
+
+
+GRANT_SCOPES: frozenset[GrantScope] = frozenset({"selected", "all_future"})
+LIVE_GRANT_STATUSES: frozenset[GrantStatus] = frozenset({"pending", "active"})
 DEFAULT_GRANT_TTL = timedelta(days=7)
 MAX_GRANT_NOTE_LENGTH = 300
 
@@ -30,7 +120,7 @@ def grant_now() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
-def parse_grant_time(value: Any) -> datetime | None:
+def parse_grant_time(value: object) -> datetime | None:
     if isinstance(value, datetime):
         return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
     raw = str(value or "").strip()
@@ -58,7 +148,7 @@ def normalize_plugin_ids(plugin_ids: list[str] | None) -> list[str]:
     return result
 
 
-def grant_is_expired(grant: Mapping[str, Any], now: datetime | None = None) -> bool:
+def grant_is_expired(grant: Mapping[str, object], now: datetime | None = None) -> bool:
     if grant.get("status") != "pending":
         return False
     expires_at = parse_grant_time(grant.get("expires_at"))
@@ -66,8 +156,8 @@ def grant_is_expired(grant: Mapping[str, Any], now: datetime | None = None) -> b
 
 
 def grant_covers_plugin(
-    grant: Mapping[str, Any],
-    plugin: Mapping[str, Any] | None,
+    grant: Mapping[str, object],
+    plugin: Mapping[str, object] | None,
     plugin_ids: list[str] | None = None,
     *,
     require_all_future: bool = False,
@@ -81,11 +171,11 @@ def grant_covers_plugin(
         return True
     if require_all_future or grant.get("scope") != "selected":
         return False
-    selected = plugin_ids if plugin_ids is not None else list(grant.get("plugin_ids") or [])
+    selected = plugin_ids if plugin_ids is not None else _string_list(grant.get("plugin_ids"))
     return str(plugin.get("id") or "") in selected
 
 
-def user_summary(user: Mapping[str, Any] | None) -> dict[str, str]:
+def user_summary(user: Mapping[str, object] | None) -> dict[str, str]:
     source = user or {}
     username = str(
         source.get("public_username")
@@ -100,7 +190,7 @@ def user_summary(user: Mapping[str, Any] | None) -> dict[str, str]:
     return {"username": username, "display_name": display_name, "avatar_url": avatar_url}
 
 
-def plugin_grant_summary(plugin: Mapping[str, Any]) -> dict[str, Any]:
+def plugin_grant_summary(plugin: Mapping[str, object]) -> dict[str, object]:
     return {
         "id": str(plugin.get("id") or ""),
         "name": str(plugin.get("name") or ""),
@@ -114,23 +204,25 @@ def validate_grant_scope(
     scope: str,
     plugin_ids: list[str] | None,
     note: str = "",
-) -> tuple[str, list[str]]:
-    if scope not in GRANT_SCOPES:
+) -> tuple[GrantScope, list[str]]:
+    if scope != "selected" and scope != "all_future":
         raise grant_error(400, "plugin_grant_invalid_scope", "无效的协作授权范围")
     if len(note) > MAX_GRANT_NOTE_LENGTH:
         raise grant_error(400, "plugin_grant_note_too_long", "邀请备注不能超过 300 字")
-    selected = normalize_plugin_ids(plugin_ids) if scope == "selected" else []
-    if scope == "selected" and not selected:
-        raise grant_error(
-            400,
-            "plugin_grant_plugins_required",
-            "指定插件授权至少需要保留一个插件，如需移除全部权限请直接撤销授权",
-        )
-    return scope, selected
+    if scope == "selected":
+        selected = normalize_plugin_ids(plugin_ids)
+        if not selected:
+            raise grant_error(
+                400,
+                "plugin_grant_plugins_required",
+                "指定插件授权至少需要保留一个插件，如需移除全部权限请直接撤销授权",
+            )
+        return scope, selected
+    return scope, []
 
 
 async def require_active_delegated_grant(
-    store: Any, plugin: Mapping[str, Any], proof: Mapping[str, Any]
+    store: object, plugin: Mapping[str, object], proof: Mapping[str, object]
 ) -> Record | None:
     grant_id = str(proof.get("management_grant_id") or "")
     owner_id = str(plugin.get("owner_user_id") or "")
@@ -143,8 +235,8 @@ async def require_active_delegated_grant(
     )
     if not delegated:
         return None
-    fn = getattr(store, "find_active_plugin_management_grant", None)
-    grant = (
+    fn: _GrantLookup | None = getattr(store, "find_active_plugin_management_grant", None)
+    grant: Record | None | Awaitable[Record | None] = (
         fn(
             proof_user_id,
             owner_user_id=owner_id,
@@ -165,9 +257,11 @@ async def require_active_delegated_grant(
     return grant
 
 
-def grant_locked(method: Any) -> Any:
+def grant_locked(
+    method: Callable[Concatenate[_MemoryGrantStoreProtocol, P], R],
+) -> Callable[Concatenate[_MemoryGrantStoreProtocol, P], R]:
     @wraps(method)
-    def wrapped(self, *args: Any, **kwargs: Any) -> Any:
+    def wrapped(self: _MemoryGrantStoreProtocol, *args: P.args, **kwargs: P.kwargs) -> R:
         with self._lock:
             return method(self, *args, **kwargs)
 
@@ -177,13 +271,17 @@ def grant_locked(method: Any) -> Any:
 class MemoryPluginGrantStore:
     """In-memory plugin management grants with expiry normalization and live-pair uniqueness."""
 
-    def _mem_grant_expire_locked(self, grant: Record, now: str) -> bool:
+    def _mem_grant_expire_locked(
+        self: _MemoryGrantStoreProtocol, grant: _StoredGrant, now: str
+    ) -> bool:
         if not grant_is_expired(grant):
             return False
         grant.update(status="expired", ended_at=now, updated_at=now)
         return True
 
-    def _mem_grant_require_plugins_locked(self, owner_user_id: str, plugin_ids: list[str]) -> None:
+    def _mem_grant_require_plugins_locked(
+        self: _MemoryGrantStoreProtocol, owner_user_id: str, plugin_ids: list[str]
+    ) -> None:
         for plugin_id in plugin_ids:
             plugin = self.get_plugin(plugin_id)
             if not plugin or plugin.get("owner_user_id") != owner_user_id:
@@ -193,7 +291,9 @@ class MemoryPluginGrantStore:
                     "指定插件不存在或不属于当前主号",
                 )
 
-    def _mem_grant_record_locked(self, grant: Mapping[str, Any]) -> Record:
+    def _mem_grant_record_locked(
+        self: _MemoryGrantStoreProtocol, grant: Mapping[str, object]
+    ) -> Record:
         grant_id = str(grant["id"])
         plugin_ids = list(self.state["pluginManagementGrantPlugins"].get(grant_id, []))
         owner = user_summary(self.get_user_by_id(str(grant["owner_user_id"])))
@@ -217,7 +317,7 @@ class MemoryPluginGrantStore:
 
     @grant_locked
     def create_plugin_management_grant(
-        self,
+        self: _MemoryGrantStoreProtocol,
         owner_user_id: str,
         grantee_user_id: str,
         scope: str,
@@ -248,7 +348,7 @@ class MemoryPluginGrantStore:
                     )
         expiry = parse_grant_time(expires_at) or (now_dt + DEFAULT_GRANT_TTL)
         grant_id = new_grant_id()
-        grant = {
+        grant: _StoredGrant = {
             "id": grant_id,
             "owner_user_id": owner_id,
             "grantee_user_id": grantee_id,
@@ -266,7 +366,9 @@ class MemoryPluginGrantStore:
         return self._mem_grant_record_locked(grant)
 
     @grant_locked
-    def get_plugin_management_grant(self, grant_id: str) -> Record | None:
+    def get_plugin_management_grant(
+        self: _MemoryGrantStoreProtocol, grant_id: str
+    ) -> Record | None:
         grant = self.state["pluginManagementGrants"].get(str(grant_id))
         if not grant:
             return None
@@ -274,7 +376,9 @@ class MemoryPluginGrantStore:
         return self._mem_grant_record_locked(grant)
 
     @grant_locked
-    def list_plugin_management_grants(self, user_id: str) -> dict[str, list[Record]]:
+    def list_plugin_management_grants(
+        self: _MemoryGrantStoreProtocol, user_id: str
+    ) -> dict[str, list[Record]]:
         uid = str(user_id)
         now = grant_now()
         outgoing: list[Record] = []
@@ -290,14 +394,17 @@ class MemoryPluginGrantStore:
                 outgoing.append(record)
             if is_grantee:
                 incoming.append(record)
-        sort_key = itemgetter("updated_at", "id")
+
+        def sort_key(record: Mapping[str, object]) -> tuple[str, str]:
+            return _mapping_text(record, "updated_at"), _mapping_text(record, "id")
+
         outgoing.sort(key=sort_key, reverse=True)
         incoming.sort(key=sort_key, reverse=True)
         return {"outgoing": outgoing, "incoming": incoming}
 
     @grant_locked
     def update_plugin_management_grant(
-        self,
+        self: _MemoryGrantStoreProtocol,
         grant_id: str,
         owner_user_id: str,
         *,
@@ -321,13 +428,13 @@ class MemoryPluginGrantStore:
         return self._mem_grant_record_locked(grant)
 
     def _mem_grant_transition(
-        self,
+        self: _MemoryGrantStoreProtocol,
         grant_id: str,
         actor_user_id: str,
         *,
-        actor_field: str,
-        allowed_statuses: set[str],
-        target_status: str,
+        actor_field: GrantActorField,
+        allowed_statuses: set[GrantStatus],
+        target_status: GrantStatus,
         expired_code: bool = False,
         not_found_message: str = "协作授权不存在",
     ) -> Record:
@@ -344,16 +451,16 @@ class MemoryPluginGrantStore:
         self._mem_grant_expire_locked(grant, now)
         if grant["status"] not in allowed_statuses:
             raise grant_error(409, "plugin_grant_invalid_state", "当前授权状态不允许该操作")
-        changes: Record = {"status": target_status, "updated_at": now}
         if target_status == "active":
-            changes["accepted_at"] = now
+            grant.update(status=target_status, accepted_at=now, updated_at=now)
         else:
-            changes["ended_at"] = now
-        grant.update(changes)
+            grant.update(status=target_status, ended_at=now, updated_at=now)
         return self._mem_grant_record_locked(grant)
 
     @grant_locked
-    def accept_plugin_management_grant(self, grant_id: str, grantee_user_id: str) -> Record:
+    def accept_plugin_management_grant(
+        self: _MemoryGrantStoreProtocol, grant_id: str, grantee_user_id: str
+    ) -> Record:
         return self._mem_grant_transition(
             grant_id,
             grantee_user_id,
@@ -364,7 +471,9 @@ class MemoryPluginGrantStore:
         )
 
     @grant_locked
-    def decline_plugin_management_grant(self, grant_id: str, grantee_user_id: str) -> Record:
+    def decline_plugin_management_grant(
+        self: _MemoryGrantStoreProtocol, grant_id: str, grantee_user_id: str
+    ) -> Record:
         return self._mem_grant_transition(
             grant_id,
             grantee_user_id,
@@ -376,7 +485,11 @@ class MemoryPluginGrantStore:
 
     @grant_locked
     def revoke_plugin_management_grant(
-        self, grant_id: str, actor_user_id: str, *, allow_admin: bool = False
+        self: _MemoryGrantStoreProtocol,
+        grant_id: str,
+        actor_user_id: str,
+        *,
+        allow_admin: bool = False,
     ) -> Record:
         grant = self.state["pluginManagementGrants"].get(str(grant_id))
         if not grant:
@@ -392,7 +505,9 @@ class MemoryPluginGrantStore:
         return self._mem_grant_record_locked(grant)
 
     @grant_locked
-    def leave_plugin_management_grant(self, grant_id: str, grantee_user_id: str) -> Record:
+    def leave_plugin_management_grant(
+        self: _MemoryGrantStoreProtocol, grant_id: str, grantee_user_id: str
+    ) -> Record:
         return self._mem_grant_transition(
             grant_id,
             grantee_user_id,
@@ -403,7 +518,7 @@ class MemoryPluginGrantStore:
 
     @grant_locked
     def find_active_plugin_management_grant(
-        self,
+        self: _MemoryGrantStoreProtocol,
         grantee_user_id: str,
         *,
         owner_user_id: str | None = None,
@@ -417,7 +532,7 @@ class MemoryPluginGrantStore:
         plugin = self.get_plugin(str(plugin_id)) if plugin_id else None
         if plugin_id and not plugin:
             return None
-        matches = []
+        matches: list[_StoredGrant] = []
         for grant in self.state["pluginManagementGrants"].values():
             if grant["grantee_user_id"] != uid or grant["status"] != "active":
                 continue
@@ -440,11 +555,13 @@ class MemoryPluginGrantStore:
         return self._mem_grant_record_locked(matches[0])
 
     @grant_locked
-    def list_delegated_plugins_for_user(self, grantee_user_id: str) -> list[Record]:
+    def list_delegated_plugins_for_user(
+        self: _MemoryGrantStoreProtocol, grantee_user_id: str
+    ) -> list[Record]:
         uid = str(grantee_user_id or "")
         if not uid:
             return []
-        by_plugin: dict[str, tuple[Record, Record]] = {}
+        by_plugin: dict[str, tuple[_StoredGrant, Mapping[str, object]]] = {}
         for grant in self.state["pluginManagementGrants"].values():
             if grant["grantee_user_id"] != uid or grant["status"] != "active":
                 continue
@@ -466,14 +583,14 @@ class MemoryPluginGrantStore:
                     previous[0]["id"],
                 ):
                     by_plugin[plugin["id"]] = (grant, owner)
-        owner_cache: dict[str, Record] = {}
+        owner_cache: dict[str, dict[str, str]] = {}
         result: list[Record] = []
         for plugin in self.state["plugins"]:
             entry = by_plugin.get(plugin["id"])
             if entry is None:
                 continue
             grant, owner = entry
-            owner_info = owner_cache.setdefault(owner["id"], user_summary(owner))
+            owner_info = owner_cache.setdefault(str(owner["id"]), user_summary(owner))
             result.append(
                 {
                     **deepcopy(plugin),
@@ -488,7 +605,9 @@ class MemoryPluginGrantStore:
         return result
 
     @grant_locked
-    def has_any_active_incoming_plugin_grant(self, grantee_user_id: str) -> bool:
+    def has_any_active_incoming_plugin_grant(
+        self: _MemoryGrantStoreProtocol, grantee_user_id: str
+    ) -> bool:
         uid = str(grantee_user_id or "")
         return any(
             grant["grantee_user_id"] == uid and grant["status"] == "active"
