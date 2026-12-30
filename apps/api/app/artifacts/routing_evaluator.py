@@ -347,8 +347,8 @@ def _is_pyright_side_run(run: Mapping[str, Any]) -> bool:
 def _is_shadow_run(run: Mapping[str, Any]) -> bool:
     if run.get("tool_name") == SHADOW_TOOL:
         return True
-    coverage = run.get("coverage") if isinstance(run.get("coverage"), Mapping) else {}
-    raw_result = run.get("raw_result") if isinstance(run.get("raw_result"), Mapping) else {}
+    coverage = _as_mapping(run.get("coverage"))
+    raw_result = _as_mapping(run.get("raw_result"))
     stage_name = str(coverage.get("stage_name") or "")
     if stage_name in _SHADOW_STAGE_NAMES:
         return True
@@ -356,6 +356,14 @@ def _is_shadow_run(run: Mapping[str, Any]) -> bool:
         str(coverage.get("target_role") or "") == "shadow"
         or str(raw_result.get("target_role") or "") == "shadow"
     )
+
+
+def _as_mapping(value: object) -> Mapping[str, object]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _optional_bool(value: object) -> bool | None:
+    return value if isinstance(value, bool) else None
 
 
 def _required_unit_results(
@@ -467,7 +475,7 @@ def _declaration_free_unit_results(
         run_type = str(run.get("type") or "")
         if run_type in {"precheck", "routing", "pyright_typecheck"}:
             continue
-        coverage = run.get("coverage") if isinstance(run.get("coverage"), Mapping) else {}
+        coverage = _as_mapping(run.get("coverage"))
         stage_name = str(coverage.get("stage_name") or run_type)
         key = (run_type, stage_name)
         if key in seen_keys:
@@ -477,7 +485,7 @@ def _declaration_free_unit_results(
     for (run_type, stage_name), run in latest_extra_by_key.items():
         if run_type != ReviewPolicyStage.RUNTIME.value:
             continue
-        coverage = run.get("coverage") if isinstance(run.get("coverage"), Mapping) else {}
+        coverage = _as_mapping(run.get("coverage"))
         target_stage = str(coverage.get("target_stage_name") or stage_name)
         runtime_runs_by_target[target_stage] = run
         values.append(_build_unit_result(stage_name, run_type, run))
@@ -487,7 +495,7 @@ def _declaration_free_unit_results(
             continue
         unit = _build_unit_result(stage_name, run_type, run)
         if run_type == ReviewPolicyStage.DEPENDENCY.value:
-            coverage = run.get("coverage") if isinstance(run.get("coverage"), Mapping) else {}
+            coverage = _as_mapping(run.get("coverage"))
             target_stage = str(coverage.get("target_stage_name") or "")
             if target_stage:
                 unit = _verify_paired_dependency_unit(
@@ -508,8 +516,8 @@ def _runtime_minimum_valid(
 ) -> bool:
     if stage_name != MINIMUM_STAGE or run.get("status") != "succeeded":
         return True
-    coverage = run.get("coverage") if isinstance(run.get("coverage"), Mapping) else {}
-    raw_result = run.get("raw_result") if isinstance(run.get("raw_result"), Mapping) else {}
+    coverage = _as_mapping(run.get("coverage"))
+    raw_result = _as_mapping(run.get("raw_result"))
     return bool(
         selection.get("target")
         and coverage.get("stage_name") == MINIMUM_STAGE
@@ -523,7 +531,7 @@ def _build_unit_result(
     run_type: str,
     run: Mapping[str, Any],
 ) -> RoutingUnitResult:
-    coverage = run.get("coverage") if isinstance(run.get("coverage"), Mapping) else {}
+    coverage = _as_mapping(run.get("coverage"))
     outcome = str(coverage.get("outcome") or "")
     status = str(run.get("status") or "")
     resolved_outcome = outcome or ("completed" if status == "succeeded" else "failed")
@@ -585,8 +593,8 @@ def _verify_paired_dependency_unit(
 
 
 def _extract_sbom_sha256(run: Mapping[str, Any]) -> str:
-    coverage = run.get("coverage") if isinstance(run.get("coverage"), Mapping) else {}
-    raw_result = run.get("raw_result") if isinstance(run.get("raw_result"), Mapping) else {}
+    coverage = _as_mapping(run.get("coverage"))
+    raw_result = _as_mapping(run.get("raw_result"))
     for candidate in (
         coverage.get("sbom_sha256"),
         raw_result.get("sbom_sha256"),
@@ -630,7 +638,7 @@ def _latest_unit_run(
             ):
                 continue
             return run
-        coverage = run.get("coverage") if isinstance(run.get("coverage"), Mapping) else {}
+        coverage = _as_mapping(run.get("coverage"))
         if str(coverage.get("stage_name") or run.get("type") or "") == stage_name:
             return run
     return None
@@ -659,7 +667,7 @@ def _latest_paired_dependency_run(
             continue
         if run_astrbot != astrbot_version or run_python != python_version:
             continue
-        coverage = run.get("coverage") if isinstance(run.get("coverage"), Mapping) else {}
+        coverage = _as_mapping(run.get("coverage"))
         run_stage = str(coverage.get("stage_name") or ReviewPolicyStage.DEPENDENCY.value)
         run_target_stage = str(coverage.get("target_stage_name") or "")
         if target_stage == MINIMUM_STAGE and (
@@ -681,10 +689,10 @@ def _latest_paired_dependency_run(
     for run in reversed(runs):
         if str(run.get("type") or "") != ReviewPolicyStage.DEPENDENCY.value:
             continue
-        coverage = run.get("coverage") if isinstance(run.get("coverage"), Mapping) else {}
+        coverage = _as_mapping(run.get("coverage"))
         if coverage.get("synthetic") is True and coverage.get("outcome") == "skipped":
             return run
-        raw_result = run.get("raw_result") if isinstance(run.get("raw_result"), Mapping) else {}
+        raw_result = _as_mapping(run.get("raw_result"))
         targets = raw_result.get("runtime_targets")
         if isinstance(targets, Sequence) and not isinstance(targets, (str, bytes)):
             if any(
@@ -768,17 +776,9 @@ def _evaluate_optional_ocr(
             and decision_unit.outcome == "completed"
             and decision_unit.complete
         )
-        coverage = (
-            decision_run.get("coverage")
-            if isinstance(decision_run.get("coverage"), Mapping)
-            else {}
-        )
-        raw_result = (
-            decision_run.get("raw_result")
-            if isinstance(decision_run.get("raw_result"), Mapping)
-            else {}
-        )
-        router_needs_ocr = raw_result.get("needs_ocr", coverage.get("needs_ocr"))
+        coverage = _as_mapping(decision_run.get("coverage"))
+        raw_result = _as_mapping(decision_run.get("raw_result"))
+        router_needs_ocr = _optional_bool(raw_result.get("needs_ocr", coverage.get("needs_ocr")))
         raw_probability = raw_result.get(
             "needs_ocr_probability", coverage.get("needs_ocr_probability")
         )
@@ -835,10 +835,8 @@ def _triage_confidence(
     triage_run: Mapping[str, Any],
     open_findings: Sequence[Mapping[str, Any]],
 ) -> tuple[float | None, bool]:
-    coverage = triage_run.get("coverage") if isinstance(triage_run.get("coverage"), Mapping) else {}
-    raw_result = (
-        triage_run.get("raw_result") if isinstance(triage_run.get("raw_result"), Mapping) else {}
-    )
+    coverage = _as_mapping(triage_run.get("coverage"))
+    raw_result = _as_mapping(triage_run.get("raw_result"))
     suspicious = bool(raw_result.get("suspicious") or coverage.get("suspicious"))
     for container in (raw_result, coverage):
         value = container.get("confidence")
