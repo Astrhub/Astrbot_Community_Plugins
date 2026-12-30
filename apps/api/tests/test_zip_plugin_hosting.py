@@ -8,7 +8,8 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from datetime import UTC, datetime, timedelta
-
+from pathlib import Path
+from typing import TypeVar
 
 from fastapi.testclient import TestClient
 import pytest
@@ -20,7 +21,12 @@ from app.artifacts.repository import PgArtifactRepository, _published_plugin_pat
 from app.artifacts.external_review_contract import ReviewRequest
 from app.config import load_settings
 from app.main import create_app
-from app.store import InMemoryMarketStore, LocalFileMarketStore, ZipSubmissionConflict
+from app.store import (
+    InMemoryMarketStore,
+    LocalFileMarketStore,
+    ZipSubmissionConflict,
+    ZipSubmissionReservation,
+)
 from test_artifact_orchestration import _external_settings
 from test_artifact_pipeline import plugin_zip
 from app.artifacts.models import ReviewStatus
@@ -65,6 +71,28 @@ def _verified_user(store: InMemoryMarketStore, client: TestClient) -> dict:
     return headers
 
 
+T = TypeVar("T")
+
+
+def _require_present(value: T | None) -> T:
+    assert value is not None
+    return value
+
+
+def _require_zip_reservation(value: object) -> ZipSubmissionReservation:
+    assert isinstance(value, ZipSubmissionReservation)
+    return value
+
+
+def _local_data_path(store: InMemoryMarketStore) -> Path:
+    assert isinstance(store, LocalFileMarketStore)
+    return store.data_path
+
+
+def _assert_no_cdn_subscriptions(store: InMemoryMarketStore) -> None:
+    assert not getattr(store, "_cdn_subscriptions", {})
+
+
 def test_zip_submission_creates_hosted_plugin_and_upload_artifact(tmp_path) -> None:
     app, store = _app(tmp_path)
     with TestClient(app) as client:
@@ -90,7 +118,7 @@ def test_zip_submission_creates_hosted_plugin_and_upload_artifact(tmp_path) -> N
     assert {"supersedes_artifact_id", "mode", "target_artifact_id", "idempotency_key"} <= set(
         multipart["properties"]
     )
-    assert not hasattr(store, "_cdn_subscriptions") or not store._cdn_subscriptions
+    _assert_no_cdn_subscriptions(store)
 
 
 def test_zip_precheck_failure_creates_no_plugin_or_cdn_subscription(tmp_path) -> None:
@@ -108,7 +136,7 @@ def test_zip_precheck_failure_creates_no_plugin_or_cdn_subscription(tmp_path) ->
     assert detail["code"] == "invalid_zip"
     assert detail["issues"]
     assert store.list_plugins() == []
-    assert not hasattr(store, "_cdn_subscriptions") or not store._cdn_subscriptions
+    _assert_no_cdn_subscriptions(store)
 
 
 def test_zip_precheck_rejects_author_longer_than_database_contract(tmp_path):
@@ -563,11 +591,12 @@ def test_zip_reclaimed_processing_row_rejects_all_stale_writes(tmp_path, local):
     app, store = _app(tmp_path, local=local)
     with TestClient(app) as client:
         _verified_user(store, client)
-        uid = store.get_user_by_github_login("alice")["id"]
-        old = store.reserve_zip_submission(uid, "key", "digest")
+        user = _require_present(store.get_user_by_github_login("alice"))
+        uid = user["id"]
+        old = _require_zip_reservation(store.reserve_zip_submission(uid, "key", "digest"))
         row = store.state["submissions"][0]
         row["lease_expires_at"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
-        current = store.reserve_zip_submission(uid, "key", "digest")
+        current = _require_zip_reservation(store.reserve_zip_submission(uid, "key", "digest"))
         assert old.id == current.id and old.reservation_token != current.reservation_token
         store.record_zip_submission_quarantine(current, "current")
         with pytest.raises(ZipSubmissionConflict):
@@ -576,7 +605,7 @@ def test_zip_reclaimed_processing_row_rejects_all_stale_writes(tmp_path, local):
             store.set_submission_result(None, old, {}, {"plugin": {"id": "stale"}})
         store.release_zip_submission(old)
         if local:
-            store = LocalFileMarketStore(store.data_path)
+            store = LocalFileMarketStore(_local_data_path(store))
             store.connect()
         row = store.state["submissions"][0]
         assert row["status"] == "processing" and row["result_json"] is None
@@ -612,8 +641,14 @@ def test_zip_expired_processing_reservation_reclaims_orphan_quarantine(
         )
         user = store.get_user_by_github_login("alice")
         assert user is not None
-        old = store.reserve_zip_submission(
-            user["id"], "expired", request_digest, quarantine_key=quarantine_key, lease_seconds=300
+        old = _require_zip_reservation(
+            store.reserve_zip_submission(
+                user["id"],
+                "expired",
+                request_digest,
+                quarantine_key=quarantine_key,
+                lease_seconds=300,
+            )
         )
         row = next(
             item for item in store.state["submissions"] if item.get("idempotency_key") == "expired"
@@ -638,7 +673,7 @@ def test_zip_expired_processing_reservation_reclaims_orphan_quarantine(
             assert (tmp_path / "storage" / "quarantine" / quarantine_key).exists()
             assert store.pending_zip_cleanup() == [quarantine_key]
             if local:
-                reloaded = LocalFileMarketStore(store.data_path)
+                reloaded = LocalFileMarketStore(_local_data_path(store))
                 reloaded.connect()
                 assert reloaded.pending_zip_cleanup() == [quarantine_key]
             assert _submit(client, headers, b"invalid").status_code == 400
@@ -654,7 +689,7 @@ def test_zip_publish_clears_removed_category_but_keeps_reviewer_category(tmp_pat
         first = _submit(client, headers, _zip_assets("1.0.0", category="game")).json()
         _publish_zip_artifact(app, first["artifact"]["id"], "1.0.0")
         plugin_id = first["plugin"]["id"]
-        assert store.get_plugin(plugin_id)["category"] == "game"
+        assert _require_present(store.get_plugin(plugin_id))["category"] == "game"
 
         second = client.post(
             f"/v1/plugins/{plugin_id}/artifacts/upload",
@@ -663,7 +698,7 @@ def test_zip_publish_clears_removed_category_but_keeps_reviewer_category(tmp_pat
         )
         assert second.status_code == 202, second.text
         _publish_zip_artifact(app, second.json()["artifact"]["id"], "2.0.0")
-        cleared = store.get_plugin(plugin_id)
+        cleared = _require_present(store.get_plugin(plugin_id))
         assert cleared["category"] == "other"
         assert cleared["category_source"] == "user"
         assert cleared["category_explicit"] is False
@@ -676,7 +711,7 @@ def test_zip_publish_clears_removed_category_but_keeps_reviewer_category(tmp_pat
         )
         assert third.status_code == 202, third.text
         _publish_zip_artifact(app, third.json()["artifact"]["id"], "3.0.0")
-        retained = store.get_plugin(plugin_id)
+        retained = _require_present(store.get_plugin(plugin_id))
         assert retained["category"] == "utility"
         assert retained["category_source"] == "reviewer"
 
@@ -798,7 +833,7 @@ def test_zip_reservation_conflict_concurrent_replay_and_atomic_limit(tmp_path, m
         assert replay.json() == first.json()
         assert all(replay.json()[key] for key in ("plugin", "artifact", "precheck"))
         if local:
-            reloaded = LocalFileMarketStore(store.data_path)
+            reloaded = LocalFileMarketStore(_local_data_path(store))
             reloaded.connect()
             row = reloaded.state["submissions"][0]
             assert (
@@ -858,9 +893,12 @@ def test_zip_identity_precheck_upload_and_publication(tmp_path):
         headers = _verified_user(store, client)
         first = _submit(client, headers, _zip_assets("1.0.0")).json()
         plugin_id = first["plugin"]["id"]
-        plugin = store.get_plugin(plugin_id)
-        for change in ({"author": "Bob"}, {"name": "astrbot_plugin_other"}):
-            files = {"file": ("new.zip", _zip_assets("2.0.0", **change))}
+        plugin = _require_present(store.get_plugin(plugin_id))
+        for raw in (
+            _zip_assets("2.0.0", author="Bob"),
+            _zip_assets("2.0.0", name="astrbot_plugin_other"),
+        ):
+            files = {"file": ("new.zip", raw)}
             report = client.post(
                 "/v1/plugins/zip/precheck",
                 headers=headers,
@@ -1017,7 +1055,7 @@ def test_private_zip_readme_requires_current_management_access(tmp_path, status)
     with TestClient(app) as client:
         headers = _verified_user(store, client)
         first = _submit(client, headers, _zip_assets("1.0.0")).json()
-        plugin = store.get_plugin(first["plugin"]["id"])
+        plugin = _require_present(store.get_plugin(first["plugin"]["id"]))
         plugin.update(readme_content="private", status=status)
         reviewer = store.upsert_github_user({"id": "200", "login": "reviewer"})
         store.update_user_role(reviewer["id"], "admin")
@@ -1053,16 +1091,16 @@ def test_zip_publication_persists_on_disk_and_logo_key_and_digest_are_verified(
         first = _submit(client, headers, _zip_assets("1.0.0")).json()
         plugin_id = first["plugin"]["id"]
         _publish_zip_artifact(app, first["artifact"]["id"], "1.0.0")
-        reloaded = LocalFileMarketStore(store.data_path)
+        reloaded = LocalFileMarketStore(_local_data_path(store))
         reloaded.connect()
-        plugin = reloaded.get_plugin(plugin_id)
+        plugin = _require_present(reloaded.get_plugin(plugin_id))
         assert not reloaded.list_submissions()
         assert reloaded.state["submissions"][0]["status"] == "listed"
         assert plugin["status"] == "listed" and plugin["version"] == "1.0.0"
         assert plugin["current_artifact_id"] == first["artifact"]["id"]
         assert plugin["readme_content"] == "# ZIP release\n"
         assert plugin["logo"] == f"/v1/plugins/{plugin_id}/logo" and plugin["logo_object_key"]
-        live = store.get_plugin(plugin_id)
+        live = _require_present(store.get_plugin(plugin_id))
         key = live["logo_object_key"]
         raw = client.get(plugin["logo"]).content
 
@@ -1099,7 +1137,7 @@ def test_failed_publication_cleanup_preserves_active_identical_logo(tmp_path, mo
         first = _submit(client, headers, _zip_assets("1.0.0")).json()
         plugin_id = first["plugin"]["id"]
         _publish_zip_artifact(app, first["artifact"]["id"], "1.0.0")
-        plugin = store.get_plugin(plugin_id)
+        plugin = _require_present(store.get_plugin(plugin_id))
         key = plugin["logo_object_key"]
         second = client.post(
             f"/v1/plugins/{plugin_id}/artifacts/upload",
@@ -1140,7 +1178,7 @@ def test_git_upload_checks_registered_identity_and_flat_root_before_storage(tmp_
     app, store = _app(tmp_path)
     with TestClient(app) as client:
         headers = _verified_user(store, client)
-        alice = store.get_user_by_github_login("alice")
+        alice = _require_present(store.get_user_by_github_login("alice"))
         repo = "https://github.com/alice/astrbot_plugin_demo"
         plugin = store.register_plugin(
             alice,
