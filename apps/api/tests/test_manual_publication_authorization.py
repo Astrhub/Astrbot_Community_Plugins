@@ -11,7 +11,7 @@ from fastapi import FastAPI, HTTPException
 from starlette.requests import Request
 
 from app import main
-from app.artifacts.github_source import GithubSourceClient, RepositoryTokenLoader
+from app.artifacts.github_source import GithubSourceClient
 from app.artifacts.service import ArtifactService
 from app.artifacts.storage import ArtifactStorage, StoredObject
 from app.cdn import CdnSubscriptions
@@ -74,14 +74,7 @@ class _ArtifactStorageAdapter(ArtifactStorage):
 
 
 class _GithubSourceStub(GithubSourceClient):
-    def __init__(
-        self,
-        token: str = "",
-        client: httpx.AsyncClient | None = None,
-        *,
-        token_loader: RepositoryTokenLoader | None = None,
-    ) -> None:
-        GithubSourceClient.__init__(self, token=token, client=client, token_loader=token_loader)
+    pass
 
 
 async def manual_fixture(
