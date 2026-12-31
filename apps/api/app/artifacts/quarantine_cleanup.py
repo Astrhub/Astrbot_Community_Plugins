@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from typing import Any
+from datetime import UTC, datetime
 
-from .repository import PgArtifactRepository
+from .repository import ArtifactRepository, PgArtifactRepository
+from .storage import ArtifactStorage
 
 LOGGER = logging.getLogger(__name__)
 
@@ -19,13 +20,13 @@ def quarantine_lock_id(quarantine_key: str) -> int:
 
 async def cleanup_failed_quarantine_object(
     *,
-    repository: Any,
-    storage: Any,
+    repository: ArtifactRepository | None,
+    storage: ArtifactStorage | None,
     quarantine_key: str,
     expected_sha256: str = "",
     exclude_artifact_id: str = "",
     exclude_rereview_request_id: str = "",
-    grace_until: Any = None,
+    grace_until: datetime | str | None = None,
 ) -> bool:
     """Delete a failed quarantine write only after verifying zero references under lock."""
     key = str(quarantine_key or "").strip()
@@ -39,8 +40,7 @@ async def cleanup_failed_quarantine_object(
         )
         return False
 
-    pool_fn = getattr(repository, "_pool", None)
-    if not isinstance(repository, PgArtifactRepository) or not callable(pool_fn):
+    if not isinstance(repository, PgArtifactRepository):
         LOGGER.warning(
             "quarantine_cleanup_skipped reason=non_pg_repository quarantine_key=%s repo_type=%s",
             key,
@@ -49,7 +49,7 @@ async def cleanup_failed_quarantine_object(
         return False
 
     try:
-        pool = pool_fn()
+        pool = repository._pool()
     except Exception as exc:
         LOGGER.warning(
             "quarantine_cleanup_skipped reason=pg_pool_error quarantine_key=%s error_type=%s",
@@ -210,8 +210,6 @@ async def cleanup_failed_quarantine_object(
                 if getattr(exc, "code", "") == "object_missing":
                     deadline = grace_until
                     if deadline is not None:
-                        from datetime import UTC, datetime
-
                         if isinstance(deadline, str):
                             deadline = datetime.fromisoformat(deadline.replace("Z", "+00:00"))
                         if deadline.tzinfo is None:

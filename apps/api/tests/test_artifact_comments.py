@@ -12,7 +12,7 @@ from app.artifacts.comments import ReviewCommentError, ReviewCommentService
 from app.artifacts.content import ArtifactContentService
 from app.artifacts.diff import ArtifactDiffService, manifest_tree_sha256
 from app.artifacts.repository import InMemoryArtifactRepository
-from app.artifacts.storage import LocalArtifactStorage, build_content_key
+from app.artifacts.storage import ArtifactStorage, LocalArtifactStorage, build_content_key
 from app.store import InMemoryMarketStore
 
 pytestmark = pytest.mark.unit
@@ -149,7 +149,9 @@ def test_comment_domain_enforces_anchor_roles_events_and_plain_text(tmp_path: Pa
         for call in forbidden_calls:
             with pytest.raises(ReviewCommentError) as caught:
                 await call
-            errors.append(caught.value.code)
+            error = caught.value
+            assert error is not None
+            errors.append(error.code)
 
         private = {
             "reviewer_user_id",
@@ -174,7 +176,7 @@ def test_comment_domain_rejects_invalid_file_side_line_hunk_and_body(tmp_path: P
             item["path"]: item
             for item in await service.repository.list_artifact_files(str(base["id"]))
         }
-        cases = (
+        cases: tuple[dict[str, Any], ...] = (
             {
                 "file_id": files["main.py"]["id"],
                 "side": "current",
@@ -224,7 +226,7 @@ def test_comment_domain_rejects_invalid_file_side_line_hunk_and_body(tmp_path: P
         )
         errors: list[str] = []
         for index, values in enumerate(cases):
-            payload = {
+            payload: dict[str, Any] = {
                 "diff_id": None,
                 "hunk_id": None,
                 "source_thread_id": None,
@@ -237,7 +239,9 @@ def test_comment_domain_rejects_invalid_file_side_line_hunk_and_body(tmp_path: P
                     idempotency_key=f"invalid-comment-{index}",
                     **payload,
                 )
-            errors.append(caught.value.code)
+            error = caught.value
+            assert error is not None
+            errors.append(error.code)
         return errors
 
     assert asyncio.run(scenario()) == [
@@ -276,6 +280,8 @@ def test_comment_domain_is_idempotent_concurrent_and_locked_after_decision(
         with pytest.raises(ReviewCommentError) as create_conflict:
             await service.create(**{**create, "body": "Different body"})
 
+        conflict_error = create_conflict.value
+        assert conflict_error is not None
         results = await asyncio.gather(
             service.mutate(
                 artifact=current,
@@ -327,11 +333,13 @@ def test_comment_domain_is_idempotent_concurrent_and_locked_after_decision(
                 body="Too late",
                 idempotency_key="reply-after-decision",
             )
+        locked_error = locked.value
+        assert locked_error is not None
         return (
             await repository.count_review_comments(current["id"]),
             errors,
-            create_conflict.value.code,
-            bool(latest["locked_at"]) and locked.value.code == "comment_thread_locked",
+            conflict_error.code,
+            bool(latest["locked_at"]) and locked_error.code == "comment_thread_locked",
         )
 
     count, errors, conflict, locked = asyncio.run(scenario())
@@ -542,7 +550,7 @@ def _artifact_payload(
 
 async def _seed_manifest(
     repository: InMemoryArtifactRepository,
-    storage: LocalArtifactStorage,
+    storage: ArtifactStorage,
     artifact: Mapping[str, Any],
     files: Mapping[str, tuple[bytes, bool]],
 ) -> dict[str, Any]:

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from anyio.from_thread import BlockingPortal
 from fastapi.testclient import TestClient
 
 from app.artifacts.history import ReviewHistoryError, ReviewHistoryService
@@ -16,6 +17,12 @@ from app.main import create_app
 from app.store import InMemoryMarketStore
 
 pytestmark = pytest.mark.unit
+
+
+def _portal(client: TestClient) -> BlockingPortal:
+    portal = client.portal
+    assert portal is not None
+    return portal
 
 
 def test_history_projection_is_cursor_stable_bounded_and_redacted() -> None:
@@ -251,10 +258,10 @@ def test_history_route_enforces_visibility_and_no_store(tmp_path: Path) -> None:
     app = create_app(settings=settings, store=store)
     with TestClient(app) as client:
         repository = app.state.artifact_runtime.repository
-        artifact = client.portal.call(
+        artifact = _portal(client).call(
             repository.create_artifact, _artifact_payload(plugin, owner, "history-route")
         )
-        client.portal.call(
+        _portal(client).call(
             repository.create_review_run,
             {"artifact_id": artifact["id"], "type": "static", "status": "succeeded"},
         )

@@ -106,8 +106,9 @@ class ReviewOrchestrator:
         self._clock = clock or (lambda: datetime.now(UTC))
 
     async def _current_review_mode(self) -> str:
-        if self.review_settings_loader is not None:
-            return (await self.review_settings_loader()).mode
+        loader = self.review_settings_loader
+        if loader is not None:
+            return (await loader()).mode
         return "external"
 
     async def reconcile(self, artifact_id: str) -> OrchestrationResult:
@@ -578,11 +579,10 @@ class ReviewOrchestrator:
         artifact_id = str(artifact["id"])
         settings = self.external_review_settings
         if settings is None or not settings.configured:
-            errors = (
-                settings.validation_errors()
-                if settings is not None
-                else ("external_review_not_configured",)
-            )
+            if settings is None:
+                errors = ("external_review_not_configured",)
+            else:
+                errors = settings.validation_errors()
             LOGGER.warning(
                 "External review is not configured for artifact %s: %s",
                 artifact_id,
@@ -682,7 +682,8 @@ class ReviewOrchestrator:
 
 
 def review_run_type_for_job(job: Mapping[str, Any]) -> str | None:
-    payload = job.get("payload") if isinstance(job.get("payload"), Mapping) else {}
+    raw_payload = job.get("payload")
+    payload = raw_payload if isinstance(raw_payload, Mapping) else {}
     job_type = str(job.get("type") or "")
     if job_type == JobType.PRECHECK.value:
         return "precheck"
@@ -736,7 +737,8 @@ def _blocked_result(
 
 
 def _job_stage_name(job: Mapping[str, Any]) -> str:
-    payload = job.get("payload") if isinstance(job.get("payload"), Mapping) else {}
+    raw_payload = job.get("payload")
+    payload = raw_payload if isinstance(raw_payload, Mapping) else {}
     return str(payload.get("stage") or job.get("stage_name") or "")
 
 

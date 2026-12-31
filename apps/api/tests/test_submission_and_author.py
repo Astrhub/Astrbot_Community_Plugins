@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from typing import Any
 from unittest.mock import AsyncMock
+
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import app.main as main_module
@@ -10,6 +13,12 @@ from app.store import InMemoryMarketStore
 from tests.github_access_helpers import install_github_access_double
 
 pytestmark = pytest.mark.unit
+
+
+def _app(client: TestClient) -> FastAPI:
+    app = client.app
+    assert isinstance(app, FastAPI)
+    return app
 
 
 def make_client() -> TestClient:
@@ -28,7 +37,7 @@ def make_client() -> TestClient:
 
 def test_list_author_plugins_returns_only_listed_plugins_for_author():
     with make_client() as client:
-        store = client.app.state.store
+        store = _app(client).state.store
         user = store.upsert_github_user({"login": "alice", "name": "Alice"})
         listed_plugin = store.register_plugin(
             user,
@@ -72,15 +81,15 @@ def test_list_author_plugins_returns_only_listed_plugins_for_author():
 
 def test_list_author_plugins_merges_legacy_github_login_and_avoids_extra_query_when_same():
     with make_client() as client:
-        store = client.app.state.store
+        store = _app(client).state.store
         calls: list[str] = []
         original_list_author_plugins = store.list_author_plugins
 
-        def tracked_list_author_plugins(username: str):
+        def tracked_list_author_plugins(username: str) -> list[dict[str, Any]]:
             calls.append(username)
             return original_list_author_plugins(username)
 
-        store.list_author_plugins = tracked_list_author_plugins
+        setattr(store, "list_author_plugins", tracked_list_author_plugins)
 
         same_user = store.upsert_github_user({"id": "801", "login": "same_name", "name": "Same"})
         same_plugin = store.register_plugin(

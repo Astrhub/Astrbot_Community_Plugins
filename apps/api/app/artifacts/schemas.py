@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Annotated, Any, Generic, Literal, TypeVar
+from typing import Annotated, Any, Generic, Literal, TypeAlias, TypeVar
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -113,7 +113,9 @@ class ArtifactQueueQuery(BaseModel):
     offset: int = Field(default=0, ge=0, le=2**63 - 1)
 
 
-GroupBoundary = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[^\x00]+$")]
+GroupBoundary: TypeAlias = Annotated[
+    str, Field(min_length=1, max_length=128, pattern=r"^[^\x00]+$")
+]
 
 
 class ArtifactGroupQuery(ArtifactQueueQuery):
@@ -836,7 +838,7 @@ class ReviewPolicyValidatePayload(BaseModel):
 
 
 class ReviewPolicyTransitionPayload(ReviewPolicyValidatePayload):
-    reason: str = Field(min_length=1, max_length=2000)
+    reason: str = Field(default="", min_length=1, max_length=2000)
 
 
 class ReviewHealthComponent(PublicResponseModel):

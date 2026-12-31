@@ -73,6 +73,8 @@ def whitelist_identity(
 ) -> dict[str, Any] | None:
     """Resolve whitelist identity from the current subscription and binding history."""
     owner = artifact.get("owner_user_id")
+    if not isinstance(owner, str):
+        return None
     if (
         not subscription
         or subscription["plugin_id"] != artifact["plugin_id"]
@@ -88,10 +90,17 @@ def whitelist_identity(
     bound = subscription["authorization"]
     submitted = (artifact.get("submitted_by_snapshot") or {}).get("repository_authorization") or {}
     repo = artifact["plugin_repo"]
-    if not isinstance(submitted, Mapping) or submitted.get("mode") != "cdn_subscription":
+    market_repo_id = artifact.get("repo_external_id")
+    if (
+        not isinstance(bound, Mapping)
+        or not isinstance(submitted, Mapping)
+        or not isinstance(repo, str)
+        or (market_repo_id is not None and not isinstance(market_repo_id, str))
+        or submitted.get("mode") != "cdn_subscription"
+    ):
         return None
     if not all(
-        matches_whitelist_repository(proof, repo, owner, artifact.get("repo_external_id"))
+        matches_whitelist_repository(proof, repo, owner, market_repo_id)
         for proof in (bound, submitted)
     ):
         return None
