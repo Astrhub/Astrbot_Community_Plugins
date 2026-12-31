@@ -7,20 +7,24 @@ import base64
 import io
 import json
 import zipfile
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
+from unittest.mock import patch
 
 import httpx
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 
 from app import main as main_module
 from app.artifacts.runner_contract import ExpectedPluginMetadata
+from app.artifacts.storage import StoredObject
 from app.cdn import CdnSubscriptions, process_cdn_reviews
-from app.config import load_settings
+from app.config import Settings, load_settings
+from app.git_sources.base import BaseGitProviderAdapter
 from app.git_sources.credentials import CredentialStore
 from app.git_sources.gitea import GiteaAdapter
 from app.git_sources.gitlab import GitLabAdapter
@@ -94,7 +98,11 @@ def _base_env(tmp_path: Path, **extra: str) -> dict[str, str]:
     }
 
 
-def _adapter_for(provider: str, settings: Any, handler: Any) -> Any:
+def _adapter_for(
+    provider: str,
+    settings: Settings,
+    handler: Callable[[httpx.Request], httpx.Response],
+) -> BaseGitProviderAdapter:
     cfg = get_provider_oauth_config(settings, provider)
     transport = httpx.MockTransport(handler)
     cls_map = {
@@ -104,6 +112,17 @@ def _adapter_for(provider: str, settings: Any, handler: Any) -> Any:
         "gitea": GiteaAdapter,
     }
     return cls_map[provider](cfg, transport=transport)
+
+
+async def _unused_repository_loader(_repo_url: str) -> Mapping[str, object]:
+    raise AssertionError("repository loader must not be called for third-party providers")
+
+
+def _error_detail(exc: HTTPException) -> dict[str, Any]:
+    detail = exc.detail
+    if isinstance(detail, dict):
+        return detail
+    raise AssertionError("HTTPException detail must be a dict")
 
 
 def test_parse_repository_ref_allowlist_and_normalization() -> None:
@@ -190,10 +209,10 @@ def test_oauth_credential_key_is_mandatory_for_all_platforms_including_github(
     assert gl_login.status_code == 503
     assert gl_login.json()["code"] == "oauth_credential_key_unconfigured"
 
-    with pytest.raises(Exception) as exc_info:
+    with pytest.raises(HTTPException) as exc_info:
         asyncio.run(save_authorization(store, cfg, "sess", "u1", "1", "alice", "token"))
     assert getattr(exc_info.value, "status_code", None) == 503
-    assert exc_info.value.detail["code"] == "oauth_credential_key_unconfigured"
+    assert _error_detail(exc_info.value)["code"] == "oauth_credential_key_unconfigured"
 
 
 def test_gitlab_oauth_login_link_conflict_unbind_and_token_rotation(tmp_path: Path) -> None:
@@ -729,7 +748,9 @@ def test_third_party_cdn_submission_binding_revoke_and_transfer(tmp_path: Path) 
     admin_session = store.create_session(admin["id"])
 
     with TestClient(app) as client:
-        call = client.portal.call
+        portal = client.portal
+        assert portal is not None
+        call = portal.call
         client.cookies.set(cfg.session_cookie_name, alice_session["token"])
         sub = client.post(
             "/v1/plugins/submissions",
@@ -747,12 +768,15 @@ def test_third_party_cdn_submission_binding_revoke_and_transfer(tmp_path: Path) 
         assert plugin["cdn_enabled"] is True
 
         queued = call(CdnSubscriptions(store).get, plugin["id"])
+        assert queued is not None
         target = queued["source_target"]
         assert target["ref"] == "main" and target["commit_sha"] == commit_sha
         assert target["repo_external_id"] == "303" and "gt-token" not in str(target)
         branch_sha = "b" * 40
         # Process CDN review -> creates source_type='git' artifact pinned to commit_sha
-        processed = call(partial(process_cdn_reviews, app, repository_loader=lambda _: None))
+        processed = call(
+            partial(process_cdn_reviews, app, repository_loader=_unused_repository_loader)
+        )
         assert processed == 1
         sub_row = call(CdnSubscriptions(store).get, plugin["id"])
         assert sub_row is not None
@@ -760,14 +784,16 @@ def test_third_party_cdn_submission_binding_revoke_and_transfer(tmp_path: Path) 
         artifact_id = sub_row["artifact_id"]
         assert artifact_id
         artifact = call(app.state.artifact_runtime.repository.get_artifact, artifact_id)
+        assert artifact is not None
         assert artifact["source_type"] == "git"
         assert artifact["source_commit_sha"] == commit_sha
         snapshot = artifact["submitted_by_snapshot"]["review_snapshot"]
         assert snapshot["source_target"] == target and snapshot["package_version"] == "v1.0.0"
         metadata_version = "v2.0.0"
         call(main_module.refresh_plugin_github_metadata_for_plugin, app, plugin, alice)
-        call(partial(process_cdn_reviews, app, repository_loader=lambda _: None))
+        call(partial(process_cdn_reviews, app, repository_loader=_unused_repository_loader))
         latest = call(CdnSubscriptions(store).get, plugin["id"])
+        assert latest is not None
         assert latest["source_target"]["commit_sha"] == branch_sha
         assert (
             latest["last_error_code"] == "review_version_mismatch" and latest["artifact_id"] is None
@@ -994,7 +1020,9 @@ def test_overseas_media_proxy_for_gitlab_gitea_and_avatars(tmp_path: Path) -> No
     assert me_avatar.headers["cache-control"] == "private, no-store"
 
 
-def test_cdn_admin_whitelist_bypass_and_fail_closed_checks(tmp_path: Path, monkeypatch) -> None:
+def test_cdn_admin_whitelist_bypass_and_fail_closed_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from types import SimpleNamespace
 
     from app.artifacts import publication_authorization
@@ -1098,7 +1126,9 @@ def test_cdn_admin_whitelist_bypass_and_fail_closed_checks(tmp_path: Path, monke
     normal_session = store.create_session(normal_user["id"])
 
     with TestClient(app) as client:
-        call = client.portal.call
+        portal = client.portal
+        assert portal is not None
+        call = portal.call
         # 1. Normal user cannot request cdn_whitelist
         client.cookies.set(cfg.session_cookie_name, normal_session["token"])
         forbidden = client.post(
@@ -1135,10 +1165,13 @@ def test_cdn_admin_whitelist_bypass_and_fail_closed_checks(tmp_path: Path, monke
         assert plugin["cdn_whitelist"] is True
 
         # A CDN update queues one publish job without releasing the quarantine object.
-        processed = call(partial(process_cdn_reviews, app, repository_loader=lambda _: None))
+        processed = call(
+            partial(process_cdn_reviews, app, repository_loader=_unused_repository_loader)
+        )
         assert processed == 1
         sub_row = call(CdnSubscriptions(store).get, plugin["id"])
-        assert sub_row is not None and sub_row["state"] == "submitted"
+        assert sub_row is not None
+        assert sub_row["state"] == "submitted"
         artifact_id = sub_row["artifact_id"]
 
         runtime = app.state.artifact_runtime
@@ -1155,7 +1188,7 @@ def test_cdn_admin_whitelist_bypass_and_fail_closed_checks(tmp_path: Path, monke
 
         download = runtime.storage.download_quarantine
 
-        async def download_once(key, path):
+        async def download_once(key: str, path: Path) -> StoredObject:
             stored = await download(key, path)
             await runtime.storage.delete_quarantine(key)
             return stored
@@ -1195,12 +1228,14 @@ def test_cdn_admin_whitelist_bypass_and_fail_closed_checks(tmp_path: Path, monke
         )
         assert resubmitted.status_code == 201 and resubmitted.json()["cdn_whitelist"] is True
         before_registration = call(CdnSubscriptions(store).get, plugin["id"])
+        assert before_registration is not None
         registered = client.post(
             "/v1/plugins/registrations",
             json={key: plugin[key] for key in ("name", "desc", "repo", "author")},
         )
         assert registered.status_code == 200
         persisted = call(CdnSubscriptions(store).get, plugin["id"])
+        assert persisted is not None
         assert persisted["authorization"] == before_registration["authorization"]
 
         store.update_plugin_metadata(plugin["id"], {"repo_external_id": ""})
@@ -1252,7 +1287,9 @@ def test_cdn_admin_whitelist_bypass_and_fail_closed_checks(tmp_path: Path, monke
         (manual_decision,) = call(repo.list_review_decisions, manual_id)
         assert manual_decision["metadata"]["repo_external_id"] == "909"
         assert manual_decision["metadata"]["repo_owner_id"] == "99"
-        assert store.get_plugin(plugin["id"])["repo_external_id"] == ""
+        plugin_after_manual = store.get_plugin(plugin["id"])
+        assert plugin_after_manual is not None
+        assert plugin_after_manual["repo_external_id"] == ""
 
         store.update_plugin_metadata(plugin["id"], {"repo_external_id": "910"})
         denied = client.post(
@@ -1419,7 +1456,7 @@ def test_credential_key_mismatch_preserves_row_and_returns_503() -> None:
             )
         )
     assert exc_info.value.status_code == 503
-    assert exc_info.value.detail["code"] == "oauth_credential_decrypt_failed"
+    assert _error_detail(exc_info.value)["code"] == "oauth_credential_decrypt_failed"
     assert store.get_oauth_credential(ref) is not None
 
     recovered = asyncio.run(
@@ -1481,7 +1518,9 @@ def test_concurrent_token_refresh_serializes_rotation(tmp_path: Path) -> None:
 
     adapter = _adapter_for("gitlab", cfg, token_handler)
 
-    async def _run_concurrent() -> tuple[tuple[dict, OAuthTokenSet], tuple[dict, OAuthTokenSet]]:
+    async def _run_concurrent() -> tuple[
+        tuple[Mapping[str, object], OAuthTokenSet], tuple[Mapping[str, object], OAuthTokenSet]
+    ]:
         return await asyncio.gather(
             ensure_valid_provider_token(store, cfg, user, "gitlab", adapter=adapter),
             ensure_valid_provider_token(store, cfg, user, "gitlab", adapter=adapter),
@@ -1521,11 +1560,10 @@ def test_user_merge_rebinds_credentials_and_atomic_revoke(tmp_path: Path) -> Non
     )
 
     app = main_module.create_app(settings=cfg, store=store)
-    from types import SimpleNamespace
 
     asyncio.run(
         main_module.transfer_user_owned_records(
-            SimpleNamespace(app=app),  # type: ignore[arg-type]
+            Request({"type": "http", "app": app}),
             source_user["id"],
             target_admin["id"],
         )
@@ -1570,23 +1608,49 @@ def test_overlapping_oauth_callbacks_clean_up_orphans(tmp_path: Path) -> None:
     orig_upsert = store.upsert_oauth_identity
     calls = {"get": 0}
 
-    def racing_get(provider: str, instance_url: str, provider_user_id: str):
+    def racing_get(
+        provider: str, instance_url: str, provider_user_id: str
+    ) -> Mapping[str, object] | None:
         calls["get"] += 1
         if calls["get"] == 1:
             return None
         return orig_get(provider, instance_url, provider_user_id)
 
-    def racing_upsert(user_id: str, **kwargs):
-        orig_upsert(winner["id"], **kwargs)
+    def racing_upsert(
+        user_id: str,
+        *,
+        provider: str,
+        instance_url: str,
+        provider_user_id: str,
+        provider_login: str,
+        provider_email: str = "",
+        avatar_url: str = "",
+        scopes: str = "",
+        credential_ref: str = "",
+        expires_at: str | None = None,
+    ) -> NoReturn:
+        orig_upsert(
+            winner["id"],
+            provider=provider,
+            instance_url=instance_url,
+            provider_user_id=provider_user_id,
+            provider_login=provider_login,
+            provider_email=provider_email,
+            avatar_url=avatar_url,
+            scopes=scopes,
+            credential_ref=credential_ref,
+            expires_at=expires_at,
+        )
         raise RuntimeError("duplicate provider identity")
 
-    store.get_oauth_identity_by_provider_user = racing_get  # type: ignore[method-assign]
-    store.upsert_oauth_identity = racing_upsert  # type: ignore[method-assign]
-
-    client = TestClient(app, follow_redirects=False)
-    client.cookies.set("astrbot_market_oauth_state_gitea", "state-race")
-    res = client.get("/v1/auth/oauth/gitea/callback?code=abc&state=state-race")
-    assert res.status_code == 302
+    with (
+        patch.object(store, "get_oauth_identity_by_provider_user", new=racing_get),
+        patch.object(store, "upsert_oauth_identity", new=racing_upsert),
+    ):
+        client = TestClient(app, follow_redirects=False)
+        client.cookies.set("astrbot_market_oauth_state_gitea", "state-race")
+        res = client.get("/v1/auth/oauth/gitea/callback?code=abc&state=state-race")
+        assert res.status_code == 302
     assert len(store.state["users"]) == 1
     assert store.state["users"][0]["id"] == winner["id"]
     assert store.state["oauthCredentials"] == {}
@@ -1678,7 +1742,9 @@ def test_mixed_case_repo_publication_and_repo_change_clears_stale_id(tmp_path: P
     session = store.create_session(dev["id"])
 
     with TestClient(app) as client:
-        call = client.portal.call
+        portal = client.portal
+        assert portal is not None
+        call = portal.call
         client.cookies.set(cfg.session_cookie_name, session["token"])
         created = client.post(
             "/v1/plugins/submissions",
@@ -1698,10 +1764,13 @@ def test_mixed_case_repo_publication_and_repo_change_clears_stale_id(tmp_path: P
         assert plugin["repo"] == "https://gitea.com/MyTeam/astrbot_plugin_Mixed"
         assert plugin["repo_external_id"] == "5150"
 
-        processed = call(partial(process_cdn_reviews, app, repository_loader=lambda _: None))
+        processed = call(
+            partial(process_cdn_reviews, app, repository_loader=_unused_repository_loader)
+        )
         assert processed == 1
         sub_row = call(CdnSubscriptions(store).get, plugin["id"])
-        assert sub_row is not None and sub_row["artifact_id"]
+        assert sub_row is not None
+        assert sub_row["artifact_id"]
         artifact_id = sub_row["artifact_id"]
 
         runner = app.state.artifact_runtime.job_runner
@@ -1721,10 +1790,9 @@ def test_mixed_case_repo_publication_and_repo_change_clears_stale_id(tmp_path: P
 
         # Publication access revalidation must accept mixed-case plugin['repo'] vs lowercased source_repo
         from app.github_authorization import verify_publication_access
-        from types import SimpleNamespace
 
-        fake_req = SimpleNamespace(app=app)
-        verified = call(verify_publication_access, fake_req, artifact_id)  # type: ignore[arg-type]
+        request = Request({"type": "http", "app": app})
+        verified = call(verify_publication_access, request, artifact_id)
         assert verified["artifact_id"] == artifact_id
         assert verified["repo"] == "https://gitea.com/MyTeam/astrbot_plugin_Mixed"
 
