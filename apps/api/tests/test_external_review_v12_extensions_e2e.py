@@ -13,13 +13,22 @@ from typing import Any
 
 import httpx
 import pytest
-from pydantic import TypeAdapter
 
 from app.artifacts.external_review_contract import (
+    ArchiveVerifyCheck,
     CheckResult,
+    DecisionModelCheck,
+    EgressObservationCheck,
+    OcrDeepReviewCheck,
+    OsvDependencyCheck,
+    PyrightTypecheckCheck,
     ReviewReport,
     ReviewRequest,
     ReviewerHeartbeat,
+    RuntimeCheck,
+    StaticAstGraphCheck,
+    TriageSmallLlmCheck,
+    YaraOfflineCheck,
 )
 from app.artifacts.policy import parse_review_policy
 from app.artifacts.policy_service import check_external_reviewer_readiness
@@ -159,6 +168,35 @@ def _report_with_pyright_and_osv(
     return ReviewReport.model_validate(data)
 
 
+def _parse_check_results(items: list[dict[str, Any]]) -> list[CheckResult]:
+    parsed: list[CheckResult] = []
+    for item in items:
+        check_id = item.get("id")
+        if check_id == "archive_verify":
+            parsed.append(ArchiveVerifyCheck.model_validate(item))
+        elif check_id == "static_ast_graph":
+            parsed.append(StaticAstGraphCheck.model_validate(item))
+        elif check_id == "yara_offline":
+            parsed.append(YaraOfflineCheck.model_validate(item))
+        elif check_id == "runtime":
+            parsed.append(RuntimeCheck.model_validate(item))
+        elif check_id == "osv_dependency":
+            parsed.append(OsvDependencyCheck.model_validate(item))
+        elif check_id == "egress_observation":
+            parsed.append(EgressObservationCheck.model_validate(item))
+        elif check_id == "decision_model":
+            parsed.append(DecisionModelCheck.model_validate(item))
+        elif check_id == "triage_small_llm":
+            parsed.append(TriageSmallLlmCheck.model_validate(item))
+        elif check_id == "ocr_deep_review":
+            parsed.append(OcrDeepReviewCheck.model_validate(item))
+        elif check_id == "pyright_typecheck":
+            parsed.append(PyrightTypecheckCheck.model_validate(item))
+        else:
+            raise AssertionError(f"Unknown check id: {check_id!r}")
+    return parsed
+
+
 def _queue_timeout_report(
     wire: ReviewRequest,
     *,
@@ -220,8 +258,8 @@ def _queue_timeout_report(
     data["findings"] = []
     data["recommendation"] = "manual_review"
     data["summary"] = "Reviewer queue deadline elapsed before the request dequeued."
-    adapter = TypeAdapter(CheckResult)
-    parsed_checks = [adapter.validate_python(item) for item in checks]
+    parsed_checks = _parse_check_results(checks)
+    assert base.coverage is not None
     data["coverage"] = _build_coverage(base.coverage.required_checks, parsed_checks).model_dump(
         mode="json"
     )
@@ -1022,6 +1060,7 @@ def test_e2e_started_queue_timeout_failed_runtime_persists_started_at_and_auto_r
                 "SELECT count(*) FROM external_review_reports WHERE request_id = $1",
                 req_id,
             )
+            assert report_count is not None
             assert int(report_count) == 0
 
             state = h.peer.get_request_state(req_id)
@@ -1079,8 +1118,9 @@ def test_e2e_started_queue_timeout_failed_runtime_persists_started_at_and_auto_r
                     failed_runtime = True
                 checks.append(item)
             assert failed_runtime
-            adapter = TypeAdapter(CheckResult)
-            parsed_checks = [adapter.validate_python(item) for item in checks]
+            parsed_checks = _parse_check_results(checks)
+            coverage = base.coverage
+            assert coverage is not None
             data.update(
                 {
                     "status": "failed",
@@ -1089,9 +1129,9 @@ def test_e2e_started_queue_timeout_failed_runtime_persists_started_at_and_auto_r
                     "completed_at": completed_at.isoformat(),
                     "source_verification": {"scope": "unverified"},
                     "checks": checks,
-                    "coverage": _build_coverage(
-                        base.coverage.required_checks, parsed_checks
-                    ).model_dump(mode="json"),
+                    "coverage": _build_coverage(coverage.required_checks, parsed_checks).model_dump(
+                        mode="json"
+                    ),
                     "findings": [],
                     "recommendation": "manual_review",
                     "summary": "Runtime failed after start; queue deadline also elapsed.",
@@ -1692,7 +1732,14 @@ def test_e2e_p2_legacy_osv_attribution_omitted_on_http_and_postgres(
             sql_cov_raw = await h.admin_conn.fetchval(
                 "SELECT coverage FROM review_runs WHERE id = $1", dep_row["id"]
             )
-            sql_cov = json.loads(sql_cov_raw) if isinstance(sql_cov_raw, str) else dict(sql_cov_raw)
+            if isinstance(sql_cov_raw, dict):
+                sql_cov = sql_cov_raw
+            elif isinstance(sql_cov_raw, str):
+                sql_cov = json.loads(sql_cov_raw.encode("utf-8"))
+            elif isinstance(sql_cov_raw, (bytes, bytearray, memoryview)):
+                sql_cov = json.loads(bytes(sql_cov_raw))
+            else:
+                raise AssertionError("coverage payload must be a JSON object or bytes")
             assert not (set(sql_cov) & set(keys))
 
             async with httpx.AsyncClient(

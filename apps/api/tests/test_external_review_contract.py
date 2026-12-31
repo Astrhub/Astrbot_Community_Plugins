@@ -48,7 +48,9 @@ def _load_builder() -> Any:
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
+    loader = spec.loader
+    assert loader is not None
+    loader.exec_module(module)
     return module
 
 
@@ -58,7 +60,10 @@ def _read_json(relative: str) -> Any:
 
 def _key_ring(vectors: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     ring: dict[str, dict[str, Any]] = {}
-    for name, sender in vectors["senders"].items():
+    senders = vectors["senders"]
+    if not isinstance(senders, Mapping):
+        raise AssertionError("signing vectors must contain a sender mapping")
+    for name, sender in senders.items():
         key = Ed25519PrivateKey.from_private_bytes(
             bytes.fromhex(vectors["keys"][name]["seed_hex"])
         ).public_key()
@@ -402,6 +407,7 @@ def test_optional_pyright_allows_any_status_without_breaking_completed_report(
 
     model = contract.ReviewReport.model_validate(report)
     assert model.status is contract.ReportStatus.COMPLETED
+    assert model.coverage is not None
     assert model.coverage.complete is True
 
 
@@ -949,7 +955,9 @@ def test_official_queue_timeout_sample_uses_skipped_runtime_network() -> None:
     payload = _read_json("examples/review-report-failed-queue-timeout.json")
     report = contract.ReviewReport.model_validate(payload)
     assert report.started_at is None
-    runtime_checks = [check for check in report.checks if check.id is contract.CheckId.RUNTIME]
+    checks = report.checks
+    assert checks is not None
+    runtime_checks = [check for check in checks if check.id is contract.CheckId.RUNTIME]
     assert runtime_checks
     for check in runtime_checks:
         assert check.evidence.network == "skipped"

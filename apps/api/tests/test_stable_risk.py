@@ -5,6 +5,7 @@ import hashlib
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -56,7 +57,9 @@ def test_llm_only_and_same_path_different_sha_do_not_revoke_stable(tmp_path: Pat
                     confirm_affects_current_release=False,
                     idempotency_key=f"stable-risk-{marker}",
                 )
-            errors.append(caught.value.code)
+            caught_error = caught.value
+            assert caught_error is not None
+            errors.append(caught_error.code)
         stable = await fixture.repository.get_artifact(fixture.stable["id"])
         plugin = fixture.store.get_plugin(fixture.plugin["id"])
         return (
@@ -102,6 +105,8 @@ def test_path_sha_correlation_unlists_before_revoke_and_is_idempotent(tmp_path: 
             await fixture.service.request_revoke(
                 **{**request, "reason": "Changed reason under the same key"}
             )
+        conflict_error = conflict.value
+        assert conflict_error is not None
         stable = await fixture.repository.get_artifact(fixture.stable["id"])
         plugin = fixture.store.get_plugin(fixture.plugin["id"])
         assert stable is not None and plugin is not None
@@ -117,7 +122,7 @@ def test_path_sha_correlation_unlists_before_revoke_and_is_idempotent(tmp_path: 
             ),
             len([item for item in fixture.repository.jobs.values() if item["type"] == "revoke"]),
             f"{stable['publication_status']}:{plugin['status']}:{stable['published_key']}",
-            conflict.value.code,
+            conflict_error.code,
         )
 
     first, repeated, decisions, jobs, state, conflict_code = asyncio.run(scenario())
@@ -264,7 +269,9 @@ def test_admin_confirmation_requires_reason_and_fingerprint_versions_must_match(
                     confirm_affects_current_release=confirm,
                     idempotency_key=f"stable-risk-{marker}",
                 )
-            errors.append(caught.value.code)
+            caught_error = caught.value
+            assert caught_error is not None
+            errors.append(caught_error.code)
         return errors
 
     assert asyncio.run(scenario()) == [
@@ -310,6 +317,8 @@ def test_stable_risk_side_effects_roll_back_on_notification_conflict(tmp_path: P
                 confirm_affects_current_release=False,
                 idempotency_key=request_key,
             )
+        caught_error = caught.value
+        assert caught_error is not None
         stable = await fixture.repository.get_artifact(fixture.stable["id"])
         updated = await fixture.repository.get_review_finding(
             fixture.candidate["id"], finding["id"]
@@ -317,7 +326,7 @@ def test_stable_risk_side_effects_roll_back_on_notification_conflict(tmp_path: P
         plugin = fixture.store.get_plugin(fixture.plugin["id"])
         assert stable and updated and plugin
         return (
-            caught.value.code,
+            caught_error.code,
             str(stable["publication_status"]),
             str(plugin["status"]),
             int(updated["version"]),
@@ -356,17 +365,23 @@ def test_stable_risk_rejects_finding_snapshot_drift_before_transaction(tmp_path:
             stored["file_sha256"] = "b" * 64
             return await original_revoke(*args, **kwargs)
 
-        fixture.repository.request_revoke_artifact = drift_then_revoke  # type: ignore[method-assign]
-        with pytest.raises(StableRiskError) as caught:
-            await fixture.service.request_revoke(
-                candidate_artifact_id=fixture.candidate["id"],
-                finding_id=finding["id"],
-                actor=_admin(),
-                expected_version=1,
-                reason="Confirmed shared vulnerable file",
-                confirm_affects_current_release=False,
-                idempotency_key="snapshot-drift",
-            )
+        with patch.object(
+            fixture.repository,
+            "request_revoke_artifact",
+            new=drift_then_revoke,
+        ):
+            with pytest.raises(StableRiskError) as caught:
+                await fixture.service.request_revoke(
+                    candidate_artifact_id=fixture.candidate["id"],
+                    finding_id=finding["id"],
+                    actor=_admin(),
+                    expected_version=1,
+                    reason="Confirmed shared vulnerable file",
+                    confirm_affects_current_release=False,
+                    idempotency_key="snapshot-drift",
+                )
+        caught_error = caught.value
+        assert caught_error is not None
         stable = await fixture.repository.get_artifact(fixture.stable["id"])
         updated = await fixture.repository.get_review_finding(
             fixture.candidate["id"], finding["id"]
@@ -374,7 +389,7 @@ def test_stable_risk_rejects_finding_snapshot_drift_before_transaction(tmp_path:
         plugin = fixture.store.get_plugin(fixture.plugin["id"])
         assert stable and updated and plugin
         return (
-            caught.value.code,
+            caught_error.code,
             str(stable["publication_status"]),
             str(plugin["status"]),
             int(updated["version"]),
@@ -428,6 +443,8 @@ def test_stable_risk_route_hides_feed_handles_failure_and_notifies_admins(
     store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.0.0"})
     app = create_app(settings=settings, store=store)
     with TestClient(app) as client:
+        portal = client.portal
+        assert portal is not None
         repository = app.state.artifact_runtime.repository
         storage = app.state.artifact_runtime.storage
 
@@ -491,7 +508,7 @@ def test_stable_risk_route_hides_feed_handles_failure_and_notifies_admins(
             )[0]
             return stable, candidate, finding
 
-        stable, candidate, finding = client.portal.call(seed)
+        stable, candidate, finding = portal.call(seed)
         path = f"/v1/admin/artifacts/{candidate['id']}/findings/{finding['id']}/stable-risk"
         payload = {
             "expected_version": 1,
@@ -513,7 +530,7 @@ def test_stable_risk_route_hides_feed_handles_failure_and_notifies_admins(
         assert response.json()["correlation"]["kind"] == "path_sha"
         plugin_key = f"{plugin['author']}/{plugin['name']}"
         assert plugin_key not in client.get("/plugins.json").json()
-        stored_stable = client.portal.call(repository.get_artifact, stable["id"])
+        stored_stable = portal.call(repository.get_artifact, stable["id"])
         assert stored_stable and stored_stable["publication_status"] == "revoking"
         assert stored_stable["published_key"]
 
@@ -525,8 +542,8 @@ def test_stable_risk_route_hides_feed_handles_failure_and_notifies_admins(
             raise RuntimeError("origin unavailable")
 
         storage.revoke_published = fail_revoke
-        client.portal.call(app.state.artifact_runtime.job_runner.run_once)
-        failed = client.portal.call(repository.get_artifact, stable["id"])
+        portal.call(app.state.artifact_runtime.job_runner.run_once)
+        failed = portal.call(repository.get_artifact, stable["id"])
         assert failed and failed["publication_status"] == "revoke_failed"
         assert plugin_key not in client.get("/plugins.json").json()
         storage.revoke_published = original_revoke

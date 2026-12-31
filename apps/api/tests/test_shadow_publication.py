@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -25,8 +26,10 @@ pytestmark = pytest.mark.unit
 
 
 @pytest.mark.parametrize("already_dispatched", [False, True])
-def test_manual_publish_and_routing_are_isolated_from_shadow_runtime(tmp_path, already_dispatched):
-    async def scenario():
+def test_manual_publish_and_routing_are_isolated_from_shadow_runtime(
+    tmp_path: Path, already_dispatched: bool
+) -> None:
+    async def scenario() -> None:
         repo, owner, plugin = make_repository()
         storage = LocalArtifactStorage(tmp_path, "https://cdn.example.test")
         config = MetadataRuntimePolicy(mode="shadow", astrbot="4.30.3", python="3.12")
@@ -121,13 +124,19 @@ def test_manual_publish_and_routing_are_isolated_from_shadow_runtime(tmp_path, a
                 fields={"phase": "queued", "queued_at": datetime.now(UTC)},
             )
 
-        args = dict(
-            actor={"id": "admin", "role": "admin"},
-            reason="人工核对",
-            archive_sha256=stored.sha256,
-            confirmed=True,
+        actor = {"id": "admin", "role": "admin"}
+        reason = "人工核对"
+        archive_sha256 = stored.sha256
+        confirmed = True
+        await repo.review_action(
+            aid,
+            action="manual_approve",
+            idempotency_key="approve",
+            actor=actor,
+            reason=reason,
+            archive_sha256=archive_sha256,
+            confirmed=confirmed,
         )
-        await repo.review_action(aid, action="manual_approve", idempotency_key="approve", **args)
         closed_req = await repo.get_external_review_request(req_row["request_id"])
         assert closed_req is not None and closed_req["request_state"] == "terminal"
         jobs = await repo.claim_jobs("worker", 10, 60)
@@ -135,7 +144,9 @@ def test_manual_publish_and_routing_are_isolated_from_shadow_runtime(tmp_path, a
         published = await repo.get_artifact(aid)
         assert published is not None
         assert published["publication_status"] == "published"
-        assert (await storage.stat_published(published["published_key"])).sha256 == stored.sha256
+        published_object = await storage.stat_published(published["published_key"])
+        assert published_object is not None
+        assert published_object.sha256 == stored.sha256
         before = (
             await repo.list_review_decisions(aid),
             list(repo.outbox),
@@ -355,6 +366,8 @@ def test_manual_publish_and_routing_are_isolated_from_shadow_runtime(tmp_path, a
             list(repo.outbox),
             after["review_coverage"],
         )
-        assert (await storage.stat_published(after["published_key"])).sha256 == stored.sha256
+        after_object = await storage.stat_published(after["published_key"])
+        assert after_object is not None
+        assert after_object.sha256 == stored.sha256
 
     asyncio.run(scenario())

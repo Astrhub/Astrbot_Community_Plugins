@@ -471,7 +471,12 @@ class LocalExternalReviewPeer:
             state.latest_report = parsed
             state.latest_report_bytes = raw_bytes
             if parsed.status in TERMINAL_REPORT_STATUSES:
-                state.phase = parsed.status.value  # type: ignore[assignment]
+                terminal_phases: dict[ReportStatus, Literal["completed", "degraded", "failed"]] = {
+                    ReportStatus.COMPLETED: "completed",
+                    ReportStatus.DEGRADED: "degraded",
+                    ReportStatus.FAILED: "failed",
+                }
+                state.phase = terminal_phases[parsed.status]
                 state.queue_position = None
                 self._release_slot_locked(request_id)
             elif parsed.progress is not None:
@@ -1212,6 +1217,10 @@ class LocalExternalReviewPeer:
         return self.market_base_url
 
 
+def _meta(**entries: Any) -> Meta:
+    return Meta.model_validate(entries)
+
+
 def build_progress_report(
     *,
     request: ReviewRequest | Mapping[str, Any] | None = None,
@@ -1424,7 +1433,7 @@ def build_outcome_report(
 
     elif scenario == "py006_confirmed":
         static_finding_count = 1
-        static_meta = Meta(flow_confirmed=True, dataflow_proof="response_body_to_exec")
+        static_meta = _meta(flow_confirmed=True, dataflow_proof="response_body_to_exec")
         findings.append(
             ReportFinding(
                 check_id=CheckId.STATIC_AST_GRAPH,
@@ -1450,7 +1459,7 @@ def build_outcome_report(
 
     elif scenario == "py006_cooccurrence":
         static_finding_count = 1
-        static_meta = Meta(flow_confirmed=False)
+        static_meta = _meta(flow_confirmed=False)
         findings.append(
             ReportFinding(
                 check_id=CheckId.STATIC_AST_GRAPH,
@@ -1655,7 +1664,7 @@ def build_outcome_report(
                 reason=rt_reason,
                 target=target,
                 evidence=RuntimeEvidence(
-                    meta=Meta(worker="sandbox-a"),
+                    meta=_meta(worker="sandbox-a"),
                     astrbot_version=target.astrbot,
                     python_version=target.python,
                     resolved_python_version=f"{target.python}.3",
@@ -1750,7 +1759,7 @@ def build_outcome_report(
             version="triage-v2",
             reason="",
             evidence=TriageSmallLlmEvidence(
-                meta=Meta(confidence=triage_confidence, suspicious=triage_suspicious),
+                meta=_meta(confidence=triage_confidence, suspicious=triage_suspicious),
                 model="small-review-model",
                 prompt_version="triage-prompt-v2",
                 deterministic=False,
@@ -2181,7 +2190,7 @@ def _default_engine() -> Engine:
     return Engine(
         name="astrbot-external-reviewer",
         version="1.2.0",
-        snapshot=EngineSnapshot(meta=Meta(image="reviewer-1.2.0")),
+        snapshot=EngineSnapshot(meta=_meta(image="reviewer-1.2.0")),
     )
 
 

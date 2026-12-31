@@ -6,6 +6,8 @@ import io
 import logging
 import zipfile
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock
 
 import httpx
@@ -49,7 +51,7 @@ INDEX = ReleaseIndex(
 )
 
 
-def _runtime_policy_payload(*, targets: list[dict[str, str]] | None = None) -> dict:
+def _runtime_policy_payload(*, targets: list[dict[str, str]] | None = None) -> dict[str, Any]:
     return {
         "schema_version": "1",
         "required_stages": ["static", "diff", "archive_verify", "runtime", "dependency"],
@@ -90,7 +92,9 @@ def _runtime_policy_payload(*, targets: list[dict[str, str]] | None = None) -> d
         ("https://example.invalid", "", "", "invalid_astrbot_specifier"),
     ],
 )
-def test_published_minimum_or_satisfying_baseline(constraint, version, reason, error):
+def test_published_minimum_or_satisfying_baseline(
+    constraint: Any, version: str, reason: str, error: str
+) -> None:
     snapshot = select_runtime(CONFIG, {"astrbot_version": constraint}, DIGEST, INDEX)
     assert (snapshot["astrbot"], snapshot["reason"], snapshot["error"]) == (version, reason, error)
     assert snapshot["constraint"] == constraint
@@ -100,7 +104,7 @@ def test_published_minimum_or_satisfying_baseline(constraint, version, reason, e
         assert snapshot["target"]["astrbot_commit"] == "5d10e0d428b41308cc63215db00359c61ee17195"
 
 
-def test_unavailable_lowest_is_not_replaced_by_a_supported_release():
+def test_unavailable_lowest_is_not_replaced_by_a_supported_release() -> None:
     index = ReleaseIndex((Version("4.0.post1"), Version("4.16.0")), "1", "a" * 64)
     selected = select_runtime(CONFIG, {"astrbot_version": ">=4"}, "unavailable", index)
     assert selected["astrbot"] == "4.0.post1" and selected["error"] == "unsupported_runtime_target"
@@ -119,10 +123,12 @@ def test_unavailable_lowest_is_not_replaced_by_a_supported_release():
     assert select_runtime(CONFIG, {}, DIGEST, empty)["error"] == "no_stable_release"
 
 
-def test_pypi_directory_coalesces_requests_and_filters_files(monkeypatch):
-    requests = []
+def test_pypi_directory_coalesces_requests_and_filters_files(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests: list[httpx.Request] = []
 
-    def reply(request):
+    def reply(request: httpx.Request) -> httpx.Response:
         requests.append(request)
         return httpx.Response(
             200,
@@ -140,23 +146,27 @@ def test_pypi_directory_coalesces_requests_and_filters_files(monkeypatch):
 
     mock_http(monkeypatch, metadata_runtime, reply)
 
-    async def scenario():
+    async def scenario() -> list[ReleaseIndex | None]:
         directory = ReleaseDirectory()
         return await asyncio.gather(*(directory.get() for _ in range(10)))
 
     indices = asyncio.run(scenario())
+    release_indices = [index for index in indices if index is not None]
+    assert len(release_indices) == 10
     assert len(requests) == 1 and str(requests[0].url) == INDEX_URL
     assert requests[0].headers["Accept"] == "application/vnd.pypi.simple.v1+json"
-    assert all(index.versions == (Version("4.16.0"),) and index.serial == "91" for index in indices)
+    assert all(
+        index.versions == (Version("4.16.0"),) and index.serial == "91" for index in release_indices
+    )
 
 
 @pytest.mark.parametrize(
     ("mode", "plugin_changed"), [("shadow", False), ("minimum", False), ("minimum", True)]
 )
 def test_zip_snapshot_drives_external_dispatch_materialization_and_route(
-    tmp_path, mode, plugin_changed
-):
-    async def scenario():
+    tmp_path: Path, mode: str, plugin_changed: bool
+) -> None:
+    async def scenario() -> None:
         store = InMemoryMarketStore()
         owner = store.upsert_github_user({"id": "u-1", "login": "alice", "name": "Alice"})
         plugin = store.register_plugin(
@@ -171,7 +181,9 @@ def test_zip_snapshot_drives_external_dispatch_materialization_and_route(
                 "category": "other",
             },
         )
-        plugin = store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.2.3"})
+        updated_plugin = store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.2.3"})
+        assert updated_plugin is not None
+        plugin = updated_plugin
         repo = InMemoryArtifactRepository(store=store)
         storage = LocalArtifactStorage(tmp_path, "https://cdn.example.test")
         policy_data = _runtime_policy_payload(targets=[{"astrbot": "4.16.0", "python": "3.12"}])
@@ -216,10 +228,10 @@ def test_zip_snapshot_drives_external_dispatch_materialization_and_route(
             }
         )
 
-        def ctx(job):
+        def ctx(job: dict[str, Any], artifact_record: dict[str, Any]) -> StageContext:
             return StageContext.create(
                 job=job,
-                artifact=artifact,
+                artifact=artifact_record,
                 policy=policy,
                 repository=repo,
                 storage=storage,
@@ -238,9 +250,13 @@ def test_zip_snapshot_drives_external_dispatch_materialization_and_route(
         )
         runtime = build_artifact_runtime(settings, store)
         await runtime.start(store)
-        precheck = runtime.job_runner._review_stages["precheck"]
+        job_runner = runtime.job_runner
+        assert job_runner is not None
+        precheck = job_runner._review_stages["precheck"]
         precheck.directory.get = AsyncMock(return_value=INDEX)
-        pre = await precheck.execute(ctx({"id": "pre", "type": "precheck", "attempts": 1}))
+        pre = await precheck.execute(
+            ctx({"id": "pre", "type": "precheck", "attempts": 1}, artifact)
+        )
         assert pre.kind.value == "completed"
         artifact = await repo.get_artifact(artifact["id"])
         assert artifact is not None
@@ -274,7 +290,8 @@ def test_zip_snapshot_drives_external_dispatch_materialization_and_route(
                     "policy_version_id": policy["id"],
                     "payload": {"stage": "diff", "tool_version": DIFF_TOOL_VERSION},
                     "attempts": 1,
-                }
+                },
+                artifact,
             )
         )
         assert diff_outcome.kind.value == "completed"
@@ -294,8 +311,8 @@ def test_zip_snapshot_drives_external_dispatch_materialization_and_route(
 
         now = datetime.now(UTC)
         sbom_sha = "f" * 64
-        targets_payload: list[dict] = []
-        checks_payload: list[dict] = [
+        targets_payload: list[dict[str, Any]] = []
+        checks_payload: list[dict[str, Any]] = [
             {
                 "id": "archive_verify",
                 "status": "completed",
@@ -338,7 +355,7 @@ def test_zip_snapshot_drives_external_dispatch_materialization_and_route(
                 },
             },
         ]
-        findings_payload: list[dict] = []
+        findings_payload: list[dict[str, Any]] = []
         for target in wire_req.technical_context.runtime_targets:
             target_dict = target.model_dump(mode="json")
             if target.role == "shadow":
@@ -600,7 +617,9 @@ def test_zip_snapshot_drives_external_dispatch_materialization_and_route(
 
 
 @pytest.mark.parametrize("independent", [False, True])
-def test_fail_closed_accounts_for_causal_skips_without_suppressing_independent_risk(independent):
+def test_fail_closed_accounts_for_causal_skips_without_suppressing_independent_risk(
+    independent: bool,
+) -> None:
     from test_artifact_routing import _artifact, _runs
 
     data = _runtime_policy_payload()
@@ -673,7 +692,7 @@ def test_fail_closed_accounts_for_causal_skips_without_suppressing_independent_r
     assert not result.complete
 
 
-def test_runtime_without_snapshot_cannot_approve():
+def test_runtime_without_snapshot_cannot_approve() -> None:
     from test_artifact_routing import _artifact, _runs
 
     data = _runtime_policy_payload()

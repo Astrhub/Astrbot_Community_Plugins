@@ -6,18 +6,30 @@ from typing import Any
 import pytest
 
 from app.artifacts.notifications import ArtifactNotificationDispatcher, _email_evaluation
-from app.config import load_settings
-from test_artifact_notifications import ArtifactRepositoryStub
+from app.config import Settings, load_settings
+from app.artifacts.repository import InMemoryArtifactRepository
 
 pytestmark = pytest.mark.unit
 
 
 @pytest.mark.parametrize("event_type", ["artifact_approved", "artifact_published"])
 def test_approval_email_includes_saved_evaluation_and_current_site_mail_settings(
-    monkeypatch, event_type
-):
-    class Repository(ArtifactRepositoryStub):
-        async def list_review_decisions(self, artifact_id):
+    monkeypatch: pytest.MonkeyPatch, event_type: str
+) -> None:
+    class Repository(InMemoryArtifactRepository):
+        def __init__(self) -> None:
+            super().__init__()
+            self.artifacts["artifact-1"] = {
+                "id": "artifact-1",
+                "plugin_id": "astrbot_plugin_demo",
+                "plugin_name": "Demo Plugin",
+                "version": "v1.2.3",
+            }
+
+        async def get_artifact(self, artifact_id: str) -> dict[str, Any] | None:
+            return self.artifacts.get(artifact_id)
+
+        async def list_review_decisions(self, artifact_id: str) -> list[dict[str, Any]]:
             assert artifact_id == "artifact-1"
             return [
                 {
@@ -37,32 +49,32 @@ def test_approval_email_includes_saved_evaluation_and_current_site_mail_settings
             ]
 
     class Store:
-        options = {
+        options: dict[str, str] = {
             "EMAIL_PROVIDER": "smtp",
             "SMTP_HOST": "smtp.example.test",
             "SMTP_FROM": "market@example.test",
             "WEB_URL": "https://plugins.example.test",
             "DATABASE_URL": "must-not-override-worker",
         }
-        enabled = True
-        notifications = []
+        enabled: bool = True
+        notifications: list[tuple[Any, ...]] = []
 
-        async def list_options(self):
+        async def list_options(self) -> dict[str, str]:
             return dict(self.options)
 
-        def get_user_by_id(self, _):
+        def get_user_by_id(self, _: str) -> dict[str, Any]:
             return {
                 "id": "owner-1",
                 "notification_email": "owner@example.test",
                 "email_notify_plugin_review": self.enabled,
             }
 
-        def create_notification_once(self, *args):
+        def create_notification_once(self, *args: Any) -> None:
             self.notifications.append(args)
 
-    sent = []
+    sent: list[dict[str, Any]] = []
 
-    async def fake_send(settings, **kwargs: Any):
+    async def fake_send(settings: Settings, **kwargs: Any) -> None:
         assert settings.email_provider == "smtp"
         assert settings.smtp_host == "smtp.example.test"
         assert settings.database_url == "postgresql://worker/base"
@@ -92,7 +104,7 @@ def test_approval_email_includes_saved_evaluation_and_current_site_mail_settings
         },
     }
 
-    async def scenario():
+    async def scenario() -> None:
         await dispatcher._deliver(event)
         event["payload"]["suppress_email"] = True
         await dispatcher._deliver(event)
@@ -123,11 +135,11 @@ def test_approval_email_includes_saved_evaluation_and_current_site_mail_settings
         "'api_key': 'hidden'",
     ],
 )
-def test_sensitive_evaluation_is_referred_to_private_workbench(reason):
+def test_sensitive_evaluation_is_referred_to_private_workbench(reason: str) -> None:
     assert _email_evaluation(reason) == "评价含敏感内容，请进入工作台查看完整意见。"
 
 
-def test_evaluation_limits_and_code_redaction():
+def test_evaluation_limits_and_code_redaction() -> None:
     text = _email_evaluation(
         "建议使用独立文件。\n```python\nprivate_code()\n```\n" + "详细建议" * 1000
     )
