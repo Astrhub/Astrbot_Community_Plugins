@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import app.main as main_module
@@ -45,6 +46,12 @@ def make_client(**env_overrides: str) -> TestClient:
     app = main_module.create_app(settings=settings, store=InMemoryMarketStore())
     install_github_access_double(app)
     return TestClient(app)
+
+
+def _app(client: TestClient) -> FastAPI:
+    app = client.app
+    assert isinstance(app, FastAPI)
+    return app
 
 
 def test_plugins_json_follows_astrbot_2026_06_27_schema_and_stable_md5(monkeypatch) -> None:
@@ -249,7 +256,7 @@ def test_plugins_json_follows_astrbot_2026_06_27_schema_and_stable_md5(monkeypat
 def test_github_sync_clears_removed_readme_changelog_logo_and_i18n(monkeypatch) -> None:
     client = make_client()
     login = client.get("/v1/auth/debug-login?login=alice").json()
-    client.app.state.store.update_user_role(login["user"]["id"], Role.ADMIN.value)
+    _app(client).state.store.update_user_role(login["user"]["id"], Role.ADMIN.value)
     has_optional_files = {"enabled": True}
 
     class FakeResponse:
@@ -482,7 +489,7 @@ def test_malformed_https_url_and_non_string_author_are_handled_safely() -> None:
 def test_github_sync_preserves_i18n_on_transient_errors_and_skips_deep_json(monkeypatch) -> None:
     client = make_client()
     login = client.get("/v1/auth/debug-login?login=alice").json()
-    client.app.state.store.update_user_role(login["user"]["id"], Role.ADMIN.value)
+    _app(client).state.store.update_user_role(login["user"]["id"], Role.ADMIN.value)
     mode = {"i18n_dir": "ok", "en_file": "ok", "include_deep": False}
 
     class FakeResponse:
@@ -782,7 +789,7 @@ def test_github_sync_publishes_and_clears_plugin_credits(monkeypatch) -> None:
     still = client.get("/plugins.json").json()["Alice/astrbot_plugin_credits"]
     assert still["contributors"] == restored["contributors"]
 
-    store = client.app.state.store
+    store = _app(client).state.store
     current = store.get_plugin(plugin_id)
     assert current is not None
     existing = datetime.fromisoformat(str(current["github_sync_fetched_at"]).replace("Z", "+00:00"))
@@ -833,8 +840,8 @@ def seed_listed_feed_plugin(
 
 def test_feed_endpoints_skip_ranking_and_preserve_contract(monkeypatch) -> None:
     client = make_client(WEB_URL="https://plugins.example.test")
-    seed_listed_feed_plugin(client.app.state.store, "astrbot_plugin_alpha", "Alice", "1.0.0")
-    seed_listed_feed_plugin(client.app.state.store, "astrbot_plugin_beta", "Bob", "2.0.0")
+    seed_listed_feed_plugin(_app(client).state.store, "astrbot_plugin_alpha", "Alice", "1.0.0")
+    seed_listed_feed_plugin(_app(client).state.store, "astrbot_plugin_beta", "Bob", "2.0.0")
 
     def forbid_ranking(*args, **kwargs):
         raise AssertionError("feed must not compute or sort by default ranking")
@@ -862,7 +869,7 @@ def test_feed_endpoints_skip_ranking_and_preserve_contract(monkeypatch) -> None:
 
 def test_feed_skips_ranking_but_v1_plugins_keeps_default_ranking(monkeypatch) -> None:
     client = make_client()
-    seed_listed_feed_plugin(client.app.state.store, "astrbot_plugin_ranked", "Alice", "1.0.0")
+    seed_listed_feed_plugin(_app(client).state.store, "astrbot_plugin_ranked", "Alice", "1.0.0")
 
     calls: list[int] = []
     real_signals = main_module.load_plugin_ranking_signals
@@ -887,7 +894,7 @@ def test_feed_skips_ranking_but_v1_plugins_keeps_default_ranking(monkeypatch) ->
 
 def test_feed_reflects_direct_store_updates_without_stale_cache() -> None:
     client = make_client()
-    store = client.app.state.store
+    store = _app(client).state.store
     plugin = seed_listed_feed_plugin(store, "astrbot_plugin_fresh", "Alice", "1.0.0")
     plugin_key = "Alice/astrbot_plugin_fresh"
 
