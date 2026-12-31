@@ -978,16 +978,23 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                 {**(metadata or {}), "withdrawn_reason": cancel_code},
             )
 
+        withdrawal_snapshot = (
+            _plugin_unlisted_withdrawal_snapshot(current)
+            if cancel_code == "plugin_unlisted"
+            else None
+        )
         updated = await connection.fetchrow(
             """UPDATE plugin_artifacts
                   SET review_status='withdrawn',
                       download_url=NULL,
                       published_key=NULL,
+                      submitted_by_snapshot=COALESCE($2::jsonb, submitted_by_snapshot),
                       reviewed_at=now(),
                       updated_at=now()
                 WHERE id=$1
             RETURNING *""",
             artifact_id,
+            withdrawal_snapshot,
         )
         await connection.execute(
             """UPDATE artifact_jobs
@@ -1066,7 +1073,10 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                 )
                 if plugin is None:
                     return None
-                if str(plugin["status"]) != "unlisted":
+                plugin_metadata = plugin["metadata"] or {}
+                if str(plugin["status"]) != "unlisted" or not (
+                    isinstance(plugin_metadata, Mapping) and plugin_metadata.get("unlisted_at")
+                ):
                     plugin = await connection.fetchrow(
                         """UPDATE market_plugins
                               SET status='unlisted',
@@ -1089,10 +1099,28 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                         WHERE plugin_id=$1 AND status='pending'""",
                     plugin_id,
                 )
-                for artifact_row in artifact_rows:
+                late_artifact_rows = await connection.fetch(
+                    """SELECT id
+                           FROM plugin_artifacts
+                          WHERE plugin_id=$1
+                            AND review_status = ANY($2::text[])
+                            AND publication_status <> 'published'
+                          ORDER BY id
+                          FOR UPDATE""",
+                    plugin_id,
+                    list(_UNLISTABLE_REVIEW_STATUSES),
+                )
+                artifact_ids = [str(row["id"]) for row in artifact_rows]
+                seen_artifact_ids = set(artifact_ids)
+                for artifact_row in late_artifact_rows:
+                    artifact_id = str(artifact_row["id"])
+                    if artifact_id not in seen_artifact_ids:
+                        artifact_ids.append(artifact_id)
+                        seen_artifact_ids.add(artifact_id)
+                for artifact_id in artifact_ids:
                     await self._withdraw_artifact_in_connection(
                         connection,
-                        str(artifact_row["id"]),
+                        artifact_id,
                         reason="plugin_unlisted",
                     )
                 await connection.execute(
@@ -1174,6 +1202,18 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
         review_claim: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         artifact_id = str(payload.get("id") or new_domain_id("artifact"))
+        plugin = await connection.fetchrow(
+            "SELECT status, metadata FROM market_plugins WHERE id=$1 FOR UPDATE",
+            payload["plugin_id"],
+        )
+        plugin_metadata = plugin["metadata"] if plugin is not None else None
+        if (
+            plugin is not None
+            and str(plugin["status"]) == "unlisted"
+            and isinstance(plugin_metadata, Mapping)
+            and plugin_metadata.get("unlisted_at")
+        ):
+            raise PrecheckError("plugin_unlisted", "插件已下架，不能提交新版本")
         if review_claim:
             await self._lock_review_claim(connection, review_claim, payload)
         if submission_generation is not None and payload.get("supersedes_artifact_id"):
@@ -1189,20 +1229,14 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
         row = await self._insert_artifact(connection, artifact_id, payload)
         created = row is not None
         if row is None:
-            await connection.fetchval(
-                "SELECT id FROM market_plugins WHERE id=$1 FOR UPDATE",
-                payload["plugin_id"],
-            )
             row = await self._submission_duplicate(connection, payload, submission_generation)
-            check_review_reuse(row, payload)
-            plugin_status = await connection.fetchval(
-                "SELECT status FROM market_plugins WHERE id=$1", payload["plugin_id"]
-            )
+            plugin_status = str(plugin["status"]) if plugin is not None else None
             if (
                 str(row["id"]) != artifact_id
                 and submission_generation is not None
                 and row["review_status"] == ReviewStatus.WITHDRAWN.value
                 and plugin_status == "listed"
+                and _same_relist_source(row, payload)
             ):
                 shared_payload = dict(payload)
                 shared_payload.update(
@@ -1217,7 +1251,12 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                     row = await self._submission_duplicate(
                         connection, payload, submission_generation
                     )
-                    check_review_reuse(row, payload)
+                    if row[
+                        "review_status"
+                    ] != ReviewStatus.WITHDRAWN.value or not _same_relist_source(row, payload):
+                        check_review_reuse(row, payload)
+            else:
+                check_review_reuse(row, payload)
         if created and submission_generation is not None:
             artifact = await self._load_artifact(connection, artifact_id, lock=True)
             assert artifact is not None
@@ -1292,16 +1331,43 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
             "submitted_by": payload.get("submitted_by"),
         }
         row = await db.fetchrow(
-            """SELECT a.* FROM plugin_artifacts a WHERE plugin_id=$1 AND archive_sha256=$2 AND (
-                   (archive_root_id IS NULL AND NOT quiet_review_email AND NOT EXISTS (
+            """SELECT a.*,
+                      (
+                          COALESCE(
+                              a.submitted_by_snapshot #>> '{withdrawal,reason}' = 'plugin_unlisted',
+                              false
+                          )
+                          OR EXISTS (
+                              SELECT 1 FROM artifact_jobs j
+                               WHERE j.artifact_id = a.id
+                                 AND j.status = 'cancelled'
+                                 AND j.last_error_code = 'plugin_unlisted'
+                          )
+                          OR EXISTS (
+                              SELECT 1 FROM review_runs r
+                               WHERE r.artifact_id = a.id
+                                 AND r.status = 'cancelled'
+                                 AND r.error_code = 'plugin_unlisted'
+                          )
+                      ) AS _plugin_unlisted_closeout
+                 FROM plugin_artifacts a
+                WHERE plugin_id=$1 AND archive_sha256=$2 AND (
+                   (a.review_status <> 'withdrawn'
+                    AND archive_root_id IS NULL AND NOT quiet_review_email AND NOT EXISTS (
                        SELECT 1 FROM plugin_artifacts b WHERE b.archive_root_id=a.id))
-                   OR (to_jsonb(a) @> $3::jsonb
+                   OR (a.review_status <> 'withdrawn'
+                       AND to_jsonb(a) @> $3::jsonb
                        AND COALESCE(a.submitted_by_snapshot->'github_release','{}'::jsonb)=$4::jsonb
                        AND NOT EXISTS (SELECT 1 FROM unnest($6::text[]) k WHERE
                            a.submitted_by_snapshot->'repository_authorization'->>k
                            IS DISTINCT FROM $5::jsonb->>k)
                        AND (a.submitted_by_snapshot #>> '{review_snapshot,cdn_generation}')::int
-                           IS NOT DISTINCT FROM $7))
+                           IS NOT DISTINCT FROM $7)
+                   OR (
+                       a.review_status = 'withdrawn'
+                       AND $8::boolean
+                       AND $9::boolean
+                   ))
                ORDER BY a.created_at DESC, a.id DESC LIMIT 1""",
             payload["plugin_id"],
             payload["archive_sha256"],
@@ -1319,6 +1385,8 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                 "provider_user_id",
             ],
             generation,
+            generation is not None,
+            _has_review_package_version(payload),
         )
         if row is None:
             raise PrecheckError(
@@ -3949,6 +4017,8 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
                 "created_at": now,
             }
 
+        if cancel_code == "plugin_unlisted":
+            current["submitted_by_snapshot"] = _plugin_unlisted_withdrawal_snapshot(current)
         current.update(
             review_status=ReviewStatus.WITHDRAWN.value,
             download_url=None,
@@ -4018,7 +4088,7 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
             plugin = self.store.get_plugin(plugin_id)
             if plugin is None:
                 return None
-            if plugin.get("status") != "unlisted":
+            if plugin.get("status") != "unlisted" or not plugin.get("unlisted_at"):
                 self.store.unlist_plugin(plugin_id, by_user_id, reason)
             else:
                 self.store._complete_pending_submissions(plugin_id, "unlisted")
@@ -4125,6 +4195,9 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
         submission_generation: int | None = None,
         review_claim: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
+        plugin = self._plugin(str(payload["plugin_id"])) or {}
+        if plugin.get("status") == "unlisted" and plugin.get("unlisted_at"):
+            raise PrecheckError("plugin_unlisted", "插件已下架，不能提交新版本")
         request = None
         if review_claim:
             subscriptions = CdnSubscriptions(self.store)
@@ -4174,12 +4247,23 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
             )
         ]
         for artifact in reversed(matching):
-            check_review_reuse(artifact, payload)
+            if artifact["review_status"] == ReviewStatus.WITHDRAWN.value and (
+                submission_generation is None or not _has_review_package_version(payload)
+            ):
+                raise PrecheckError(
+                    "review_source_conflict", "相同 ZIP 没有与本次提交及授权一致的审查批次"
+                )
+            relist_candidate = (
+                {**artifact, "_plugin_unlisted_closeout": True}
+                if _has_inmemory_plugin_unlisted_closeout(self, artifact)
+                else artifact
+            )
             if (
                 str(artifact["id"]) != str(payload.get("id") or "")
                 and submission_generation is not None
                 and artifact["review_status"] == ReviewStatus.WITHDRAWN.value
                 and (self._plugin(str(payload["plugin_id"])) or {}).get("status") == "listed"
+                and _same_relist_source(relist_candidate, payload)
             ):
                 shared_payload.update(
                     archive_root_id=artifact.get("archive_root_id") or artifact["id"],
@@ -4188,6 +4272,7 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
                     size_bytes=artifact["size_bytes"],
                 )
                 break
+            check_review_reuse(artifact, payload)
             if request is not None:
                 request["artifact_id"] = artifact["id"]
             return deepcopy(artifact)
@@ -6503,6 +6588,68 @@ def artifact_status_event(
 
 def _submitted_event(artifact: Mapping[str, Any]) -> dict[str, Any]:
     return artifact_status_event(artifact, "artifact_submitted", "submitted")
+
+
+def _has_review_package_version(payload: Mapping[str, Any]) -> bool:
+    snapshot = payload.get("submitted_by_snapshot") or {}
+    review_snapshot = snapshot.get("review_snapshot") or {}
+    return bool(str(review_snapshot.get("package_version") or "").strip())
+
+
+def _plugin_unlisted_withdrawal_snapshot(artifact: Mapping[str, Any]) -> dict[str, Any]:
+    snapshot = dict(_mapping_or_empty(artifact.get("submitted_by_snapshot")))
+    withdrawal = dict(_mapping_or_empty(snapshot.get("withdrawal")))
+    withdrawal["reason"] = "plugin_unlisted"
+    snapshot["withdrawal"] = withdrawal
+    return snapshot
+
+
+def _has_plugin_unlisted_closeout(existing: Mapping[str, Any]) -> bool:
+    snapshot = _mapping_or_empty(existing.get("submitted_by_snapshot"))
+    withdrawal = _mapping_or_empty(snapshot.get("withdrawal"))
+    return (
+        withdrawal.get("reason") == "plugin_unlisted"
+        or existing.get("_plugin_unlisted_closeout") is True
+    )
+
+
+def _has_inmemory_plugin_unlisted_closeout(repository: Any, artifact: Mapping[str, Any]) -> bool:
+    if _has_plugin_unlisted_closeout(artifact):
+        return True
+    artifact_id = str(artifact["id"])
+    return any(
+        str(job.get("artifact_id")) == artifact_id
+        and job.get("status") == JobStatus.CANCELLED.value
+        and job.get("last_error_code") == "plugin_unlisted"
+        for job in repository.jobs.values()
+    ) or any(
+        str(run.get("artifact_id")) == artifact_id
+        and run.get("status") == ReviewRunStatus.CANCELLED.value
+        and run.get("error_code") == "plugin_unlisted"
+        for run in repository.runs.values()
+    )
+
+
+def _same_relist_source(existing: Mapping[str, Any], payload: Mapping[str, Any]) -> bool:
+    if not _has_review_package_version(payload):
+        return False
+    if not _has_plugin_unlisted_closeout(existing):
+        return False
+    source_type = str(existing.get("source_type") or "")
+    if source_type != str(payload.get("source_type") or ""):
+        return False
+    existing_repo = str(existing.get("source_repo") or "")
+    payload_repo = str(payload.get("source_repo") or "")
+    if existing_repo == payload_repo:
+        return True
+    if source_type not in {"github", "git"} or not existing_repo or not payload_repo:
+        return False
+    try:
+        return normalize_supported_git_repo(existing_repo) == normalize_supported_git_repo(
+            payload_repo
+        )
+    except PrecheckError:
+        return False
 
 
 def _record(row: asyncpg.Record | Mapping[str, Any] | None) -> dict[str, Any]:

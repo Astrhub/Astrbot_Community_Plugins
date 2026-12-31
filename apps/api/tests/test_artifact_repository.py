@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from app.artifacts.archive import PrecheckError
 from app.artifacts.models import (
     ArtifactStateError,
     JobStatus,
@@ -76,18 +77,86 @@ def test_resubmitting_withdrawn_archive_after_relisting_creates_new_review_batch
         repo, user, plugin = make_repository()
         repo.store.update_plugin_metadata(plugin["id"], {"cdn_enabled": True, "cdn_generation": 1})
         original_payload = artifact_payload(plugin, user)
+        original_payload["submitted_by_snapshot"] = {
+            "github_login": user["github_login"],
+            "repository_authorization": {"binding_generation": 1},
+            "review_snapshot": {"package_version": "1.0.0", "cdn_generation": 1},
+        }
         original = await repo.create_artifact(original_payload)
-        repo.store.update_plugin_status(plugin["id"], "unlisted", "admin")
-        repo.artifacts[original["id"]]["review_status"] = ReviewStatus.WITHDRAWN.value
+        await repo.unlist_plugin(plugin["id"], "admin", "下架后重新审查")
+        assert repo.artifacts[original["id"]]["review_status"] == ReviewStatus.WITHDRAWN.value
+        assert (
+            repo.artifacts[original["id"]]["submitted_by_snapshot"]["withdrawal"]["reason"]
+            == "plugin_unlisted"
+        )
+        with pytest.raises(PrecheckError) as exc_info:
+            await repo.create_artifact(
+                {
+                    **original_payload,
+                    "id": "artifact-unlisted",
+                    "quarantine_key": "quarantine/unlisted.zip",
+                },
+                submission_generation=2,
+            )
+        assert exc_info.value.code == "plugin_unlisted"
+        repo.store.update_plugin_metadata(plugin["id"], {"cdn_generation": 2})
         repo.store.update_plugin_status(plugin["id"], "listed", "admin")
+
+        with pytest.raises(PrecheckError) as exc_info:
+            await repo.create_artifact(
+                {
+                    **original_payload,
+                    "id": "artifact-git-no-package-version",
+                    "source_type": "github",
+                    "source_ref": "trunk",
+                    "source_commit_sha": "a" * 40,
+                    "submitted_by_snapshot": {
+                        **original_payload["submitted_by_snapshot"],
+                        "repository_authorization": {"binding_generation": 2},
+                        "review_snapshot": {
+                            **original_payload["submitted_by_snapshot"]["review_snapshot"],
+                            "package_version": "",
+                            "cdn_generation": 2,
+                        },
+                    },
+                },
+                submission_generation=2,
+            )
+        assert exc_info.value.code == "review_source_conflict"
+
+        with pytest.raises(PrecheckError) as exc_info:
+            await repo.create_artifact(
+                {
+                    **original_payload,
+                    "id": "artifact-git-reuse",
+                    "source_type": "github",
+                    "source_ref": "trunk",
+                    "source_commit_sha": "a" * 40,
+                    "submitted_by_snapshot": {
+                        **original_payload["submitted_by_snapshot"],
+                        "review_snapshot": {
+                            **original_payload["submitted_by_snapshot"]["review_snapshot"],
+                            "cdn_generation": 2,
+                        },
+                    },
+                },
+                submission_generation=2,
+            )
+        assert exc_info.value.code == "review_source_conflict"
+        assert "相同 ZIP" in str(exc_info.value)
 
         resubmitted = await repo.create_artifact(
             {
                 **original_payload,
                 "id": "artifact-resubmitted",
                 "quarantine_key": "quarantine/resubmitted.zip",
+                "submitted_by_snapshot": {
+                    **original_payload["submitted_by_snapshot"],
+                    "repository_authorization": {"binding_generation": 2},
+                    "review_snapshot": {"package_version": "1.0.0", "cdn_generation": 2},
+                },
             },
-            submission_generation=1,
+            submission_generation=2,
         )
         assert repo.artifacts[original["id"]]["review_status"] == ReviewStatus.WITHDRAWN.value
         assert resubmitted["review_status"] == ReviewStatus.QUARANTINED.value
@@ -113,6 +182,135 @@ def test_resubmitting_withdrawn_archive_after_relisting_creates_new_review_batch
         assert repeated["id"] == terminal["id"]
         assert len(repo.artifacts) == 3
         assert len(repo.jobs) == 1
+
+    asyncio.run(scenario())
+
+
+def test_legacy_plugin_unlisted_closeout_allows_same_archive_relist() -> None:
+    async def scenario() -> None:
+        repo, user, plugin = make_repository()
+        repo.store.update_plugin_metadata(plugin["id"], {"cdn_enabled": True, "cdn_generation": 1})
+        original_payload = artifact_payload(plugin, user)
+        original_payload["submitted_by_snapshot"] = {
+            "github_login": user["github_login"],
+            "repository_authorization": {"binding_generation": 1},
+            "review_snapshot": {"package_version": "1.0.0", "cdn_generation": 1},
+        }
+        original = await repo.create_artifact(original_payload, submission_generation=1)
+
+        await repo.unlist_plugin(plugin["id"], "admin", "下架后重新审查")
+        snapshot = dict(repo.artifacts[original["id"]]["submitted_by_snapshot"])
+        assert snapshot["withdrawal"]["reason"] == "plugin_unlisted"
+        snapshot.pop("withdrawal")
+        repo.artifacts[original["id"]]["submitted_by_snapshot"] = snapshot
+        assert any(
+            job["artifact_id"] == original["id"]
+            and job["status"] == JobStatus.CANCELLED.value
+            and job["last_error_code"] == "plugin_unlisted"
+            for job in repo.jobs.values()
+        )
+
+        repo.store.update_plugin_metadata(plugin["id"], {"cdn_generation": 2})
+        repo.store.update_plugin_status(plugin["id"], "listed", "admin")
+        resubmitted = await repo.create_artifact(
+            {
+                **original_payload,
+                "id": "artifact-legacy-relist",
+                "quarantine_key": "quarantine/legacy-relist.zip",
+                "submitted_by_snapshot": {
+                    **original_payload["submitted_by_snapshot"],
+                    "repository_authorization": {"binding_generation": 2},
+                    "review_snapshot": {"package_version": "1.0.0", "cdn_generation": 2},
+                },
+            },
+            submission_generation=2,
+        )
+        assert resubmitted["id"] != original["id"]
+        assert resubmitted["archive_root_id"] == original["id"]
+
+    asyncio.run(scenario())
+
+
+def test_author_rereview_closeout_cannot_relist_same_git_archive() -> None:
+    async def scenario() -> None:
+        repo, user, plugin = make_repository()
+        repo.store.update_plugin_metadata(plugin["id"], {"cdn_enabled": True, "cdn_generation": 1})
+        source_target = {
+            "repo": plugin["repo"],
+            "kind": "git_ref",
+            "ref": "trunk",
+            "commit_sha": "a" * 40,
+            "asset_id": 0,
+            "asset_name": "",
+            "asset_sha256": "",
+            "repo_external_id": "",
+        }
+        original_payload = {
+            **artifact_payload(plugin, user),
+            "source_type": "github",
+            "source_ref": "trunk",
+            "source_commit_sha": "a" * 40,
+            "submitted_by_snapshot": {
+                "github_login": user["github_login"],
+                "repository_authorization": {"binding_generation": 1},
+                "review_snapshot": {
+                    "package_version": "1.0.0",
+                    "cdn_generation": 1,
+                    "source_target": source_target,
+                },
+            },
+        }
+        original = await repo.create_artifact(original_payload, submission_generation=1)
+        await repo._withdraw_artifact_in_lock(
+            original["id"],
+            reason="作者重审",
+            cancel_code="author_rereview",
+            cancel_message="作者重审",
+        )
+        repo.runs["author-rereview-run"] = {
+            "id": "author-rereview-run",
+            "artifact_id": original["id"],
+            "status": ReviewRunStatus.CANCELLED.value,
+            "error_code": "author_rereview",
+        }
+        assert "withdrawal" not in repo.artifacts[original["id"]]["submitted_by_snapshot"]
+
+        with pytest.raises(PrecheckError) as exc_info:
+            await repo.create_artifact(
+                {
+                    **original_payload,
+                    "id": "artifact-author-rereview-relist",
+                    "quarantine_key": "quarantine/author-rereview-relist.zip",
+                    "submitted_by_snapshot": {
+                        **original_payload["submitted_by_snapshot"],
+                        "review_snapshot": {
+                            **original_payload["submitted_by_snapshot"]["review_snapshot"],
+                            "cdn_generation": 2,
+                        },
+                    },
+                },
+                submission_generation=2,
+            )
+        assert exc_info.value.code == "review_source_conflict"
+
+    asyncio.run(scenario())
+
+
+def test_direct_unlisted_status_does_not_block_artifact_creation() -> None:
+    async def scenario() -> None:
+        repo, user, plugin = make_repository()
+        updated = repo.store.update_plugin_status(plugin["id"], "unlisted", "admin")
+        assert updated is not None
+        assert updated.get("unlisted_at") is None
+
+        created = await repo.create_artifact(
+            {
+                **artifact_payload(plugin, user, "b"),
+                "id": "artifact-after-direct-unlist",
+            }
+        )
+        assert created["id"] == "artifact-after-direct-unlist"
+        assert created["review_status"] == ReviewStatus.QUARANTINED.value
 
     asyncio.run(scenario())
 

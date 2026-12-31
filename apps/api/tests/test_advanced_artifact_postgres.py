@@ -12,6 +12,7 @@ from typing import Any
 import asyncpg
 import pytest
 
+from app.artifacts.archive import PrecheckError
 from app.artifacts.content import ArtifactContentService
 from app.artifacts.diff import ArtifactDiffService, DiffBuildError, manifest_tree_sha256
 from app.artifacts.history import ReviewHistoryService
@@ -536,20 +537,95 @@ async def run_postgres_resubmits_same_withdrawn_archive_scenario(url: str) -> No
         repository = PgArtifactRepository(store)
         original_payload = artifact_payload("a")
         original_payload["id"] = "artifact-old-archive"
+        original_payload["submitted_by_snapshot"] = {
+            "github_login": "alice",
+            "repository_authorization": {"binding_generation": 1},
+            "review_snapshot": {"package_version": "1.0.0", "cdn_generation": 1},
+        }
         original = await repository.create_artifact(original_payload, submission_generation=1)
 
         await repository.unlist_plugin("plugin-1", "reviewer-1", "下架后重新审查")
         withdrawn = await repository.get_artifact(original["id"])
         assert withdrawn is not None and withdrawn["review_status"] == ReviewStatus.WITHDRAWN.value
+        assert withdrawn["submitted_by_snapshot"]["withdrawal"]["reason"] == "plugin_unlisted"
+        await connection.execute(
+            "UPDATE plugin_artifacts SET submitted_by_snapshot = submitted_by_snapshot - 'withdrawal' "
+            "WHERE id=$1",
+            original["id"],
+        )
 
-        await connection.execute("UPDATE market_plugins SET status='listed' WHERE id='plugin-1'")
+        with pytest.raises(PrecheckError) as exc_info:
+            await repository.create_artifact(
+                {
+                    **original_payload,
+                    "id": "artifact-unlisted",
+                    "quarantine_key": "artifacts/artifact-unlisted/source.zip",
+                },
+                submission_generation=2,
+            )
+        assert exc_info.value.code == "plugin_unlisted"
+
+        await connection.execute(
+            """UPDATE market_plugins
+                  SET status='listed',
+                      metadata='{"cdn_enabled":true,"cdn_generation":2,"cdn_whitelist":false}'::jsonb
+                WHERE id='plugin-1'"""
+        )
+        with pytest.raises(PrecheckError) as exc_info:
+            await repository.create_artifact(
+                {
+                    **original_payload,
+                    "id": "artifact-git-no-package-version",
+                    "source_type": "github",
+                    "source_ref": "trunk",
+                    "source_commit_sha": "a" * 40,
+                    "submitted_by_snapshot": {
+                        **original_payload["submitted_by_snapshot"],
+                        "repository_authorization": {"binding_generation": 2},
+                        "review_snapshot": {
+                            **original_payload["submitted_by_snapshot"]["review_snapshot"],
+                            "package_version": "",
+                            "cdn_generation": 2,
+                        },
+                    },
+                },
+                submission_generation=2,
+            )
+        assert exc_info.value.code == "review_source_conflict"
+
+        with pytest.raises(PrecheckError) as exc_info:
+            await repository.create_artifact(
+                {
+                    **original_payload,
+                    "id": "artifact-git-reuse",
+                    "source_type": "github",
+                    "source_ref": "trunk",
+                    "source_commit_sha": "a" * 40,
+                    "submitted_by_snapshot": {
+                        **original_payload["submitted_by_snapshot"],
+                        "review_snapshot": {
+                            **original_payload["submitted_by_snapshot"]["review_snapshot"],
+                            "cdn_generation": 2,
+                        },
+                    },
+                },
+                submission_generation=2,
+            )
+        assert exc_info.value.code == "review_source_conflict"
+        assert "相同 ZIP" in str(exc_info.value)
+
         resubmission_payload = {
             **original_payload,
             "id": "artifact-new-archive",
             "quarantine_key": "artifacts/artifact-new-archive/source.zip",
+            "submitted_by_snapshot": {
+                **original_payload["submitted_by_snapshot"],
+                "repository_authorization": {"binding_generation": 2},
+                "review_snapshot": {"package_version": "1.0.0", "cdn_generation": 2},
+            },
         }
         resubmitted = await repository.create_artifact(
-            resubmission_payload, submission_generation=1
+            resubmission_payload, submission_generation=2
         )
         assert resubmitted["id"] != original["id"]
         assert resubmitted["review_status"] == ReviewStatus.QUARANTINED.value
