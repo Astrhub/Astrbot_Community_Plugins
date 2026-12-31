@@ -40,6 +40,10 @@ _PUBLIC_DIFF_STATS = frozenset(
 )
 
 
+def _mapping_or_empty(value: object) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
 class ArtifactContentError(RuntimeError):
     def __init__(self, code: str, message: str, *, status_code: int) -> None:
         super().__init__(message)
@@ -114,7 +118,8 @@ class ArtifactContentService:
     ) -> dict[str, Any]:
         self._line_page(start_line, line_limit)
         current, selected_row, item = await self.resolve_file(artifact, file_id)
-        if not item.is_text or not item.content_key:
+        content_key = item.content_key
+        if not item.is_text or content_key is None:
             raise ArtifactContentError(
                 ArtifactErrorCode.ARTIFACT_FILE_NOT_TEXT.value,
                 "Artifact file is not UTF-8 text",
@@ -128,7 +133,7 @@ class ArtifactContentService:
             )
         try:
             stored = await self.storage.read_text_content_range(
-                item.content_key,
+                content_key,
                 start_byte=0,
                 max_bytes=self.limits.max_file_bytes,
                 max_object_bytes=self.limits.max_file_bytes,
@@ -291,7 +296,7 @@ class ArtifactContentService:
             )
         await self._validate_diff_binding(current, diff)
         public_diff = _public_diff(diff)
-        stats = diff.get("stats") if isinstance(diff.get("stats"), Mapping) else {}
+        stats = _mapping_or_empty(diff.get("stats"))
         hunks_key = str(diff.get("hunks_key") or "")
         if not hunks_key:
             if stats.get("hunks_sha256") is not None or stats.get("hunks_size_bytes") is not None:
@@ -436,12 +441,16 @@ class ArtifactContentService:
     ) -> None:
         latest = await self.repository.get_artifact(str(artifact["id"]))
         row = await self.repository.get_artifact_file(str(artifact["id"]), item.id)
-        if (
-            latest is None
-            or row is None
-            or str(latest.get("tree_sha256") or "") != str(artifact.get("tree_sha256") or "")
-            or not _same_file_identity(row, item)
-        ):
+        if latest is None or row is None:
+            raise ArtifactContentError(
+                ArtifactErrorCode.ARTIFACT_FILE_SHA_CHANGED.value,
+                "Artifact file changed during read",
+                status_code=409,
+            )
+        latest_record = latest
+        if str(latest_record.get("tree_sha256") or "") != str(
+            artifact.get("tree_sha256") or ""
+        ) or not _same_file_identity(row, item):
             raise ArtifactContentError(
                 ArtifactErrorCode.ARTIFACT_FILE_SHA_CHANGED.value,
                 "Artifact file changed during read",
@@ -481,10 +490,16 @@ class ArtifactContentService:
                 base = await self.repository.get_artifact(base_id)
                 if base_cache is not None:
                     base_cache[base_id] = base
+            if base is None:
+                raise ArtifactContentError(
+                    ArtifactErrorCode.DIFF_TREE_CHANGED.value,
+                    "Artifact diff base tree changed",
+                    status_code=409,
+                )
+            base_record = base
             if (
-                base is None
-                or str(base.get("plugin_id") or "") != str(artifact.get("plugin_id") or "")
-                or str(base.get("tree_sha256") or "") != base_tree
+                str(base_record.get("plugin_id") or "") != str(artifact.get("plugin_id") or "")
+                or str(base_record.get("tree_sha256") or "") != base_tree
             ):
                 raise ArtifactContentError(
                     ArtifactErrorCode.DIFF_TREE_CHANGED.value,
@@ -529,24 +544,37 @@ class ArtifactContentService:
                 and current_file_id is not None
             )
         )
+        if current_file_id is not None and current_file is None:
+            raise ArtifactContentError(
+                ArtifactErrorCode.DIFF_TREE_CHANGED.value,
+                "Artifact diff file binding changed",
+                status_code=409,
+            )
+        if base_file_id is not None and base_file is None:
+            raise ArtifactContentError(
+                ArtifactErrorCode.DIFF_TREE_CHANGED.value,
+                "Artifact diff file binding changed",
+                status_code=409,
+            )
+        current_file_record = _mapping_or_empty(current_file)
+        base_file_record = _mapping_or_empty(base_file)
         if (
             not valid_sides
-            or (current_file_id is not None and current_file is None)
-            or (base_file_id is not None and base_file is None)
             or (current_file_id is None and diff.get("current_sha256") is not None)
             or (base_file_id is None and diff.get("base_sha256") is not None)
             or (
                 current_file is not None
                 and (
-                    str(current_file.get("sha256") or "") != str(diff.get("current_sha256") or "")
-                    or str(current_file.get("path") or "") != str(diff.get("path") or "")
+                    str(current_file_record.get("sha256") or "")
+                    != str(diff.get("current_sha256") or "")
+                    or str(current_file_record.get("path") or "") != str(diff.get("path") or "")
                 )
             )
             or (
                 base_file is not None
                 and (
-                    str(base_file.get("sha256") or "") != str(diff.get("base_sha256") or "")
-                    or str(base_file.get("path") or "") != str(diff.get("base_path") or "")
+                    str(base_file_record.get("sha256") or "") != str(diff.get("base_sha256") or "")
+                    or str(base_file_record.get("path") or "") != str(diff.get("base_path") or "")
                 )
             )
         ):
@@ -578,12 +606,16 @@ class ArtifactContentService:
         stored = await self.repository.get_artifact_diff(
             str(artifact["id"]), str(diff.get("id") or "")
         )
-        if (
-            latest is None
-            or stored is None
-            or str(latest.get("tree_sha256") or "") != str(artifact.get("tree_sha256") or "")
-            or _diff_identity(stored) != _diff_identity(diff)
-        ):
+        if latest is None or stored is None:
+            raise ArtifactContentError(
+                ArtifactErrorCode.DIFF_TREE_CHANGED.value,
+                "Artifact diff changed during read",
+                status_code=409,
+            )
+        latest_record = latest
+        if str(latest_record.get("tree_sha256") or "") != str(
+            artifact.get("tree_sha256") or ""
+        ) or _diff_identity(stored) != _diff_identity(diff):
             raise ArtifactContentError(
                 ArtifactErrorCode.DIFF_TREE_CHANGED.value,
                 "Artifact diff changed during read",
@@ -678,13 +710,20 @@ class ArtifactContentService:
                 low = count + 1
             else:
                 high = count - 1
-        if best is None or (requested_line_count and not best["lines"]):
+        if best is None:
             raise ArtifactContentError(
                 ArtifactErrorCode.ARTIFACT_FILE_TOO_LARGE.value,
                 "Artifact content line exceeds the browsing limit",
                 status_code=413,
             )
-        return best
+        best_response = best
+        if requested_line_count and not best_response["lines"]:
+            raise ArtifactContentError(
+                ArtifactErrorCode.ARTIFACT_FILE_TOO_LARGE.value,
+                "Artifact content line exceeds the browsing limit",
+                status_code=413,
+            )
+        return best_response
 
 
 def _public_file(row: Mapping[str, Any], item: ArtifactManifestFile) -> dict[str, Any]:
@@ -706,7 +745,7 @@ def _public_file(row: Mapping[str, Any], item: ArtifactManifestFile) -> dict[str
 
 
 def _public_diff(diff: Mapping[str, Any]) -> dict[str, Any]:
-    stats = diff.get("stats") if isinstance(diff.get("stats"), Mapping) else {}
+    stats = _mapping_or_empty(diff.get("stats"))
     return {
         "id": str(diff.get("id") or ""),
         "artifact_id": str(diff.get("artifact_id") or ""),
@@ -763,7 +802,7 @@ def _same_file_identity(row: Mapping[str, Any], item: ArtifactManifestFile) -> b
 
 
 def _diff_identity(diff: Mapping[str, Any]) -> tuple[Any, ...]:
-    stats = diff.get("stats") if isinstance(diff.get("stats"), Mapping) else {}
+    stats = _mapping_or_empty(diff.get("stats"))
     return (
         diff.get("id"),
         diff.get("artifact_id"),
@@ -823,7 +862,8 @@ def _validated_hunks(value: Any, *, maximum: int) -> list[dict[str, Any]]:
 def _validated_hunk_line(value: Any) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise _hunk_invalid()
-    kind = value.get("kind")
+    raw_kind = value.get("kind")
+    kind = raw_kind if isinstance(raw_kind, str) else ""
     prefix = value.get("prefix")
     text = value.get("text")
     newline = value.get("newline")

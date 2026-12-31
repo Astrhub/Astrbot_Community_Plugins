@@ -59,8 +59,12 @@ class ArtifactStorage(Protocol):
     ) -> StoredObject:
         """Store a quarantine archive within the byte limit, checking its SHA-256 if supplied."""
 
+        raise NotImplementedError
+
     async def download_quarantine(self, key: str, destination: Path) -> StoredObject:
         """Write the quarantine archive to the destination and return its size and SHA-256."""
+
+        raise NotImplementedError
 
     async def stream_quarantine(
         self,
@@ -72,11 +76,17 @@ class ArtifactStorage(Protocol):
     ) -> tuple[StoredObject, AsyncIterator[bytes]]:
         """Stream the quarantine archive in bounded chunks while checking size and SHA-256."""
 
+        raise NotImplementedError
+
     async def put_text_content(self, key: str, content: bytes) -> StoredObject:
         """Store text bytes at the content key without overwriting an existing object."""
 
+        raise NotImplementedError
+
     async def stat_text_content(self, key: str) -> StoredObject | None:
         """Return the text object's size and SHA-256, or None if it is absent."""
+
+        raise NotImplementedError
 
     async def read_text_content_range(
         self,
@@ -89,9 +99,12 @@ class ArtifactStorage(Protocol):
         expected_sha256: str = "",
     ) -> StoredObjectRange:
         """Read a byte range within the object and range limits, checking any expected metadata."""
+        raise NotImplementedError
 
     async def read_text_content(self, key: str, max_bytes: int, expected_sha256: str = "") -> bytes:
         """Read the whole text object within the byte limit, checking its SHA-256 if supplied."""
+
+        raise NotImplementedError
 
     async def publish_if_absent(
         self,
@@ -101,6 +114,8 @@ class ArtifactStorage(Protocol):
         expected_size_bytes: int | None = None,
     ) -> StoredObject:
         """Copy a quarantine archive to its published key if absent, checking its SHA-256 and size."""
+
+        raise NotImplementedError
 
     async def publish_verified_file(
         self,
@@ -112,21 +127,30 @@ class ArtifactStorage(Protocol):
         content_type: str = "application/zip",
     ) -> StoredObject:
         """Publish a bounded local file without overwriting the key."""
+        raise NotImplementedError
 
     async def stat_published(self, key: str) -> StoredObject | None:
         """Return the published object's size and SHA-256, or None if it is absent."""
 
+        raise NotImplementedError
+
     async def read_published(self, key: str, max_bytes: int, expected_sha256: str = "") -> bytes:
         """Read a bounded published object after verifying its optional digest."""
+        raise NotImplementedError
 
     async def delete_quarantine(self, key: str) -> None:
         """Delete the quarantine archive at the given key."""
 
+        raise NotImplementedError
+
     async def revoke_published(self, key: str) -> None:
         """Remove the published archive at the given key."""
+        raise NotImplementedError
 
     def public_url(self, key: str) -> str:
         """Return the public download URL for a published object key."""
+
+        raise NotImplementedError
 
 
 def build_published_key(
