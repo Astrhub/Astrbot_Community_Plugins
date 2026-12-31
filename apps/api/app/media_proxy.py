@@ -192,7 +192,7 @@ async def _fetch_allowlisted_avatar(
                         location = str(response.headers.get("location") or "").strip()
                         if not location:
                             raise HTTPException(404, {"error": "Avatar unavailable"})
-                        current = str(response.url.join(location))
+                        current = str(response.url.join(httpx.URL(location)))
                         continue
                     if response.status_code != 200:
                         raise HTTPException(404, {"error": "Avatar unavailable"})
@@ -302,19 +302,21 @@ def build_media_proxy_router(
                     headers={"Cache-Control": "private, no-store"},
                 ) from exc
             mime = detect_safe_image_mime(raw)
+            expected_mime = (
+                {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}[match[2]]
+                if match is not None
+                else ""
+            )
             digest = hashlib.sha256(raw).hexdigest()
-            if (
-                digest[:24] != match[1]
-                or digest != expected_sha256
-                or mime != {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}[match[2]]
-            ):
+            if digest[:24] != match[1] or digest != expected_sha256 or mime != expected_mime:
                 raise HTTPException(
                     404,
                     {"error": "Plugin logo not found"},
                     headers={"Cache-Control": "private, no-store"},
                 )
             etag = f'W/"{digest[:24]}"'
-            return _image_response(request, raw, mime, etag, cache_control=cache_control)
+            content_type = mime or expected_mime
+            return _image_response(request, raw, content_type, etag, cache_control=cache_control)
 
         key = _cache_key(
             "logo", str(plugin["id"]), ref.normalized_repo, str(plugin.get("logo") or "")

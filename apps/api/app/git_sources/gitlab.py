@@ -6,6 +6,8 @@ from collections.abc import Mapping
 from typing import Any
 from urllib.parse import quote
 
+import httpx
+
 from ..metadata_version_history import (
     MAX_VERSION_HISTORY_COMMITS,
     METADATA_HISTORY_FILENAMES,
@@ -57,7 +59,9 @@ class GitLabAdapter(BaseGitProviderAdapter):
             headers["Authorization"] = f"Bearer {access_token}"
         return headers
 
-    def _check_response_errors(self, response: Any, *, not_found_message: str = "") -> None:
+    def _check_response_errors(
+        self, response: httpx.Response, *, not_found_message: str = ""
+    ) -> None:
         if response.status_code == 401:
             raise GitSourceError(
                 "gitlab_authorization_required",
@@ -93,8 +97,10 @@ class GitLabAdapter(BaseGitProviderAdapter):
 
     @staticmethod
     def _max_access_level(project: Mapping[str, Any]) -> int:
-        permissions = project.get("permissions") or {}
-        levels = []
+        permissions = project.get("permissions")
+        if not isinstance(permissions, Mapping):
+            return 0
+        levels: list[int] = []
         for key in ("project_access", "group_access"):
             entry = permissions.get(key)
             if not isinstance(entry, Mapping):
@@ -170,7 +176,9 @@ class GitLabAdapter(BaseGitProviderAdapter):
                 ref = parse_repository_ref(f"https://gitlab.com/{full_path}")
             except GitSourceError:
                 continue
-            namespace = project.get("namespace") or {}
+            namespace = project.get("namespace")
+            if not isinstance(namespace, Mapping):
+                namespace = {}
             items.append(
                 {
                     "id": str(project["id"]),
@@ -235,7 +243,9 @@ class GitLabAdapter(BaseGitProviderAdapter):
         canonical_ref = parse_repository_ref(
             f"https://gitlab.com/{str(project.get('path_with_namespace') or ref.full_path)}"
         )
-        namespace = project.get("namespace") or {}
+        namespace = project.get("namespace")
+        if not isinstance(namespace, Mapping):
+            namespace = {}
         return RepositoryProof(
             provider=self.provider,
             user_id=str(user_id),
@@ -556,8 +566,10 @@ class GitLabAdapter(BaseGitProviderAdapter):
             if not isinstance(entry, Mapping):
                 continue
             tag_name = str(entry.get("tag_name") or "").strip()
-            links = entry.get("_links") if isinstance(entry.get("_links"), Mapping) else {}
-            commit = entry.get("commit") if isinstance(entry.get("commit"), Mapping) else {}
+            links_value = entry.get("_links")
+            links = links_value if isinstance(links_value, Mapping) else {}
+            commit_value = entry.get("commit")
+            commit = commit_value if isinstance(commit_value, Mapping) else {}
             fallback_url = (
                 f"https://gitlab.com/{ref.full_path}/-/releases/{quote(tag_name, safe='')}"
                 if tag_name

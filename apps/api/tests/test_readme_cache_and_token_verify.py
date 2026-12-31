@@ -97,7 +97,7 @@ def make_client(store: InMemoryMarketStore) -> TestClient:
 def test_plugin_readme_uses_redis_cache_and_refreshes(monkeypatch) -> None:
     store, plugin = make_store(tokens="token-a")
     redis = FakeRedis()
-    store.redis = redis
+    setattr(store, "redis", redis)
     calls: list[tuple[str, str]] = []
     content = "# Cached README\n"
 

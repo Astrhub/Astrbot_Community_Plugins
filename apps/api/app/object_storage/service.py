@@ -591,10 +591,12 @@ class ObjectStorageService:
                 public_url_for_sha256 = getattr(record_driver, "public_url_for_sha256", None)
                 if record.sha256 and callable(public_url_for_sha256):
                     try:
-                        return public_url_for_sha256(
-                            record.key,
-                            namespace=record.namespace,
-                            sha256=record.sha256,
+                        return str(
+                            public_url_for_sha256(
+                                record.key,
+                                namespace=record.namespace,
+                                sha256=record.sha256,
+                            )
                         )
                     except ObjectStorageError as exc:
                         if exc.code != "public_url_unconfigured":
@@ -981,7 +983,7 @@ def _validate_optional_expected_size(expected_size_bytes: int | None) -> None:
         raise ObjectStorageError("object_size_mismatch", "Object size is invalid")
 
 
-async def _file_chunk_stream(path: Path) -> AsyncIterable[bytes]:
+async def _file_chunk_stream(path: Path) -> AsyncIterator[bytes]:
     with path.open("rb") as handle:
         while chunk := await asyncio.to_thread(handle.read, STREAM_COPY_CHUNK_SIZE):
             yield chunk

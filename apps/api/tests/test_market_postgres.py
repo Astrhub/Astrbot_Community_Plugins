@@ -73,7 +73,9 @@ async def run_pg_redis_store_round_trip() -> None:
         assert await store.list_api_keys_for_user(alice["id"]) == []
 
         session = await store.create_session(alice["id"])
-        assert (await store.get_user_by_session(session["token"]))["github_login"] == "alice"
+        loaded_user = await store.get_user_by_session(session["token"])
+        assert loaded_user is not None
+        assert loaded_user["github_login"] == "alice"
         assert await store.revoke_session(session["token"]) is True
         assert await store.get_user_by_session(session["token"]) is None
 

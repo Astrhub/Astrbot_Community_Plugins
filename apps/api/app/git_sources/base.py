@@ -120,7 +120,8 @@ def parse_i18n_metadata_json(raw: bytes) -> dict[str, str]:
         return {}
     if not isinstance(loaded, dict):
         return {}
-    section = loaded.get("metadata") if isinstance(loaded.get("metadata"), dict) else loaded
+    metadata = loaded.get("metadata")
+    section = metadata if isinstance(metadata, Mapping) else loaded
     translated: dict[str, str] = {}
     for field in ("display_name", "desc", "short_desc"):
         value = str(section.get(field) or "").strip()
@@ -289,9 +290,8 @@ class BaseGitProviderAdapter(ABC):
                 timeout=timeout,
                 follow_redirects=False,
             ) as client:
-                response: httpx.Response | None = None
                 for _ in range(5):
-                    response = await client.request(
+                    response: httpx.Response = await client.request(
                         method,
                         current_url,
                         headers=current_headers,

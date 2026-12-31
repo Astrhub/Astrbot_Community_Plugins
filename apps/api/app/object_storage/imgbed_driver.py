@@ -740,7 +740,12 @@ class ImgBedObjectStorageDriver:
                     continue
                 if key not in entries_by_key:
                     page_new_count += 1
-                meta = item.get("metadata") if isinstance(item.get("metadata"), Mapping) else {}
+                raw_meta = item.get("metadata")
+                meta: Mapping[str, Any] = (
+                    {str(key): value for key, value in raw_meta.items()}
+                    if isinstance(raw_meta, Mapping)
+                    else {}
+                )
                 size_bytes = _parse_imgbed_size_bytes(meta, item)
                 entries_by_key[key] = ObjectListingEntry(
                     namespace=normalized_ns,
@@ -1079,13 +1084,15 @@ class ImgBedObjectStorageDriver:
         return content
 
     async def _ensure_client(self) -> httpx.AsyncClient:
-        if self._client is None:
-            self._client = httpx.AsyncClient(
+        client = self._client
+        if client is None:
+            client = httpx.AsyncClient(
                 timeout=httpx.Timeout(self.timeout_seconds),
                 verify=self.verify_tls,
                 follow_redirects=False,
             )
-        return self._client
+            self._client = client
+        return client
 
     async def _guard_runtime_dns(self) -> None:
         if self.allow_private_network or self._external_client:
@@ -1102,7 +1109,7 @@ class ImgBedObjectStorageDriver:
         *,
         headers: Mapping[str, str],
         params: Mapping[str, Any] | None = None,
-        files: Any | None = None,
+        files: Mapping[str, tuple[str, bytes, str]] | None = None,
         timeout: httpx.Timeout | float | None = None,
     ) -> httpx.Response:
         await self._guard_runtime_dns()
