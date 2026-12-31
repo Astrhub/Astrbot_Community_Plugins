@@ -81,7 +81,7 @@ class _GithubSourceStub(GithubSourceClient):
         *,
         token_loader: RepositoryTokenLoader | None = None,
     ) -> None:
-        super().__init__(token=token, client=client, token_loader=token_loader)
+        GithubSourceClient.__init__(self, token=token, client=client, token_loader=token_loader)
 
 
 async def manual_fixture(
