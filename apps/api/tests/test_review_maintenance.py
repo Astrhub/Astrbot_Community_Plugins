@@ -11,17 +11,24 @@ from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from unittest.mock import AsyncMock
+from typing import Any, TypeVar
+from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app import github_app as github
 from app import main
 from app.artifacts.external_review import ExternalReviewClient
+from app.artifacts.jobs import ArtifactJobRunner
+from app.artifacts.repository import InMemoryArtifactRepository
 from app.artifacts.review_source import ReviewSource
+from app.artifacts.runtime import ArtifactRuntime
+from app.artifacts.service import ArtifactService
 from app.cdn import CdnSubscriptions, process_cdn_reviews
-from app.config import load_settings
+from app.config import Settings, load_settings
 from app.main import create_app
 from app.store import InMemoryMarketStore
 from test_artifact_pipeline import (
@@ -37,11 +44,41 @@ from tests.github_access_helpers import install_github_access_double
 
 pytestmark = pytest.mark.unit
 
+RecordT = TypeVar("RecordT")
+
+
+def _require_record(value: RecordT | None) -> RecordT:
+    if value is None:
+        raise AssertionError("expected store record")
+    return value
+
+
+def _repository(runtime: ArtifactRuntime) -> InMemoryArtifactRepository:
+    repository = runtime.repository
+    if not isinstance(repository, InMemoryArtifactRepository):
+        raise AssertionError("in-memory artifact repository is required")
+    return repository
+
+
+def _job_runner(runtime: ArtifactRuntime) -> ArtifactJobRunner:
+    runner = runtime.job_runner
+    if not isinstance(runner, ArtifactJobRunner):
+        raise AssertionError("artifact job runner is required")
+    return runner
+
+
+def _service(runtime: ArtifactRuntime) -> ArtifactService:
+    service = runtime.service
+    if not isinstance(service, ArtifactService):
+        raise AssertionError("artifact service is required")
+    return service
+
+
 REPO = "https://github.com/alice/astrbot_plugin_demo"
 HOOK = "/v1/webhooks/github-app"
 
 
-def _settings(tmp_path: Path, *, rpm: str = "1", maintenance: bool = False) -> dict:
+def _settings(tmp_path: Path, *, rpm: str = "1", maintenance: bool = False) -> Settings:
     return load_settings(
         {
             "ENABLE_DEV_AUTH": "true",
@@ -60,18 +97,23 @@ def _settings(tmp_path: Path, *, rpm: str = "1", maintenance: bool = False) -> d
     )
 
 
-def _market(tmp_path: Path, *, rpm: str = "1", maintenance: bool = False):
-    app = create_app(_settings(tmp_path, rpm=rpm, maintenance=maintenance), InMemoryMarketStore())
+def _market(
+    tmp_path: Path, *, rpm: str = "1", maintenance: bool = False
+) -> tuple[FastAPI, InMemoryMarketStore]:
+    store = InMemoryMarketStore()
+    app = create_app(_settings(tmp_path, rpm=rpm, maintenance=maintenance), store)
     install_github_access_double(app)
-    return app, app.state.store
+    return app, store
 
 
-def _set_maintenance(app, enabled: bool) -> None:
+def _set_maintenance(app: FastAPI, enabled: bool) -> None:
     runtime = app.state.artifact_runtime
     runtime.config = replace(runtime.config, review_maintenance=enabled)
 
 
-def _register(client: TestClient, *, login: str = "alice", name: str = "astrbot_plugin_demo"):
+def _register(
+    client: TestClient, *, login: str = "alice", name: str = "astrbot_plugin_demo"
+) -> dict[str, Any]:
     response = client.post(
         "/v1/plugins/registrations",
         headers={"x-dev-github-login": login},
@@ -89,7 +131,7 @@ def _register(client: TestClient, *, login: str = "alice", name: str = "astrbot_
     return response.json()["plugin"]
 
 
-def _upload(client: TestClient, plugin_id: str, *, login: str = "alice"):
+def _upload(client: TestClient, plugin_id: str, *, login: str = "alice") -> httpx.Response:
     return client.post(
         f"/v1/plugins/{plugin_id}/artifacts/upload",
         headers={"x-dev-github-login": login},
@@ -97,7 +139,7 @@ def _upload(client: TestClient, plugin_id: str, *, login: str = "alice"):
     )
 
 
-def _assert_maintenance(response) -> None:
+def _assert_maintenance(response: httpx.Response) -> None:
     assert response.status_code == 503, response.text
     assert response.headers["retry-after"] == "300"
     cache_control = response.headers["cache-control"]
@@ -114,7 +156,7 @@ def _storage_files(tmp_path: Path) -> list[str]:
     return sorted(str(path.relative_to(root)) for path in root.rglob("*") if path.is_file())
 
 
-def test_review_maintenance_config_defaults_off_and_is_not_public(tmp_path):
+def test_review_maintenance_config_defaults_off_and_is_not_public(tmp_path: Path) -> None:
     default = load_settings({})
     assert default.artifacts.review_maintenance is False
     assert "review_maintenance" not in default.artifacts.public_status(default.database_url)
@@ -124,7 +166,7 @@ def test_review_maintenance_config_defaults_off_and_is_not_public(tmp_path):
     assert "review_maintenance" not in enabled.artifacts.public_status(enabled.database_url)
 
 
-def test_maintenance_rejects_manual_github_refresh_without_side_effects(tmp_path):
+def test_maintenance_rejects_manual_github_refresh_without_side_effects(tmp_path: Path) -> None:
     app, store = _market(tmp_path, rpm="0")
     with TestClient(app) as client:
         plugin = _register(client)
@@ -137,10 +179,11 @@ def test_maintenance_rejects_manual_github_refresh_without_side_effects(tmp_path
         )
         assert enabled.status_code == 200, enabled.text
         runtime = app.state.artifact_runtime
+        repository = _repository(runtime)
         before_plugin = store.get_plugin(plugin["id"])
         before_user = store.get_user_by_github_login("alice")
-        before_artifacts = deepcopy(runtime.repository.artifacts)
-        before_jobs = deepcopy(runtime.repository.jobs)
+        before_artifacts = deepcopy(repository.artifacts)
+        before_jobs = deepcopy(repository.jobs)
         _set_maintenance(app, True)
 
         client.headers["Origin"] = "http://localhost:3000"
@@ -174,11 +217,11 @@ def test_maintenance_rejects_manual_github_refresh_without_side_effects(tmp_path
         )
         assert store.get_plugin(plugin["id"]) == before_plugin
         assert store.get_user_by_github_login("alice") == before_user
-        assert runtime.repository.artifacts == before_artifacts
-        assert runtime.repository.jobs == before_jobs
+        assert repository.artifacts == before_artifacts
+        assert repository.jobs == before_jobs
 
 
-def test_maintenance_rejects_new_intake_before_quota_storage_or_queue(tmp_path):
+def test_maintenance_rejects_new_intake_before_quota_storage_or_queue(tmp_path: Path) -> None:
     app, store = _market(tmp_path, rpm="1")
     with TestClient(app) as client:
         plugin = _register(client)
@@ -199,12 +242,8 @@ def test_maintenance_rejects_new_intake_before_quota_storage_or_queue(tmp_path):
             },
         )
         _assert_maintenance(cdn_submission)
-        assert (
-            store.get_owned_plugin_by_name(
-                store.get_user_by_github_login("alice")["id"], "astrbot_plugin_cdn_new"
-            )
-            is None
-        )
+        alice = _require_record(store.get_user_by_github_login("alice"))
+        assert store.get_owned_plugin_by_name(alice["id"], "astrbot_plugin_cdn_new") is None
 
         plain_submission = client.post(
             "/v1/plugins/submissions",
@@ -263,14 +302,17 @@ def test_maintenance_rejects_new_intake_before_quota_storage_or_queue(tmp_path):
                 json={"enabled": True},
             )
         )
-        assert store.get_plugin(plugin["id"])["cdn_enabled"] is False
+        plugin_after = store.get_plugin(plugin["id"])
+        assert plugin_after is not None
+        assert plugin_after["cdn_enabled"] is False
         assert client.get("/plugins.json").status_code == 200
         assert client.get("/v1/plugins").status_code == 200
 
         assert store.get_user_by_github_login("alice") is not None
         runtime = app.state.artifact_runtime
-        assert runtime.repository.artifacts == {}
-        assert runtime.repository.jobs == {}
+        repository = _repository(runtime)
+        assert repository.artifacts == {}
+        assert repository.jobs == {}
         assert _storage_files(tmp_path) == before
 
         _set_maintenance(app, False)
@@ -287,11 +329,13 @@ def test_maintenance_rejects_new_intake_before_quota_storage_or_queue(tmp_path):
         assert limited.json()["code"] == "artifact_submission_rate_limited"
 
 
-def test_accepted_jobs_and_manual_approval_publish_during_maintenance(tmp_path):
+def test_accepted_jobs_and_manual_approval_publish_during_maintenance(tmp_path: Path) -> None:
     app, store = _market(tmp_path, rpm="0")
     with TestClient(app) as client:
         runtime = app.state.artifact_runtime
-        asyncio.run(_activate_compatible_policy(runtime.repository))
+        repository = _repository(runtime)
+        job_runner = _job_runner(runtime)
+        asyncio.run(_activate_compatible_policy(repository))
         market_pem, peer_pub_pem, _, peer_priv = _pem_pair()
         ext_settings = _external_settings(
             tmp_path / "external",
@@ -300,13 +344,11 @@ def test_accepted_jobs_and_manual_approval_publish_during_maintenance(tmp_path):
         ).artifacts.external_review
         ext_client = ExternalReviewClient(
             ext_settings,
-            transport=_make_external_transport(repository=runtime.repository, peer_priv=peer_priv),
+            transport=_make_external_transport(repository=repository, peer_priv=peer_priv),
         )
-        runtime.job_runner.redis_client = _MemoryRedis()
-        runtime.job_runner.configure_advanced_review(True)
-        runtime.job_runner.update_external_review_settings(
-            ext_settings, external_review_client=ext_client
-        )
+        job_runner.redis_client = _MemoryRedis()
+        job_runner.configure_advanced_review(True)
+        job_runner.update_external_review_settings(ext_settings, external_review_client=ext_client)
 
         plugin = _register(client)
         reviewer = store.upsert_github_user({"id": "200", "login": "reviewer", "name": "R"})
@@ -315,20 +357,19 @@ def test_accepted_jobs_and_manual_approval_publish_during_maintenance(tmp_path):
         assert uploaded.status_code == 202, uploaded.text
         artifact_id = uploaded.json()["artifact"]["id"]
         archive_sha256 = uploaded.json()["artifact"]["archive_sha256"]
-        assert asyncio.run(runtime.job_runner.run_once()) == 1
-        assert asyncio.run(runtime.job_runner.run_once()) == 1
-        assert asyncio.run(runtime.job_runner.run_once()) == 1
-        req = asyncio.run(runtime.repository.get_active_external_review_request(artifact_id))
+        assert asyncio.run(job_runner.run_once()) == 1
+        assert asyncio.run(job_runner.run_once()) == 1
+        assert asyncio.run(job_runner.run_once()) == 1
+        req = asyncio.run(repository.get_active_external_review_request(artifact_id))
         assert req is not None
-        runtime.repository.external_review_requests[req["request_id"]]["next_reconcile_at"] = (
+        repository.external_review_requests[req["request_id"]]["next_reconcile_at"] = (
             datetime.now(UTC) - timedelta(seconds=1)
         ).isoformat()
-        assert asyncio.run(runtime.job_runner.run_once()) == 1
-        assert asyncio.run(runtime.job_runner.run_once()) == 1
-        assert (
-            asyncio.run(runtime.repository.get_artifact(artifact_id))["review_status"]
-            == "pending_review"
-        )
+        assert asyncio.run(job_runner.run_once()) == 1
+        assert asyncio.run(job_runner.run_once()) == 1
+        artifact = asyncio.run(repository.get_artifact(artifact_id))
+        assert artifact is not None
+        assert artifact["review_status"] == "pending_review"
 
         _set_maintenance(app, True)
         comment = client.post(
@@ -357,9 +398,9 @@ def test_accepted_jobs_and_manual_approval_publish_during_maintenance(tmp_path):
         assert approve.json()["artifact"]["review_status"] == "approved"
         assert any(
             job["type"] == "publish" and job["status"] == "queued"
-            for job in runtime.repository.jobs.values()
+            for job in repository.jobs.values()
         )
-        assert asyncio.run(runtime.job_runner.run_once()) == 1
+        assert asyncio.run(job_runner.run_once()) == 1
         detail = client.get(f"/v1/artifacts/{artifact_id}", headers={"x-dev-github-login": "alice"})
         assert detail.status_code == 200, detail.text
         assert detail.json()["artifact"]["publication_status"] == "published"
@@ -369,7 +410,9 @@ def test_accepted_jobs_and_manual_approval_publish_during_maintenance(tmp_path):
         )
 
 
-def test_cdn_worker_does_not_claim_during_maintenance_and_resumes_once(tmp_path, monkeypatch):
+def test_cdn_worker_does_not_claim_during_maintenance_and_resumes_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     app, store = _market(tmp_path, rpm="0")
     metadata = AsyncMock(
         return_value={
@@ -385,9 +428,9 @@ def test_cdn_worker_does_not_claim_during_maintenance_and_resumes_once(tmp_path,
     )
     monkeypatch.setattr(main, "fetch_plugin_github_metadata", metadata)
     original_claim = CdnSubscriptions.claim
-    claim_rows: list[list[dict]] = []
+    claim_rows: list[list[dict[str, Any]]] = []
 
-    async def tracked_claim(self, limit):
+    async def tracked_claim(self: CdnSubscriptions, limit: int) -> list[dict[str, Any]]:
         rows = await original_claim(self, limit)
         claim_rows.append(
             [
@@ -420,6 +463,7 @@ def test_cdn_worker_does_not_claim_during_maintenance_and_resumes_once(tmp_path,
         plugin = submitted.json()
         subscriptions = CdnSubscriptions(store)
         before = asyncio.run(subscriptions.get(plugin["id"]))
+        assert before is not None
         assert before["state"] == "queued"
         proof = before["authorization"]
         loader = AsyncMock(
@@ -433,20 +477,27 @@ def test_cdn_worker_does_not_claim_during_maintenance_and_resumes_once(tmp_path,
             }
         )
         runtime = app.state.artifact_runtime
-        runtime.service.github.stream_archive = lambda _: byte_stream(plugin_zip())
+        service = _service(runtime)
+        repository = _repository(runtime)
 
         _set_maintenance(app, True)
         paused = asyncio.run(process_cdn_reviews(app, repository_loader=loader, limit=2))
         assert paused == 0
         assert claim_rows == []
         still = asyncio.run(subscriptions.get(plugin["id"]))
+        assert still is not None
         assert still["state"] == "queued"
         assert not still.get("lease_id")
-        assert runtime.repository.artifacts == {}
-        assert runtime.repository.jobs == {}
+        assert repository.artifacts == {}
+        assert repository.jobs == {}
 
         _set_maintenance(app, False)
-        resumed = asyncio.run(process_cdn_reviews(app, repository_loader=loader, limit=2))
+        with patch.object(
+            service.github,
+            "stream_archive",
+            return_value=byte_stream(plugin_zip()),
+        ):
+            resumed = asyncio.run(process_cdn_reviews(app, repository_loader=loader, limit=2))
         assert resumed == 1
         assert len(claim_rows) == 1 and len(claim_rows[0]) == 1
         claimed = claim_rows[0][0]
@@ -455,18 +506,21 @@ def test_cdn_worker_does_not_claim_during_maintenance_and_resumes_once(tmp_path,
         assert claimed["source_target"] == before["source_target"]
         assert claimed["authorization"] == proof
         after = asyncio.run(subscriptions.get(plugin["id"]))
+        assert after is not None
         assert after["state"] == "submitted"
-        assert len(runtime.repository.artifacts) == 1
-        assert len(runtime.repository.jobs) == 1
+        assert len(repository.artifacts) == 1
+        assert len(repository.jobs) == 1
 
         repeated = asyncio.run(process_cdn_reviews(app, repository_loader=loader, limit=2))
         assert repeated == 0
         assert len(claim_rows) == 2 and claim_rows[1] == []
-        assert len(runtime.repository.artifacts) == 1
-        assert len(runtime.repository.jobs) == 1
+        assert len(repository.artifacts) == 1
+        assert len(repository.jobs) == 1
 
 
-def _webhook_app(tmp_path: Path, *, maintenance: bool = True):
+def _webhook_app(
+    tmp_path: Path, *, maintenance: bool = True
+) -> tuple[FastAPI, InMemoryMarketStore]:
     settings = load_settings(
         {
             "APP_ENV_FILE": str(tmp_path / "absent.env"),
@@ -495,7 +549,7 @@ def _webhook_app(tmp_path: Path, *, maintenance: bool = True):
     return app, store
 
 
-def _seed_installation(store: InMemoryMarketStore) -> dict:
+def _seed_installation(store: InMemoryMarketStore) -> dict[str, Any]:
     user = store.upsert_github_user({"id": "11", "login": "alice"})
     store.upsert_github_app_installation(
         {
@@ -536,7 +590,9 @@ def _seed_installation(store: InMemoryMarketStore) -> dict:
     return user
 
 
-def _post_hook(client: TestClient, event: str, action: str, *, delivery: str, **fields):
+def _post_hook(
+    client: TestClient, event: str, action: str, *, delivery: str, **fields: Any
+) -> httpx.Response:
     body = json.dumps(
         {"installation": {"id": 17, "app_id": 9}, "action": action, **fields}
     ).encode()
@@ -552,7 +608,9 @@ def _post_hook(client: TestClient, event: str, action: str, *, delivery: str, **
     )
 
 
-def test_github_app_webhook_authorization_changes_work_during_maintenance(tmp_path):
+def test_github_app_webhook_authorization_changes_work_during_maintenance(
+    tmp_path: Path,
+) -> None:
     app, store = _webhook_app(tmp_path, maintenance=True)
     _seed_installation(store)
     with TestClient(app) as client:
@@ -560,7 +618,9 @@ def test_github_app_webhook_authorization_changes_work_during_maintenance(tmp_pa
         assert suspended.status_code == 200, suspended.text
         assert suspended.json() == {"ok": True}
         assert suspended.headers["cache-control"] == "private, no-store"
-        assert store.get_github_app_installation("17")["status"] == "suspended"
+        installation = store.get_github_app_installation("17")
+        assert installation is not None
+        assert installation["status"] == "suspended"
         binding = store.list_git_repository_bindings(include_revoked=True)[0]
         assert binding["revoked_at"] is not None
 

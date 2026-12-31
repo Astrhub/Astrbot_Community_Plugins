@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app.artifacts.models import JobType
 from app.artifacts.policy import ReviewPolicyStage
+from app.artifacts.repository import ArtifactRepository
 from app.artifacts.policy_service import ReviewPolicyService
-from app.artifacts.runtime import build_artifact_runtime
+from app.artifacts.runtime import ArtifactRuntime, build_artifact_runtime
 from app.config import load_settings
 from app.main import create_app
 from app.store import InMemoryMarketStore
@@ -18,7 +21,25 @@ from test_object_storage_stage2 import FakeS3Client
 pytestmark = pytest.mark.unit
 
 
-def test_external_review_deployment_validation(tmp_path) -> None:
+def _repository(runtime: ArtifactRuntime) -> ArtifactRepository:
+    repository = runtime.repository
+    if repository is None:
+        raise AssertionError("artifact repository is required")
+    return repository
+
+
+def _string_values(value: object) -> list[str]:
+    if not isinstance(value, list):
+        raise AssertionError("expected a list of strings")
+    values: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise AssertionError("expected string values")
+        values.append(item)
+    return values
+
+
+def test_external_review_deployment_validation(tmp_path: Path) -> None:
     assert load_settings({}).artifacts.external_review.heartbeat_max_bytes == 16384
     for name, value in (
         ("EXTERNAL_REVIEW_HEARTBEAT_MAX_BYTES", "16385"),
@@ -92,7 +113,7 @@ def test_s3_artifact_settings_fail_closed_without_required_values() -> None:
     assert "must-not-leak" not in str(status)
 
 
-def test_artifact_runtime_configures_runner_without_starting_worker_loop(tmp_path) -> None:
+def test_artifact_runtime_configures_runner_without_starting_worker_loop(tmp_path: Path) -> None:
     settings = load_settings(
         {
             "ARTIFACTS_ENABLED": "true",
@@ -221,12 +242,14 @@ def test_llm_component_rejects_unsupported_provider_and_unsafe_endpoint() -> Non
     ).artifacts.review.component_configuration()["llm"]
 
     assert unsupported["configured"] is False
-    assert "llm_provider_unsupported" in unsupported["reasons"]
+    unsupported_reasons = _string_values(unsupported["reasons"])
+    assert "llm_provider_unsupported" in unsupported_reasons
     assert unsafe_url["configured"] is False
-    assert "llm_endpoint_url_invalid" in unsafe_url["reasons"]
+    unsafe_reasons = _string_values(unsafe_url["reasons"])
+    assert "llm_endpoint_url_invalid" in unsafe_reasons
 
 
-def test_runtime_wires_single_track_stages_without_retired_handlers(tmp_path) -> None:
+def test_runtime_wires_single_track_stages_without_retired_handlers(tmp_path: Path) -> None:
     settings = load_settings(
         {
             "ARTIFACTS_ENABLED": "true",
@@ -277,7 +300,7 @@ def test_runtime_wires_single_track_stages_without_retired_handlers(tmp_path) ->
     assert set(snapshots) == {ReviewPolicyStage.DIFF}
 
 
-def test_api_runtime_does_not_load_or_probe_configured_malware_tools(tmp_path) -> None:
+def test_api_runtime_does_not_load_or_probe_configured_malware_tools(tmp_path: Path) -> None:
     settings = load_settings(
         {
             "ARTIFACTS_ENABLED": "true",
@@ -332,7 +355,7 @@ def test_external_reviewer_heartbeat_drives_yara_and_dependency_freshness_readin
         "routing": {"auto_approve": False, "manual_review_at": "low"},
     }
 
-    async def scenario() -> tuple[dict, dict, dict]:
+    async def scenario() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
         now = datetime.now(UTC)
         settings = load_settings(
             {
@@ -346,7 +369,8 @@ def test_external_reviewer_heartbeat_drives_yara_and_dependency_freshness_readin
         store = InMemoryMarketStore()
         runtime = build_artifact_runtime(settings, store)
         await runtime.start(store)
-        service = ReviewPolicyService(runtime.repository)
+        repository = _repository(runtime)
+        service = ReviewPolicyService(repository)
         actor = {"id": "core", "role": "core_admin", "username": "core"}
         draft = await service.create_draft(
             version="ext-freshness-v1",
@@ -365,7 +389,7 @@ def test_external_reviewer_heartbeat_drives_yara_and_dependency_freshness_readin
         missing = await runtime.review_operations_status()
 
         stale_time = (now - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
-        await runtime.repository.upsert_review_worker_heartbeat(
+        await repository.upsert_review_worker_heartbeat(
             worker_kind="external_reviewer",
             worker_id="reviewer-1",
             components={
@@ -395,7 +419,7 @@ def test_external_reviewer_heartbeat_drives_yara_and_dependency_freshness_readin
         stale = await runtime.review_operations_status()
 
         fresh_time = (now - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
-        await runtime.repository.upsert_review_worker_heartbeat(
+        await repository.upsert_review_worker_heartbeat(
             worker_kind="external_reviewer",
             worker_id="reviewer-1",
             components={
@@ -447,7 +471,7 @@ def test_external_reviewer_heartbeat_drives_yara_and_dependency_freshness_readin
     assert ext_worker["queue_length"] == 2
 
 
-def test_yara_component_rejects_unversioned_activation_metadata(tmp_path) -> None:
+def test_yara_component_rejects_unversioned_activation_metadata(tmp_path: Path) -> None:
     component = load_settings(
         {
             "ARTIFACT_YARA_ENABLED": "true",
@@ -459,8 +483,9 @@ def test_yara_component_rejects_unversioned_activation_metadata(tmp_path) -> Non
     ).artifacts.review.component_configuration()["yara"]
 
     assert component["configured"] is False
-    assert "yara_ruleset_source_invalid" in component["reasons"]
-    assert "yara_ruleset_activation_invalid" in component["reasons"]
+    yara_reasons = _string_values(component["reasons"])
+    assert "yara_ruleset_source_invalid" in yara_reasons
+    assert "yara_ruleset_activation_invalid" in yara_reasons
 
 
 def test_artifact_api_fails_closed_without_postgresql_store() -> None:
@@ -493,7 +518,7 @@ def test_artifact_api_fails_closed_without_postgresql_store() -> None:
     assert response.status_code == 503
 
 
-def review_policy_payload(*, runtime: bool, auto_approve: bool = False) -> dict:
+def review_policy_payload(*, runtime: bool, auto_approve: bool = False) -> dict[str, Any]:
     stages = ["static"]
     targets = []
     if runtime:
@@ -518,7 +543,7 @@ def review_policy_payload(*, runtime: bool, auto_approve: bool = False) -> dict:
 
 
 def test_static_only_active_policy_requires_live_external_reviewer_heartbeat() -> None:
-    async def scenario() -> tuple[dict, dict]:
+    async def scenario() -> tuple[dict[str, Any], dict[str, Any]]:
         settings = load_settings(
             {
                 "ARTIFACTS_ENABLED": "true",
@@ -531,7 +556,8 @@ def test_static_only_active_policy_requires_live_external_reviewer_heartbeat() -
         store = InMemoryMarketStore()
         runtime = build_artifact_runtime(settings, store)
         await runtime.start(store)
-        service = ReviewPolicyService(runtime.repository)
+        repository = _repository(runtime)
+        service = ReviewPolicyService(repository)
         actor = {"id": "core", "role": "core_admin", "username": "core"}
         draft = await service.create_draft(
             version="health-static-v1",
@@ -548,7 +574,7 @@ def test_static_only_active_policy_requires_live_external_reviewer_heartbeat() -
             reason="Activate static health policy",
         )
         without_reviewer = await runtime.review_operations_status()
-        await runtime.repository.upsert_review_worker_heartbeat(
+        await repository.upsert_review_worker_heartbeat(
             worker_kind="external_reviewer",
             worker_id="reviewer-static-test",
             components={
@@ -594,7 +620,7 @@ def test_static_only_active_policy_requires_live_external_reviewer_heartbeat() -
 
 
 def test_configured_runtime_stays_degraded_until_real_health_is_reported() -> None:
-    async def scenario() -> tuple[dict, dict]:
+    async def scenario() -> tuple[dict[str, Any], dict[str, Any]]:
         settings = load_settings(
             {
                 "ARTIFACTS_ENABLED": "true",
@@ -609,7 +635,8 @@ def test_configured_runtime_stays_degraded_until_real_health_is_reported() -> No
         store = InMemoryMarketStore()
         runtime = build_artifact_runtime(settings, store)
         await runtime.start(store)
-        service = ReviewPolicyService(runtime.repository)
+        repository = _repository(runtime)
+        service = ReviewPolicyService(repository)
         actor = {"id": "core", "role": "core_admin", "username": "core"}
         draft = await service.create_draft(
             version="health-runtime-v1",
@@ -626,7 +653,7 @@ def test_configured_runtime_stays_degraded_until_real_health_is_reported() -> No
             reason="Activate runtime health policy",
         )
         unknown = await runtime.review_operations_status()
-        await runtime.repository.upsert_review_worker_heartbeat(
+        await repository.upsert_review_worker_heartbeat(
             worker_kind="external_reviewer",
             worker_id="reviewer-health-test",
             components={
