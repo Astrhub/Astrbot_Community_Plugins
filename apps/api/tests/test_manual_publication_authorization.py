@@ -412,17 +412,17 @@ def test_unconfigured_site_token_fails_closed(tmp_path):
 def test_silent_publish_retry_carries_auditable_mail_suppression(failure):
     _, repository, storage, checker, runner, _ = setup_runner()
     repository.artifacts["a1"].update(publication_status="publish_failed", submitted_by="owner")
-    checker.verify.return_value = {
+    checker.verify_mock.return_value = {
         "repo": "https://github.com/org/astrbot_plugin_demo",
         "owner_user_id": "owner",
     }
     if failure:
         from app.artifacts.publication_authorization import PublicationAuthorizationError
 
-        checker.verify.side_effect = PublicationAuthorizationError(
+        checker.verify_mock.side_effect = PublicationAuthorizationError(
             "github_unavailable", "temporary", retryable=True
         )
-    storage.publish_if_absent.return_value = SimpleNamespace(size_bytes=10, sha256="a" * 64)
+    storage.publish_if_absent_mock.return_value = SimpleNamespace(size_bytes=10, sha256="a" * 64)
     github = GithubSourceClient()
     service = ArtifactService(
         repository=repository,

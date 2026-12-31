@@ -8,6 +8,7 @@ from dataclasses import replace
 import pytest
 
 from app import downloads as download_helpers
+from app.artifacts.runtime import ArtifactRuntime
 from app.config import load_settings
 from app.downloads import (
     build_package_download_url,
@@ -16,14 +17,29 @@ from app.downloads import (
 )
 from app.main import create_app
 from app.store import InMemoryMarketStore
+from app.object_storage.models import StorageObjectRecord
+from app.object_storage.manager import StorageManager
 from app.object_storage import StoragePurpose
 from app.object_storage import routes as object_storage_routes
-from fastapi import Request
+from fastapi import FastAPI, Request
+from fastapi.responses import Response
 from fastapi.testclient import TestClient
 
 from test_artifact_pipeline import plugin_zip
 
 pytestmark = pytest.mark.unit
+
+
+def _runtime(app: FastAPI) -> ArtifactRuntime:
+    runtime = app.state.artifact_runtime
+    assert isinstance(runtime, ArtifactRuntime)
+    return runtime
+
+
+def _storage_manager(app: FastAPI) -> StorageManager:
+    manager = app.state.storage_manager
+    assert isinstance(manager, StorageManager)
+    return manager
 
 
 def _settings(tmp_path):
@@ -117,7 +133,7 @@ def test_in_memory_download_window_expires_after_one_minute(monkeypatch) -> None
 def test_published_package_downloads_are_same_origin_and_counted(tmp_path, monkeypatch) -> None:
     settings = _settings(tmp_path)
     store = InMemoryMarketStore()
-    store.artifact_runtime = None
+    setattr(store, "artifact_runtime", None)
     app = create_app(settings, store)
     plugin = _plugin(download_url="https://imgbed.example.test/file/legacy/plugin.zip")
     store.state["plugins"].append(store._normalize_plugin(plugin))
@@ -125,11 +141,14 @@ def test_published_package_downloads_are_same_origin_and_counted(tmp_path, monke
     published_key = "10001/astrbot_plugin_demo/v1.0.0/astrbot_plugin_demo-abcdef1234.zip"
 
     async def seed() -> str:
-        await app.state.storage_manager.initialize()
-        runtime = app.state.artifact_runtime
-        store.artifact_runtime = runtime
+        storage_manager = _storage_manager(app)
+        await storage_manager.initialize()
+        runtime = _runtime(app)
+        setattr(store, "artifact_runtime", runtime)
         await runtime.start(store)
-        artifact = await runtime.repository.create_artifact(
+        repository = runtime.repository
+        assert repository is not None
+        artifact = await repository.create_artifact(
             {
                 "id": "artifact-download1",
                 "plugin_id": plugin["id"],
@@ -146,16 +165,16 @@ def test_published_package_downloads_are_same_origin_and_counted(tmp_path, monke
                 "cdn_settings": {"cdn_enabled": True, "cdn_generation": 0},
             }
         )
-        runtime.repository.artifacts[artifact["id"]]["review_status"] = "approved"
-        await runtime.repository.transition_publication_status(artifact["id"], "publishing")
-        await runtime.repository.publish_artifact(
+        repository.artifacts[artifact["id"]]["review_status"] = "approved"
+        await repository.transition_publication_status(artifact["id"], "publishing")
+        await repository.publish_artifact(
             artifact["id"],
             expected_artifact=artifact,
             published_key=published_key,
             download_url="https://imgbed.example.test/file/legacy/plugin.zip",
         )
-        assert runtime.repository.artifacts[artifact["id"]]["download_url"] is None
-        await app.state.storage_manager.service.put_object(
+        assert repository.artifacts[artifact["id"]]["download_url"] is None
+        await storage_manager.service.put_object(
             purpose=StoragePurpose.ARTIFACT_PUBLISHED,
             key=published_key,
             data=payload,
@@ -163,7 +182,7 @@ def test_published_package_downloads_are_same_origin_and_counted(tmp_path, monke
             owner_type="artifact",
             owner_id=artifact["id"],
         )
-        manager = app.state.storage_manager
+        manager = storage_manager
         stored = await manager.repository.find_active_object_by_purpose_and_key(
             purpose=StoragePurpose.ARTIFACT_PUBLISHED,
             key=published_key,
@@ -175,6 +194,10 @@ def test_published_package_downloads_are_same_origin_and_counted(tmp_path, monke
         return artifact["id"]
 
     artifact_id = asyncio.run(seed())
+    storage_manager = _storage_manager(app)
+    runtime = _runtime(app)
+    repository = runtime.repository
+    assert repository is not None
     try:
         with TestClient(app, client=("203.0.113.10", 50000)) as client:
             plugins = client.get("/v1/plugins").json()["items"]
@@ -227,34 +250,39 @@ def test_published_package_downloads_are_same_origin_and_counted(tmp_path, monke
 
             original_serve = object_storage_routes._serve_public_object
 
-            async def revoke_during_read(*args, **kwargs):
-                response = await original_serve(*args, **kwargs)
-                await app.state.artifact_runtime.repository.transition_publication_status(
-                    artifact_id, "revoking"
-                )
+            async def revoke_during_read(
+                request: Request,
+                manager: StorageManager,
+                record: StorageObjectRecord,
+            ) -> Response:
+                response = await original_serve(request, manager, record)
+                await repository.transition_publication_status(artifact_id, "revoking")
                 return response
 
             monkeypatch.setattr(object_storage_routes, "_serve_public_object", revoke_during_read)
             assert client.get(url).status_code == 404
             assert store.state["plugins"][0]["download_count"] == 2
     finally:
-        asyncio.run(app.state.artifact_runtime.close())
-        asyncio.run(app.state.storage_manager.close())
+        asyncio.run(runtime.close())
+        asyncio.run(storage_manager.close())
 
 
 def test_revoked_or_unpublished_packages_are_not_downloadable(tmp_path) -> None:
     settings = _settings(tmp_path)
     store = InMemoryMarketStore()
-    store.artifact_runtime = None
+    setattr(store, "artifact_runtime", None)
     app = create_app(settings, store)
     store.state["plugins"].append(store._normalize_plugin(_plugin()))
 
     async def seed() -> None:
-        await app.state.storage_manager.initialize()
-        runtime = app.state.artifact_runtime
-        store.artifact_runtime = runtime
+        storage_manager = _storage_manager(app)
+        await storage_manager.initialize()
+        runtime = _runtime(app)
+        setattr(store, "artifact_runtime", runtime)
         await runtime.start(store)
-        await runtime.repository.create_artifact(
+        repository = runtime.repository
+        assert repository is not None
+        await repository.create_artifact(
             {
                 "id": "artifact_unpublished",
                 "plugin_id": "astrbot_plugin_demo",
@@ -278,15 +306,15 @@ def test_revoked_or_unpublished_packages_are_not_downloadable(tmp_path) -> None:
             assert response.status_code == 404
             assert store.state["plugins"][0]["download_count"] == 0
     finally:
-        asyncio.run(app.state.artifact_runtime.close())
-        asyncio.run(app.state.storage_manager.close())
+        asyncio.run(_runtime(app).close())
+        asyncio.run(_storage_manager(app).close())
 
 
 def test_public_endpoints_hide_legacy_urls_when_artifacts_are_disabled(tmp_path) -> None:
     settings = _settings(tmp_path)
     settings = settings.with_updates(artifacts=replace(settings.artifacts, enabled=False))
     store = InMemoryMarketStore()
-    store.artifact_runtime = None
+    setattr(store, "artifact_runtime", None)
     app = create_app(settings, store)
     store.state["plugins"].append(
         store._normalize_plugin(

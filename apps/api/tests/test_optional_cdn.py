@@ -1002,7 +1002,7 @@ def test_disable_or_toggle_during_publish_cannot_expose_old_job_or_send_failure_
     runner.storage = storage
     owner = {"id": "owner", "role": "user"}
     proof = {"repo": store.state["plugins"][0]["repo"], "user_id": "owner"}
-    checker.verify.return_value = {"repo": proof["repo"], "owner_user_id": "owner"}
+    checker.verify_mock.return_value = {"repo": proof["repo"], "owner_user_id": "owner"}
 
     async def run():
         preferences = CdnSubscriptions(store)

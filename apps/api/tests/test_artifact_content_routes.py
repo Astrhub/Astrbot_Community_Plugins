@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from anyio.from_thread import BlockingPortal
 from fastapi.testclient import TestClient
 
 from app.artifacts.diff import ArtifactDiffService, manifest_tree_sha256
@@ -15,6 +16,12 @@ from app.main import create_app
 from app.store import InMemoryMarketStore
 
 pytestmark = pytest.mark.unit
+
+
+def _portal(client: TestClient) -> BlockingPortal:
+    portal = client.portal
+    assert portal is not None
+    return portal
 
 
 def test_artifact_content_routes_enforce_visibility_binding_limits_and_no_store(
@@ -92,7 +99,7 @@ def test_artifact_content_routes_enforce_visibility_binding_limits_and_no_store(
             )
             return base, current, current_files, diff
 
-        base, current, files, diff = client.portal.call(seed)
+        base, current, files, diff = _portal(client).call(seed)
         owner_headers = {"x-dev-github-login": "alice"}
         other_headers = {"x-dev-github-login": "mallory"}
 
@@ -143,7 +150,7 @@ def test_artifact_content_routes_enforce_visibility_binding_limits_and_no_store(
 
         base_file_id = next(
             item["id"]
-            for item in client.portal.call(repository.list_artifact_files, base["id"])
+            for item in _portal(client).call(repository.list_artifact_files, base["id"])
             if item["path"] == "main.py"
         )
         cross_file = client.get(

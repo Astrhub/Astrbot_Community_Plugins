@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from anyio.from_thread import BlockingPortal
 import pytest
 from fastapi.testclient import TestClient
 
@@ -15,6 +16,12 @@ from app.main import create_app
 from app.store import InMemoryMarketStore
 
 pytestmark = pytest.mark.unit
+
+
+def _portal(client: TestClient) -> BlockingPortal:
+    portal = client.portal
+    assert portal is not None
+    return portal
 
 
 def test_artifact_comment_routes_enforce_roles_locking_and_private_projection(
@@ -89,7 +96,7 @@ def test_artifact_comment_routes_enforce_roles_locking_and_private_projection(
             )
             return current, file, {"diff": diff, "hunk": document["hunks"][0]}
 
-        current, file, diff_data = client.portal.call(seed)
+        current, file, diff_data = _portal(client).call(seed)
         owner_headers = {"x-dev-github-login": "alice"}
         admin_headers = {"x-dev-github-login": "reviewer"}
         other_headers = {"x-dev-github-login": "mallory"}
@@ -181,9 +188,9 @@ def test_artifact_comment_routes_enforce_roles_locking_and_private_projection(
         assert reopened.status_code == 200
         assert reopened.json()["comment"]["resolved"] is False
 
-        client.portal.call(repository.transition_review_status, current["id"], "prechecking")
-        client.portal.call(repository.transition_review_status, current["id"], "scanning")
-        client.portal.call(repository.transition_review_status, current["id"], "pending_review")
+        _portal(client).call(repository.transition_review_status, current["id"], "prechecking")
+        _portal(client).call(repository.transition_review_status, current["id"], "scanning")
+        _portal(client).call(repository.transition_review_status, current["id"], "pending_review")
         requested = client.post(
             f"/v1/admin/artifacts/{current['id']}/request-changes",
             headers={**admin_headers, "idempotency-key": "route-request-changes"},
