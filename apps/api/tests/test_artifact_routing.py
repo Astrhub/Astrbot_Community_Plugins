@@ -1017,7 +1017,6 @@ def test_atomic_auto_approve_is_idempotent_and_enqueues_existing_publish_job() -
         "expected_repo_version": "v1.0.0",
         "archive_sha256": "a" * 64,
         "tree_sha256": "b" * 64,
-        "cdn_generation": 0,
     }
 
 

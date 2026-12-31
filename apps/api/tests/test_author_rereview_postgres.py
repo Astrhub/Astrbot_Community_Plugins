@@ -1034,6 +1034,102 @@ def test_upload_target_requires_explicit_mode_and_reuses_existing_quarantine(tmp
     asyncio.run(run())
 
 
+def test_git_hosting_upload_relists_same_archive_after_generation_change(tmp_path):
+    async def run():
+        async with market(tmp_path) as m:
+            origin, old = await m.add(source_type="upload")
+            old_row = await m.require_artifact(old)
+            plugin_id = old_row["plugin_id"]
+            await m.db.execute(
+                """UPDATE market_plugins
+                      SET status='listed',
+                          metadata='{"cdn_enabled":true,"cdn_generation":7}'::jsonb
+                    WHERE id=$1""",
+                plugin_id,
+            )
+            await m.repo.unlist_plugin(plugin_id, "reviewer-1", "下架后重新审查")
+            withdrawn = await m.require_artifact(old)
+            assert withdrawn["review_status"] == "withdrawn"
+
+            authorization = {
+                "id": str(origin.repository_id),
+                "owner_id": "100",
+                "user_id": "owner-1",
+                "plugin_owner_user_id": "owner-1",
+                "repo": origin.repo,
+                "normalized_repo": origin.repo,
+                "provider": "github",
+                "github_user_id": "100",
+                "binding_generation": 2,
+            }
+            await m.db.execute(
+                """UPDATE market_plugins
+                      SET status='listed',
+                          metadata='{"cdn_enabled":true,"cdn_generation":8}'::jsonb
+                    WHERE id=$1""",
+                plugin_id,
+            )
+            await m.db.execute(
+                """UPDATE plugin_cdn_subscriptions
+                      SET generation=8, state='submitted', "authorization"=$2::jsonb
+                    WHERE plugin_id=$1""",
+                plugin_id,
+                authorization,
+            )
+            await m.db.execute(
+                "UPDATE market_git_repository_bindings SET binding_generation=2 "
+                "WHERE normalized_repo=$1",
+                origin.repo,
+            )
+            plugin = await m.require_plugin(plugin_id)
+            user = await m.require_user("owner-1")
+            user["_repository_authorization"] = authorization
+            archive_path = tmp_path / "same-upload.zip"
+            await m.storage.download_quarantine(withdrawn["quarantine_key"], archive_path)
+
+            submitted = await m.service.submit_upload(
+                precheck_config=m.settings.artifacts,
+                plugin=plugin,
+                user=user,
+                stream=byte_stream(archive_path.read_bytes()),
+            )
+            candidate = await m.require_artifact(submitted["id"])
+            snapshot = candidate["submitted_by_snapshot"]["review_snapshot"]
+            assert candidate["id"] != old
+            assert candidate["source_type"] == "upload"
+            assert candidate["source_repo"] == origin.repo
+            assert candidate["review_status"] == "quarantined"
+            assert candidate["archive_root_id"] == old
+            assert candidate["quarantine_key"] == withdrawn["quarantine_key"]
+            assert candidate["archive_sha256"] == withdrawn["archive_sha256"]
+            assert snapshot["package_version"] == snapshot["observed_version"] == "v1.0.0"
+            assert snapshot["normalized_package_version"] == "1.0.0"
+            assert snapshot["source_repo"] == origin.repo
+            assert snapshot["cdn_generation"] == 8
+            assert (
+                candidate["submitted_by_snapshot"]["repository_authorization"]["binding_generation"]
+                == 2
+            )
+            assert [job["type"] for job in await m.repo.list_artifact_jobs(candidate["id"])] == [
+                "precheck"
+            ]
+            assert (await m.require_artifact(old))["review_status"] == "withdrawn"
+
+            origin.head = "b" * 40
+            origin.archive = archive_path.read_bytes()
+            source = ResolvedGithubSource(origin.repo, "alice", origin.name, "trunk", origin.head)
+            with pytest.raises(ArtifactServiceError, match="相同 ZIP") as exc_info:
+                await m.service.submit_github(
+                    plugin=plugin,
+                    user=user,
+                    source_ref="trunk",
+                    resolved_source=source,
+                )
+            assert exc_info.value.code == "review_source_conflict"
+
+    asyncio.run(run())
+
+
 def test_git_refresh_rejects_current_tag_limit_during_sync(tmp_path):
     async def run():
         async with market(tmp_path) as m:

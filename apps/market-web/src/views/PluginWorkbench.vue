@@ -774,10 +774,18 @@ async function manualReviewAction(payload: {
   const artifact = selectedArtifact.value;
   if (!artifact || artifact.id !== selectedId.value || commandBusy.value) return;
   try {
-    await artifactStore.reviewAction(artifact, payload.action, payload.reason);
+    const updatedArtifact = await artifactStore.reviewAction(
+      artifact,
+      payload.action,
+      payload.reason,
+    );
     message.success(
       payload.action === "manual_approve"
-        ? "已记录人工意见并批准，正在排队发布"
+        ? updatedArtifact.review_status === "withdrawn"
+          ? "审查项已撤回，未创建发布任务"
+          : updatedArtifact.review_status === "approved"
+            ? "已记录人工意见并批准，正在排队发布"
+            : "人工审查结果已更新"
         : payload.action === "retry_review"
           ? "已保留历史记录并重新排队审查"
           : "版本评论已保存",

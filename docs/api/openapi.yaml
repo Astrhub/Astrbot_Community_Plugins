@@ -235,7 +235,7 @@ paths:
     post:
       tags: [Plugins]
       summary: 自主下架
-      description: 插件所有者或生效协作者下架插件（协作者默认原因为“协作者主动下架”）。
+      description: 插件所有者或生效协作者下架插件（协作者默认原因为“协作者主动下架”）。下架会在同一事务中收口活动制品、审查任务、外部请求和未终态 CDN 请求，并保留历史制品与证据。
       security:
         - cookieAuth: []
       parameters:
@@ -761,7 +761,7 @@ paths:
     post:
       tags: [Admin]
       summary: 管理员下架插件
-      description: 需填写 reason，并通知所有者。
+      description: 需填写 reason，并通知所有者；下架与作者入口共用制品收口事务，保留历史制品与审查证据。
       security:
         - cookieAuth: []
       parameters:
@@ -1494,10 +1494,11 @@ paths:
     post:
       tags: [Reviews]
       summary: 人工批准并原子创建发布任务
+      description: 普通未绑定 CDN 的 Git 制品不要求 CDN 代次；已关闭 CDN 或代次变化的旧 CDN/ZIP 制品会记录人工审计并返回 withdrawn，不创建发布任务。
       security: [{ cookieAuth: [] }]
       parameters: [{ $ref: "#/components/parameters/ArtifactId" }]
       responses:
-        "200": { description: 已批准并排队发布 }
+        "200": { description: 已批准并排队发布，或已转为 withdrawn }
         "409": { description: 状态、强制 runs 或 repo_version 已变化 }
   /v1/admin/artifacts/{artifact_id}/reject:
     post:

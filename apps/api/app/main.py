@@ -2597,7 +2597,7 @@ def register_routes(app: FastAPI) -> None:
             raise error(403, "Forbidden")
         default_reason = "协作者主动下架" if access.role == "collaborator" else "作者主动下架"
         reason = (payload.reason if payload else "").strip() or default_reason
-        updated = await call_store(request, "unlist_plugin", plugin_id, user["id"], reason)
+        updated = await unlist_plugin_with_artifacts(request, plugin_id, user["id"], reason)
         if not updated:
             raise error(404, "Plugin not found")
         invalidate_seo_caches(request.app)
@@ -2978,7 +2978,7 @@ def register_routes(app: FastAPI) -> None:
         if not payload.reason:
             raise error(400, "Unlist reason is required")
         plugin = await get_plugin_or_404(request, plugin_id)
-        updated = await call_store(request, "unlist_plugin", plugin_id, user["id"], payload.reason)
+        updated = await unlist_plugin_with_artifacts(request, plugin_id, user["id"], payload.reason)
         if not updated:
             raise error(404, "Plugin not found")
         invalidate_seo_caches(request.app)
@@ -3978,6 +3978,18 @@ async def call_store(request: Request, method_name: str, *args: Any, **kwargs: A
     if inspect.isawaitable(result):
         return await result
     return result
+
+
+async def unlist_plugin_with_artifacts(
+    request: Request, plugin_id: str, by_user_id: str, reason: str
+) -> dict[str, Any] | None:
+    repository = getattr(request.app.state.artifact_runtime, "repository", None)
+    if repository is not None and hasattr(repository, "unlist_plugin"):
+        result = repository.unlist_plugin(plugin_id, by_user_id, reason)
+        if inspect.isawaitable(result):
+            return await result
+        return result
+    return await call_store(request, "unlist_plugin", plugin_id, by_user_id, reason)
 
 
 async def effective_runtime_config(request: Request) -> dict[str, str]:

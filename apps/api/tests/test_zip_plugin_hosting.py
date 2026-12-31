@@ -539,7 +539,8 @@ def test_zip_publish_extracts_assets_updates_feed_and_preserves_unlisted_status(
         assert feed["download_url"].startswith("https://market.example.test/packages/")
         assert "readme_content" not in feed
 
-        store.update_plugin_status(plugin_id, "unlisted", plugin["owner_user_id"])
+        direct_unlisted = store.update_plugin_status(plugin_id, "unlisted", plugin["owner_user_id"])
+        assert direct_unlisted is not None and direct_unlisted.get("unlisted_at") is None
         private_logo = client.get(f"/v1/plugins/{plugin_id}/logo", headers=headers)
         assert private_logo.status_code == 200
         assert private_logo.headers["cache-control"] == "private, no-store"

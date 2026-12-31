@@ -986,3 +986,59 @@ def test_stale_whitelist_job_preserves_terminal_decision(tmp_path, terminal):
             assert not await repo.list_review_decisions(artifact["id"])
 
     asyncio.run(run())
+
+
+def test_service_cleans_new_quarantine_when_duplicate_keeps_upload_id(tmp_path):
+    async def run():
+        async with whitelist_market(tmp_path) as (db, repo, storage, worker):
+            archive = plugin_zip()
+            old_key = "artifacts/shared/source.zip"
+            stored = await storage.put_quarantine(byte_stream(archive), old_key, 65536)
+            old = await repo.create_artifact(
+                {
+                    "id": "artifact-collision",
+                    "plugin_id": "plugin-1",
+                    "source_type": "upload",
+                    "source_repo": REPO,
+                    "archive_sha256": stored.sha256,
+                    "size_bytes": stored.size_bytes,
+                    "quarantine_key": old_key,
+                    "submitted_by": "owner-1",
+                    "submitted_by_snapshot": {"github_login": "alice"},
+                }
+            )
+            await db.execute(
+                "UPDATE plugin_artifacts SET review_status='rejected' WHERE id=$1", old["id"]
+            )
+            plugin = await repo.store.get_plugin("plugin-1")
+            user = await repo.store.get_user_by_id("owner-1")
+            assert plugin is not None and user is not None
+            user["_repository_authorization"] = {
+                "mode": "site_admin",
+                "user_id": user["id"],
+                "normalized_repo": REPO,
+            }
+            service = ArtifactService(
+                repository=repo,
+                storage=storage,
+                github=GithubSourceClient(),
+                max_upload_bytes=65536,
+            )
+            new_key = build_quarantine_key(old["id"])
+            try:
+                with patch("app.artifacts.service.new_domain_id", return_value=old["id"]):
+                    await service.submit_upload(
+                        precheck_config=worker.prechecker.settings,
+                        plugin=plugin,
+                        user=user,
+                        stream=byte_stream(archive),
+                    )
+            finally:
+                await service.close()
+            assert new_key != old_key
+            assert not (storage.quarantine_root / new_key).exists()
+            assert (storage.quarantine_root / old_key).exists()
+            saved = await repo.get_artifact(old["id"])
+            assert saved is not None and saved["quarantine_key"] == old_key
+
+    asyncio.run(run())

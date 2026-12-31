@@ -171,11 +171,27 @@ class ArtifactService:
                 max_plugin_tags=max_plugin_tags,
             )
 
+            archive_sha256 = digest.hexdigest()
+            observed_version: str | None = None
+            if checked_report.result:
+                if plugin.get("hosting_mode") == "zip":
+                    observed_version = checked_report.result.version
+                else:
+                    historical = await self.repository.get_artifact_by_sha(
+                        plugin["id"], archive_sha256
+                    )
+                    if (
+                        historical
+                        and historical.get("source_type") == "upload"
+                        and historical.get("review_status") == ReviewStatus.WITHDRAWN.value
+                    ):
+                        observed_version = checked_report.result.version
+
             stored = await self.storage.put_quarantine(
                 _archive_chunks(archive_path),
                 quarantine_key,
                 self.max_upload_bytes,
-                expected_sha256=digest.hexdigest(),
+                expected_sha256=archive_sha256,
             )
         return await self._create_artifact(
             artifact_id=artifact_id,
@@ -188,11 +204,7 @@ class ArtifactService:
             source_ref="",
             source_commit_sha="",
             supersedes_artifact_id=supersedes_id,
-            observed_version=(
-                checked_report.result.version
-                if plugin.get("hosting_mode") == "zip" and checked_report.result
-                else None
-            ),
+            observed_version=observed_version,
         )
 
     async def submit_zip_plugin(
@@ -978,7 +990,10 @@ class ArtifactService:
                 submission_generation=cdn_generation(plugin),
                 review_claim=review_claim,
             )
-            if str(artifact["id"]) != artifact_id:
+            if (
+                str(artifact["id"]) != artifact_id
+                or artifact.get("quarantine_key") != quarantine_key
+            ):
                 existing_normalized = str(artifact.get("normalized_version") or "")
                 if github_release and existing_normalized:
                     validate_release_version(

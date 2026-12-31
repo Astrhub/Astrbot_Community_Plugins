@@ -1517,7 +1517,10 @@ describe("workbench account watch scope", () => {
     }
   });
 
-  it("requests fresh detail and context once after a manual review action", async () => {
+  it.each([
+    ["approved", "已记录人工意见并批准，正在排队发布"],
+    ["withdrawn", "审查项已撤回，未创建发布任务"],
+  ] as const)("shows the %s manual review result", async (expectedStatus, expectedMessage) => {
     const pinia = adminPinia();
     const artifactStore = useArtifactStore(pinia);
     let reviewStatus = "scanning";
@@ -1563,12 +1566,13 @@ describe("workbench account watch scope", () => {
       const detailSpy = vi.spyOn(artifactStore, "loadDetail");
       const contextSpy = vi.spyOn(artifactStore, "loadContext");
 
-      reviewStatus = "approved";
+      reviewStatus = expectedStatus;
       wrapper
         .getComponent(ReviewManualPanel)
         .vm.$emit("action", { action: "manual_approve", reason: "核对通过" });
       await flushPromises();
       await flushPromises();
+      expect(document.body.textContent).toContain(expectedMessage);
 
       expect(detailSpy.mock.calls.filter(([, options]) => options?.fresh)).toHaveLength(1);
       expect(contextSpy.mock.calls.filter(([, options]) => options?.fresh)).toHaveLength(1);
@@ -1580,8 +1584,8 @@ describe("workbench account watch scope", () => {
         "v-fresh",
         { fresh: true },
       ]);
-      expect(artifactStore.selectedArtifact?.review_status).toBe("approved");
-      expect(artifactStore.detail?.artifact.review_status).toBe("approved");
+      expect(artifactStore.selectedArtifact?.review_status).toBe(expectedStatus);
+      expect(artifactStore.detail?.artifact.review_status).toBe(expectedStatus);
     } finally {
       wrapper.unmount();
       router.options.history.destroy();

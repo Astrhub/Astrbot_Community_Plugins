@@ -687,3 +687,80 @@ def test_admin_can_idempotently_request_artifact_changes(tmp_path: Path) -> None
             if event["event_type"] == "artifact_changes_requested"
         ]
         assert len(events) == 1
+
+
+def test_author_and_admin_unlist_routes_withdraw_pending_artifacts(tmp_path: Path) -> None:
+    app = _artifact_app(tmp_path)
+    store = app.state.store
+    owner = store.upsert_github_user({"id": "owner-unlist", "login": "alice", "name": "Alice"})
+    admin = store.upsert_github_user(
+        {"id": "admin-unlist", "login": "reviewer", "name": "Reviewer"}
+    )
+    store.update_user_role(admin["id"], "admin")
+    plugin = store.submit_plugin(
+        owner,
+        {
+            "name": "astrbot_plugin_unlist_routes",
+            "display_name": "Unlist routes",
+            "desc": "route closeout",
+            "author": "Alice",
+            "repo": "https://github.com/alice/astrbot_plugin_unlist_routes",
+            "tags": [],
+        },
+    )
+    store.update_plugin_status(plugin["id"], "listed", owner["id"])
+
+    def add_pending_artifact(digest: str) -> str:
+        return app.state.artifact_runtime.repository.artifacts.setdefault(
+            f"artifact-{digest}",
+            {
+                "id": f"artifact-{digest}",
+                "plugin_id": plugin["id"],
+                "version": "v1.0.0",
+                "normalized_version": "1.0.0",
+                "source_type": "upload",
+                "source_repo": plugin["repo"],
+                "source_ref": "",
+                "source_commit_sha": "",
+                "archive_sha256": digest * 64,
+                "tree_sha256": "",
+                "size_bytes": 1,
+                "quarantine_key": f"quarantine/{digest}.zip",
+                "published_key": None,
+                "download_url": None,
+                "review_status": "pending_review",
+                "publication_status": "unpublished",
+                "risk_level": "none",
+                "submitted_by": owner["id"],
+                "submitted_by_snapshot": {"github_login": "alice"},
+                "review_coverage": {},
+                "created_at": datetime.now(UTC).isoformat(),
+                "updated_at": datetime.now(UTC).isoformat(),
+                "reviewed_at": None,
+                "published_at": None,
+                "revoked_at": None,
+            },
+        )["id"]
+
+    with TestClient(app) as client:
+        repository = app.state.artifact_runtime.repository
+        first_id = add_pending_artifact("a")
+        author_response = client.post(
+            f"/v1/plugins/{plugin['id']}/unlist",
+            headers={"x-dev-github-login": "alice"},
+            json={"reason": "作者暂停维护"},
+        )
+        assert author_response.status_code == 200
+        assert author_response.json()["status"] == "unlisted"
+        assert repository.artifacts[first_id]["review_status"] == "withdrawn"
+
+        store.update_plugin_status(plugin["id"], "listed", owner["id"])
+        second_id = add_pending_artifact("b")
+        admin_response = client.post(
+            f"/v1/admin/plugins/{plugin['id']}/unlist",
+            headers={"x-dev-github-login": "reviewer"},
+            json={"reason": "管理员下架测试"},
+        )
+        assert admin_response.status_code == 200
+        assert admin_response.json()["status"] == "unlisted"
+        assert repository.artifacts[second_id]["review_status"] == "withdrawn"

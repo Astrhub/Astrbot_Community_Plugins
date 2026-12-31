@@ -16,6 +16,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from fastapi import HTTPException, Request
 
 from .artifacts.archive import normalize_github_repo, resolved_github_repo_url
+from .artifacts.publication import artifact_has_cdn_binding
 from .artifacts.whitelist import (
     WhitelistPublicationError,
     check_verified_repository,
@@ -1055,9 +1056,10 @@ async def _verify_app_publication_evidence(
     if not digest or approved_sha != digest:
         raise auth_error(409, "artifact_identity_changed", "批准的包与当前包不一致")
     if review is not None:
-        if type(review.get("cdn_generation")) is not int or review[
-            "cdn_generation"
-        ] != cdn_generation(plugin):
+        if artifact_has_cdn_binding(artifact) and (
+            type(review.get("cdn_generation")) is not int
+            or review["cdn_generation"] != cdn_generation(plugin)
+        ):
             raise auth_error(409, "cdn_disabled_or_changed", "送审后的 CDN 授权已变化")
         if (
             review.get("archive_sha256") != digest
@@ -1199,7 +1201,7 @@ async def verify_publication_access(
             None,
         )
 
-    if not cdn_enabled(plugin):
+    if artifact_has_cdn_binding(artifact) and not cdn_enabled(plugin):
         raise auth_error(409, "cdn_disabled_or_changed", "该插件已关闭 CDN")
 
     try:

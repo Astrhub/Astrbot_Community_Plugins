@@ -12,14 +12,18 @@ from typing import Any
 import asyncpg
 import pytest
 
+from app.artifacts.archive import PrecheckError
 from app.artifacts.content import ArtifactContentService
 from app.artifacts.diff import ArtifactDiffService, DiffBuildError, manifest_tree_sha256
 from app.artifacts.history import ReviewHistoryService
 from app.artifacts.models import ArtifactErrorCode, PublicationStatus, ReviewStatus
 from app.artifacts.policy_service import ReviewPolicyService, ReviewPolicyServiceError
 from app.artifacts.repository import PgArtifactRepository
+from app.artifacts.review_source import ReviewSource
 from app.artifacts.storage import LocalArtifactStorage, build_content_key
 from app.config import load_settings
+from app.cdn import CdnSubscriptions
+from app.store import PgRedisMarketStore
 from app.object_storage.manager import StorageManager
 from app.object_storage.models import (
     StorageBackend,
@@ -74,6 +78,95 @@ class RepositoryStore:
         return self.pool
 
 
+class ObservedConnection:
+    def __init__(
+        self,
+        connection: Any,
+        plugin_lock_requested: asyncio.Event,
+        artifact_scan_queries: list[str],
+        artifact_lock_requested: asyncio.Event | None = None,
+    ) -> None:
+        self._connection = connection
+        self._plugin_lock_requested = plugin_lock_requested
+        self._artifact_scan_queries = artifact_scan_queries
+        self._artifact_lock_requested = artifact_lock_requested
+
+    def transaction(self) -> Any:
+        return self._connection.transaction()
+
+    async def fetch(self, query: str, *args: object) -> list[asyncpg.Record]:
+        normalized = query.upper()
+        if "SELECT ID" in normalized and "FROM PLUGIN_ARTIFACTS" in normalized:
+            if "REVIEW_STATUS = ANY" in normalized:
+                self._artifact_scan_queries.append(query)
+        return await self._connection.fetch(query, *args)
+
+    async def fetchrow(self, query: str, *args: object) -> asyncpg.Record | None:
+        if query.strip().lower().startswith("select * from market_plugins where id=$1 for update"):
+            self._plugin_lock_requested.set()
+        return await self._connection.fetchrow(query, *args)
+
+    async def fetchval(self, query: str, *args: object) -> Any:
+        if (
+            self._artifact_lock_requested is not None
+            and query.strip().lower().startswith("select review_status from plugin_artifacts")
+            and "for update" in query.lower()
+        ):
+            self._artifact_lock_requested.set()
+        return await self._connection.fetchval(query, *args)
+
+    async def execute(self, query: str, *args: object) -> str:
+        return await self._connection.execute(query, *args)
+
+
+class ObservedAcquire:
+    def __init__(
+        self,
+        lease: Any,
+        plugin_lock_requested: asyncio.Event,
+        artifact_scan_queries: list[str],
+        artifact_lock_requested: asyncio.Event | None = None,
+    ) -> None:
+        self._lease = lease
+        self._plugin_lock_requested = plugin_lock_requested
+        self._artifact_scan_queries = artifact_scan_queries
+        self._artifact_lock_requested = artifact_lock_requested
+
+    async def __aenter__(self) -> ObservedConnection:
+        connection = await self._lease.__aenter__()
+        return ObservedConnection(
+            connection,
+            self._plugin_lock_requested,
+            self._artifact_scan_queries,
+            self._artifact_lock_requested,
+        )
+
+    async def __aexit__(self, *exc_info: object) -> Any:
+        return await self._lease.__aexit__(*exc_info)
+
+
+class ObservedPool:
+    def __init__(
+        self,
+        pool: asyncpg.Pool,
+        plugin_lock_requested: asyncio.Event,
+        artifact_scan_queries: list[str],
+        artifact_lock_requested: asyncio.Event | None = None,
+    ) -> None:
+        self._pool = pool
+        self._plugin_lock_requested = plugin_lock_requested
+        self._artifact_scan_queries = artifact_scan_queries
+        self._artifact_lock_requested = artifact_lock_requested
+
+    def acquire(self) -> ObservedAcquire:
+        return ObservedAcquire(
+            self._pool.acquire(),
+            self._plugin_lock_requested,
+            self._artifact_scan_queries,
+            self._artifact_lock_requested,
+        )
+
+
 class PooledRepositoryStore:
     def __init__(self, pool: asyncpg.Pool) -> None:
         self.pool = pool
@@ -110,6 +203,637 @@ def test_postgres_accepts_current_artifact_review_and_publication_statuses() -> 
             await connection.close()
 
     asyncio.run(scenario())
+
+
+def test_postgres_unlist_closes_review_and_cdn_state_in_one_transaction() -> None:
+    asyncio.run(run_postgres_unlist_closeout_scenario(database_url()))
+
+
+async def run_postgres_unlist_closeout_scenario(url: str) -> None:
+    connection, transaction = await begin_test_transaction(url)
+    try:
+        await seed_market(connection)
+        store = PgRedisMarketStore("postgresql://unused", "redis://unused", 60)
+        setattr(store, "pool", SingleConnectionPool(connection))
+        repository = PgArtifactRepository(store)
+        await connection.execute(
+            """UPDATE market_plugins
+                  SET status='listed', metadata='{"cdn_enabled": true, "cdn_generation": 1}'::jsonb
+                WHERE id='plugin-1'"""
+        )
+        await connection.execute(
+            """INSERT INTO market_submissions (id, plugin_id, user_id, payload, status)
+                 VALUES ('submission-unlist', 'plugin-1', 'owner-1', '{}'::jsonb, 'pending')"""
+        )
+        await connection.execute(
+            """INSERT INTO review_policies (
+                    id, version, schema_version, status, is_default, policy,
+                    policy_sha256, created_by_user_id
+                ) VALUES (
+                    'policy-unlist', 'policy-unlist-v1', '1', 'draft', false, '{}'::jsonb,
+                    $1, 'owner-1'
+                )""",
+            "a" * 64,
+        )
+
+        active_states = (
+            ReviewStatus.QUARANTINED.value,
+            ReviewStatus.PRECHECKING.value,
+            ReviewStatus.SCANNING.value,
+            ReviewStatus.PENDING_REVIEW.value,
+            ReviewStatus.PROCESSING_FAILED.value,
+        )
+        active_ids: list[str] = []
+        for index, state in enumerate(active_states, start=1):
+            artifact = await repository.create_artifact(artifact_payload(str(index)))
+            active_ids.append(artifact["id"])
+            await connection.execute(
+                "UPDATE plugin_artifacts SET review_status=$2 WHERE id=$1",
+                artifact["id"],
+                state,
+            )
+            await connection.execute(
+                """INSERT INTO artifact_jobs (
+                        id, artifact_id, type, status, payload, lease_owner,
+                        lease_expires_at, idempotency_key
+                    ) VALUES ($1, $2, 'precheck', 'running', '{}'::jsonb, 'worker-1',
+                              now() + interval '5 minutes', $3)""",
+                f"job-unlist-{index}",
+                artifact["id"],
+                f"job-unlist-{index}",
+            )
+
+        await connection.execute(
+            """INSERT INTO review_runs (id, artifact_id, type, status, queued_at)
+                 VALUES ('run-unlist', $1, 'runtime', 'running', now())""",
+            active_ids[0],
+        )
+        await connection.execute(
+            """INSERT INTO runtime_dispatches (
+                    id, artifact_id, run_id, status, request, request_sha256,
+                    lease_owner, lease_expires_at
+                ) VALUES (
+                    'dispatch-unlist', $1, 'run-unlist', 'running',
+                    '{"schema_version":"1"}'::jsonb, $2, 'runner-1',
+                    now() + interval '5 minutes'
+                )""",
+            active_ids[0],
+            "b" * 64,
+        )
+        now = datetime.now(UTC)
+        await connection.execute(
+            """INSERT INTO external_review_requests (
+                    request_id, artifact_id, attempt, reviewer_id, policy_version_id,
+                    source_snapshot, target_snapshot, request_body, request_sha256,
+                    phase, request_state, queue_deadline_at, deadline_at
+                ) VALUES (
+                    'external-unlist', $1, 1, 'reviewer-1', 'policy-unlist',
+                    '{}'::jsonb, '{}'::jsonb, '{}'::bytea, $2,
+                    'queued', 'active', $3, $4
+                )""",
+            active_ids[0],
+            "c" * 64,
+            now + timedelta(minutes=30),
+            now + timedelta(minutes=35),
+        )
+
+        stable = await repository.create_artifact(artifact_payload("f"))
+        await connection.execute(
+            """UPDATE plugin_artifacts
+                  SET review_status='approved', publication_status='published'
+                WHERE id=$1""",
+            stable["id"],
+        )
+        await connection.execute(
+            """INSERT INTO artifact_jobs (
+                    id, artifact_id, type, status, payload, idempotency_key
+                ) VALUES
+                    ('stable-revoke-job', $1, 'revoke', 'queued', '{}'::jsonb, 'stable-revoke-job'),
+                    ('stable-cleanup-job', $1, 'cleanup_orphan', 'running', '{}'::jsonb, 'stable-cleanup-job')""",
+            stable["id"],
+        )
+        await connection.execute(
+            """UPDATE artifact_jobs
+                  SET lease_owner='cleanup-worker', lease_expires_at=now() + interval '5 minutes'
+                WHERE id='stable-cleanup-job'"""
+        )
+        rejected = await repository.create_artifact(artifact_payload("g"))
+        await connection.execute(
+            "UPDATE plugin_artifacts SET review_status='rejected' WHERE id=$1", rejected["id"]
+        )
+
+        await connection.execute(
+            """INSERT INTO plugin_cdn_subscriptions (
+                    plugin_id, "authorization", generation, requested_version, state,
+                    lease_id, lease_until
+                ) VALUES (
+                    'plugin-1', '{}'::jsonb, 1, '1.0.0', 'running',
+                    'subscription-lease', now() + interval '5 minutes'
+                )"""
+        )
+        source_target = {
+            "commit_sha": "d" * 40,
+            "repo_external_id": "repo-1",
+            "ref": "main",
+        }
+        for index, state in enumerate(
+            ("awaiting_observation", "queued", "running", "error"), start=1
+        ):
+            await connection.execute(
+                """INSERT INTO plugin_cdn_review_requests (
+                        plugin_id, generation, requested_version, observed_version,
+                        source_target, state, lease_id, lease_until
+                    ) VALUES ($1, 1, $2, $3, $4::jsonb, $5, $6,
+                              now() + interval '5 minutes')""",
+                "plugin-1",
+                f"1.{index}",
+                f"v1.{index}",
+                source_target if state != "awaiting_observation" else {},
+                state,
+                f"lease-{index}",
+            )
+
+        updated = await repository.unlist_plugin("plugin-1", "reviewer-1", "下架测试")
+        assert updated is not None and updated["status"] == "unlisted"
+        assert (
+            await connection.fetchval(
+                "SELECT status FROM market_submissions WHERE id='submission-unlist'"
+            )
+            == "unlisted"
+        )
+        active_review_statuses = await connection.fetchval(
+            "SELECT array_agg(review_status) FROM plugin_artifacts WHERE id = ANY($1::text[])",
+            active_ids,
+        )
+        assert set(active_review_statuses or []) == {ReviewStatus.WITHDRAWN.value}
+        jobs = await connection.fetch(
+            "SELECT status, lease_owner, lease_expires_at FROM artifact_jobs WHERE artifact_id = ANY($1::text[])",
+            active_ids,
+        )
+        assert jobs and all(
+            row["status"] == "cancelled"
+            and row["lease_owner"] is None
+            and row["lease_expires_at"] is None
+            for row in jobs
+        )
+        stable_jobs = await connection.fetch(
+            """SELECT id, type, status, lease_owner, lease_expires_at
+                 FROM artifact_jobs WHERE id IN ('stable-revoke-job', 'stable-cleanup-job')"""
+        )
+        assert {
+            (row["id"], row["type"], row["status"], row["lease_owner"]) for row in stable_jobs
+        } == {
+            ("stable-revoke-job", "revoke", "queued", None),
+            ("stable-cleanup-job", "cleanup_orphan", "running", "cleanup-worker"),
+        }
+        (cancelled,) = await repository.list_review_runs(active_ids[0])
+        assert (cancelled["status"], cancelled["error_code"]) == ("cancelled", "plugin_unlisted")
+        late_run = await repository.complete_review_run(
+            "run-unlist", {"status": "succeeded", "summary": "迟到的审查结果"}
+        )
+        assert late_run == cancelled
+        assert await repository.list_review_runs(active_ids[0]) == [cancelled]
+        dispatch = await connection.fetchrow(
+            "SELECT status, error_code, lease_owner FROM runtime_dispatches WHERE id='dispatch-unlist'"
+        )
+        assert dispatch and (
+            dispatch["status"],
+            dispatch["error_code"],
+            dispatch["lease_owner"],
+        ) == (
+            "cancelled",
+            "plugin_unlisted",
+            None,
+        )
+        request = await connection.fetchrow(
+            """SELECT request_state, phase, terminal_status, terminal_reason, next_reconcile_at
+                 FROM external_review_requests WHERE request_id='external-unlist'"""
+        )
+        assert request and (
+            request["request_state"],
+            request["phase"],
+            request["terminal_status"],
+            request["terminal_reason"],
+            request["next_reconcile_at"],
+        ) == ("cancelled", "cancelled", "cancelled", "plugin_unlisted", None)
+        cdn_requests = await connection.fetch(
+            """SELECT state, last_error_code, lease_id, lease_until
+                 FROM plugin_cdn_review_requests WHERE plugin_id='plugin-1'"""
+        )
+        assert cdn_requests and all(
+            row["state"] == "blocked"
+            and row["last_error_code"] == "plugin_unlisted"
+            and row["lease_id"] == ""
+            and row["lease_until"] is None
+            for row in cdn_requests
+        )
+        subscription = await connection.fetchrow(
+            """SELECT state, last_error_code, lease_id, lease_until
+                 FROM plugin_cdn_subscriptions WHERE plugin_id='plugin-1'"""
+        )
+        assert subscription and (
+            subscription["state"],
+            subscription["last_error_code"],
+            subscription["lease_id"],
+            subscription["lease_until"],
+        ) == ("blocked", "plugin_unlisted", "", None)
+        assert await repository.list_review_queue(review_status="", risk_level="") == []
+
+        late = await repository.apply_external_review_report(
+            request_id="external-unlist",
+            attempt=1,
+            sequence=1,
+            status="completed",
+            raw_body=b"{}",
+            body_sha256="e" * 64,
+            report={"artifact_id": active_ids[0], "policy_version_id": "policy-unlist"},
+        )
+        assert late["applied"] is False and late["reason"] == "stale_request"
+        with pytest.raises(ValueError, match="artifact_not_reviewable"):
+            await repository.enqueue_job(
+                {
+                    "artifact_id": active_ids[0],
+                    "type": "precheck",
+                    "idempotency_key": "late-unlist-job",
+                }
+            )
+        await connection.execute(
+            """INSERT INTO artifact_jobs (
+                    id, artifact_id, type, status, payload, idempotency_key
+                ) VALUES ('revoke-unlist-job', $1, 'revoke', 'queued', '{}'::jsonb,
+                          'revoke-unlist-job')""",
+            stable["id"],
+        )
+        claimed_revoke = await repository.claim_jobs("worker-3", 10, 60)
+        assert {job["id"] for job in claimed_revoke} == {"stable-revoke-job", "revoke-unlist-job"}
+        assert await repository.claim_jobs("worker-2", 10, 60) == []
+        repeated = await repository.unlist_plugin("plugin-1", "reviewer-1", "重复下架")
+        assert repeated is not None and repeated["status"] == "unlisted"
+        preserved = await connection.fetchrow(
+            "SELECT review_status, publication_status FROM plugin_artifacts WHERE id=$1",
+            stable["id"],
+        )
+        assert preserved and (
+            preserved["review_status"],
+            preserved["publication_status"],
+        ) == ("approved", "published")
+    finally:
+        await transaction.rollback()
+        await connection.close()
+
+
+def test_postgres_relisting_same_version_requeues_only_plugin_unlisted_cdn_review() -> None:
+    asyncio.run(run_postgres_relisting_same_version_scenario(database_url()))
+
+
+async def run_postgres_relisting_same_version_scenario(url: str) -> None:
+    connection, transaction = await begin_test_transaction(url)
+    try:
+        await seed_market(connection)
+        await connection.execute(
+            """UPDATE market_plugins
+                  SET status='listed', repo_version='v1.0.0',
+                      metadata='{"cdn_enabled":true,"cdn_generation":1}'::jsonb
+                WHERE id='plugin-1'"""
+        )
+        source_target = {
+            "repo": "https://github.com/alice/astrbot_plugin_advanced",
+            "kind": "default_branch",
+            "ref": "main",
+            "commit_sha": "a" * 40,
+            "repo_external_id": "repo-1",
+        }
+        await connection.execute(
+            """INSERT INTO plugin_cdn_subscriptions (
+                    plugin_id, "authorization", generation, requested_version, state
+                ) VALUES ('plugin-1', '{}'::jsonb, 1, '1.0.0', 'queued')"""
+        )
+        await connection.execute(
+            """INSERT INTO plugin_cdn_review_requests (
+                    plugin_id, generation, requested_version, observed_version,
+                    source_target, state, last_error_code, available_at
+                ) VALUES
+                    ('plugin-1', 1, '1.0.0', 'v1.0.0', $1::jsonb, 'queued', '', now()),
+                    ('plugin-1', 1, '2.0.0', 'v2.0.0', $1::jsonb, 'blocked',
+                     'review_source_conflict', now()),
+                    ('plugin-1', 1, '3.0.0', 'v3.0.0', $1::jsonb, 'blocked',
+                     'archive_too_large', now())""",
+            source_target,
+        )
+
+        store = PgRedisMarketStore("postgresql://unused", "redis://unused", 60)
+        setattr(store, "pool", SingleConnectionPool(connection))
+        repository = PgArtifactRepository(store)
+        subscriptions = CdnSubscriptions(store, repository=repository)
+        original = await repository.create_artifact(artifact_payload("a"))
+        await connection.execute(
+            "UPDATE plugin_cdn_subscriptions SET artifact_id=$1 WHERE plugin_id='plugin-1'",
+            original["id"],
+        )
+        await connection.execute(
+            """UPDATE plugin_cdn_review_requests
+                  SET artifact_id=$1
+                WHERE plugin_id='plugin-1' AND requested_version='1.0.0'""",
+            original["id"],
+        )
+        await repository.unlist_plugin("plugin-1", "reviewer-1", "测试下架")
+        blocked = await connection.fetchrow(
+            """SELECT state, last_error_code, artifact_id
+                 FROM plugin_cdn_review_requests
+                WHERE plugin_id='plugin-1' AND requested_version='1.0.0'"""
+        )
+        assert blocked and (blocked["state"], blocked["last_error_code"]) == (
+            "blocked",
+            "plugin_unlisted",
+        )
+        assert blocked["artifact_id"] == original["id"]
+        subscription_after_unlist = await connection.fetchrow(
+            "SELECT artifact_id FROM plugin_cdn_subscriptions WHERE plugin_id='plugin-1'"
+        )
+        assert (
+            subscription_after_unlist and subscription_after_unlist["artifact_id"] == original["id"]
+        )
+        withdrawn = await connection.fetchrow(
+            "SELECT review_status FROM plugin_artifacts WHERE id=$1", original["id"]
+        )
+        assert withdrawn and withdrawn["review_status"] == ReviewStatus.WITHDRAWN.value
+
+        await connection.execute("UPDATE market_plugins SET status='listed' WHERE id='plugin-1'")
+        source = ReviewSource(
+            "https://github.com/alice/astrbot_plugin_advanced",
+            "default_branch",
+            "main",
+            "b" * 40,
+            repo_external_id="repo-1",
+        )
+        for requested_version, error_code in (
+            ("2.0.0", "review_source_conflict"),
+            ("3.0.0", "archive_too_large"),
+        ):
+            await connection.execute(
+                "UPDATE market_plugins SET repo_version=$2 WHERE id=$1",
+                "plugin-1",
+                f"v{requested_version}",
+            )
+            candidate = await store.get_plugin("plugin-1")
+            assert candidate is not None
+            await subscriptions.queue_version(candidate, source)
+            still_blocked = await connection.fetchrow(
+                """SELECT state, last_error_code
+                     FROM plugin_cdn_review_requests
+                    WHERE plugin_id='plugin-1' AND requested_version=$1""",
+                requested_version,
+            )
+            assert still_blocked and (
+                still_blocked["state"],
+                still_blocked["last_error_code"],
+            ) == ("blocked", error_code)
+
+        await connection.execute(
+            "UPDATE market_plugins SET repo_version='v1.0.0' WHERE id='plugin-1'"
+        )
+        relisted = await store.get_plugin("plugin-1")
+        assert relisted is not None
+        await subscriptions.queue_version(relisted, source)
+
+        recovered = await connection.fetchrow(
+            """SELECT generation, requested_version, state, last_error_code,
+                       lease_id, lease_until, artifact_id
+                 FROM plugin_cdn_review_requests
+                WHERE plugin_id='plugin-1' AND requested_version='1.0.0'"""
+        )
+        assert recovered and (
+            recovered["generation"],
+            recovered["requested_version"],
+            recovered["state"],
+            recovered["last_error_code"],
+            recovered["lease_id"],
+            recovered["lease_until"],
+        ) == (1, "1.0.0", "queued", "", "", None)
+        assert recovered["artifact_id"] is None
+        subscription_after_requeue = await connection.fetchrow(
+            "SELECT requested_version, artifact_id "
+            "FROM plugin_cdn_subscriptions WHERE plugin_id='plugin-1'"
+        )
+        assert subscription_after_requeue and (
+            subscription_after_requeue["requested_version"],
+            subscription_after_requeue["artifact_id"],
+        ) == ("1.0.0", None)
+        claims = await subscriptions.claim(10)
+        assert (
+            len(claims) == 1
+            and claims[0]["requested_version"] == "1.0.0"
+            and claims[0]["artifact_id"] is None
+        )
+        unchanged = await connection.fetch(
+            """SELECT requested_version, state, last_error_code
+                 FROM plugin_cdn_review_requests
+                WHERE plugin_id='plugin-1' AND requested_version IN ('2.0.0', '3.0.0')
+                ORDER BY requested_version"""
+        )
+        assert [
+            (row["requested_version"], row["state"], row["last_error_code"]) for row in unchanged
+        ] == [
+            ("2.0.0", "blocked", "review_source_conflict"),
+            ("3.0.0", "blocked", "archive_too_large"),
+        ]
+        await connection.executemany(
+            """INSERT INTO plugin_cdn_review_requests (
+                    plugin_id, generation, requested_version, observed_version,
+                    source_target, state, last_error_code, available_at
+                ) VALUES ($1, 1, $2, $3, $4::jsonb, $5, '', now())""",
+            [
+                ("plugin-1", "4.0.0", "v4.0.0", source_target, "queued"),
+                ("plugin-1", "5.0.0", "v5.0.0", source_target, "submitted"),
+            ],
+        )
+        await connection.execute(
+            """UPDATE plugin_cdn_review_requests
+                  SET artifact_id=$2
+                WHERE plugin_id=$1 AND requested_version IN ('4.0.0', '5.0.0')""",
+            "plugin-1",
+            original["id"],
+        )
+        for requested_version, expected_state in (
+            ("4.0.0", "queued"),
+            ("5.0.0", "submitted"),
+        ):
+            await connection.execute(
+                "UPDATE market_plugins SET repo_version=$2 WHERE id=$1",
+                "plugin-1",
+                f"v{requested_version}",
+            )
+            candidate = await store.get_plugin("plugin-1")
+            assert candidate is not None
+            await subscriptions.queue_version(candidate, source)
+            ordinary = await connection.fetchrow(
+                """SELECT state, artifact_id
+                     FROM plugin_cdn_review_requests
+                    WHERE plugin_id='plugin-1' AND requested_version=$1""",
+                requested_version,
+            )
+            assert ordinary and (ordinary["state"], ordinary["artifact_id"]) == (
+                expected_state,
+                original["id"],
+            )
+            current_subscription = await connection.fetchrow(
+                """SELECT requested_version, artifact_id
+                     FROM plugin_cdn_subscriptions WHERE plugin_id='plugin-1'"""
+            )
+            assert current_subscription and (
+                current_subscription["requested_version"],
+                current_subscription["artifact_id"],
+            ) == (requested_version, original["id"])
+    finally:
+        await transaction.rollback()
+        await connection.close()
+
+
+def test_postgres_resubmits_same_withdrawn_archive_after_relisting() -> None:
+    asyncio.run(run_postgres_resubmits_same_withdrawn_archive_scenario(database_url()))
+
+
+async def run_postgres_resubmits_same_withdrawn_archive_scenario(url: str) -> None:
+    connection, transaction = await begin_test_transaction(url)
+    try:
+        await seed_market(connection)
+        await connection.execute(
+            """UPDATE market_plugins
+                  SET status='listed',
+                      metadata='{"cdn_enabled":true,"cdn_generation":1,"cdn_whitelist":false}'::jsonb
+                WHERE id='plugin-1'"""
+        )
+        store = PgRedisMarketStore("postgresql://unused", "redis://unused", 60)
+        setattr(store, "pool", SingleConnectionPool(connection))
+        repository = PgArtifactRepository(store)
+        original_payload = artifact_payload("a")
+        original_payload["id"] = "artifact-old-archive"
+        original_payload["submitted_by_snapshot"] = {
+            "github_login": "alice",
+            "repository_authorization": {"binding_generation": 1},
+            "review_snapshot": {"package_version": "1.0.0", "cdn_generation": 1},
+        }
+        original = await repository.create_artifact(original_payload, submission_generation=1)
+
+        await repository.unlist_plugin("plugin-1", "reviewer-1", "下架后重新审查")
+        withdrawn = await repository.get_artifact(original["id"])
+        assert withdrawn is not None and withdrawn["review_status"] == ReviewStatus.WITHDRAWN.value
+        assert withdrawn["submitted_by_snapshot"]["withdrawal"]["reason"] == "plugin_unlisted"
+        await connection.execute(
+            "UPDATE plugin_artifacts SET submitted_by_snapshot = submitted_by_snapshot - 'withdrawal' "
+            "WHERE id=$1",
+            original["id"],
+        )
+
+        with pytest.raises(PrecheckError) as exc_info:
+            await repository.create_artifact(
+                {
+                    **original_payload,
+                    "id": "artifact-unlisted",
+                    "quarantine_key": "artifacts/artifact-unlisted/source.zip",
+                },
+                submission_generation=2,
+            )
+        assert exc_info.value.code == "plugin_unlisted"
+
+        await connection.execute(
+            """UPDATE market_plugins
+                  SET status='listed',
+                      metadata='{"cdn_enabled":true,"cdn_generation":2,"cdn_whitelist":false}'::jsonb
+                WHERE id='plugin-1'"""
+        )
+        with pytest.raises(PrecheckError) as exc_info:
+            await repository.create_artifact(
+                {
+                    **original_payload,
+                    "id": "artifact-git-no-package-version",
+                    "source_type": "github",
+                    "source_ref": "trunk",
+                    "source_commit_sha": "a" * 40,
+                    "submitted_by_snapshot": {
+                        **original_payload["submitted_by_snapshot"],
+                        "repository_authorization": {"binding_generation": 2},
+                        "review_snapshot": {
+                            **original_payload["submitted_by_snapshot"]["review_snapshot"],
+                            "package_version": "",
+                            "cdn_generation": 2,
+                        },
+                    },
+                },
+                submission_generation=2,
+            )
+        assert exc_info.value.code == "review_source_conflict"
+
+        with pytest.raises(PrecheckError) as exc_info:
+            await repository.create_artifact(
+                {
+                    **original_payload,
+                    "id": "artifact-git-reuse",
+                    "source_type": "github",
+                    "source_ref": "trunk",
+                    "source_commit_sha": "a" * 40,
+                    "submitted_by_snapshot": {
+                        **original_payload["submitted_by_snapshot"],
+                        "review_snapshot": {
+                            **original_payload["submitted_by_snapshot"]["review_snapshot"],
+                            "cdn_generation": 2,
+                        },
+                    },
+                },
+                submission_generation=2,
+            )
+        assert exc_info.value.code == "review_source_conflict"
+        assert "相同 ZIP" in str(exc_info.value)
+
+        resubmission_payload = {
+            **original_payload,
+            "id": "artifact-new-archive",
+            "quarantine_key": "artifacts/artifact-new-archive/source.zip",
+            "submitted_by_snapshot": {
+                **original_payload["submitted_by_snapshot"],
+                "repository_authorization": {"binding_generation": 2},
+                "review_snapshot": {"package_version": "1.0.0", "cdn_generation": 2},
+            },
+        }
+        resubmitted = await repository.create_artifact(
+            resubmission_payload, submission_generation=2
+        )
+        assert resubmitted["id"] != original["id"]
+        assert resubmitted["review_status"] == ReviewStatus.QUARANTINED.value
+        assert resubmitted["archive_sha256"] == original["archive_sha256"]
+        assert resubmitted["archive_root_id"] == original["id"]
+        assert resubmitted["quarantine_key"] == original["quarantine_key"]
+        (precheck,) = await repository.list_artifact_jobs(resubmitted["id"])
+        assert (precheck["type"], precheck["status"]) == ("precheck", "queued")
+
+        still_withdrawn = await repository.get_artifact(original["id"])
+        assert still_withdrawn is not None
+        assert still_withdrawn["review_status"] == ReviewStatus.WITHDRAWN.value
+
+        terminal_payload = artifact_payload("b")
+        terminal_payload["id"] = "artifact-terminal"
+        terminal = await repository.create_artifact(terminal_payload)
+        await connection.execute(
+            "UPDATE plugin_artifacts SET review_status='rejected' WHERE id=$1", terminal["id"]
+        )
+        repeated = await repository.create_artifact(
+            {
+                **terminal_payload,
+                "id": "artifact-terminal-repeated",
+                "quarantine_key": "artifacts/artifact-terminal-repeated/source.zip",
+            },
+            submission_generation=1,
+        )
+        assert repeated["id"] == terminal["id"]
+        assert (
+            await connection.fetchval(
+                "SELECT count(*) FROM plugin_artifacts WHERE plugin_id='plugin-1'"
+            )
+            == 3
+        )
+    finally:
+        await transaction.rollback()
+        await connection.close()
 
 
 def test_advanced_repository_constraints_and_leases_against_postgres() -> None:
@@ -2702,3 +3426,144 @@ async def _run_storage_revision_concurrency_scenario() -> None:
             ),
             timeout=5,
         )
+
+
+def test_postgres_superseding_submission_locks_artifact_before_plugin() -> None:
+    asyncio.run(run_postgres_superseding_lock_order_scenario())
+
+
+async def run_postgres_superseding_lock_order_scenario() -> None:
+    async with (
+        isolated_database() as url,
+        pg_connection(url) as seed,
+        pg_connection(url) as blocker,
+        pg_connection(url) as observer,
+        asyncpg.create_pool(url, min_size=1, max_size=1, init=_configure_json_codec) as pool,
+    ):
+        await _configure_json_codec(seed)
+        await _configure_json_codec(blocker)
+        await _configure_json_codec(observer)
+        await seed_market(seed)
+        await seed.execute(
+            """UPDATE market_plugins
+                  SET status='listed',
+                      metadata='{"cdn_enabled":true,"cdn_generation":1}'::jsonb
+                WHERE id='plugin-1'"""
+        )
+        artifact_lock_requested = asyncio.Event()
+        observed_pool = ObservedPool(pool, asyncio.Event(), [], artifact_lock_requested)
+        store = PgRedisMarketStore("postgresql://unused", "redis://unused", 60)
+        setattr(store, "pool", observed_pool)
+        repository = PgArtifactRepository(store)
+        original = await repository.create_artifact(artifact_payload("a"))
+        await seed.execute(
+            "UPDATE plugin_artifacts SET review_status='changes_requested' WHERE id=$1",
+            original["id"],
+        )
+        payload = artifact_payload("b")
+        payload.update(id="artifact-superseding", supersedes_artifact_id=original["id"])
+
+        blocker_transaction = blocker.transaction()
+        await blocker_transaction.start()
+        create_task: asyncio.Task[dict[str, Any]] | None = None
+        committed = False
+        try:
+            await blocker.fetchval(
+                "SELECT id FROM plugin_artifacts WHERE id=$1 AND plugin_id=$2 FOR UPDATE",
+                original["id"],
+                "plugin-1",
+            )
+            create_task = asyncio.create_task(
+                repository.create_artifact(payload, submission_generation=1)
+            )
+            await asyncio.wait_for(artifact_lock_requested.wait(), timeout=5)
+            assert (
+                await observer.fetchval(
+                    "SELECT id FROM market_plugins WHERE id=$1 FOR UPDATE NOWAIT", "plugin-1"
+                )
+                == "plugin-1"
+            )
+            await blocker_transaction.commit()
+            committed = True
+            created = await asyncio.wait_for(create_task, timeout=5)
+            create_task = None
+            assert created["id"] == "artifact-superseding"
+            assert created["supersedes_artifact_id"] == original["id"]
+            assert created["review_status"] == ReviewStatus.QUARANTINED.value
+        finally:
+            if create_task is not None and not create_task.done():
+                create_task.cancel()
+                await asyncio.gather(create_task, return_exceptions=True)
+            if not committed:
+                await blocker_transaction.rollback()
+
+
+def test_postgres_unlist_retries_after_late_artifact_insert() -> None:
+    asyncio.run(run_postgres_unlist_late_artifact_scenario())
+
+
+async def run_postgres_unlist_late_artifact_scenario() -> None:
+    async with (
+        isolated_database() as url,
+        pg_connection(url) as seed,
+        pg_connection(url) as blocker,
+        asyncpg.create_pool(url, min_size=1, max_size=2, init=_configure_json_codec) as pool,
+    ):
+        await _configure_json_codec(seed)
+        await _configure_json_codec(blocker)
+        await seed_market(seed)
+        await seed.execute(
+            """UPDATE market_plugins
+                  SET status='listed', metadata='{"cdn_enabled":true,"cdn_generation":1}'::jsonb
+                WHERE id='plugin-1'"""
+        )
+        plugin_lock_requested = asyncio.Event()
+        artifact_scan_queries: list[str] = []
+        observed_pool = ObservedPool(pool, plugin_lock_requested, artifact_scan_queries)
+        store = PgRedisMarketStore("postgresql://unused", "redis://unused", 60)
+        setattr(store, "pool", observed_pool)
+        repository = PgArtifactRepository(store)
+
+        blocker_transaction = blocker.transaction()
+        await blocker_transaction.start()
+        committed = False
+        unlist_task: asyncio.Task[dict[str, Any] | None] | None = None
+        try:
+            await blocker.fetchval("SELECT id FROM market_plugins WHERE id='plugin-1' FOR UPDATE")
+            unlist_task = asyncio.create_task(
+                repository.unlist_plugin("plugin-1", "reviewer-1", "迟到制品测试")
+            )
+            await asyncio.wait_for(plugin_lock_requested.wait(), timeout=5)
+            late = artifact_payload("l")
+            late["id"] = "late-artifact"
+            await blocker.execute(
+                """INSERT INTO plugin_artifacts (
+                        id, plugin_id, source_type, source_repo, archive_sha256,
+                        size_bytes, quarantine_key, path_suffix
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)""",
+                late["id"],
+                late["plugin_id"],
+                late["source_type"],
+                late["source_repo"],
+                late["archive_sha256"],
+                late["size_bytes"],
+                late["quarantine_key"],
+                "deadbeef",
+            )
+            await blocker_transaction.commit()
+            committed = True
+            result = await asyncio.wait_for(unlist_task, timeout=5)
+            unlist_task = None
+            assert result is not None and result["status"] == "unlisted"
+            late_row = await seed.fetchrow(
+                "SELECT review_status FROM plugin_artifacts WHERE id='late-artifact'"
+            )
+            assert late_row and late_row["review_status"] == ReviewStatus.WITHDRAWN.value
+            assert len(artifact_scan_queries) > 2
+            assert any("FOR UPDATE" not in query.upper() for query in artifact_scan_queries)
+        finally:
+            if unlist_task is not None and not unlist_task.done():
+                unlist_task.cancel()
+                await asyncio.gather(unlist_task, return_exceptions=True)
+            if not committed:
+                await blocker_transaction.rollback()

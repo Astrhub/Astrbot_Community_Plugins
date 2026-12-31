@@ -84,6 +84,25 @@ def test_expired_author_session_does_not_block_active_admin_approval(tmp_path):
     asyncio.run(run())
 
 
+def test_approved_unbound_git_package_rechecks_repository_after_cdn_disabled(tmp_path):
+    async def run():
+        request, store, artifact, _, _ = await manual_fixture(tmp_path)
+        store.state["plugins"][0]["cdn_enabled"] = False
+        loader = AsyncMock(return_value=repo())
+
+        result = await verify_publication_access(request, "a1", site_repository_loader=loader)
+
+        assert result == {
+            "artifact_id": "a1",
+            "archive_sha256": "a" * 64,
+            "repo": artifact["source_repo"],
+            "owner_user_id": artifact["submitted_by"],
+        }
+        loader.assert_awaited_once_with(artifact["source_repo"])
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize(
     "change,code",
     [

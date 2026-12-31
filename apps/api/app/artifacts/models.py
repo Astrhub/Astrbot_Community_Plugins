@@ -318,7 +318,12 @@ REVIEW_TRANSITIONS: dict[ReviewStatus, frozenset[ReviewStatus]] = {
         {ReviewStatus.PRECHECKING, ReviewStatus.REJECTED, ReviewStatus.WITHDRAWN}
     ),
     ReviewStatus.PRECHECKING: frozenset(
-        {ReviewStatus.SCANNING, ReviewStatus.REJECTED, ReviewStatus.PROCESSING_FAILED}
+        {
+            ReviewStatus.SCANNING,
+            ReviewStatus.REJECTED,
+            ReviewStatus.PROCESSING_FAILED,
+            ReviewStatus.WITHDRAWN,
+        }
     ),
     ReviewStatus.SCANNING: frozenset(
         {
@@ -326,6 +331,7 @@ REVIEW_TRANSITIONS: dict[ReviewStatus, frozenset[ReviewStatus]] = {
             ReviewStatus.APPROVED,
             ReviewStatus.REJECTED,
             ReviewStatus.PROCESSING_FAILED,
+            ReviewStatus.WITHDRAWN,
         }
     ),
     ReviewStatus.PENDING_REVIEW: frozenset(

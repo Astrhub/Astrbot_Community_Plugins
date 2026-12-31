@@ -72,11 +72,19 @@ class CdnPublicationError(ValueError):
         super().__init__(self.code)
 
 
-def publication_payload(plugin: Mapping[str, Any], payload: Mapping[str, Any]) -> dict[str, Any]:
+def publication_payload(
+    plugin: Mapping[str, Any],
+    payload: Mapping[str, Any],
+    *,
+    include_cdn_generation: bool | None = None,
+) -> dict[str, Any]:
     result = dict(payload)
+    if include_cdn_generation is False:
+        result.pop("cdn_generation", None)
+        return result
     if "cdn_generation" in result:
         check_publication_cdn(plugin, result["cdn_generation"])
-    elif cdn_generation(plugin):
+    elif cdn_enabled(plugin) and cdn_generation(plugin):
         result["cdn_generation"] = cdn_generation(plugin)
     return result
 
@@ -455,16 +463,28 @@ class CdnSubscriptions:
             plugin["id"],
             generation,
         )
-        if not sub or sub["state"] == "disabled":
+        if not sub or sub["state"] == "disabled" or plugin.get("status") == "unlisted":
             return
         await connection.execute(
             """INSERT INTO plugin_cdn_review_requests
                    (plugin_id,generation,requested_version,observed_version,source_target,state)
                VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (plugin_id,generation,requested_version)
-               DO UPDATE SET source_target=EXCLUDED.source_target, state='queued',
-                             observed_version=EXCLUDED.observed_version, observed_at=now(), available_at=now(),
-                             last_error_code=''
-               WHERE plugin_cdn_review_requests.state='awaiting_observation' AND EXCLUDED.state='queued'""",
+              DO UPDATE SET source_target=EXCLUDED.source_target, state='queued',
+                            observed_version=EXCLUDED.observed_version, observed_at=now(), available_at=now(),
+                            artifact_id=CASE
+                                WHEN plugin_cdn_review_requests.state='blocked'
+                                     AND plugin_cdn_review_requests.last_error_code='plugin_unlisted'
+                                THEN NULL
+                                ELSE plugin_cdn_review_requests.artifact_id
+                            END,
+                            lease_id='', lease_until=NULL, last_error_code=''
+              WHERE EXCLUDED.state='queued' AND (
+                    plugin_cdn_review_requests.state='awaiting_observation'
+                    OR (
+                        plugin_cdn_review_requests.state='blocked'
+                        AND plugin_cdn_review_requests.last_error_code='plugin_unlisted'
+                    )
+              )""",
             plugin["id"],
             generation,
             version,
@@ -489,7 +509,13 @@ class CdnSubscriptions:
     ) -> None:
         sub = self.rows.get(plugin["id"])
         observed = str(plugin.get("repo_version") or plugin.get("version") or "").strip()
-        if not sub or sub["state"] == "disabled" or sub["generation"] != generation or not observed:
+        if (
+            not sub
+            or sub["state"] == "disabled"
+            or sub["generation"] != generation
+            or not observed
+            or plugin.get("status") == "unlisted"
+        ):
             return
         if source_target and not source_target.is_observed:
             source_target = None
@@ -511,16 +537,27 @@ class CdnSubscriptions:
                 "last_error_code": "",
             },
         )
-        if source_target and row["state"] == "awaiting_observation":
+        was_plugin_unlisted_blocked = (
+            row["state"] == "blocked" and row.get("last_error_code") == "plugin_unlisted"
+        )
+        if source_target and (
+            row["state"] == "awaiting_observation" or was_plugin_unlisted_blocked
+        ):
+            now = datetime.now(UTC)
             row.update(
                 state="queued",
-                observed_at=datetime.now(UTC),
+                observed_at=now,
                 observed_version=observed,
                 source_target=source_target.as_dict(),
+                available_at=now,
+                lease_id="",
+                lease_until=None,
                 last_error_code="",
+                artifact_id=None if was_plugin_unlisted_blocked else row["artifact_id"],
             )
         sub.update(
             requested_version=key[2],
+            artifact_id=row["artifact_id"],
             state="queued" if row["state"] == "awaiting_observation" else row["state"],
             last_error_code=row["last_error_code"],
         )
@@ -528,7 +565,7 @@ class CdnSubscriptions:
     async def queue_version(
         self, plugin: Mapping[str, Any], source_target: ReviewSource | None = None
     ) -> None:
-        if not cdn_enabled(plugin):
+        if not cdn_enabled(plugin) or plugin.get("status") == "unlisted":
             return
         if hasattr(self.store, "_pool"):
             async with self.store._pool().acquire() as connection, connection.transaction():
@@ -550,6 +587,7 @@ class CdnSubscriptions:
     def _same_observation(current: Mapping[str, Any] | None, plugin: Mapping[str, Any]) -> bool:
         return bool(
             current
+            and current.get("status") != "unlisted"
             and cdn_enabled(current)
             and cdn_generation(current) == cdn_generation(plugin)
             and current.get("repo") == plugin.get("repo")
@@ -565,6 +603,7 @@ class CdnSubscriptions:
                     FROM plugin_cdn_review_requests r JOIN plugin_cdn_subscriptions s USING (plugin_id,generation)
                     JOIN market_plugins p ON p.id=r.plugin_id
                     WHERE r.state IN ('queued','error','running') AND r.available_at<=now()
+                    AND p.status <> 'unlisted'
                     AND (r.lease_until IS NULL OR r.lease_until<now()) AND s.state<>'disabled'
                     AND p.metadata->>'cdn_enabled'='true'
                     AND COALESCE((p.metadata->>'cdn_generation')::int,0)=r.generation
@@ -596,6 +635,7 @@ class CdnSubscriptions:
                 if (
                     not plugin
                     or not cdn_enabled(plugin)
+                    or plugin.get("status") == "unlisted"
                     or sub["state"] == "disabled"
                     or sub["generation"] != row["generation"]
                     or cdn_generation(plugin) != row["generation"]
