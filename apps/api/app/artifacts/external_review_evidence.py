@@ -105,6 +105,14 @@ _TOOL_TO_COMPONENT: dict[str, str] = {
 }
 
 
+def _as_mapping(value: object) -> Mapping[str, object]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _optional_bool(value: object) -> bool | None:
+    return value if isinstance(value, bool) else None
+
+
 @dataclass(slots=True)
 class MaterializedReviewEvidence:
     runs: list[dict[str, Any]]
@@ -134,6 +142,13 @@ def materialize_review_report(
         raise ValueError("external_review_report_not_terminal")
 
     _verify_report_identity(report=report, request_row=request_row, artifact=artifact)
+    source_snapshot = _as_mapping(request_row.get("source_snapshot"))
+    raw_source_size = source_snapshot.get("size_bytes")
+    source_size = (
+        raw_source_size
+        if isinstance(raw_source_size, int) and not isinstance(raw_source_size, bool)
+        else None
+    )
     dispatched_category = ""
     if request_row.get("request_body"):
         dispatched_request = ReviewRequest.model_validate_json(request_row["request_body"])
@@ -219,7 +234,7 @@ def materialize_review_report(
                 report=report,
                 expected_archive_sha=report.archive_sha256,
                 expected_tree_sha=str(artifact.get("tree_sha256") or ""),
-                expected_size=(request_row.get("source_snapshot") or {}).get("size_bytes"),
+                expected_size=source_size,
                 verification_issues=verification_issues,
             )
             runs.append(run)
@@ -469,18 +484,14 @@ def project_external_review_status(
         ),
     )
     phase = str(selected.get("phase") or "pending_dispatch")
-    target_snapshot = (
-        selected.get("target_snapshot")
-        if isinstance(selected.get("target_snapshot"), Mapping)
-        else {}
-    )
+    target_snapshot = _as_mapping(selected.get("target_snapshot"))
     queue_position: int | None = None
     if phase == "queued":
         raw_pos = target_snapshot.get("queue_position")
         if raw_pos is None and isinstance(latest_report_payload, Mapping):
             progress = latest_report_payload.get("progress")
             if isinstance(progress, Mapping):
-                raw_pos = progress.get("queue_position")
+                raw_pos = _as_mapping(progress).get("queue_position")
         if isinstance(raw_pos, int) and not isinstance(raw_pos, bool) and raw_pos >= 1:
             queue_position = raw_pos
 
@@ -491,19 +502,19 @@ def project_external_review_status(
         if code and code not in degradation_reasons:
             degradation_reasons.append(code)
 
-    if isinstance(target_snapshot.get("degradation_reasons"), Sequence) and not isinstance(
-        target_snapshot.get("degradation_reasons"), (str, bytes)
-    ):
-        for item in target_snapshot["degradation_reasons"]:
+    snapshot_reasons = target_snapshot.get("degradation_reasons")
+    if isinstance(snapshot_reasons, Sequence) and not isinstance(snapshot_reasons, (str, bytes)):
+        for item in snapshot_reasons:
             _add_reason(item)
 
     if isinstance(latest_report_payload, Mapping):
         if latest_report_payload.get("status") in {"degraded", "failed"}:
             _add_reason(latest_report_payload.get("error_code"))
         advisory_optional_ids = {item.value for item in ADVISORY_OPTIONAL_CHECKS}
-        for check in latest_report_payload.get("checks") or ():
+        for raw_check in latest_report_payload.get("checks") or ():
+            check = _as_mapping(raw_check)
             if (
-                isinstance(check, Mapping)
+                isinstance(raw_check, Mapping)
                 and check.get("id") not in advisory_optional_ids
                 and check.get("status")
                 in {
@@ -554,11 +565,7 @@ def _verify_report_identity(
     request_row: Mapping[str, Any],
     artifact: Mapping[str, Any],
 ) -> None:
-    source_snapshot = (
-        request_row.get("source_snapshot")
-        if isinstance(request_row.get("source_snapshot"), Mapping)
-        else {}
-    )
+    source_snapshot = _as_mapping(request_row.get("source_snapshot"))
     req_id = str(request_row.get("request_id") or "")
     req_attempt = int(request_row.get("attempt") or 0)
     req_artifact_id = str(request_row.get("artifact_id") or "")
@@ -592,9 +599,9 @@ def _verify_report_identity(
     expected_size = source_snapshot.get("size_bytes")
     if artifact.get("size_bytes") is not None and artifact["size_bytes"] != expected_size:
         raise ValueError("external_review_conflict")
-    target = request_row.get("target_snapshot") or {}
+    target_snapshot = _as_mapping(request_row.get("target_snapshot"))
     base = source_snapshot.get("base")
-    requires_full = target.get("full_review_required")
+    requires_full = _optional_bool(target_snapshot.get("full_review_required"))
     if "request_body" in request_row:
         _verify_dispatch_snapshot(request_row, source_snapshot, requires_full)
 
@@ -631,9 +638,11 @@ def _verify_report_identity(
         and measured.base_tree_sha256 is None
     ):
         return
+    if not isinstance(base, Mapping):
+        raise ValueError("external_review_conflict")
+    base = _as_mapping(base)
     if (
-        not isinstance(base, Mapping)
-        or not measured.base_archive_sha256
+        not measured.base_archive_sha256
         or not measured.base_tree_sha256
         or measured.base_archive_sha256 == expected_archive_sha
         or measured.base_archive_sha256 != base.get("archive_sha256")
@@ -643,7 +652,7 @@ def _verify_report_identity(
 
 
 def _verify_dispatch_snapshot(
-    row: Mapping[str, Any], source: Mapping[str, Any], requires_full: bool | None
+    row: Mapping[str, Any], source: Mapping[str, object], requires_full: bool | None
 ) -> None:
     """Check the stored scope and archive bindings against the original dispatch bytes."""
     try:
@@ -664,12 +673,15 @@ def _verify_dispatch_snapshot(
 
     base = source.get("base")
     bound = request.base_source
-    if base is None and bound is None:
-        return
+    if base is None:
+        if bound is None:
+            return
+        raise ValueError("external_review_conflict")
+    if not isinstance(base, Mapping) or bound is None:
+        raise ValueError("external_review_conflict")
+    base = _as_mapping(base)
     if (
-        not isinstance(base, Mapping)
-        or bound is None
-        or bound.artifact_id != base.get("artifact_id")
+        bound.artifact_id != base.get("artifact_id")
         or bound.archive_sha256 != base.get("archive_sha256")
         or bound.tree_sha256 != base.get("tree_sha256")
         or bound.archive_size_bytes != base.get("size_bytes")
@@ -1061,11 +1073,7 @@ def _verify_runtime_evidence(
         elif precheck_selection_data.get("error"):
             errors.append("runtime_selection_error")
         else:
-            sel_target = (
-                precheck_selection_data.get("target")
-                if isinstance(precheck_selection_data.get("target"), Mapping)
-                else {}
-            )
+            sel_target = _as_mapping(precheck_selection_data.get("target"))
             expected_astrbot = str(
                 precheck_selection_data.get("astrbot") or sel_target.get("astrbot_version") or ""
             )
@@ -1649,10 +1657,8 @@ def _is_py006_flow_confirmed(finding: ReportFinding, file_sha256: str | None) ->
 
 
 def _is_side_or_baseline_finding(finding: Mapping[str, Any]) -> bool:
-    metadata = finding.get("metadata")
-    meta = metadata if isinstance(metadata, Mapping) else {}
-    target = meta.get("target")
-    target_info = target if isinstance(target, Mapping) else {}
+    meta = _as_mapping(finding.get("metadata"))
+    target_info = _as_mapping(meta.get("target"))
     if (
         meta.get("advisory_side_check") is True
         or meta.get("framework_baseline") is True
@@ -1763,8 +1769,8 @@ def _map_check_status(status: CheckStatus, reason: str) -> tuple[str, str, bool,
 def _is_shadow_run_dict(run: Mapping[str, Any]) -> bool:
     if run.get("tool_name") == SHADOW_TOOL:
         return True
-    coverage = run.get("coverage") if isinstance(run.get("coverage"), Mapping) else {}
-    raw_result = run.get("raw_result") if isinstance(run.get("raw_result"), Mapping) else {}
+    coverage = _as_mapping(run.get("coverage"))
+    raw_result = _as_mapping(run.get("raw_result"))
     stage_name = str(coverage.get("stage_name") or "")
     return (
         stage_name in {SHADOW_STAGE, f"dependency:{SHADOW_STAGE}", "dependency:shadow"}
@@ -1805,10 +1811,8 @@ def _verify_osv_attribution_counts(
         plugin_ids: set[tuple[str, str, str]] = set()
         framework_ids: set[tuple[str, str, str]] = set()
         for item in run_findings:
-            metadata = item.get("metadata")
-            meta = metadata if isinstance(metadata, Mapping) else {}
-            dep = meta.get("dependency")
-            dep_info = dep if isinstance(dep, Mapping) else {}
+            meta = _as_mapping(item.get("metadata"))
+            dep_info = _as_mapping(meta.get("dependency"))
             package_name = str(item.get("package_name") or dep_info.get("name") or "").strip()
             package_version = str(
                 item.get("package_version") or dep_info.get("version") or ""
@@ -1851,9 +1855,7 @@ def _verify_osv_attribution_counts(
         run["status"] = "failed"
         run["error_code"] = error_code
         run["summary"] = _check_summary(
-            str(coverage.get("stage_name") or "dependency")
-            if isinstance(coverage, Mapping)
-            else "dependency",
+            str(_as_mapping(coverage).get("stage_name") or "dependency"),
             "degraded",
             error_code,
         )
@@ -1864,11 +1866,11 @@ def _meta_dict(evidence: Any) -> dict[str, Any]:
     if meta is None:
         return {}
     if isinstance(meta, Mapping):
-        return dict(meta)
+        return dict(_as_mapping(meta))
     dumped = getattr(meta, "model_dump", None)
     if callable(dumped):
         result = dumped(mode="json")
-        return dict(result) if isinstance(result, Mapping) else {}
+        return dict(_as_mapping(result))
     return {}
 
 
