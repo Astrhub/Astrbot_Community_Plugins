@@ -18,7 +18,7 @@ from email.utils import formataddr
 from types import SimpleNamespace
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from dataclasses import replace
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
@@ -650,29 +650,34 @@ def create_app(
     return app
 
 
-async def git_source_error_handler(_: Request, exc: GitSourceError) -> JSONResponse:
+async def git_source_error_handler(_: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, GitSourceError)
     return JSONResponse(
         status_code=exc.status_code, content={"error": exc.message, "code": exc.code}
     )
 
 
-async def user_identity_conflict_handler(_: Request, exc: UserIdentityConflict) -> JSONResponse:
+async def user_identity_conflict_handler(_: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, UserIdentityConflict)
     return JSONResponse(status_code=409, content={"error": str(exc), "code": exc.code})
 
 
-async def github_identity_conflict_handler(_: Request, exc: GithubIdentityConflict) -> JSONResponse:
+async def github_identity_conflict_handler(_: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, GithubIdentityConflict)
     return JSONResponse(
         status_code=409, content={"error": str(exc), "code": "github_identity_conflict"}
     )
 
 
-async def plugin_identity_conflict_handler(_: Request, exc: PluginIdentityConflict) -> JSONResponse:
+async def plugin_identity_conflict_handler(_: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, PluginIdentityConflict)
     return JSONResponse(
         status_code=409, content={"error": str(exc), "code": "plugin_identity_conflict"}
     )
 
 
-async def http_exception_handler(_: Request, exc: HTTPException) -> JSONResponse:
+async def http_exception_handler(_: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, HTTPException)
     if isinstance(exc.detail, dict):
         return JSONResponse(status_code=exc.status_code, content=exc.detail, headers=exc.headers)
     return JSONResponse(
@@ -2183,6 +2188,7 @@ def register_routes(app: FastAPI) -> None:
                     "cdn_review_pending": False,
                     "cdn_release_queued": bool(queued and queued.get("state") == "queued"),
                 }
+            assert queued is not None
             return {**plugin, "cdn_review_pending": queued["state"] != "submitted"}
         plugin = await call_store(
             request, "submit_plugin", target_owner, data, submitted_by=user["id"]
@@ -2336,6 +2342,7 @@ def register_routes(app: FastAPI) -> None:
 
     @app.post(
         "/v1/plugins/{plugin_id}/readme/refresh",
+        response_model=None,
         tags=["plugins"],
         summary="刷新插件 README 缓存",
         description="绕过服务端缓存重新获取插件 README/仓库内 Markdown 文件。无需登录。",
@@ -2349,7 +2356,7 @@ def register_routes(app: FastAPI) -> None:
         request: Request,
         plugin_id: str,
         path: str = "",
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | Response:
         plugin = await get_plugin_or_404(request, plugin_id)
         if plugin.get("hosting_mode") == "zip":
             raise HTTPException(
@@ -4564,15 +4571,11 @@ async def plugin_versions_response(
         and published_version
         and versions_match(repo_version or current_version, published_version)
     )
-    support_platforms = [
-        str(item).strip()
-        for item in (
-            enriched.get("support_platforms")
-            if isinstance(enriched.get("support_platforms"), list)
-            else []
-        )
-        if str(item).strip()
-    ]
+    raw_support_platforms = enriched.get("support_platforms")
+    support_platform_values = (
+        raw_support_platforms if isinstance(raw_support_platforms, list) else []
+    )
+    support_platforms = [str(item).strip() for item in support_platform_values if str(item).strip()]
     current = {
         "version": current_version,
         "repo_version": repo_version,
@@ -6291,7 +6294,7 @@ async def fetch_plugin_github_metadata(
             return {}
         metadata_filename = str(raw_meta.get("_metadata_filename") or "")
         default_branch = str(raw_meta.get("_default_branch") or "")
-        payload: dict[str, Any] = {
+        metadata_payload: dict[str, Any] = {
             "stars": int(raw_meta.get("stars") or 0),
             "updated_at": str(raw_meta.get("updated_at") or ""),
             "repo_provider": ref.provider,
@@ -6299,19 +6302,19 @@ async def fetch_plugin_github_metadata(
             "_has_root_main_py": raw_meta.get("_has_root_main_py"),
         }
         if target and target.repo_external_id == str(raw_meta.get("repo_external_id") or ""):
-            payload["_review_source"] = target
+            metadata_payload["_review_source"] = target
         if raw_meta.get("repo_external_id"):
-            payload["repo_external_id"] = str(raw_meta["repo_external_id"])
+            metadata_payload["repo_external_id"] = str(raw_meta["repo_external_id"])
         for field in PLUGIN_METADATA_SYNC_FIELDS:
             value = normalize_plugin_metadata_field(field, raw_meta.get(field))
             if has_metadata_value(value):
-                payload[field] = value
+                metadata_payload[field] = value
         for extra_key in ("logo", "readme_url", "changelog_url", "i18n"):
             if extra_key in raw_meta:
-                payload[extra_key] = raw_meta[extra_key]
+                metadata_payload[extra_key] = raw_meta[extra_key]
         if metadata_yaml_fields_present(raw_meta):
-            payload.update(normalize_plugin_credits(raw_meta))
-        fetched_version = str(payload.get("version") or "").strip()
+            metadata_payload.update(normalize_plugin_credits(raw_meta))
+        fetched_version = str(metadata_payload.get("version") or "").strip()
         if metadata_filename and should_resolve_version_timestamp(
             fetched_version,
             previous_version=previous_version,
@@ -6326,13 +6329,13 @@ async def fetch_plugin_github_metadata(
                 access_token=access_token,
             )
             _apply_version_timestamp_lookup(
-                payload,
+                metadata_payload,
                 lookup=lookup,
                 fetched_version=fetched_version,
                 previous_version=previous_version,
                 force=resolve_version_timestamp,
             )
-        return payload
+        return metadata_payload
 
     owner = ref.owner
     repo_name = ref.repo_name
@@ -7165,6 +7168,7 @@ async def initialize_setup_infrastructure(
     redis_url: str,
     core_admin_password_hash: str,
 ) -> PgRedisMarketStore:
+    assert payload.postgres is not None
     await ensure_postgres_database(payload.postgres.model_dump())
     store = PgRedisMarketStore(database_url, redis_url, session_ttl_seconds=60)
     try:
@@ -8918,6 +8922,8 @@ def parse_bool(value: str | None, default: bool = False) -> bool:
 
 
 def parse_int(value: str | int | None, default: int) -> int:
+    if value is None:
+        return default
     try:
         return int(value)
     except (TypeError, ValueError):
@@ -9166,6 +9172,10 @@ def format_astrbot_plugin(
         repo = (
             f"{web_url.rstrip('/')}/plugin/{quote(owner_username, safe='')}/{quote(name, safe='')}"
         )
+    raw_tags = plugin.get("tags")
+    tags = raw_tags if isinstance(raw_tags, list) else []
+    raw_support_platforms = plugin.get("support_platforms")
+    support_platforms = raw_support_platforms if isinstance(raw_support_platforms, list) else []
     record: dict[str, Any] = {
         "name": name,
         "display_name": str(plugin.get("display_name") or "").strip(),
@@ -9173,23 +9183,13 @@ def format_astrbot_plugin(
         "short_desc": str(plugin.get("short_desc") or "").strip(),
         "author": resolved_author,
         "repo": repo,
-        "tags": [
-            str(tag).strip()
-            for tag in (plugin.get("tags") if isinstance(plugin.get("tags"), list) else [])
-            if str(tag).strip()
-        ],
+        "tags": [str(tag).strip() for tag in tags if str(tag).strip()],
         "stars": max(0, parse_int(plugin.get("stars"), 0)),
         "version": feed_version,
         "pinned": bool(plugin.get("pinned")),
         "astrbot_version": str(plugin.get("astrbot_version") or "").strip(),
         "support_platforms": [
-            str(platform).strip()
-            for platform in (
-                plugin.get("support_platforms")
-                if isinstance(plugin.get("support_platforms"), list)
-                else []
-            )
-            if str(platform).strip()
+            str(platform).strip() for platform in support_platforms if str(platform).strip()
         ],
     }
     resolved_category = resolve_plugin_category(plugin.get("category"))
@@ -9244,6 +9244,17 @@ def digest_plugin_source(feed: dict[str, dict[str, Any]]) -> str:
     return hashlib.md5(payload.encode("utf-8")).hexdigest()
 
 
+def normalized_cookie_same_site(settings: Settings) -> Literal["lax", "strict", "none"]:
+    same_site = settings.cookie_same_site.lower()
+    if same_site == "lax":
+        return "lax"
+    if same_site == "strict":
+        return "strict"
+    if same_site == "none":
+        return "none"
+    raise AssertionError("samesite must be either 'strict', 'lax' or 'none'")
+
+
 def set_cookie(
     response: Response,
     name: str,
@@ -9256,7 +9267,7 @@ def set_cookie(
         value,
         httponly=True,
         secure=settings.cookie_secure,
-        samesite=settings.cookie_same_site.lower(),
+        samesite=normalized_cookie_same_site(settings),
         max_age=max_age or settings.session_max_age_seconds,
         path="/",
     )
@@ -9268,7 +9279,7 @@ def delete_cookie(response: Response, name: str, settings: Settings) -> None:
         path="/",
         httponly=True,
         secure=settings.cookie_secure,
-        samesite=settings.cookie_same_site.lower(),
+        samesite=normalized_cookie_same_site(settings),
     )
 
 
@@ -9446,12 +9457,12 @@ def github_api_headers(
     }
 
 
-async def all_api_keys(request: Request) -> list[ApiKey | dict[str, Any]]:
+async def all_api_keys(request: Request) -> list[ApiKey | Mapping[str, Any]]:
     settings = get_settings(request)
     return [*settings.api_keys, *await call_store(request, "list_api_keys")]
 
 
-def public_api_key(key: ApiKey | dict[str, Any], include_key: bool = False) -> dict[str, Any]:
+def public_api_key(key: ApiKey | Mapping[str, Any], include_key: bool = False) -> dict[str, Any]:
     if isinstance(key, ApiKey):
         return {"name": key.name, "scopes": list(key.scopes)}
     data = {
