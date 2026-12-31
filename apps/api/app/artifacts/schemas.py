@@ -838,7 +838,7 @@ class ReviewPolicyValidatePayload(BaseModel):
 
 
 class ReviewPolicyTransitionPayload(ReviewPolicyValidatePayload):
-    reason: str = Field(default="", min_length=1, max_length=2000)
+    reason: str = Field(default=..., min_length=1, max_length=2000)
 
 
 class ReviewHealthComponent(PublicResponseModel):
