@@ -1,17 +1,23 @@
 import asyncio
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from starlette.requests import Request
 
 from app import main
+from app.artifacts.github_source import GithubSourceClient, RepositoryTokenLoader
 from app.artifacts.service import ArtifactService
+from app.artifacts.storage import ArtifactStorage, StoredObject
 from app.cdn import CdnSubscriptions
 from app.github_authorization import verify_publication_access
 from app.main import create_app
+from app.store import InMemoryMarketStore
 from test_github_authorization import authorized, repo, settings
 from test_publication_authorization import setup_runner
 from tests.support.http import mock_http
@@ -19,7 +25,68 @@ from tests.support.http import mock_http
 pytestmark = pytest.mark.unit
 
 
-async def manual_fixture(tmp_path):
+def _error_detail(exc: HTTPException) -> dict[str, Any]:
+    detail = exc.detail
+    if not isinstance(detail, dict):
+        raise AssertionError("HTTPException detail must be a dict")
+    return detail
+
+
+class _PublicationRepositoryStub:
+    get_artifact: AsyncMock
+    list_review_decisions: AsyncMock
+
+    def __init__(self, artifact: dict[str, Any], decision: dict[str, Any]) -> None:
+        async def get_artifact(_: str) -> dict[str, Any]:
+            return deepcopy(artifact)
+
+        async def list_review_decisions(_: str) -> list[dict[str, Any]]:
+            return [deepcopy(decision)]
+
+        self.get_artifact = AsyncMock(side_effect=get_artifact)
+        self.list_review_decisions = AsyncMock(side_effect=list_review_decisions)
+
+
+class _ArtifactStorageAdapter(ArtifactStorage):
+    def __init__(self, delegate: Any) -> None:
+        self.delegate = delegate
+
+    async def publish_if_absent(
+        self,
+        source_key: str,
+        published_key: str,
+        expected_sha256: str,
+        expected_size_bytes: int | None = None,
+    ) -> StoredObject:
+        result = await self.delegate.publish_if_absent(
+            source_key,
+            published_key,
+            expected_sha256,
+            expected_size_bytes=expected_size_bytes,
+        )
+        if isinstance(result, StoredObject):
+            return result
+        return StoredObject(
+            key=published_key,
+            size_bytes=int(result.size_bytes),
+            sha256=str(result.sha256),
+        )
+
+
+class _GithubSourceStub(GithubSourceClient):
+    def __init__(
+        self,
+        token: str = "",
+        client: httpx.AsyncClient | None = None,
+        *,
+        token_loader: RepositoryTokenLoader | None = None,
+    ) -> None:
+        self.token_loader = token_loader
+
+
+async def manual_fixture(
+    tmp_path: Path,
+) -> tuple[Request, InMemoryMarketStore, dict[str, Any], dict[str, Any], dict[str, Any]]:
     store, cfg, user, session, access = await authorized(
         tmp_path, lambda _: httpx.Response(200, json=repo())
     )
@@ -31,7 +98,7 @@ async def manual_fixture(tmp_path):
     reviewer = store.upsert_github_user({"id": "2", "login": "reviewer"})
     store.update_user_role(reviewer["id"], "admin")
     store.revoke_session(session["token"])
-    artifact = {
+    artifact: dict[str, Any] = {
         "id": "a1",
         "plugin_id": "plugin-1",
         "submitted_by": user["id"],
@@ -40,7 +107,7 @@ async def manual_fixture(tmp_path):
         "archive_sha256": "a" * 64,
         "submitted_by_snapshot": {"repository_authorization": proof},
     }
-    decision = {
+    decision: dict[str, Any] = {
         "id": "d1",
         "source": "admin",
         "action": "manual_approve",
@@ -48,14 +115,12 @@ async def manual_fixture(tmp_path):
         "reviewer_user_id": reviewer["id"],
         "metadata": {"archive_sha256": "a" * 64},
     }
-    repository = SimpleNamespace(
-        get_artifact=AsyncMock(side_effect=lambda _: deepcopy(artifact)),
-        list_review_decisions=AsyncMock(side_effect=lambda _: [deepcopy(decision)]),
-    )
-    state = SimpleNamespace(
-        store=store, settings=cfg, artifact_runtime=SimpleNamespace(repository=repository)
-    )
-    return SimpleNamespace(app=SimpleNamespace(state=state)), store, artifact, decision, proof
+    repository = _PublicationRepositoryStub(artifact, decision)
+    app = FastAPI()
+    app.state.store = store
+    app.state.settings = cfg
+    app.state.artifact_runtime = SimpleNamespace(repository=repository)
+    return Request({"type": "http", "app": app}), store, artifact, decision, proof
 
 
 def test_expired_author_session_does_not_block_active_admin_approval(tmp_path):
@@ -78,7 +143,8 @@ def test_expired_author_session_does_not_block_active_admin_approval(tmp_path):
         with pytest.raises(HTTPException) as denied:
             await verify_publication_access(request, "a1", site_repository_loader=loader)
         assert denied.value.status_code == 409
-        assert denied.value.detail["code"] == "github_authorization_required"
+        detail = _error_detail(denied.value)
+        assert detail["code"] == "github_authorization_required"
         assert loader.await_count == 1
 
     asyncio.run(run())
@@ -133,7 +199,8 @@ def test_site_publication_keeps_approval_identity_and_repository_guards(tmp_path
             await verify_publication_access(
                 request, "a1", site_repository_loader=AsyncMock(return_value=repo())
             )
-        assert denied.value.detail["code"] == code
+        detail = _error_detail(denied.value)
+        assert detail["code"] == code
 
     asyncio.run(run())
 
@@ -161,19 +228,24 @@ def test_site_and_subscription_rechecks_reject_repository_changes(tmp_path, patc
         with pytest.raises(HTTPException) as manual:
             await verify_publication_access(request, "a1", site_repository_loader=loader)
         assert manual.value.status_code == (409 if reason == "changed" else 403)
-        assert manual.value.detail["code"] == f"github_repository_{reason}"
+        detail = _error_detail(manual.value)
+        assert detail["code"] == f"github_repository_{reason}"
 
+        actor = store.get_user_by_id(artifact["submitted_by"])
+        if actor is None:
+            raise AssertionError("artifact submitter not found")
         await CdnSubscriptions(store).configure(
             artifact["plugin_id"],
             enabled=True,
-            actor=store.get_user_by_id(artifact["submitted_by"]),
+            actor=actor,
             authorization=proof,
         )
         proof["mode"] = "cdn_subscription"
         with pytest.raises(HTTPException) as subscribed:
             await verify_publication_access(request, "a1", site_repository_loader=loader)
         assert subscribed.value.status_code == 403
-        assert subscribed.value.detail["code"] == f"cdn_repository_{reason}"
+        detail = _error_detail(subscribed.value)
+        assert detail["code"] == f"cdn_repository_{reason}"
 
     asyncio.run(run())
 
@@ -182,8 +254,6 @@ def test_site_and_subscription_rechecks_reject_repository_changes(tmp_path, patc
 def test_site_loader_uses_runtime_token_pool_without_anonymous_fallback(
     tmp_path, monkeypatch, status
 ):
-    from app.store import InMemoryMarketStore
-
     store = InMemoryMarketStore()
     store.upsert_options(
         {
@@ -247,14 +317,13 @@ def test_internal_endpoint_checks_worker_token_and_returns_scoped_site_receipt(
 
 
 def test_unconfigured_site_token_fails_closed(tmp_path):
-    from app.store import InMemoryMarketStore
-
     app = create_app(settings(tmp_path), InMemoryMarketStore())
     with pytest.raises(HTTPException) as denied:
         asyncio.run(
             main.fetch_publication_repository(app, "https://github.com/my-org/astrbot_plugin_demo")
         )
-    assert denied.value.detail["code"] == "site_github_authorization_unavailable"
+    detail = _error_detail(denied.value)
+    assert detail["code"] == "site_github_authorization_unavailable"
 
 
 @pytest.mark.parametrize("failure", [False, True])
@@ -273,7 +342,10 @@ def test_silent_publish_retry_carries_auditable_mail_suppression(failure):
         )
     storage.publish_if_absent.return_value = SimpleNamespace(size_bytes=10, sha256="a" * 64)
     service = ArtifactService(
-        repository=repository, storage=storage, github=None, max_upload_bytes=100
+        repository=repository,
+        storage=_ArtifactStorageAdapter(storage),
+        github=_GithubSourceStub(),
+        max_upload_bytes=100,
     )
 
     async def run():
