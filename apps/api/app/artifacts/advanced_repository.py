@@ -117,6 +117,8 @@ def _extract_target_int(target_snapshot: Mapping[str, Any], key: str, default: i
     raw = target_snapshot.get(key)
     if raw is None and isinstance(target_snapshot.get("time_limits"), Mapping):
         raw = target_snapshot["time_limits"].get(key)
+    if raw is None:
+        return default
     try:
         value = int(raw)
     except (TypeError, ValueError):
@@ -175,7 +177,8 @@ def _resolve_progress_updates(
     report: Mapping[str, Any],
     now_dt: datetime,
 ) -> dict[str, Any]:
-    progress = report.get("progress") if isinstance(report.get("progress"), Mapping) else {}
+    progress_value = report.get("progress")
+    progress: Mapping[str, Any] = progress_value if isinstance(progress_value, Mapping) else {}
     raw_phase = str(progress.get("phase") or "").strip()
     if raw_phase not in {"queued", "running"}:
         raw_phase = "queued" if status == "queued" else "running"
@@ -332,10 +335,9 @@ def _is_external_request_due(row: Mapping[str, Any], now_dt: datetime) -> bool:
             return True
         last_heartbeat_at = _as_datetime(row.get("last_heartbeat_at"))
         if last_heartbeat_at is not None:
-            target_snapshot = (
-                row.get("target_snapshot")
-                if isinstance(row.get("target_snapshot"), Mapping)
-                else {}
+            target_snapshot_value = row.get("target_snapshot")
+            target_snapshot: Mapping[str, Any] = (
+                target_snapshot_value if isinstance(target_snapshot_value, Mapping) else {}
             )
             stale_seconds = _extract_target_int(
                 target_snapshot,
@@ -788,9 +790,9 @@ class PgAdvancedReviewRepositoryMixin:
                     )
                     await self._insert_review_policy_notification(
                         connection,
-                        row,
+                        _record(row),
                         normalized_action,
-                        policy_event,
+                        _record(policy_event),
                     )
             return _record(row)
         except asyncpg.UniqueViolationError as exc:
@@ -899,7 +901,7 @@ class PgAdvancedReviewRepositoryMixin:
                 )
                 await self._insert_superseded_policy_event(
                     connection,
-                    retired,
+                    _record(_require_record(retired)),
                     target=row,
                     event=event,
                 )
@@ -970,8 +972,9 @@ class PgAdvancedReviewRepositoryMixin:
                 str(payload["action"]),
             )
             return existing
-        return await connection.fetchrow(
-            """
+        return _require_record(
+            await connection.fetchrow(
+                """
             INSERT INTO review_policy_events (
                 id, policy_id, action, actor_user_id, actor_nickname,
                 reason, request_id, base_version, diff, idempotency_key
@@ -979,16 +982,17 @@ class PgAdvancedReviewRepositoryMixin:
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10)
             RETURNING *
             """,
-            payload.get("id") or new_domain_id("policy_event"),
-            policy_id,
-            payload["action"],
-            payload.get("actor_user_id"),
-            payload.get("actor_nickname", ""),
-            payload.get("reason", ""),
-            payload["request_id"],
-            payload.get("base_version", ""),
-            dict(payload.get("diff") or {}),
-            payload["idempotency_key"],
+                payload.get("id") or new_domain_id("policy_event"),
+                policy_id,
+                payload["action"],
+                payload.get("actor_user_id"),
+                payload.get("actor_nickname", ""),
+                payload.get("reason", ""),
+                payload["request_id"],
+                payload.get("base_version", ""),
+                dict(payload.get("diff") or {}),
+                payload["idempotency_key"],
+            )
         )
 
     async def _insert_review_policy_notification(
@@ -3590,6 +3594,8 @@ class PgAdvancedReviewRepositoryMixin:
             idempotency_key,
             policy_version_id,
         )
+        if row is None:
+            raise RuntimeError("expected a PostgreSQL row")
         if (
             str(row["artifact_id"] or "") != artifact_id
             or str(row["type"]) != JobType.EXTERNAL_REVIEW_DISPATCH.value
@@ -3735,6 +3741,8 @@ class PgAdvancedReviewRepositoryMixin:
                 str(run.get("worker_id") or ""),
                 run.get("idempotency_key"),
             )
+            if saved_run is None:
+                raise RuntimeError("expected a PostgreSQL row")
             persisted_id = str(saved_run["id"])
             run_id_map[original_id] = persisted_id
             run_type_by_id[persisted_id] = str(saved_run["type"])
@@ -4032,6 +4040,9 @@ class InMemoryAdvancedReviewRepositoryMixin:
     external_review_reports: dict[tuple[str, int], dict[str, Any]]
     replace_findings: Any
 
+    def _plugin(self, plugin_id: str) -> dict[str, Any] | None:
+        raise NotImplementedError
+
     def _memory_apply_category_suggestion(
         self,
         *,
@@ -4098,10 +4109,14 @@ class InMemoryAdvancedReviewRepositoryMixin:
                 (item for item in self.policies.values() if item["version"] == payload["version"]),
                 None,
             )
-            if repeated_event and (
-                not policy
-                or repeated_event["policy_id"] != policy["id"]
-                or repeated_event["action"] != str(event["action"])
+            if (
+                repeated_event
+                and event is not None
+                and (
+                    not policy
+                    or repeated_event["policy_id"] != policy["id"]
+                    or repeated_event["action"] != str(event["action"])
+                )
             ):
                 raise ValueError(ArtifactErrorCode.IDEMPOTENCY_KEY_CONFLICT.value)
             if policy:
@@ -4210,10 +4225,15 @@ class InMemoryAdvancedReviewRepositoryMixin:
             if heartbeat["worker_kind"] == "external_reviewer" and previous:
                 if previous.get("heartbeat_id") == heartbeat["heartbeat_id"]:
                     return {"applied": False, "reason": "replayed"}
-                if previous.get("sampled_at") and timestamp(heartbeat["sampled_at"]) <= timestamp(
-                    previous["sampled_at"]
-                ):
-                    return {"applied": False, "reason": "stale_sample"}
+                if previous.get("sampled_at"):
+                    current_sampled_at = timestamp(heartbeat["sampled_at"])
+                    previous_sampled_at = timestamp(previous["sampled_at"])
+                    if (
+                        current_sampled_at is not None
+                        and previous_sampled_at is not None
+                        and current_sampled_at <= previous_sampled_at
+                    ):
+                        return {"applied": False, "reason": "stale_sample"}
             row = {
                 "worker_kind": heartbeat["worker_kind"],
                 "worker_id": heartbeat["worker_id"],
@@ -5313,17 +5333,19 @@ class InMemoryAdvancedReviewRepositoryMixin:
                     "p95_duration_ms": percentile_cont(durations, 0.95),
                 }
             )
+        queued_times: list[datetime] = []
+        for request_row in self.external_review_requests.values():
+            if request_row["request_state"] == "active" and request_row["phase"] in {
+                "pending_dispatch",
+                "queued",
+            }:
+                queued_at = _as_datetime(request_row["queued_at"])
+                if queued_at is not None:
+                    queued_times.append(queued_at)
+
         return {
             "window_started_at": normalized_since,
-            "oldest_queued_at": min(
-                (
-                    _as_datetime(req["queued_at"])
-                    for req in self.external_review_requests.values()
-                    if req["request_state"] == "active"
-                    and req["phase"] in {"pending_dispatch", "queued"}
-                ),
-                default=None,
-            ),
+            "oldest_queued_at": min(queued_times, default=None),
             "queue": [
                 {"type": key[0], "status": key[1], "count": count}
                 for key, count in sorted(queue_counts.items())
@@ -6760,7 +6782,8 @@ class InMemoryAdvancedReviewRepositoryMixin:
                 if event["event_type"] == "artifact_publish_failed"
                 else "revoke_failed"
             )
-            payload = event.get("payload") if isinstance(event.get("payload"), Mapping) else {}
+            payload_value = event.get("payload")
+            payload: Mapping[str, Any] = payload_value if isinstance(payload_value, Mapping) else {}
             records.append(
                 _history_record(
                     record_id=event["id"],
@@ -7031,6 +7054,12 @@ def _actor_name(actor: Mapping[str, Any]) -> str:
 
 def _record(row: Mapping[str, Any] | asyncpg.Record) -> dict[str, Any]:
     return {str(key): _serialize(value) for key, value in dict(row).items()}
+
+
+def _require_record(row: asyncpg.Record | None) -> asyncpg.Record:
+    if row is None:
+        raise RuntimeError("expected a PostgreSQL row")
+    return row
 
 
 def _validate_runtime_completion_payload(
