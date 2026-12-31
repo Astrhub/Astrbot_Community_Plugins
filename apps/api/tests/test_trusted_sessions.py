@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from redis.exceptions import ConnectionError as RedisConnectionError
@@ -58,6 +59,18 @@ def _make_app(
     return TestClient(app), backing
 
 
+def _app(client: TestClient) -> FastAPI:
+    app = client.app
+    assert isinstance(app, FastAPI)
+    return app
+
+
+def _require_record(record: dict[str, Any] | None) -> dict[str, Any]:
+    if record is None:
+        raise AssertionError("Expected store record")
+    return record
+
+
 def _cookie_max_age(response: Any, cookie_name: str) -> int | None:
     headers = response.headers.get_list("set-cookie")
     for header in headers:
@@ -104,7 +117,7 @@ def test_parse_device_label_and_config_bounds() -> None:
 @pytest.mark.unit
 def test_password_login_cookie_duration_regular_vs_trusted_and_core_admin() -> None:
     client, store = _make_app()
-    cookie_name = client.app.state.settings.session_cookie_name
+    cookie_name = _app(client).state.settings.session_cookie_name
     store.create_internal_admin("rootadmin", fixture_password_hash("adminpass123"))
     store.create_email_user(
         username="alice",
@@ -125,7 +138,7 @@ def test_password_login_cookie_duration_regular_vs_trusted_and_core_admin() -> N
     assert "token" not in regular_session
     assert "token_hash" not in regular_session
 
-    trusted_client = TestClient(client.app)
+    trusted_client = TestClient(_app(client))
     trusted = trusted_client.post(
         "/v1/auth/internal/login",
         json={"username": "rootadmin", "password": "adminpass123", "trust_device": True},
@@ -155,7 +168,7 @@ def test_password_login_cookie_duration_regular_vs_trusted_and_core_admin() -> N
 @pytest.mark.unit
 def test_email_direct_register_honors_trust_device() -> None:
     client, _store = _make_app()
-    cookie_name = client.app.state.settings.session_cookie_name
+    cookie_name = _app(client).state.settings.session_cookie_name
 
     res = client.post(
         "/v1/auth/email/register",
@@ -200,7 +213,7 @@ def test_github_and_third_party_oauth_trust_device_and_bind_preserves_session(
     monkeypatch: Any,
 ) -> None:
     client, store = _make_app()
-    cfg = client.app.state.settings
+    cfg = _app(client).state.settings
     cookie_name = cfg.session_cookie_name
 
     async def fake_exchange(_settings: Any, _code: str) -> str:
@@ -230,7 +243,7 @@ def test_github_and_third_party_oauth_trust_device_and_bind_preserves_session(
     assert _cookie_max_age(cb, cookie_name) == DEFAULT_TRUSTED_SESSION_MAX_AGE_SECONDS
     trusted_token = client.cookies[cookie_name]
     assert trusted_token
-    assert store.get_session_by_token(trusted_token)["trusted"] is True
+    assert _require_record(store.get_session_by_token(trusted_token))["trusted"] is True
 
     # 2. Already logged-in user binds GitLab without trust_device -> must preserve 1-year session!
     class FakeGitLabAdapter:
@@ -257,7 +270,9 @@ def test_github_and_third_party_oauth_trust_device_and_bind_preserves_session(
                 email="octo@example.com",
             )
 
-    client.app.state.git_provider_adapter_factory = lambda _settings, _provider: FakeGitLabAdapter()
+    _app(client).state.git_provider_adapter_factory = lambda _settings, _provider: (
+        FakeGitLabAdapter()
+    )
     gl_start = client.get(
         "/v1/auth/oauth/gitlab/login?next=/settings/personal", follow_redirects=False
     )
@@ -297,7 +312,7 @@ def test_session_management_endpoints_ownership_cache_headers_and_openapi() -> N
     assert r1.status_code == 200
     a1_id = r1.json()["session"]["id"]
 
-    client_a2 = TestClient(client_a1.app)
+    client_a2 = TestClient(_app(client_a1))
     r2 = client_a2.post(
         "/v1/auth/internal/login",
         json={"username": "alice", "password": "password123", "trust_device": False},
@@ -306,7 +321,7 @@ def test_session_management_endpoints_ownership_cache_headers_and_openapi() -> N
     assert r2.status_code == 200
     a2_id = r2.json()["session"]["id"]
 
-    client_a3 = TestClient(client_a1.app)
+    client_a3 = TestClient(_app(client_a1))
     r3 = client_a3.post(
         "/v1/auth/internal/login",
         json={"username": "alice", "password": "password123", "trust_device": True},
@@ -327,7 +342,7 @@ def test_session_management_endpoints_ownership_cache_headers_and_openapi() -> N
     assert all("token" not in item and "token_hash" not in item for item in items)
 
     # Bob cannot revoke Alice's session
-    client_bob = TestClient(client_a1.app)
+    client_bob = TestClient(_app(client_a1))
     assert (
         client_bob.post(
             "/v1/auth/internal/login",
@@ -391,14 +406,14 @@ def test_session_management_endpoints_ownership_cache_headers_and_openapi() -> N
     assert len(client_a1.get("/v1/me/sessions").json()["items"]) == 1
 
     # OpenAPI hides /v1/me/sessions from guests, exposes to authenticated users
-    anon_client = TestClient(client_a1.app)
+    anon_client = TestClient(_app(client_a1))
     public_openapi = anon_client.get("/openapi.json").json()
     assert "/v1/me/sessions" not in public_openapi["paths"]
     user_openapi = client_a1.get("/openapi.json").json()
     assert "/v1/me/sessions" in user_openapi["paths"]
 
     # Password change revokes other devices and keeps current device's trusted status
-    client_a4 = TestClient(client_a1.app)
+    client_a4 = TestClient(_app(client_a1))
     assert (
         client_a4.post(
             "/v1/auth/internal/login",
@@ -406,7 +421,7 @@ def test_session_management_endpoints_ownership_cache_headers_and_openapi() -> N
         ).status_code
         == 200
     )
-    cookie_name = client_a1.app.state.settings.session_cookie_name
+    cookie_name = _app(client_a1).state.settings.session_cookie_name
     pw_resp = client_a1.post(
         "/v1/me/password",
         json={"current_password": "password123", "new_password": "newpassword456"},
@@ -571,7 +586,9 @@ def test_pg_redis_store_pg_authoritative_sessions_legacy_migration_and_redis_out
                     user_agent="Mozilla/5.0 (Windows NT 10.0) Chrome/131.0.0.0",
                     ip_address="203.0.113.10",
                 )
-                assert (await store.get_user_by_session(trusted["token"]))["id"] == uid
+                assert (
+                    _require_record(await store.get_user_by_session(trusted["token"]))["id"] == uid
+                )
                 await db.execute(
                     "INSERT INTO market_user_sessions (id, user_id, token_hash, expires_at) "
                     "VALUES ('expired', $1, $2, now() - interval '1 day')",
@@ -583,7 +600,9 @@ def test_pg_redis_store_pg_authoritative_sessions_legacy_migration_and_redis_out
                 assert await db.fetchval(
                     "SELECT revoked_at IS NULL FROM market_user_sessions WHERE id = 'expired'"
                 )
-                assert (await store.get_user_by_session(trusted["token"]))["id"] == uid
+                assert (
+                    _require_record(await store.get_user_by_session(trusted["token"]))["id"] == uid
+                )
                 updated = await store.set_user_password(uid, "new-hash", bump_session_version=True)
                 assert updated and updated["session_version"] == user["session_version"] + 1
                 assert await store.get_user_by_session(trusted["token"]) is None
