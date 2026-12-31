@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import re
 import tempfile
-from collections.abc import AsyncIterable, AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Mapping
 from contextlib import aclosing
 from pathlib import Path
 from typing import Any, Literal
@@ -28,7 +29,8 @@ from ..github_app_recheck import runtime_github_app_settings, uses_installation
 from ..github_authorization import _adapter_for_app, require_repository_access
 from ..oauth_identities import is_developer_tier, list_active_oauth_identities, resolve_account_tier
 from ..plugin_grant_store import require_active_delegated_grant
-from ..git_sources.models import RepositoryRef
+from ..git_sources.base import BaseGitProviderAdapter
+from ..git_sources.models import RepositoryRef, ResolvedGitArchiveSource
 from ..plugin_name import plugin_name_key
 from .archive import ArchivePrechecker, PrecheckError
 from .author_rereview_store import (
@@ -37,6 +39,7 @@ from .author_rereview_store import (
     Consent,
     rereview_request_digest,
 )
+from .github_source import ResolvedGithubSource
 from .models import new_domain_id
 from .quarantine_cleanup import cleanup_failed_quarantine_object
 from .zip_precheck import build_upload_precheck_options, inspect_zip_upload
@@ -66,7 +69,7 @@ async def _authorize(
     subscription: Mapping[str, Any],
     consent: Consent,
     access: PluginManagementAccess,
-):
+) -> tuple[dict[str, Any], BaseGitProviderAdapter | None]:
     store = request.app.state.store
     settings = await runtime_github_app_settings(request.app)
     if uses_installation(consent.authorization):
@@ -89,7 +92,7 @@ async def _authorize(
         raise cdn_error("oauth_binding_required", "请先绑定 CDN 授权对应的平台账号", 403)
     proof = await require_repository_access(
         request,
-        user,
+        dict(user),
         consent.ref.repo_url,
         expected_repository_id=str(consent.authorization["id"]),
         allow_github_app=False,
@@ -118,7 +121,7 @@ async def _authorize(
         and consent.authorization.get("binding_generation") is not None
     ):
         snapshot["binding_generation"] = consent.authorization["binding_generation"]
-    adapter = (
+    adapter: BaseGitProviderAdapter | None = (
         _adapter_for_app(request.app, settings, consent.ref.provider)
         if consent.ref.provider != "github"
         else None
@@ -144,7 +147,11 @@ def _static_authorization_snapshot(
     return snapshot
 
 
-async def _head_archive(service: ArtifactService, consent: Consent, adapter):
+async def _head_archive(
+    service: ArtifactService,
+    consent: Consent,
+    adapter: BaseGitProviderAdapter | None,
+) -> tuple[ResolvedGithubSource | ResolvedGitArchiveSource, AsyncIterator[bytes]]:
     if consent.ref.provider == "github":
         source = await service.github.resolve(
             consent.ref.repo_url,
@@ -155,6 +162,8 @@ async def _head_archive(service: ArtifactService, consent: Consent, adapter):
             ),
         )
         return source, service.github.stream_archive(source)
+    if adapter is None:
+        raise RuntimeError("Git provider adapter is unavailable")
     source = await adapter.resolve_archive_source(consent.ref)
     if (
         source.provider != consent.ref.provider
@@ -181,11 +190,13 @@ async def _download(stream: AsyncIterable[bytes], path: Path, limit: int) -> tup
     finally:
         aclose = getattr(stream, "aclose", None)
         if callable(aclose):
-            await aclose()
+            close_result = aclose()
+            if inspect.isawaitable(close_result):
+                await close_result
     return digest.hexdigest(), size
 
 
-async def _chunks(path: Path) -> AsyncIterator[bytes]:
+async def _chunks(path: Path) -> AsyncGenerator[bytes, None]:
     with path.open("rb") as source:
         while chunk := await asyncio.to_thread(source.read, 1024 * 1024):
             yield chunk
@@ -258,11 +269,13 @@ async def request_author_rereview(
         raise cdn_error("zip_plugin_git_unsupported", "纯 ZIP 插件不支持 Git 重审", 400)
     resolved_mode = _resolve_rereview_mode(target, mode)
     grant_id = str(access.grant["id"]) if access.role == "collaborator" and access.grant else ""
-    subscription: Mapping[str, Any] = {}
+    subscription: Mapping[str, Any] | None = None
     if plugin.get("hosting_mode") == "zip":
         consent = _zip_consent(plugin, str(user["id"]), grant_id)
     else:
         subscription = await CdnSubscriptions(store).get(plugin["id"])
+        if subscription is None:
+            raise cdn_error("cdn_disabled_or_changed", "请先核对并开启此插件的 CDN 授权")
         consent = Consent.from_plugin(
             plugin,
             user["id"],
@@ -290,6 +303,8 @@ async def request_author_rereview(
             max_plugin_tags=max_plugin_tags,
         )
     else:
+        if subscription is None:
+            raise cdn_error("cdn_disabled_or_changed", "请先核对并开启此插件的 CDN 授权")
         result = await _git_refresh_rereview(
             request=request,
             service=service,
@@ -371,8 +386,9 @@ async def _git_refresh_rereview(
                     source.requested_ref,
                     source_type="github" if consent.ref.provider == "github" else "git",
                 )
-                if reuse:
-                    quarantine_key = str(reuse["quarantine_key"])
+                reuse_data: dict[str, Any] | None = dict(reuse) if reuse is not None else None
+                if reuse_data:
+                    quarantine_key = str(reuse_data["quarantine_key"])
                 else:
                     staged_key = build_quarantine_key(artifact_id)
                     staged_sha256 = digest
@@ -437,7 +453,7 @@ async def _git_refresh_rereview(
                     request_id,
                     candidate,
                     checked.tree_sha256,
-                    reuse,
+                    reuse_data,
                     mode="git_refresh",
                     actor_proof=proof,
                 )
@@ -515,6 +531,7 @@ async def _reuse_existing_rereview(
                     target_size,
                     source_type="upload",
                 )
+                reuse_data: dict[str, Any] | None = dict(reuse) if reuse is not None else None
                 artifact_id = new_domain_id("artifact")
                 candidate = {
                     "id": artifact_id,
@@ -563,7 +580,7 @@ async def _reuse_existing_rereview(
                     request_id,
                     candidate,
                     checked.tree_sha256,
-                    reuse,
+                    reuse_data,
                     mode="reuse_existing",
                     actor_proof=proof,
                 )
@@ -615,6 +632,8 @@ async def request_author_upload_rereview(
         consent = _zip_consent(plugin, str(user["id"]), grant_id)
     else:
         subscription = await CdnSubscriptions(store).get(plugin["id"])
+        if subscription is None:
+            raise cdn_error("cdn_disabled_or_changed", "请先核对并开启此插件的 CDN 授权")
         consent = Consent.from_plugin(
             plugin,
             user["id"],
@@ -671,8 +690,9 @@ async def request_author_upload_rereview(
                     size,
                     source_type="upload",
                 )
-                if reuse:
-                    quarantine_key = str(reuse["quarantine_key"])
+                reuse_data: dict[str, Any] | None = dict(reuse) if reuse is not None else None
+                if reuse_data:
+                    quarantine_key = str(reuse_data["quarantine_key"])
                 else:
                     staged_key = build_quarantine_key(artifact_id)
                     async with aclosing(_chunks(path)) as chunks:
@@ -731,7 +751,7 @@ async def request_author_upload_rereview(
                     request_id,
                     candidate,
                     checked.tree_sha256,
-                    reuse,
+                    reuse_data,
                     mode="upload_new",
                     actor_proof=proof,
                 )
