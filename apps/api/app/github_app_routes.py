@@ -8,8 +8,8 @@ import json
 import re
 import secrets
 import time
-from collections.abc import Awaitable, Callable
-from typing import Any
+from collections.abc import Awaitable, Callable, Mapping
+from typing import Any, Literal
 from urllib.parse import quote, urlencode
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -89,6 +89,17 @@ def _return_path(target: str, result: str = "") -> str:
     return destination
 
 
+def _normalized_cookie_same_site(settings: Settings) -> Literal["lax", "strict", "none"]:
+    same_site = settings.cookie_same_site.lower()
+    if same_site == "lax":
+        return "lax"
+    if same_site == "strict":
+        return "strict"
+    if same_site == "none":
+        return "none"
+    raise AssertionError("samesite must be either 'strict', 'lax' or 'none'")
+
+
 def _default_set_cookie(
     response: Response,
     name: str,
@@ -101,7 +112,7 @@ def _default_set_cookie(
         value,
         httponly=True,
         secure=settings.cookie_secure,
-        samesite=settings.cookie_same_site.lower(),
+        samesite=_normalized_cookie_same_site(settings),
         max_age=max_age or settings.session_max_age_seconds,
         path="/",
     )
@@ -113,7 +124,7 @@ def _default_delete_cookie(response: Response, name: str, settings: Settings) ->
         path="/",
         httponly=True,
         secure=settings.cookie_secure,
-        samesite=settings.cookie_same_site.lower(),
+        samesite=_normalized_cookie_same_site(settings),
     )
 
 
@@ -189,7 +200,9 @@ async def _sync(
     try:
         live = await github.get_installation(settings, iid, transport=_transport(request))
     except HTTPException as exc:
-        if exc.detail.get("code") != "github_app_installation_not_found":
+        detail = exc.detail
+        code = detail.get("code") if isinstance(detail, Mapping) else None
+        if code != "github_app_installation_not_found":
             raise
         changes = {"status": "deleted", "revoke_reason": "deleted"}
     else:

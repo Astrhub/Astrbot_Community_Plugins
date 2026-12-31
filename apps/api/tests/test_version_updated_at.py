@@ -8,7 +8,7 @@ import httpx
 from fastapi.testclient import TestClient
 
 from app import main as main_module
-from app.config import load_settings
+from app.config import Settings, load_settings
 from app.git_sources.base import ProviderOAuthConfig
 from app.git_sources.gitea import GiteaAdapter
 from app.git_sources.gitlab import GitLabAdapter
@@ -28,7 +28,7 @@ from tests.github_access_helpers import install_github_access_double
 from tests.support.http import use_async_client
 
 
-def _make_settings():
+def _make_settings() -> Settings:
     return load_settings(
         {
             "ENABLE_DEV_AUTH": "true",
@@ -557,7 +557,7 @@ def test_seo_render_prefers_version_updated_at_over_row_updated_at() -> None:
     assert page.json_ld is not None
     assert page.json_ld["dateModified"] == "2026-08-15T16:43:02Z"
 
-    sitemap = build_sitemap_xml(ctx, [plugin])
+    sitemap = build_sitemap_xml(ctx.origin, [plugin])
     assert "<lastmod>2026-08-15T16:43:02Z</lastmod>" in sitemap
     assert "2026-12-10T18:30:00Z" not in sitemap
 

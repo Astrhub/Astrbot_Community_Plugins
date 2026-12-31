@@ -2,8 +2,8 @@ import asyncio
 import hashlib
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from typing import NoReturn
-from unittest.mock import AsyncMock, patch
+from typing import Any, NoReturn
+from unittest.mock import patch
 from uuid import uuid4
 
 import asyncpg
@@ -227,10 +227,9 @@ def test_submission_uses_app_first_and_never_borrows_oauth_for_an_app_check(tmp_
             with pytest.raises(HTTPException) as missing:
                 await require_repository_access(req, user, url)
             assert _error_code(missing.value.detail) == "github_app_installation_forbidden"
-            assert (
-                store.get_active_git_repository_binding(url)["binding_generation"]
-                == old["binding_generation"]
-            )
+            binding = store.get_active_git_repository_binding(url)
+            assert binding is not None
+            assert binding["binding_generation"] == old["binding_generation"]
             remote.members = [raw]
             with pytest.raises(HTTPException) as changed:
                 await require_repository_access(req, user, url, expected_repository_id="70")
@@ -346,6 +345,7 @@ def test_publication_rechecks_installation_and_saved_evidence(tmp_path, private_
             policy=change == "policy",
         )
         repository = request.app.state.artifact_runtime.repository
+        assert repository is not None
         store = request.app.state.store
         artifact = await repository.get_artifact(aid)
         assert artifact is not None
@@ -409,6 +409,7 @@ def test_foreign_app_grant_cannot_configure_or_publish(tmp_path, private_key, cd
         assert before is not None
         proof = dict(before["authorization"])
         other_grant = store.find_active_github_app_repo_for_user(other["id"], proof["repo"])
+        assert other_grant is not None
         assert (
             other_grant["repo_external_id"] == proof["id"]
             and other_grant["installation_id"] == "41"
@@ -422,6 +423,7 @@ def test_foreign_app_grant_cannot_configure_or_publish(tmp_path, private_key, cd
             proof["installation_id"] = other_grant["installation_id"]
             error = "github_app_authorization_changed"
         plugin = store.get_plugin("plugin")
+        assert plugin is not None
         with pytest.raises(HTTPException) as denied:
             await subscriptions.configure("plugin", enabled=True, actor=core, authorization=proof)
         assert (denied.value.status_code, _error_code(denied.value.detail)) == (403, error)
@@ -429,7 +431,9 @@ def test_foreign_app_grant_cannot_configure_or_publish(tmp_path, private_key, cd
 
         # Older subscriptions and approved artifacts can already contain the mismatched snapshot.
         subscriptions.rows["plugin"]["authorization"] = proof
-        artifact = request.app.state.artifact_runtime.repository.artifacts[aid]
+        repository = request.app.state.artifact_runtime.repository
+        assert repository is not None
+        artifact = repository.artifacts[aid]
         saved = artifact["submitted_by_snapshot"]["repository_authorization"]
         saved.update(
             plugin_owner_user_id=proof["plugin_owner_user_id"],
@@ -476,7 +480,12 @@ def test_explicit_app_loader_replaces_only_the_upstream_read(tmp_path, private_k
         store = request.app.state.store
         raw = remote.raw
         url = "https://github.com/" + raw["full_name"]
-        loader = AsyncMock(return_value=raw)
+        loader_calls: list[str] = []
+        loader_result: dict[str, Any] = raw
+
+        async def loader(repo_url: str) -> dict[str, Any]:
+            loader_calls.append(repo_url)
+            return loader_result
 
         async def publish():
             return await verify_publication_access(
@@ -485,7 +494,7 @@ def test_explicit_app_loader_replaces_only_the_upstream_read(tmp_path, private_k
 
         result = await publish()
         assert result["owner_user_id"] == user["id"]
-        loader.assert_awaited_once_with(url)
+        assert loader_calls == [url]
         for repository_patch in (
             {"id": 90},
             {"owner": {"id": 900}},
@@ -496,7 +505,7 @@ def test_explicit_app_loader_replaces_only_the_upstream_read(tmp_path, private_k
             {"archived": None},
             {"disabled": True},
         ):
-            loader.return_value = {**raw, **repository_patch}
+            loader_result = {**raw, **repository_patch}
             with pytest.raises(HTTPException) as invalid:
                 await publish()
             assert (invalid.value.status_code, _error_code(invalid.value.detail)) == (
@@ -505,11 +514,12 @@ def test_explicit_app_loader_replaces_only_the_upstream_read(tmp_path, private_k
             )
         assert not remote.calls
         binding = store.get_active_git_repository_binding(url)
+        assert binding is not None
         store.revoke_git_repository_binding(binding["id"], revoked_by=reviewer["id"])
         new = await require_repository_access(request, user, url)
         assert new["binding_generation"] > binding["binding_generation"]
         remote.calls.clear()
-        loader.return_value = raw
+        loader_result = raw
         with pytest.raises(HTTPException) as stale:
             await publish()
         assert (stale.value.status_code, _error_code(stale.value.detail)) == (

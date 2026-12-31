@@ -11,8 +11,11 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+
+from starlette.requests import Request
+from starlette.types import Scope
 
 from app import github_app as github
 from app.config import load_settings
@@ -31,10 +34,35 @@ HOOK = "/v1/webhooks/github-app"
 REPO = "https://github.com/team/astrbot_plugin_demo"
 
 
+def _request_for(app: FastAPI) -> Request:
+    scope: Scope = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/",
+        "raw_path": b"/",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [],
+        "client": ("testclient", 50000),
+        "server": ("testserver", 80),
+        "app": app,
+    }
+    return Request(scope)
+
+
 def check(response, status=200):
     assert response.headers["cache-control"] == "private, no-store"
     assert response.status_code == status, response.text
     return response
+
+
+def _error_code(detail: object) -> str:
+    assert isinstance(detail, dict)
+    code = detail["code"]
+    assert isinstance(code, str)
+    return code
 
 
 @pytest.fixture(scope="module")
@@ -248,20 +276,11 @@ def test_runtime_options_override_stale_worker_settings(market):
     repos = check(market.client.get("/v1/me/github/repositories"), 409)
     assert repos.json()["code"] == "github_authorization_required"
 
-    request = SimpleNamespace(
-        app=SimpleNamespace(
-            state=SimpleNamespace(
-                store=market.store,
-                settings=market.app.state.settings,
-                github_app_transport=market.app.state.github_app_transport,
-            )
-        ),
-        cookies={market.settings.session_cookie_name: market.token},
-    )
+    request = _request_for(market.app)
     with pytest.raises(HTTPException) as exc:
         asyncio.run(require_repository_access(request, market.user, REPO))
     assert exc.value.status_code == 409
-    assert exc.value.detail["code"] == "github_authorization_required"
+    assert _error_code(exc.value.detail) == "github_authorization_required"
 
     market.store.upsert_options({"GITHUB_APP_ENABLED": "true"})
     response = check(market.client.get(INSTALL), 302)
