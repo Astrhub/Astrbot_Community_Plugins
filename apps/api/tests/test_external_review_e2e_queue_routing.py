@@ -7,7 +7,7 @@ import hashlib
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import httpx
 import pytest
@@ -24,6 +24,13 @@ from test_external_review_e2e_protocol import (
 pytestmark = pytest.mark.integration
 
 _MULTILINE_SAFE_SOURCE = "\n".join(f"VALUE_{idx} = {idx}" for idx in range(1, 25)) + "\n"
+
+ValueT = TypeVar("ValueT")
+
+
+def _require_value(value: ValueT | None) -> ValueT:
+    assert value is not None
+    return value
 
 
 def _auto_approve_policy_payload() -> dict[str, Any]:
@@ -95,7 +102,7 @@ def test_workers_share_dispatch_capacity_and_prune_only_finished_progress(
                 await other.close()
             assert len(h.peer.received_dispatches) == 1
             requests = [
-                await h.worker_repo.get_active_external_review_request(art["id"])
+                _require_value(await h.worker_repo.get_active_external_review_request(art["id"]))
                 for art in (first, second)
             ]
             waiting, sent = sorted(requests, key=lambda row: row["phase"])
@@ -120,7 +127,7 @@ def test_workers_share_dispatch_capacity_and_prune_only_finished_progress(
             assert "external_review_queue_wait_exceeded" in reviewer["reasons"]
 
             rid = sent["request_id"]
-            state = h.peer.get_request_state(rid)
+            state = _require_value(h.peer.get_request_state(rid))
             for report in (
                 state.latest_report,
                 build_outcome_report(
@@ -164,7 +171,7 @@ def test_reconcile_after_restart_uses_original_time_limits_and_retry_budget(
             _, artifact, _ = await h.register_and_upload()
             initial = await h.drive_to_dispatched(artifact["id"])
             rid = initial["request_id"]
-            peer = h.peer.get_request_state(rid)
+            peer = _require_value(h.peer.get_request_state(rid))
             first = peer.request
             response = await h.peer.send_callback(
                 peer.latest_report,
@@ -201,9 +208,12 @@ def test_reconcile_after_restart_uses_original_time_limits_and_retry_budget(
                 await h.run_jobs_until_idle(restarted)
             finally:
                 await restarted.close()
-            current = await h.worker_repo.get_active_external_review_request(artifact["id"])
+            current = _require_value(
+                await h.worker_repo.get_active_external_review_request(artifact["id"])
+            )
             assert current and current["attempt"] == 2
-            retry = h.peer.get_request_state(current["request_id"]).request
+            retry_state = _require_value(h.peer.get_request_state(current["request_id"]))
+            retry = retry_state.request
             assert retry.technical_context == first.technical_context
             assert retry.callback_url == first.callback_url != changed.callback_url
             assert retry.request_id != rid and retry.request_id in retry.source.download_path
@@ -624,6 +634,7 @@ def test_e2e_review_outcome_vectors_and_routing(
                     now=h.clock.now(),
                 )
                 if scenario_name == "py006_confirmed":
+                    assert report.findings
                     original = report.findings[0]
                     unrelated = original.model_copy(
                         update={
@@ -854,9 +865,13 @@ def test_e2e_review_outcome_vectors_and_routing(
             assert retry.technical_context == first.technical_context
             assert retry.callback_url == first.callback_url
             assert retry.metadata == first.metadata
-            assert retry.request_id in retry.source.download_path
+            source = retry.source
+            assert source is not None
+            assert retry.request_id in source.download_path
             if first.base_source:
-                assert retry.request_id in retry.base_source.download_path
+                base_source = retry.base_source
+                assert base_source is not None
+                assert retry.request_id in base_source.download_path
 
             cb_v80_2 = await h.peer.send_callback(
                 build_outcome_report(
