@@ -9,7 +9,7 @@ from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from functools import wraps
 from types import EllipsisType
-from typing import Concatenate, ParamSpec, Protocol, TypeVar, TypedDict
+from typing import Any, Concatenate, ParamSpec, Protocol, TypeVar, TypedDict
 
 from fastapi import HTTPException
 
@@ -249,7 +249,7 @@ def app_write(
 
 
 class MemoryGithubAppStore:
-    state: GithubAppState
+    state: dict[str, Any]
     _lock: AbstractContextManager[object]
 
     def get_user_by_id(self, user_id: str) -> Mapping[str, object] | None:

@@ -9,11 +9,14 @@ import logging
 import os
 import secrets
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, TypeGuard
 from urllib.parse import urlsplit
+
+import asyncpg
+import httpx
 
 from ..config import Settings
 from .credentials import decrypt_storage_secret, encrypt_storage_secret
@@ -38,6 +41,7 @@ from .models import (
     StorageMigrationItemStatus,
     StorageMigrationStatus,
     StorageObjectRecord,
+    StoredObject,
     StorageObjectStatus,
     StorageProfile,
     StorageProfileStatus,
@@ -81,20 +85,42 @@ ACTIVE_MIGRATION_STATUSES = frozenset(
 )
 
 
+class _PostgresStore(Protocol):
+    def _pool(self) -> asyncpg.Pool:
+        raise NotImplementedError
+
+
+class _CloseableDriver(Protocol):
+    def close(self) -> Awaitable[None] | None:
+        raise NotImplementedError
+
+
+S3ClientFactory = Callable[[StorageProfile, dict[str, Any]], object]
+HttpClientFactory = Callable[[StorageProfile, dict[str, Any]], httpx.AsyncClient]
+
+
+def _is_postgres_store(value: object) -> TypeGuard[_PostgresStore]:
+    return callable(getattr(value, "_pool", None))
+
+
+def _is_closeable_driver(value: ObjectStorageDriver) -> TypeGuard[_CloseableDriver]:
+    return callable(getattr(value, "close", None))
+
+
 class StorageManager:
     """Manages persistent storage profiles, bindings, health tests, and migrations."""
 
     def __init__(
         self,
         *,
-        store: Any,
+        store: object,
         settings: Settings,
         repository: ObjectStorageRepository | None = None,
         service: ObjectStorageService | None = None,
-        s3_client_factory: Any | None = None,
-        webdav_client_factory: Any | None = None,
-        imgbed_client_factory: Any | None = None,
-        pg_pool_override: Any | None = None,
+        s3_client_factory: S3ClientFactory | None = None,
+        webdav_client_factory: HttpClientFactory | None = None,
+        imgbed_client_factory: HttpClientFactory | None = None,
+        pg_pool_override: asyncpg.Pool | None = None,
     ) -> None:
         self.store = store
         self.settings = settings
@@ -113,7 +139,7 @@ class StorageManager:
     def update_settings(self, settings: Settings) -> None:
         self.settings = settings
 
-    def rebind_store(self, store: Any) -> None:
+    def rebind_store(self, store: object) -> None:
         self.store = store
         self.repository = create_object_storage_repository(store)
         self.service.reset()
@@ -164,8 +190,10 @@ class StorageManager:
             if not synced or not self._initialized:
                 await self._initialize_locked()
 
-    async def _sync_service_from_repository(self, expected_repository: Any | None = None) -> bool:
-        repository = expected_repository or self.repository
+    async def _sync_service_from_repository(
+        self, expected_repository: ObjectStorageRepository | None = None
+    ) -> bool:
+        repository = expected_repository if expected_repository is not None else self.repository
         profiles = await repository.list_profiles(include_removed=True)
         if self.repository is not repository:
             return False
@@ -216,14 +244,11 @@ class StorageManager:
         if self.repository is not repository:
             return False
         self.service.replace_bindings(bindings)
-        get_revision = getattr(repository, "get_objects_revision", None)
-        revision = await get_revision() if callable(get_revision) else None
+        revision = await repository.get_objects_revision()
         if self.repository is not repository:
             return False
-        if (
-            get_revision is None
-            or revision != self._objects_revision
-            or getattr(self.service, "has_dirty_object_cache", False)
+        if revision != self._objects_revision or getattr(
+            self.service, "has_dirty_object_cache", False
         ):
             records = await repository.list_objects()
             if self.repository is not repository:
@@ -234,9 +259,9 @@ class StorageManager:
 
     async def _recover_running_migrations(
         self,
-        expected_repository: Any | None = None,
+        expected_repository: ObjectStorageRepository | None = None,
     ) -> bool:
-        repository = expected_repository or self.repository
+        repository = expected_repository if expected_repository is not None else self.repository
         migrations = await repository.list_migrations(
             status=StorageMigrationStatus.RUNNING,
             limit=500,
@@ -325,11 +350,7 @@ class StorageManager:
                 driver = self.service.driver_for_profile(profile.id)
             except ObjectStorageError:
                 continue
-            close_fn = getattr(driver, "close", None)
-            if callable(close_fn):
-                result = close_fn()
-                if asyncio.iscoroutine(result):
-                    await result
+            await self._close_driver(driver)
 
     async def list_profiles(self, *, include_removed: bool = True) -> list[dict[str, Any]]:
         if not self._initialized:
@@ -533,11 +554,7 @@ class StorageManager:
                 )
             saved = await self.repository.upsert_profile(updated)
         except Exception:
-            close_fn = getattr(driver, "close", None)
-            if callable(close_fn):
-                close_result = close_fn()
-                if asyncio.iscoroutine(close_result):
-                    await close_result
+            await self._close_driver(driver)
             if cleaned_secret:
                 try:
                     if previous_ciphertext is not None and existing.secret_ref:
@@ -564,16 +581,10 @@ class StorageManager:
             old_driver = None
         self.service.register_profile(saved, driver)
         if old_driver is not None and old_driver is not driver:
-            close_fn = getattr(old_driver, "close", None)
-            if callable(close_fn):
-                try:
-                    close_result = close_fn()
-                    if asyncio.iscoroutine(close_result):
-                        await close_result
-                except Exception as exc:
-                    LOGGER.warning(
-                        "Failed to close replaced storage driver %s: %s", existing.id, exc
-                    )
+            try:
+                await self._close_driver(old_driver)
+            except Exception as exc:
+                LOGGER.warning("Failed to close replaced storage driver %s: %s", existing.id, exc)
         return (await self._profile_view(saved.id)) or saved.to_public_dict()
 
     async def test_profile(self, profile_id: str) -> dict[str, Any]:
@@ -946,7 +957,7 @@ class StorageManager:
                     migration,
                     "用途已恢复默认回退，原迁移任务已自动取消",
                 )
-                await self._maybe_restore_draining_profile(cancelled)
+                await self._restore_draining_profile_if_ready(cancelled)
         return {
             "binding": {
                 "purpose": purpose.value,
@@ -1379,12 +1390,12 @@ class StorageManager:
 
     async def recover_stale_pending_objects(
         self,
-        expected_repository: Any | None = None,
+        expected_repository: ObjectStorageRepository | None = None,
         *,
         max_age_seconds: int = PENDING_OBJECT_TTL_SECONDS,
     ) -> dict[str, int] | bool:
         """Recover or prune orphaned pending object records left behind by a mid-write crash."""
-        repository = expected_repository or self.repository
+        repository = expected_repository if expected_repository is not None else self.repository
         pending_records = await repository.list_objects(status=StorageObjectStatus.PENDING)
         if self.repository is not repository:
             return False
@@ -1703,17 +1714,16 @@ class StorageManager:
                     "Storage profile still has unreconciled unknown objects in migration reports",
                 )
 
-    def _driver_for_profile_or_none(self, profile_id: str) -> Any | None:
+    def _driver_for_profile_or_none(self, profile_id: str) -> ObjectStorageDriver | None:
         try:
             return self.service.driver_for_profile(profile_id)
         except ObjectStorageError:
             return None
 
-    async def _close_driver(self, driver: Any) -> None:
-        close_fn = getattr(driver, "close", None)
-        if callable(close_fn):
-            result = close_fn()
-            if asyncio.iscoroutine(result):
+    async def _close_driver(self, driver: ObjectStorageDriver) -> None:
+        if _is_closeable_driver(driver):
+            result = driver.close()
+            if result is not None:
                 await result
 
     async def _close_and_unregister_driver(self, profile_id: str) -> None:
@@ -2154,9 +2164,9 @@ class StorageManager:
 
     async def _ensure_legacy_artifact_profiles(
         self,
-        expected_repository: Any | None = None,
+        expected_repository: ObjectStorageRepository | None = None,
     ) -> bool:
-        repository = expected_repository or self.repository
+        repository = expected_repository if expected_repository is not None else self.repository
         artifact_cfg = self.settings.artifacts
         if not artifact_cfg.enabled:
             return True
@@ -2254,7 +2264,7 @@ class StorageManager:
                 existing: StorageProfile | None,
                 label: str,
             ) -> tuple[bool, StorageBinding | None]:
-                created_driver: Any | None = None
+                created_driver: ObjectStorageDriver | None = None
                 registered_on_current = False
                 keep_driver = False
 
@@ -2387,9 +2397,9 @@ class StorageManager:
         profile: StorageProfile,
         purpose: StoragePurpose,
         namespaces: tuple[str, ...],
-        expected_repository: Any | None = None,
+        expected_repository: ObjectStorageRepository | None = None,
     ) -> bool:
-        repository = expected_repository or self.repository
+        repository = expected_repository if expected_repository is not None else self.repository
         try:
             driver = self.service.driver_for_profile(profile.id)
         except ObjectStorageError:
@@ -2509,9 +2519,11 @@ class StorageManager:
         purpose: StoragePurpose,
         namespace: str,
         key: str,
-        precomputed_stat: Any | None = None,
+        precomputed_stat: StoredObject | None = None,
     ) -> tuple[int, str, str, str]:
-        stat = precomputed_stat or await driver.stat_object(key, namespace=namespace)
+        stat = precomputed_stat
+        if stat is None:
+            stat = await driver.stat_object(key, namespace=namespace)
         if stat is None:
             raise ObjectStorageError("object_missing", f"Object {key} not found on backend")
         size_bytes = stat.size_bytes
@@ -2582,7 +2594,7 @@ class StorageManager:
                 use_market_db = bool(cfg.get("use_market_db", True))
                 if use_market_db:
                     pool = self._pg_pool_override
-                    if pool is None and hasattr(self.store, "_pool"):
+                    if pool is None and _is_postgres_store(self.store):
                         pool = self.store._pool()
                     if pool is None:
                         raise ObjectStorageError(
@@ -2929,7 +2941,7 @@ async def storage_migration_worker(
         await asyncio.sleep(poll_seconds)
 
 
-def _validate_optional_public_base_url(value: Any) -> str:
+def _validate_optional_public_base_url(value: object) -> str:
     raw = str(value or "").strip().rstrip("/")
     if not raw:
         return ""

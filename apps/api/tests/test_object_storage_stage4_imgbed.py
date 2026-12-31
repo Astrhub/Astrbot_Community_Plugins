@@ -18,11 +18,13 @@ from app.config import load_settings
 from app.object_storage import (
     AVATAR_VARIANT_SIZES,
     ImgBedObjectStorageDriver,
+    ImgBedProbeResult,
     ObjectStorageError,
     StorageBackend,
     StorageManager,
     StoragePurpose,
     StorageObjectRecord,
+    StorageProfile,
     StorageObjectStatus,
     build_imgbed_variant_url,
     validate_imgbed_base_url,
@@ -310,15 +312,23 @@ def test_imgbed_profile_test_rejects_concurrent_expiry_edit() -> None:
         )
         try:
             driver = manager.service.driver_for_profile("imgbed-concurrent")
+            assert isinstance(driver, ImgBedObjectStorageDriver)
             original_probe = driver.probe_capabilities
 
-            async def concurrent_probe(**kwargs):
+            async def concurrent_probe(
+                *,
+                probe_prefix: str = "__healthcheck__/",
+                test_plugin_zip: bool = False,
+            ) -> ImgBedProbeResult:
                 await manager.update_profile(
                     "imgbed-concurrent",
                     config={"expire": "30d"},
                     actor_id="editor",
                 )
-                return await original_probe(**kwargs)
+                return await original_probe(
+                    probe_prefix=probe_prefix,
+                    test_plugin_zip=test_plugin_zip,
+                )
 
             driver.probe_capabilities = concurrent_probe
             with pytest.raises(ObjectStorageError) as conflict:
@@ -546,7 +556,7 @@ def imgbed_api() -> Iterator[tuple[TestClient, StorageManager, FakeImgBedServer]
     }
     app = create_storage_app("imgbed-stage4-master-key")
 
-    def _client_factory(profile: Any, _cfg: dict[str, Any]) -> httpx.AsyncClient:
+    def _client_factory(profile: StorageProfile, _cfg: dict[str, Any]) -> httpx.AsyncClient:
         return httpx.AsyncClient(transport=servers[profile.id])
 
     app.state.storage_manager._imgbed_client_factory = _client_factory

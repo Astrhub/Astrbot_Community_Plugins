@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 import asyncpg
 import pytest
@@ -11,6 +12,24 @@ from app.cdn import _lock_delegated_grant
 from test_git_oauth_postgres import oauth_schema
 
 pytestmark = pytest.mark.integration
+
+
+Record = dict[str, Any]
+
+
+def _http_detail(exc: HTTPException) -> Record:
+    detail = exc.detail
+    if not isinstance(detail, dict):
+        raise AssertionError("HTTPException detail must be a dict")
+    return detail
+
+
+def _record(value: object) -> Record:
+    if isinstance(value, BaseException):
+        raise value
+    if not isinstance(value, dict):
+        raise AssertionError("Expected a record")
+    return value
 
 
 def test_concurrent_invitations_expiry_and_scope_update() -> None:
@@ -25,10 +44,11 @@ def test_concurrent_invitations_expiry_and_scope_update() -> None:
                 ),
                 return_exceptions=True,
             )
-            (created,) = [item for item in results if isinstance(item, dict)]
-            (conflict,) = [item for item in results if isinstance(item, HTTPException)]
-            assert isinstance(conflict.detail, dict)
-            conflict_code = conflict.detail.get("code")
+            created_value = next(item for item in results if isinstance(item, dict))
+            conflict = next(item for item in results if isinstance(item, HTTPException))
+            created = _record(created_value)
+            conflict_detail = _http_detail(conflict)
+            conflict_code = conflict_detail.get("code")
             assert conflict.status_code == 409 and conflict_code == "plugin_grant_conflict"
             assert created["plugin_ids"] == ["plugin-1"]
             assert await db.fetchval("SELECT count(*) FROM plugin_management_grants") == 1
@@ -40,7 +60,7 @@ def test_concurrent_invitations_expiry_and_scope_update() -> None:
             )
             with pytest.raises(HTTPException) as expired:
                 await store.accept_plugin_management_grant(created["id"], "reviewer-1")
-            assert expired.value.detail["code"] == "plugin_grant_expired"
+            assert _http_detail(expired.value)["code"] == "plugin_grant_expired"
             replacement = await store.create_plugin_management_grant(
                 "owner-1", "reviewer-1", "all_future", []
             )
@@ -91,12 +111,14 @@ def test_review_and_cdn_require_the_active_grant_for_the_same_plugin() -> None:
             assert await _pg_has_collaborator_grant(db, artifact, actor)
             with pytest.raises(HTTPException) as wrong_plugin:
                 await _lock_delegated_grant(db, proof, repo, plugin_id="other-plugin")
-            assert wrong_plugin.value.detail["code"] == "plugin_management_grant_revoked"
+            assert _http_detail(wrong_plugin.value)["code"] == "plugin_management_grant_revoked"
 
             async with db.transaction():
                 await _lock_delegated_grant(db, proof, repo.upper(), plugin_id="plugin-1")
+                pool = store.pool
+                assert pool is not None
                 with pytest.raises(asyncpg.LockNotAvailableError):
-                    await store.pool.fetchval(
+                    await pool.fetchval(
                         "SELECT id FROM plugin_management_grants WHERE id = $1 FOR UPDATE NOWAIT",
                         grant["id"],
                     )
@@ -105,7 +127,7 @@ def test_review_and_cdn_require_the_active_grant_for_the_same_plugin() -> None:
             with pytest.raises(HTTPException) as revoked:
                 await _lock_delegated_grant(db, proof, repo, plugin_id="plugin-1")
             assert revoked.value.status_code == 403
-            assert revoked.value.detail["code"] == "plugin_management_grant_revoked"
+            assert _http_detail(revoked.value)["code"] == "plugin_management_grant_revoked"
 
     asyncio.run(scenario())
 
