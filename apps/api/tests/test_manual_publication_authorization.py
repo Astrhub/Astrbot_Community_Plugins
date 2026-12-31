@@ -73,10 +73,6 @@ class _ArtifactStorageAdapter(ArtifactStorage):
         )
 
 
-class _GithubSourceStub(GithubSourceClient):
-    pass
-
-
 async def manual_fixture(
     tmp_path: Path,
 ) -> tuple[Request, InMemoryMarketStore, dict[str, Any], dict[str, Any], dict[str, Any]]:
@@ -334,7 +330,7 @@ def test_silent_publish_retry_carries_auditable_mail_suppression(failure):
             "github_unavailable", "temporary", retryable=True
         )
     storage.publish_if_absent.return_value = SimpleNamespace(size_bytes=10, sha256="a" * 64)
-    github = _GithubSourceStub()
+    github = GithubSourceClient()
     service = ArtifactService(
         repository=repository,
         storage=_ArtifactStorageAdapter(storage),
