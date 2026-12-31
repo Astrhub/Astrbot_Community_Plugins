@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import asyncpg
 import pytest
@@ -19,13 +20,31 @@ from test_git_oauth_postgres import oauth_schema
 from tests.support.services import isolated_database
 
 
+Record = dict[str, Any]
+
+
+def _http_detail(exc: HTTPException) -> dict[str, Any]:
+    detail = exc.detail
+    if not isinstance(detail, dict):
+        raise AssertionError("HTTPException detail must be a dict")
+    return detail
+
+
+def _record(value: object) -> Record:
+    if isinstance(value, BaseException):
+        raise value
+    if not isinstance(value, dict):
+        raise AssertionError("Expected a record")
+    return value
+
+
 STORE_KINDS = [
     pytest.param("memory", marks=pytest.mark.unit),
     pytest.param("local", marks=pytest.mark.unit),
     pytest.param("postgres", marks=pytest.mark.integration),
 ]
 OWNER, OTHER = "owner-1", "reviewer-1"
-INSTALL = {
+INSTALL: Record = {
     "installation_id": "10",
     "app_id": "11",
     "linked_user_id": OWNER,
@@ -37,7 +56,7 @@ INSTALL = {
     "permissions": {"contents": "read"},
     "repository_selection": "selected",
 }
-REPO = {
+REPO: Record = {
     "repo_external_id": "101",
     "repo_url": "https://github.com/Demo/One.git",
     "normalized_repo": "https://github.com/demo/one",
@@ -45,13 +64,13 @@ REPO = {
     "is_private": False,
     "is_archived": False,
 }
-SECOND = {
+SECOND: Record = {
     **REPO,
     "repo_external_id": "102",
     "repo_url": "https://github.com/Demo/Two",
     "normalized_repo": "https://github.com/demo/two",
 }
-BIND = {
+BIND: Record = {
     "normalized_repo": REPO["normalized_repo"],
     "repo_url": REPO["repo_url"],
     "provider": "github",
@@ -105,7 +124,7 @@ def test_installation_claim_snapshot_and_revocation(kind: str, tmp_path: Path) -
             )
             (winner,) = [c for c in claims if isinstance(c, dict)]
             (conflict,) = [c for c in claims if isinstance(c, HTTPException)]
-            assert (conflict.status_code, conflict.detail["code"]) == (
+            assert (conflict.status_code, _http_detail(conflict)["code"]) == (
                 409,
                 "github_app_installation_conflict",
             )
@@ -184,7 +203,9 @@ def test_installation_claim_snapshot_and_revocation(kind: str, tmp_path: Path) -
                 for r in await call(store, "list_github_app_installation_repos", "10")
             ] == ["102"]
             if isinstance(store, PgRedisMarketStore):
-                active = await store.pool.fetchval(
+                pool = store.pool
+                assert pool is not None
+                active = await pool.fetchval(
                     "SELECT active FROM market_github_app_installation_repos WHERE installation_id='10' AND repo_external_id='101'"
                 )
             else:
@@ -204,7 +225,8 @@ def test_installation_claim_snapshot_and_revocation(kind: str, tmp_path: Path) -
                 return_exceptions=True,
             )
             assert isinstance(rebound, (dict, HTTPException))
-            assert revoked["revoked_at"] and revoked["revoke_reason"] == "unlink"
+            revoked_record = _record(revoked)
+            assert revoked_record["revoked_at"] and revoked_record["revoke_reason"] == "unlink"
             assert (
                 await call(store, "get_active_git_repository_binding", REPO["normalized_repo"])
                 is None
@@ -218,9 +240,9 @@ def test_installation_claim_snapshot_and_revocation(kind: str, tmp_path: Path) -
                 await call(
                     store,
                     "update_github_app_installation_snapshot",
-                    {**revoked, "status": "active"},
+                    {**revoked_record, "status": "active"},
                     [REPO],
-                    expected_updated_at=revoked["updated_at"],
+                    expected_updated_at=revoked_record["updated_at"],
                 )
                 is None
             )
@@ -293,7 +315,7 @@ def test_callback_claim_cannot_restore_removed_repo(
             assert await call(store, upsert, INSTALL, **claim) is None
             with pytest.raises(HTTPException) as exc:
                 await call(store, upsert, {**INSTALL, "linked_user_id": OTHER}, **claim)
-            assert (exc.value.status_code, exc.value.detail["code"]) == (
+            assert (exc.value.status_code, _http_detail(exc.value)["code"]) == (
                 409,
                 "github_app_installation_conflict",
             )
@@ -310,9 +332,7 @@ def test_callback_claim_cannot_restore_removed_repo(
 
 
 @pytest.mark.parametrize("kind", STORE_KINDS)
-def test_app_binding_generations_isolation_and_delivery_retry(
-    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_app_binding_generations_isolation_and_delivery_retry(kind: str, tmp_path: Path) -> None:
     async def scenario() -> None:
         async with open_store(kind, tmp_path / "market.json") as store:
             await call(store, "upsert_github_app_installation", INSTALL, repos=[REPO, SECOND])
@@ -419,25 +439,29 @@ def test_app_binding_generations_isolation_and_delivery_retry(
             now = 1_800_000_000.0
             if kind == "postgres":
                 before = await store.pool.fetchval("SELECT now()")
-            else:
-                monkeypatch.setattr(github_app_store, "time", SimpleNamespace(time=lambda: now))
-            assert await call(store, "record_github_app_webhook_delivery", "expires", 60)
-            assert not await call(store, "record_github_app_webhook_delivery", "expires")
-            if kind == "postgres":
-                expiry, after = await store.pool.fetchrow(
+                assert await call(store, "record_github_app_webhook_delivery", "expires", 60)
+                assert not await call(store, "record_github_app_webhook_delivery", "expires")
+                row = await store.pool.fetchrow(
                     "SELECT expires_at, now() FROM market_github_app_webhook_deliveries "
                     "WHERE delivery_id='expires'"
                 )
+                assert row is not None
+                expiry, after = row
                 ttl = timedelta(seconds=60)
                 assert before + ttl <= expiry <= after + ttl
                 await store.pool.execute(
                     "UPDATE market_github_app_webhook_deliveries SET expires_at = now() "
                     "WHERE delivery_id='expires'"
                 )
+                assert await call(store, "record_github_app_webhook_delivery", "expires")
             else:
-                assert store.state["githubAppDeliveries"]["expires"] == now + 60
-                now += 60
-            assert await call(store, "record_github_app_webhook_delivery", "expires")
+                now = 1_800_000_000.0
+                with patch.object(github_app_store, "time", SimpleNamespace(time=lambda: now)):
+                    assert await call(store, "record_github_app_webhook_delivery", "expires", 60)
+                    assert not await call(store, "record_github_app_webhook_delivery", "expires")
+                    assert store.state["githubAppDeliveries"]["expires"] == now + 60
+                    now += 60
+                    assert await call(store, "record_github_app_webhook_delivery", "expires")
             with pytest.raises(ValueError):
                 await call(store, "revoke_git_repository_bindings_for_installation", "")
             assert (
@@ -524,21 +548,18 @@ def test_snapshot_preserves_identity_and_rolls_back_invalid_input(
 
 
 @pytest.mark.unit
-def test_local_failed_write_rolls_back_and_restart_retains_grants(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_local_failed_write_rolls_back_and_restart_retains_grants(tmp_path: Path) -> None:
     path = tmp_path / "store.json"
     store = LocalFileMarketStore(path, seed={"users": [{"id": OWNER}]})
     store.connect()
     row = store.upsert_github_app_installation(INSTALL, repos=[REPO])
     binding = store.upsert_git_repository_binding(OWNER, **BIND)
     assert store.record_github_app_webhook_delivery("state:nonce")
-    with monkeypatch.context() as patch:
 
-        def fail() -> None:
-            raise OSError("disk is full")
+    def fail() -> None:
+        raise OSError("disk is full")
 
-        patch.setattr(store, "_save_locked", fail)
+    with patch.object(store, "_save_locked", new=fail):
         with pytest.raises(OSError, match="disk is full"):
             store.revoke_github_app_installation("10")
     restarted = LocalFileMarketStore(path)
@@ -577,15 +598,15 @@ def test_postgres_oauth_binding_defaults_and_installation_user_deletion_guard() 
                     )
                     """
                 )
-                assert tuple(
-                    await conn.fetchrow(
-                        """
-                        SELECT verification_method, installation_id
-                        FROM market_git_repository_bindings
-                        WHERE id = 'legacy'
-                        """
-                    )
-                ) == ("oauth", "")
+                binding_row = await conn.fetchrow(
+                    """
+                    SELECT verification_method, installation_id
+                    FROM market_git_repository_bindings
+                    WHERE id = 'legacy'
+                    """
+                )
+                assert binding_row is not None
+                assert tuple(binding_row) == ("oauth", "")
                 await conn.execute(
                     """
                     INSERT INTO market_github_app_installations (
@@ -598,7 +619,7 @@ def test_postgres_oauth_binding_defaults_and_installation_user_deletion_guard() 
                 with pytest.raises(asyncpg.ForeignKeyViolationError) as exc:
                     async with conn.transaction():
                         await conn.execute("DELETE FROM market_users WHERE id = 'reviewer-1'")
-                assert exc.value.table_name == "market_github_app_installations"
+                assert "market_github_app_installations" in str(exc.value)
             finally:
                 await conn.close()
 

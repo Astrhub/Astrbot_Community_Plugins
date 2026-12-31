@@ -5,9 +5,11 @@ import base64
 from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import httpx
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import app.main as main_module
@@ -107,10 +109,17 @@ def _make_client(store: InMemoryMarketStore, *, enable_artifacts: bool = True) -
     return TestClient(app)
 
 
-def test_github_changelog_uses_redis_cache_and_refreshes(monkeypatch) -> None:
+def _app(client: TestClient) -> FastAPI:
+    app = client.app
+    assert isinstance(app, FastAPI)
+    return app
+
+
+def test_github_changelog_uses_redis_cache_and_refreshes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     store, plugin = _make_store(tokens="token-a")
     redis = FakeRedis()
-    store.redis = redis
     contents_url = "https://api.github.com/repos/alice/astrbot_plugin_demo/contents"
     raw_root = "https://raw.githubusercontent.com/alice/astrbot_plugin_demo/main"
     files = {"CHANGELOG.md": "# Original notes", "changelog.md": "# New notes"}
@@ -147,7 +156,10 @@ def test_github_changelog_uses_redis_cache_and_refreshes(monkeypatch) -> None:
     plugin_id = plugin["id"]
     endpoint = f"/v1/plugins/{plugin_id}/changelog"
     lower_url = f"{raw_root}/changelog.md"
-    with _make_client(store) as client:
+    with (
+        patch.object(store, "redis", new=redis, create=True),
+        _make_client(store) as client,
+    ):
         store.update_plugin_metadata(plugin_id, {"changelog_url": f"{raw_root}/CHANGELOG.md"})
         assert_file(client.get(endpoint), "CHANGELOG.md", cached=False)
 
@@ -177,10 +189,11 @@ def test_github_changelog_uses_redis_cache_and_refreshes(monkeypatch) -> None:
     assert calls == [contents_url, f"{contents_url}/CHANGELOG.md"] * 2
 
 
-def test_github_changelog_falls_back_to_releases_and_caches_empty_state(monkeypatch) -> None:
+def test_github_changelog_falls_back_to_releases_and_caches_empty_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     store, plugin = _make_store()
     redis = FakeRedis()
-    store.redis = redis
 
     def release_handler(url: str, headers: dict[str, str]) -> httpx.Response:
         if url.endswith("/contents"):
@@ -212,7 +225,10 @@ def test_github_changelog_falls_back_to_releases_and_caches_empty_state(monkeypa
 
     use_async_client(monkeypatch, main_module, _fake_async_client(release_handler))
 
-    with _make_client(store, enable_artifacts=False) as client:
+    with (
+        patch.object(store, "redis", new=redis, create=True),
+        _make_client(store, enable_artifacts=False) as client,
+    ):
         fallback = client.get(f"/v1/plugins/{plugin['id']}/changelog")
         assert fallback.status_code == 200
         payload = fallback.json()
@@ -229,7 +245,7 @@ def test_github_changelog_falls_back_to_releases_and_caches_empty_state(monkeypa
 
     # Now test empty state when neither CHANGELOG.md nor Releases exist
     store2, plugin2 = _make_store()
-    store2.redis = FakeRedis()
+    redis2 = FakeRedis()
 
     def empty_handler(url: str, headers: dict[str, str]) -> httpx.Response:
         if url.endswith("/contents"):
@@ -240,18 +256,22 @@ def test_github_changelog_falls_back_to_releases_and_caches_empty_state(monkeypa
 
     use_async_client(monkeypatch, main_module, _fake_async_client(empty_handler))
 
-    with _make_client(store2) as client2:
+    with (
+        patch.object(store2, "redis", new=redis2, create=True),
+        _make_client(store2) as client2,
+    ):
         empty_resp = client2.get(f"/v1/plugins/{plugin2['id']}/changelog")
         assert empty_resp.status_code == 200
         assert empty_resp.json()["source"] == "none"
         cached_resp = client2.get(f"/v1/plugins/{plugin2['id']}/changelog")
         assert cached_resp.json()["cached"] is True
-        assert main_module.CHANGELOG_EMPTY_CACHE_TTL_SECONDS in store2.redis.expirations.values()
+        assert main_module.CHANGELOG_EMPTY_CACHE_TTL_SECONDS in redis2.expirations.values()
 
 
-def test_versions_merges_published_cdn_artifacts_and_github_releases(monkeypatch) -> None:
+def test_versions_merges_published_cdn_artifacts_and_github_releases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     store, plugin = _make_store(cdn_enabled=True)
-    store.redis = FakeRedis()
 
     def handler(url: str, headers: dict[str, str]) -> httpx.Response:
         if "/releases?" in url:
@@ -285,11 +305,14 @@ def test_versions_merges_published_cdn_artifacts_and_github_releases(monkeypatch
 
     use_async_client(monkeypatch, main_module, _fake_async_client(handler))
 
-    with _make_client(store, enable_artifacts=True) as client:
+    with (
+        patch.object(store, "redis", new=FakeRedis(), create=True),
+        _make_client(store, enable_artifacts=True) as client,
+    ):
         repo = InMemoryArtifactRepository(store)
-        client.app.state.artifact_runtime.repository = repo
-        client.app.state.artifact_runtime.config = replace(
-            client.app.state.artifact_runtime.config, enabled=True
+        _app(client).state.artifact_runtime.repository = repo
+        _app(client).state.artifact_runtime.config = replace(
+            _app(client).state.artifact_runtime.config, enabled=True
         )
 
         # Published artifact matching v1.2.0
@@ -377,7 +400,9 @@ def test_versions_merges_published_cdn_artifacts_and_github_releases(monkeypatch
         assert beta["commit_sha"] == ""
 
 
-def test_versions_degrades_gracefully_when_upstream_releases_fail(monkeypatch) -> None:
+def test_versions_degrades_gracefully_when_upstream_releases_fail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     store, plugin = _make_store(cdn_enabled=False)
 
     def failing_handler(url: str, headers: dict[str, str]) -> httpx.Response:
