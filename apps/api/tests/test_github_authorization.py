@@ -1,14 +1,20 @@
 import asyncio
 import json
+from collections.abc import AsyncIterator, Callable
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
 
 import httpx
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
+from starlette.applications import Starlette
+from starlette.types import Scope
 
-from app.config import load_settings
+from app.config import Settings, load_settings
 from app.github_authorization import (
     GithubRepositoryAccess,
     authorization_reference,
@@ -22,8 +28,16 @@ from app.store import InMemoryMarketStore, PgRedisMarketStore
 
 pytestmark = pytest.mark.unit
 
+Record = dict[str, Any]
 
-def settings(tmp_path):
+
+def _error_detail(exc: HTTPException) -> dict[str, Any]:
+    if not isinstance(exc.detail, dict):
+        raise AssertionError("HTTPException detail must be a dict")
+    return exc.detail
+
+
+def settings(tmp_path: Path) -> Settings:
     return load_settings(
         {
             "APP_ENV_FILE": str(tmp_path / "missing.env"),
@@ -33,7 +47,7 @@ def settings(tmp_path):
     )
 
 
-def repo(**patch):
+def repo(**patch: object) -> Record:
     return {
         "id": 21,
         "name": "astrbot_plugin_demo",
@@ -46,7 +60,7 @@ def repo(**patch):
     }
 
 
-async def authorized(tmp_path, handler):
+async def authorized(tmp_path: Path, handler: Callable[[httpx.Request], httpx.Response]):
     store = InMemoryMarketStore()
     user = store.upsert_github_user({"id": "1", "login": "alice", "name": "Alice"})
     session = store.create_session(user["id"])
@@ -62,7 +76,7 @@ async def authorized(tmp_path, handler):
 
 
 def test_repository_list_filters_permissions_and_preserves_pagination(tmp_path):
-    def handler(request):
+    def handler(request: httpx.Request) -> httpx.Response:
         assert request.headers["authorization"] == "Bearer user-oauth-token"
         if request.url.path.startswith("/user/memberships/"):
             return httpx.Response(
@@ -94,7 +108,7 @@ def test_repository_list_filters_permissions_and_preserves_pagination(tmp_path):
 def test_org_owner_fallback_and_removed_repository_permission(tmp_path):
     role = "admin"
 
-    def handler(request):
+    def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.startswith("/user/memberships/"):
             return httpx.Response(
                 200, json={"state": "active", "role": role, "organization": {"id": 10}}
@@ -117,15 +131,16 @@ def test_org_owner_fallback_and_removed_repository_permission(tmp_path):
 
 
 def test_oauth_is_encrypted_revocable_and_falls_back_to_persistent_credential(tmp_path):
-    calls = []
+    calls: list[httpx.Request] = []
 
-    def handler(request):
+    def handler(request: httpx.Request) -> httpx.Response:
         calls.append(request)
         return httpx.Response(401, json={})
 
     async def run():
         store, cfg, user, session, access = await authorized(tmp_path, handler)
         ciphertext = store.get_github_authorization(access.reference)
+        assert ciphertext is not None
         assert "user-oauth-token" not in ciphertext
         identity = store.list_oauth_identities(user["id"])[0]
         assert store.get_oauth_credential(identity["credential_ref"]) is not None
@@ -133,8 +148,8 @@ def test_oauth_is_encrypted_revocable_and_falls_back_to_persistent_credential(tm
         with pytest.raises(HTTPException) as error:
             await access.verify("https://github.com/my-org/astrbot_plugin_demo")
         assert error.value.status_code == 409
-        assert error.value.detail["code"] == "github_authorization_required"
-        assert error.value.detail["error"] == "GitHub 授权已失效，请重新连接"
+        assert _error_detail(error.value)["code"] == "github_authorization_required"
+        assert _error_detail(error.value)["error"] == "GitHub 授权已失效，请重新连接"
         assert store.get_github_authorization(access.reference) is None
         assert store.get_oauth_credential(identity["credential_ref"]) is None
         assert store.list_oauth_identities(user["id"])[0]["rotation_status"] == "reauth_required"
@@ -146,8 +161,8 @@ def test_oauth_is_encrypted_revocable_and_falls_back_to_persistent_credential(tm
                 store, cfg, user, access.reference, transport=httpx.MockTransport(handler)
             ).verify("https://github.com/my-org/astrbot_plugin_demo")
         assert after_401.value.status_code == 409
-        assert after_401.value.detail["code"] == "github_authorization_required"
-        assert after_401.value.detail["error"] == "GitHub 授权已失效，请重新连接"
+        assert _error_detail(after_401.value)["code"] == "github_authorization_required"
+        assert _error_detail(after_401.value)["error"] == "GitHub 授权已失效，请重新连接"
         assert len(calls) == 1
 
         await save_authorization(
@@ -178,8 +193,8 @@ def test_oauth_is_encrypted_revocable_and_falls_back_to_persistent_credential(tm
         with pytest.raises(HTTPException) as missing:
             await GithubRepositoryAccess(store, cfg, user, access.reference).credential()
         assert missing.value.status_code == 409
-        assert missing.value.detail["code"] == "github_authorization_required"
-        assert missing.value.detail["error"] == "GitHub 授权已失效，请重新连接"
+        assert _error_detail(missing.value)["code"] == "github_authorization_required"
+        assert _error_detail(missing.value)["error"] == "GitHub 授权已失效，请重新连接"
 
     asyncio.run(run())
 
@@ -230,7 +245,7 @@ def test_github_401_preserves_undecryptable_persistent_credential(tmp_path):
         with pytest.raises(HTTPException) as exc_info:
             await access.verify("https://github.com/my-org/astrbot_plugin_demo")
         assert exc_info.value.status_code == 503
-        assert exc_info.value.detail["code"] == "oauth_credential_decrypt_failed"
+        assert _error_detail(exc_info.value)["code"] == "oauth_credential_decrypt_failed"
         preserved = store.get_oauth_credential(cred_ref)
         assert preserved is not None
         assert preserved["ciphertext"] == "not-a-valid-fernet-token"
@@ -274,10 +289,9 @@ def test_github_401_atomic_invalidation_preserves_concurrent_login(tmp_path):
                 rotation_status=rotation_status,
             )
 
-        store.invalidate_oauth_credential = racing_invalidate  # type: ignore[method-assign]
-
-        with pytest.raises(HTTPException) as exc_info:
-            await access.verify("https://github.com/my-org/astrbot_plugin_demo")
+        with patch.object(store, "invalidate_oauth_credential", new=racing_invalidate):
+            with pytest.raises(HTTPException) as exc_info:
+                await access.verify("https://github.com/my-org/astrbot_plugin_demo")
         assert exc_info.value.status_code == 409
         assert rotated_once is True
         assert store.get_oauth_credential(cred_ref) is not None
@@ -306,8 +320,8 @@ def test_github_409_message_distinguishes_unbound_vs_expired_user(tmp_path):
                 store, cfg, email_user, authorization_reference(session["token"])
             ).credential()
         assert unbound.value.status_code == 409
-        assert unbound.value.detail["code"] == "github_authorization_required"
-        assert unbound.value.detail["error"] == "请先连接 GitHub 账号后再操作"
+        assert _error_detail(unbound.value)["code"] == "github_authorization_required"
+        assert _error_detail(unbound.value)["error"] == "请先连接 GitHub 账号后再操作"
 
     asyncio.run(run())
 
@@ -320,9 +334,9 @@ def test_repository_change_and_cross_origin_redirect_are_not_accepted(tmp_path):
         with pytest.raises(HTTPException) as changed:
             await access.verify("https://github.com/my-org/astrbot_plugin_demo", "21")
         assert changed.value.status_code == 409
-        calls = []
+        calls: list[httpx.Request] = []
 
-        def redirect(request):
+        def redirect(request: httpx.Request) -> httpx.Response:
             calls.append(request)
             return httpx.Response(302, headers={"location": "https://untrusted.example/repo"})
 
@@ -355,7 +369,7 @@ def test_publication_rechecks_identity_and_can_use_a_new_authorization(tmp_path)
     current_repo = repo()
 
     async def run():
-        def handler(request):
+        def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(200, json=current_repo)
 
         store, cfg, user, session, access = await authorized(tmp_path, handler)
@@ -364,7 +378,7 @@ def test_publication_rechecks_identity_and_can_use_a_new_authorization(tmp_path)
         store.state["plugins"].append(
             {"id": "plugin-1", "repo": proof["repo"], "owner_user_id": user["id"]}
         )
-        artifact = {
+        artifact: Record = {
             "id": "a1",
             "plugin_id": "plugin-1",
             "submitted_by": user["id"],
@@ -372,18 +386,33 @@ def test_publication_rechecks_identity_and_can_use_a_new_authorization(tmp_path)
             "submitted_by_snapshot": {"repository_authorization": proof},
         }
 
-        async def get_artifact(_):
+        async def get_artifact(_artifact_id: str) -> Record:
             return deepcopy(artifact)
 
-        state = SimpleNamespace(
-            store=store,
-            settings=cfg,
-            artifact_runtime=SimpleNamespace(repository=SimpleNamespace(get_artifact=get_artifact)),
-            github_access_factory=lambda *args: GithubRepositoryAccess(
-                *args, transport=httpx.MockTransport(handler)
-            ),
+        app = Starlette()
+        app.state.store = store
+        app.state.settings = cfg
+        app.state.artifact_runtime = SimpleNamespace(
+            repository=SimpleNamespace(get_artifact=get_artifact)
         )
-        request = SimpleNamespace(app=SimpleNamespace(state=state))
+        app.state.github_access_factory = lambda *args: GithubRepositoryAccess(
+            *args, transport=httpx.MockTransport(handler)
+        )
+        scope: Scope = {
+            "type": "http",
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/",
+            "raw_path": b"/",
+            "query_string": b"",
+            "root_path": "",
+            "headers": [],
+            "client": ("testclient", 50000),
+            "server": ("testserver", 80),
+            "app": app,
+        }
+        request = Request(scope)
         assert (await verify_publication_access(request, "a1"))["artifact_id"] == "a1"
         # Session logout still allows publication via persistent GitHub credential.
         store.revoke_session(session["token"])
@@ -398,7 +427,9 @@ def test_publication_rechecks_identity_and_can_use_a_new_authorization(tmp_path)
             store, cfg, new_session["token"], user["id"], "1", "alice", "user-oauth-token"
         )
         assert (await verify_publication_access(request, "a1"))["artifact_id"] == "a1"
-        current_repo["owner"]["id"] = 90
+        owner = current_repo["owner"]
+        assert isinstance(owner, dict)
+        owner["id"] = 90
         with pytest.raises(HTTPException):
             await verify_publication_access(request, "a1")
 
@@ -411,10 +442,10 @@ def test_oauth_callback_keeps_credentials_server_side_and_returns_to_submit(tmp_
     )
     store = InMemoryMarketStore()
 
-    async def exchange(*_):
+    async def exchange(*_args: object) -> str:
         return "callback-user-token"
 
-    async def profile(*_):
+    async def profile(*_args: object) -> Record:
         return {"id": 1, "login": "alice"}
 
     monkeypatch.setattr(main_module, "exchange_github_code", exchange)
@@ -437,7 +468,7 @@ def test_oauth_callback_keeps_credentials_server_side_and_returns_to_submit(tmp_
 def test_submit_rechecks_permission_instead_of_trusting_a_previously_loaded_list(tmp_path):
     permitted = True
 
-    def handler(request):
+    def handler(request: httpx.Request) -> httpx.Response:
         item = repo(permissions={"push": permitted})
         if request.url.path == "/user/repos":
             return httpx.Response(200, json=[item])
@@ -471,7 +502,7 @@ def test_submit_rechecks_permission_instead_of_trusting_a_previously_loaded_list
 
 
 def test_revoked_organization_member_cannot_repoint_existing_listing_to_a_personal_repo(tmp_path):
-    def handler(request):
+    def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.startswith("/user/memberships/"):
             return httpx.Response(
                 200, json={"state": "active", "role": "member", "organization": {"id": 10}}
@@ -508,7 +539,9 @@ def test_revoked_organization_member_cannot_repoint_existing_listing_to_a_person
         json={"repo": "https://github.com/alice/astrbot_plugin_demo", "desc": "changed"},
     )
     assert response.status_code == 403
-    assert store.get_plugin("astrbot_plugin_demo")["repo"].startswith("https://github.com/my-org/")
+    plugin = store.get_plugin("astrbot_plugin_demo")
+    assert plugin is not None
+    assert plugin["repo"].startswith("https://github.com/my-org/")
 
 
 def test_revoking_one_github_identity_preserves_other_credentials(tmp_path):
@@ -573,29 +606,29 @@ def test_revoking_one_github_identity_preserves_other_credentials(tmp_path):
         with pytest.raises(HTTPException) as denied:
             await GithubRepositoryAccess(store, cfg, user, first_reference).credential()
         assert denied.value.status_code == 409
-        assert denied.value.detail["error"] == "请先连接 GitHub 账号后再操作"
+        assert _error_detail(denied.value)["error"] == "请先连接 GitHub 账号后再操作"
 
     asyncio.run(run())
 
 
 def test_pg_redis_unbind_scans_sessions_and_deletes_only_revoked_identity(tmp_path):
     class FakeRedis:
-        def __init__(self, sessions):
+        def __init__(self, sessions: dict[str, str]) -> None:
             self.data = dict(sessions)
 
-        async def scan_iter(self, match, count):
+        async def scan_iter(self, match: str, count: int) -> AsyncIterator[str]:
             prefix = match.removesuffix("*")
             for key in list(self.data):
                 if key.startswith(prefix):
                     yield key
 
-        async def get(self, key):
+        async def get(self, key: str) -> str | None:
             return self.data.get(key)
 
-        async def set(self, key, value, ex=None):
+        async def set(self, key: str, value: str, ex: int | None = None) -> None:
             self.data[key] = value
 
-        async def delete(self, key):
+        async def delete(self, key: str) -> int:
             return int(self.data.pop(key, None) is not None)
 
     async def run():
@@ -611,18 +644,22 @@ def test_pg_redis_unbind_scans_sessions_and_deletes_only_revoked_identity(tmp_pa
             ),
         }
         store = PgRedisMarketStore("postgresql://unused", "redis://unused", 60)
-        store.redis = FakeRedis(sessions)
-        cfg = settings(tmp_path)
-        await save_authorization(store, cfg, "session-1", "user-1", "111", "first_gh", "token-1")
-        await save_authorization(store, cfg, "session-2", "user-1", "222", "second_gh", "token-2")
-        first_reference = authorization_reference("session-1")
-        second_reference = authorization_reference("session-2")
+        with patch.object(store, "redis", new=FakeRedis(sessions)):
+            cfg = settings(tmp_path)
+            await save_authorization(
+                store, cfg, "session-1", "user-1", "111", "first_gh", "token-1"
+            )
+            await save_authorization(
+                store, cfg, "session-2", "user-1", "222", "second_gh", "token-2"
+            )
+            first_reference = authorization_reference("session-1")
+            second_reference = authorization_reference("session-2")
 
-        deleted = await revoke_github_identity_authorizations(store, cfg, "user-1", "111")
-        assert deleted == 1
-        assert await store.get_github_authorization(first_reference) is None
-        assert await store.get_github_authorization(second_reference) is not None
-        assert await store.get_latest_github_authorization("user-1") == second_reference
+            deleted = await revoke_github_identity_authorizations(store, cfg, "user-1", "111")
+            assert deleted == 1
+            assert await store.get_github_authorization(first_reference) is None
+            assert await store.get_github_authorization(second_reference) is not None
+            assert await store.get_latest_github_authorization("user-1") == second_reference
 
     asyncio.run(run())
 
@@ -653,7 +690,7 @@ def test_legacy_store_credential_uses_shared_github_fields(tmp_path):
 
 
 def test_cdn_enable_succeeds_after_redis_github_cache_expires(tmp_path):
-    def handler(request):
+    def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=repo())
 
     store, cfg, user, session, access = asyncio.run(authorized(tmp_path, handler))
