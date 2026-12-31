@@ -43,6 +43,16 @@ from .storage import create_artifact_storage
 LOGGER = logging.getLogger(__name__)
 
 
+def _as_mapping(value: object) -> Mapping[str, object]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _string_list(value: object) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [str(item) for item in value]
+
+
 @dataclass(slots=True)
 class ArtifactRuntime:
     """Application-owned artifact components without an in-process worker."""
@@ -174,13 +184,12 @@ class ArtifactRuntime:
         return plugin_tag_limit(options.get("MAX_PLUGIN_TAGS"), self.settings.max_plugin_tags)
 
     async def _review_settings(self) -> MarketReviewSettings:
-        options: Mapping[str, Any] = {}
+        options: Mapping[str, object] = {}
         options_failed = False
         if self.store is not None and hasattr(self.store, "list_options"):
             try:
                 raw = await store_call(self.store, "list_options")
-                if isinstance(raw, Mapping):
-                    options = raw
+                options = _as_mapping(raw)
             except Exception:
                 options_failed = True
         if self.settings is None:
@@ -613,7 +622,8 @@ class ArtifactRuntime:
         if list_heartbeats is None:
             return [], True
         try:
-            return list(await list_heartbeats(100)), False
+            heartbeat_rows: list[dict[str, Any]] = list(await list_heartbeats(100))
+            return heartbeat_rows, False
         except Exception:
             return [], True
 
@@ -624,7 +634,8 @@ class ArtifactRuntime:
         if list_runs is None:
             return []
         try:
-            return list(await list_runs())
+            runs: list[dict[str, Any]] = list(await list_runs())
+            return runs
         except Exception:
             return []
 
@@ -659,13 +670,13 @@ def build_artifact_runtime(
 def _finalize_review_status(
     review: dict[str, object],
     *,
-    policy: dict[str, object],
+    policy: Mapping[str, object],
     policy_model: ReviewPolicyV1 | None,
-    tool_health: dict[str, dict[str, object]],
+    tool_health: Mapping[str, Mapping[str, object]],
     config: ArtifactSettings,
     remote_tools: bool = False,
 ) -> dict[str, object]:
-    components = dict(review.get("components") or {})
+    components: dict[str, object] = dict(_as_mapping(review.get("components")))
     components["policy"] = policy
     extra_not_ready = False
     if policy_model:
@@ -746,9 +757,9 @@ def _finalize_review_status(
                     extra_not_ready = True
 
     enabled_components = [
-        component
+        _as_mapping(component)
         for component in components.values()
-        if isinstance(component, dict) and component.get("enabled")
+        if isinstance(component, Mapping) and component.get("enabled")
     ]
     configured_all = bool(policy.get("ready")) and all(
         bool(component.get("configured")) for component in enabled_components
@@ -780,9 +791,9 @@ def _tool_component(
     name: str,
     *,
     enabled: bool,
-    configuration: dict[str, object],
+    configuration: Mapping[str, object],
     reference_errors: list[str],
-    health: dict[str, object] | None,
+    health: Mapping[str, object] | None,
 ) -> dict[str, object]:
     if not enabled:
         return _health_component(
@@ -791,7 +802,7 @@ def _tool_component(
             ready=False,
             reasons=[],
         )
-    reasons = list(configuration.get("reasons") or [])
+    reasons = _string_list(configuration.get("reasons"))
     if not configuration.get("enabled"):
         reasons = [f"{name}_disabled"]
     reasons.extend(reference_errors)
@@ -919,7 +930,7 @@ def _resolved_tool_health(
         if has_reviewer_rows
         else "external_reviewer_heartbeat_missing"
     )
-    result = {
+    result: dict[str, dict[str, object]] = {
         name: _heartbeat_component_status(
             name,
             selected_row,
@@ -994,9 +1005,9 @@ def _select_reviewer_heartbeat(
             continue
         if target_reviewer_id and str(row.get("worker_id") or "") != target_reviewer_id:
             continue
-        components = row.get("components")
-        reviewer = components.get("reviewer") if isinstance(components, Mapping) else None
-        if isinstance(reviewer, Mapping) and reviewer.get("ready") is True:
+        components = _as_mapping(row.get("components"))
+        reviewer = _as_mapping(components.get("reviewer"))
+        if reviewer.get("ready") is True:
             ready_rows.append(row)
     if not ready_rows:
         return None
@@ -1040,11 +1051,13 @@ def _heartbeat_component_status(
             "observed_at": "",
         }
     sources = _TOOL_HEARTBEAT_SOURCE[name]
-    components = row.get("components") if row is not None else None
-    component = (
-        components.get(sources[0][1]) if sources and isinstance(components, Mapping) else None
-    )
-    if isinstance(component, Mapping):
+    components = _as_mapping(row.get("components")) if row is not None else {}
+    component: Mapping[str, object] | None = None
+    if sources:
+        raw_component = components.get(sources[0][1])
+        if isinstance(raw_component, Mapping):
+            component = _as_mapping(raw_component)
+    if component is not None:
         ready = component.get("ready") is True
         data_updated_at = str(component.get("data_updated_at") or "")
         if (
@@ -1145,9 +1158,9 @@ def _worker_health_reasons(
         return []
     reason = ""
     for item in live:
-        components = item.get("components")
-        component = components.get("reviewer") if isinstance(components, Mapping) else None
-        if not isinstance(component, Mapping):
+        components = _as_mapping(item.get("components"))
+        component = _as_mapping(components.get("reviewer"))
+        if not component:
             continue
         if component.get("ready") is True:
             return []
@@ -1162,7 +1175,7 @@ def _worker_health_projection(
     heartbeat_error: bool,
     reviewer_id: str = "",
 ) -> list[dict[str, Any]]:
-    result = []
+    result: list[dict[str, Any]] = []
     for worker_kind in _WORKER_KINDS:
         rows = [
             item
@@ -1201,14 +1214,15 @@ def _worker_health_projection(
 
 
 def _tool_health_projection(
-    review: Mapping[str, Any],
+    review: Mapping[str, object],
     tool_health: Mapping[str, Mapping[str, object]],
-    active_policy: Mapping[str, Any] | None,
+    active_policy: Mapping[str, object] | None,
 ) -> list[dict[str, Any]]:
-    components = review.get("components") if isinstance(review.get("components"), Mapping) else {}
+    components = _as_mapping(review.get("components"))
     result: list[dict[str, Any]] = []
     for name in _TOOL_NAMES:
-        health = dict(tool_health.get(name) or {})
+        health = tool_health.get(name) or {}
+        component: Mapping[str, object]
         if name in _REMOTE_TOOL_NAMES:
             enabled = bool(health.get("enabled"))
             ready = enabled and bool(health.get("ready"))
@@ -1225,17 +1239,16 @@ def _tool_health_projection(
                 "reasons": reasons,
             }
         else:
-            raw_component = components.get(name) if isinstance(components, Mapping) else None
-            component = (
-                dict(raw_component)
-                if isinstance(raw_component, Mapping)
-                else _health_component(
+            raw_component = components.get(name)
+            if isinstance(raw_component, Mapping):
+                component = _as_mapping(raw_component)
+            else:
+                component = _health_component(
                     enabled=False,
                     configured=False,
                     ready=False,
                     reasons=[],
                 )
-            )
         result.append(
             {
                 "name": name,
@@ -1244,7 +1257,7 @@ def _tool_health_projection(
                 "ready": bool(component.get("ready")),
                 "degraded": bool(component.get("degraded")),
                 "status": str(component.get("status") or "disabled"),
-                "reasons": [str(item)[:96] for item in component.get("reasons") or []],
+                "reasons": [item[:96] for item in _string_list(component.get("reasons"))],
                 "version": (
                     str(active_policy.get("version") or "")
                     if name == "policy" and active_policy
