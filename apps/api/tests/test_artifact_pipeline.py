@@ -5,10 +5,11 @@ import io
 import json
 import stat
 import zipfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -34,7 +35,7 @@ from app.artifacts.jobs import ArtifactJobRunner
 from app.artifacts.models import JobType
 from app.artifacts.policy import parse_review_policy
 from app.artifacts.policy_service import ReviewPolicyService
-from app.artifacts.repository import InMemoryArtifactRepository
+from app.artifacts.repository import ArtifactRepository, InMemoryArtifactRepository
 from app.artifacts.service import ArtifactService
 from app.artifacts.storage import ArtifactStorageError, LocalArtifactStorage
 from app.config import load_settings
@@ -260,9 +261,9 @@ def _build_signed_report(
 
 def _make_external_transport(
     *,
-    repository: Any = None,
+    repository: ArtifactRepository | None = None,
     peer_priv: Ed25519PrivateKey,
-    findings_factory: Any = None,
+    findings_factory: Callable[[Mapping[str, Any]], list[dict[str, Any]]] | None = None,
 ) -> httpx.MockTransport:
     dispatched: dict[str, ReviewRequest] = {}
 
@@ -306,6 +307,10 @@ def _make_external_transport(
                     },
                 }
             else:
+                if repository is None:
+                    return httpx.Response(
+                        404, json={"error_code": "not_found", "message": "missing"}
+                    )
                 row = getattr(repository, "external_review_requests", {}).get(req_id)
                 if row is None:
                     return httpx.Response(
@@ -326,11 +331,13 @@ def _make_external_transport(
 
 
 async def _activate_compatible_policy(
-    repository: Any,
+    repository: ArtifactRepository | None,
     *,
     version: str = "pipeline-policy-1",
     astrbot_version: str = "4.26.5",
 ) -> dict[str, Any]:
+    if repository is None:
+        raise AssertionError("repository is required")
     service = ReviewPolicyService(repository)
     actor = {"role": "core_admin", "nickname": "core"}
     payload = advanced_policy_payload(astrbot_version)
@@ -739,7 +746,9 @@ def test_history_lookup_failure_happens_before_quarantine_write(
                 "category": "other",
             },
         )
-        plugin = store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.0.0"})
+        updated_plugin = store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.0.0"})
+        assert updated_plugin is not None
+        plugin = updated_plugin
         repository = InMemoryArtifactRepository(store)
         await _activate_compatible_policy(repository)
         storage = LocalArtifactStorage(
@@ -775,7 +784,12 @@ def test_history_lookup_failure_happens_before_quarantine_write(
 def test_full_single_track_pipeline_publishes_immutable_version_and_gates_feed(
     tmp_path: Path,
 ) -> None:
-    async def scenario() -> tuple[dict, dict, dict, list[tuple[str, str, int | None]]]:
+    async def scenario() -> tuple[
+        dict[str, Any],
+        dict[str, Any],
+        dict[str, Any],
+        list[tuple[str, str, int | None]],
+    ]:
         market_pem, peer_pub_pem, _, peer_priv = _pem_pair()
         settings = _external_settings(
             tmp_path,
@@ -796,7 +810,9 @@ def test_full_single_track_pipeline_publishes_immutable_version_and_gates_feed(
                 "category": "other",
             },
         )
-        plugin = store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.0.0"})
+        updated_plugin = store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.0.0"})
+        assert updated_plugin is not None
+        plugin = updated_plugin
         repository = InMemoryArtifactRepository(store)
         await _activate_compatible_policy(repository)
         storage = LocalArtifactStorage(
@@ -820,7 +836,6 @@ def test_full_single_track_pipeline_publishes_immutable_version_and_gates_feed(
                 expected_size_bytes=expected_size_bytes,
             )
 
-        storage.publish_if_absent = recording_publish  # type: ignore[method-assign]
         github = GithubSourceClient()
         service = ArtifactService(
             repository=repository,
@@ -873,7 +888,8 @@ def test_full_single_track_pipeline_publishes_immutable_version_and_gates_feed(
                 reason="manual review passed",
                 idempotency_key="approve-demo-v1",
             )
-            assert await runner.run_once() == 1
+            with patch.object(storage, "publish_if_absent", new=recording_publish):
+                assert await runner.run_once() == 1
             published = await repository.get_artifact(submitted["id"])
             assert published and published["publication_status"] == "published"
             assert published["download_url"] is None
@@ -890,7 +906,8 @@ def test_full_single_track_pipeline_publishes_immutable_version_and_gates_feed(
                     "idempotency_key": "recover-published-event",
                 }
             )
-            assert await runner.run_once() == 1
+            with patch.object(storage, "publish_if_absent", new=recording_publish):
+                assert await runner.run_once() == 1
             published = await repository.get_artifact(submitted["id"])
             assert published and published["publication_status"] == "published"
 
@@ -906,6 +923,7 @@ def test_full_single_track_pipeline_publishes_immutable_version_and_gates_feed(
             assert await storage.stat_published(published["published_key"]) is not None
 
             current_plugin = store.get_plugin(plugin["id"])
+            assert current_plugin is not None
             stable_feed = format_astrbot_plugin(
                 {
                     **current_plugin,
@@ -920,6 +938,7 @@ def test_full_single_track_pipeline_publishes_immutable_version_and_gates_feed(
                 plugin["id"], {"repo_version": "v1.1.0", "version": "v1.1.0"}
             )
             changed_plugin = store.get_plugin(plugin["id"])
+            assert changed_plugin is not None
             changed_feed = format_astrbot_plugin(
                 {
                     **changed_plugin,
@@ -950,7 +969,14 @@ def test_full_single_track_pipeline_publishes_immutable_version_and_gates_feed(
 
 
 def test_advanced_precheck_fixes_policy_before_active_policy_changes(tmp_path: Path) -> None:
-    async def scenario() -> tuple[dict, dict, dict, dict, list[dict], dict]:
+    async def scenario() -> tuple[
+        dict[str, Any],
+        dict[str, Any],
+        dict[str, Any],
+        dict[str, Any],
+        list[dict[str, Any]],
+        dict[str, Any],
+    ]:
         market_pem, peer_pub_pem, _, peer_priv = _pem_pair()
         settings = _external_settings(
             tmp_path / "policy",
@@ -1050,7 +1076,12 @@ def test_advanced_precheck_fixes_policy_before_active_policy_changes(tmp_path: P
 
 
 def test_external_deterministic_critical_finding_auto_rejects_in_routing(tmp_path: Path) -> None:
-    async def scenario() -> tuple[dict, list[dict], list[dict], list[dict]]:
+    async def scenario() -> tuple[
+        dict[str, Any],
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+    ]:
         market_pem, peer_pub_pem, _, peer_priv = _pem_pair()
         settings = _external_settings(
             tmp_path / "critical",
@@ -1171,7 +1202,7 @@ def test_external_deterministic_critical_finding_auto_rejects_in_routing(tmp_pat
 
 
 def test_terminal_precheck_failure_closes_run_and_marks_processing_failed(tmp_path: Path) -> None:
-    async def scenario() -> tuple[dict, list[dict], list[dict]]:
+    async def scenario() -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
         settings = load_settings(
             {
                 "ARTIFACTS_ENABLED": "true",
@@ -1224,8 +1255,10 @@ def test_terminal_precheck_failure_closes_run_and_marks_processing_failed(tmp_pa
             target = storage.quarantine_root / str(artifact["quarantine_key"])
             target.write_bytes(b"tampered")
             await runner.run_once()
+            finished_artifact = await repository.get_artifact(submitted["id"])
+            assert finished_artifact is not None
             return (
-                await repository.get_artifact(submitted["id"]),
+                finished_artifact,
                 await repository.list_review_runs(submitted["id"]),
                 list(repository.jobs.values()),
             )
@@ -1292,7 +1325,7 @@ def test_precheck_and_diff_redelivery_preserve_existing_terminal_decisions(tmp_p
 
 
 def test_precheck_and_diff_recover_lost_worker_leases(tmp_path: Path) -> None:
-    async def scenario() -> tuple[dict, list[dict], list[dict]]:
+    async def scenario() -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
         market_pem, peer_pub_pem, _, peer_priv = _pem_pair()
         settings = _external_settings(
             tmp_path / "lease",
@@ -1386,7 +1419,7 @@ def test_precheck_and_diff_recover_lost_worker_leases(tmp_path: Path) -> None:
 
 
 def test_object_success_database_failure_never_exposes_release(tmp_path: Path) -> None:
-    async def scenario() -> tuple[dict, dict, int, int]:
+    async def scenario() -> tuple[dict[str, Any], dict[str, Any], int, int]:
         market_pem, peer_pub_pem, _, peer_priv = _pem_pair()
         settings = _external_settings(
             tmp_path / "db-failure",
@@ -1406,7 +1439,9 @@ def test_object_success_database_failure_never_exposes_release(tmp_path: Path) -
                 "tags": [],
             },
         )
-        plugin = store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.0.0"})
+        updated_plugin = store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.0.0"})
+        assert updated_plugin is not None
+        plugin = updated_plugin
         repository = InMemoryArtifactRepository(store)
         await _activate_compatible_policy(repository)
         storage = LocalArtifactStorage(
@@ -1452,17 +1487,21 @@ def test_object_success_database_failure_never_exposes_release(tmp_path: Path) -
                 idempotency_key="approve-before-db-failure",
             )
 
-            async def fail_publish(*args: object, **kwargs: object) -> dict:
+            async def fail_publish(*args: object, **kwargs: object) -> dict[str, Any]:
                 raise RuntimeError("database commit unavailable")
 
-            repository.publish_artifact = fail_publish  # type: ignore[method-assign]
-            await runner.run_once()
+            with patch.object(repository, "publish_artifact", new=fail_publish):
+                await runner.run_once()
             before_cleanup = len(list(storage.published_root.rglob("*.zip")))
             await runner.run_once()
             after_cleanup = len(list(storage.published_root.rglob("*.zip")))
+            finished_artifact = await repository.get_artifact(submitted["id"])
+            finished_plugin = store.get_plugin(plugin["id"])
+            assert finished_artifact is not None
+            assert finished_plugin is not None
             return (
-                await repository.get_artifact(submitted["id"]),
-                store.get_plugin(plugin["id"]),
+                finished_artifact,
+                finished_plugin,
                 before_cleanup,
                 after_cleanup,
             )
@@ -1481,7 +1520,9 @@ def test_object_success_database_failure_never_exposes_release(tmp_path: Path) -
 def test_publish_retries_transient_storage_error_and_fails_immediately_on_permanent_error(
     tmp_path: Path,
 ) -> None:
-    async def run_case(failure: ArtifactStorageError) -> tuple[dict, dict, list[dict]]:
+    async def run_case(
+        failure: ArtifactStorageError,
+    ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
         market_pem, peer_pub_pem, _, peer_priv = _pem_pair()
         settings = _external_settings(
             tmp_path / failure.code,
@@ -1501,7 +1542,9 @@ def test_publish_retries_transient_storage_error_and_fails_immediately_on_perman
                 "tags": [],
             },
         )
-        plugin = store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.0.0"})
+        updated_plugin = store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.0.0"})
+        assert updated_plugin is not None
+        plugin = updated_plugin
         repository = InMemoryArtifactRepository(store)
         await _activate_compatible_policy(repository)
         storage = LocalArtifactStorage(
@@ -1568,8 +1611,8 @@ def test_publish_retries_transient_storage_error_and_fails_immediately_on_perman
                     expected_size_bytes=expected_size_bytes,
                 )
 
-            storage.publish_if_absent = flaky_publish  # type: ignore[method-assign]
-            await runner.run_once()
+            with patch.object(storage, "publish_if_absent", new=flaky_publish):
+                await runner.run_once()
 
             publish_job = next(
                 job
@@ -1586,10 +1629,13 @@ def test_publish_retries_transient_storage_error_and_fails_immediately_on_perman
                 )
                 publish_job["available_at"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
                 # Run cleanup_orphan and the retried publish attempt.
-                await runner.run_once()
-                await runner.run_once()
+                with patch.object(storage, "publish_if_absent", new=flaky_publish):
+                    await runner.run_once()
+                    await runner.run_once()
+            finished_artifact = await repository.get_artifact(submitted["id"])
+            assert finished_artifact is not None
             return (
-                await repository.get_artifact(submitted["id"]),
+                finished_artifact,
                 dict(publish_job),
                 list(repository.outbox.values()),
             )
