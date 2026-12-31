@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, NoReturn
 
-from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi import APIRouter, FastAPI, HTTPException, Query, Request, Response
 from pydantic import ValidationError
 from python_multipart.exceptions import MultipartParseError
 from starlette.datastructures import UploadFile as StarletteUploadFile
@@ -116,7 +116,7 @@ PRIVATE_READ_HEADERS = {
 
 
 def build_artifact_router(
-    *, runtime_settings_for_app: Callable[[Any], Awaitable[Settings]]
+    *, runtime_settings_for_app: Callable[[FastAPI], Awaitable[Settings]]
 ) -> APIRouter:
     router = APIRouter()
 
@@ -280,6 +280,8 @@ def build_artifact_router(
         data["normalized_repo"] = str(proof.get("normalized_repo") or canonical_repo)
         try:
             plugin = await _call_store(request, "register_plugin", user, data)
+            if not isinstance(plugin, dict):
+                raise _http_error(500, "plugin_registration_failed", "插件登记结果无效")
             from ..cdn import CdnSubscriptions
 
             if not plugin.get("cdn_enabled", True):
@@ -1377,7 +1379,7 @@ def build_artifact_router(
         service = _require_service(request)
         reviewer = await _require_admin(request)
         plugin = await _call_store(request, "get_plugin", plugin_id)
-        if not plugin:
+        if not isinstance(plugin, dict):
             raise _http_error(404, "plugin_not_found", "插件不存在")
         artifact_id = str(plugin.get("current_artifact_id") or "")
         if not artifact_id:
@@ -1537,22 +1539,24 @@ def _queue_page(query: ArtifactQueueQuery, rows: list[dict[str, Any]]) -> dict[s
 
 def _require_service(request: Request) -> ArtifactService:
     runtime = request.app.state.artifact_runtime
-    if not runtime.available or runtime.service is None:
+    service = runtime.service
+    if not runtime.available or service is None:
         raise _http_error(503, "artifact_service_unavailable", "插件包服务尚未启用或配置不完整")
-    return runtime.service
+    return service
 
 
 def _require_policy_service(request: Request) -> ReviewPolicyService:
     _require_service(request)
     runtime = request.app.state.artifact_runtime
-    if runtime.repository is None:
+    repository = runtime.repository
+    if repository is None:
         raise _http_error(
             503,
             "review_policy_unavailable",
             "Review policy repository is unavailable",
         )
     return ReviewPolicyService(
-        runtime.repository,
+        repository,
         readiness_checker=runtime.review_policy_readiness_issues,
     )
 
@@ -1570,21 +1574,24 @@ async def _require_user(request: Request, *, read_only: bool = False) -> dict[st
         user = await store_call(
             request.app.state.store, "get_user_by_session", token, read_only=read_only
         )
-        if user:
+        if isinstance(user, dict):
             return user
     if settings.enable_dev_auth:
         login = request.headers.get("x-dev-github-login", "").strip()
         if login:
             if read_only:
                 user = await _call_store(request, "get_user_by_github_login", login)
-                if not user:
+                if not isinstance(user, dict):
                     raise _http_error(401, "not_authenticated", "Not authenticated")
                 return user
-            return await _call_store(
+            user = await _call_store(
                 request,
                 "upsert_github_user",
                 {"login": login, "name": login},
             )
+            if not isinstance(user, dict):
+                raise _http_error(401, "not_authenticated", "Not authenticated")
+            return user
     raise _http_error(401, "not_authenticated", "Not authenticated")
 
 
@@ -1606,7 +1613,7 @@ async def _managed_plugin(
     request: Request, plugin_id: str, user: Mapping[str, Any]
 ) -> tuple[dict[str, Any], PluginManagementAccess]:
     plugin = await _call_store(request, "get_plugin", plugin_id)
-    if not plugin:
+    if not isinstance(plugin, dict):
         raise _http_error(404, "plugin_not_found", "插件不存在")
     store = request.app.state.store
     access = await resolve_plugin_management_access(store, user, plugin)
@@ -1615,9 +1622,7 @@ async def _managed_plugin(
     return plugin, access
 
 
-async def _owned_plugin(
-    request: Request, plugin_id: str, user: Mapping[str, Any]
-) -> dict[str, Any]:
+async def _owned_plugin(request: Request, plugin_id: str, user: dict[str, Any]) -> dict[str, Any]:
     plugin, access = await _managed_plugin(request, plugin_id, user)
     if plugin.get("hosting_mode") == "zip":
         return {
@@ -1642,8 +1647,9 @@ async def _visible_artifact(
     if not visible:
         store = getattr(service.repository, "store", None)
         plugin = await store_call(store, "get_plugin", str(artifact.get("plugin_id") or ""))
-        access = await resolve_plugin_management_access(store, user, plugin)
-        visible = access.role == "collaborator"
+        if isinstance(plugin, Mapping):
+            access = await resolve_plugin_management_access(store, user, plugin)
+            visible = access.role == "collaborator"
     if not visible:
         raise _http_error(403, "artifact_forbidden", "无权查看该 Artifact")
     return artifact
@@ -1832,14 +1838,23 @@ def _policy_request_id(request: Request) -> str:
 
 
 def _public_review_policy(policy: Mapping[str, Any]) -> dict[str, Any]:
-    summary = dict(policy.get("validation_summary") or {})
+    summary_value = policy.get("validation_summary")
+    summary: Mapping[str, Any] = summary_value if isinstance(summary_value, Mapping) else {}
+    policy_value = policy.get("policy")
+    public_policy = dict(policy_value) if isinstance(policy_value, Mapping) else {}
+    issues_value = summary.get("issues")
+    issues: list[Mapping[str, Any]] = []
+    if isinstance(issues_value, list):
+        for item in issues_value:
+            if isinstance(item, Mapping):
+                issues.append(item)
     return {
         "id": str(policy["id"]),
         "version": str(policy["version"]),
         "schema_version": str(policy["schema_version"]),
         "status": str(policy["status"]),
         "is_default": bool(policy.get("is_default", True)),
-        "policy": dict(policy.get("policy") or {}),
+        "policy": public_policy,
         "policy_sha256": str(policy.get("policy_sha256") or ""),
         "base_policy_id": policy.get("base_policy_id"),
         "created_by_nickname": str(policy.get("created_by_nickname") or ""),
@@ -1854,8 +1869,7 @@ def _public_review_policy(policy: Mapping[str, Any]) -> dict[str, Any]:
                     "code": str(item.get("code") or "validation_error")[:100],
                     "message": str(item.get("message") or "Invalid policy")[:300],
                 }
-                for item in summary.get("issues") or []
-                if isinstance(item, Mapping)
+                for item in issues
             ][:100],
         },
         "validated_at": policy.get("validated_at"),
@@ -1899,7 +1913,7 @@ async def _transition_policy(
     service = _require_policy_service(request)
     actor = await _require_core_admin(request)
     _private_read_headers(response)
-    method = {
+    method: Callable[..., Awaitable[dict[str, Any]]] = {
         "activate": service.activate,
         "retire": service.retire,
         "rollback": service.rollback,

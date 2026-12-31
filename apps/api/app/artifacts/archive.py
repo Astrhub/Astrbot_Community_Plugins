@@ -180,7 +180,8 @@ class PrecheckResult:
 
 
 def artifact_release_tag(artifact: Mapping[str, Any]) -> str:
-    release = (artifact.get("submitted_by_snapshot") or {}).get("github_release")
+    snapshot = artifact.get("submitted_by_snapshot")
+    release = snapshot.get("github_release") if isinstance(snapshot, Mapping) else None
     return str(release.get("tag_name") or "").strip() if isinstance(release, Mapping) else ""
 
 
@@ -265,7 +266,10 @@ class _BoundedZipFile(zipfile.ZipFile):
     def _RealGetContents(self) -> None:
         # ZipFile populates filelist before infolist() can enforce an entry limit.
         self.filelist = _EntryList(self.max_files)
-        super()._RealGetContents()
+        real_get_contents = getattr(super(), "_RealGetContents", None)
+        if not callable(real_get_contents):
+            raise RuntimeError("ZipFile implementation does not provide _RealGetContents")
+        real_get_contents()
 
 
 @dataclass
@@ -285,7 +289,7 @@ class _ReadBudget:
         probe = copy(info)
         probe.file_size = max_bytes + 1
         # Verify CRC after accounting for the final chunk, including corrupt entries.
-        probe.CRC = None
+        setattr(probe, "CRC", None)
         content = bytearray()
         limit = max_bytes
         if self.max_bytes is not None:
@@ -814,7 +818,7 @@ def _normalize_json_value(value: Any, depth: int = 0) -> Any:
     if isinstance(value, list):
         return [_normalize_json_value(item, depth + 1) for item in value]
     if isinstance(value, dict):
-        result = {}
+        result: dict[str, Any] = {}
         for key, item in value.items():
             name = str(_normalize_json_value(key, depth + 1))
             if name in result:
@@ -866,7 +870,7 @@ def _parse_metadata(text: str) -> dict[str, Any]:
         raise PrecheckError("metadata_invalid", "metadata.yaml 无法安全解析") from exc
     if not isinstance(payload, dict):
         raise PrecheckError("metadata_invalid", "metadata.yaml 顶层必须是对象")
-    metadata = payload
+    metadata: dict[str, Any] = payload
     # Match AstrBot: an explicitly empty desc must not be replaced by its legacy alias.
     if "desc" not in metadata and "description" in metadata:
         metadata["desc"] = metadata["description"]

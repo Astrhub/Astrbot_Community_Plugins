@@ -22,8 +22,22 @@ from .author_rereview_observation import accept_observation
 from .manual_review import REVIEW_JOB_TYPES
 from .models import new_domain_id
 from .quarantine_cleanup import quarantine_lock_id
-from .repository import PgArtifactRepository
+from .repository import ConnectionLike, PgArtifactRepository
 from .whitelist import matches_authorized_repository, precheck_job
+
+
+def _as_asyncpg_connection(db: ConnectionLike) -> asyncpg.Connection:
+    if isinstance(db, asyncpg.Connection):
+        return db
+    connection = getattr(db, "_con", None)
+    if not isinstance(connection, asyncpg.Connection):
+        raise RuntimeError("database connection proxy is released")
+    return connection
+
+
+def _record_dict(record: asyncpg.Record) -> dict[str, Any]:
+    return {key: record[key] for key in record.keys()}
+
 
 WINDOW_LIMIT = 5
 FETCH_SECONDS = 240
@@ -71,9 +85,9 @@ class Consent:
     @classmethod
     def from_plugin(
         cls,
-        plugin,
+        plugin: Mapping[str, Any],
         user_id: str,
-        subscription,
+        subscription: Mapping[str, Any] | None,
         *,
         owner_user_id: str | None = None,
         grant_id: str = "",
@@ -109,7 +123,7 @@ class Consent:
 
 
 async def _locked_target(
-    db: asyncpg.Connection,
+    db: ConnectionLike,
     target_id: str,
     consent: Consent,
     *,
@@ -271,7 +285,7 @@ async def _locked_target(
     return row
 
 
-def _validate_target_source_type(row: Mapping[str, Any], mode: str) -> None:
+def _validate_target_source_type(row: Mapping[str, Any] | asyncpg.Record, mode: str) -> None:
     if mode not in REREVIEW_MODES:
         raise cdn_error("invalid_rereview_mode", "不支持的重审模式", 400)
     data = dict(row)
@@ -288,7 +302,7 @@ def _validate_target_source_type(row: Mapping[str, Any], mode: str) -> None:
         raise cdn_error("invalid_rereview_mode", "ZIP 重审目标不能包含 Git 提交哈希", 400)
 
 
-async def _require_replaceable(db: asyncpg.Connection, row: asyncpg.Record) -> None:
+async def _require_replaceable(db: ConnectionLike, row: asyncpg.Record) -> None:
     if (
         row["review_status"] in {"approved", "withdrawn"}
         or row["publication_status"] != "unpublished"
@@ -305,9 +319,9 @@ async def _require_replaceable(db: asyncpg.Connection, row: asyncpg.Record) -> N
 
 
 async def quota_retry_after(
-    db: asyncpg.Connection, actor_id: str, at: datetime | None = None
+    db: ConnectionLike, actor_id: str, at: datetime | None = None
 ) -> int | None:
-    return await db.fetchval(
+    raw = await db.fetchval(
         """SELECT ceil(extract(epoch FROM min(started_at) + interval '3600 seconds'
                       - COALESCE($2::timestamptz, statement_timestamp())))::int
               FROM author_rereview_requests WHERE actor_id=$1
@@ -317,12 +331,13 @@ async def quota_retry_after(
         at,
         WINDOW_LIMIT,
     )
+    return int(raw) if raw is not None else None
 
 
 class AuthorRereviewStore:
     def __init__(self, repository: PgArtifactRepository) -> None:
         self.repository = repository
-        self.pool = repository.store._pool()
+        self.pool: asyncpg.Pool = repository.store._pool()
 
     async def reserve(
         self,
@@ -333,7 +348,7 @@ class AuthorRereviewStore:
         mode: str = "git_refresh",
         request_sha256: str = "",
         actor_proof: Mapping[str, Any] | None = None,
-    ) -> tuple[str, dict | None]:
+    ) -> tuple[str, dict[str, Any] | None]:
         if mode not in REREVIEW_MODES:
             raise cdn_error("invalid_rereview_mode", "不支持的重审模式", 400)
         async with self.pool.acquire() as db, db.transaction():
@@ -430,7 +445,7 @@ class AuthorRereviewStore:
         branch: str = "",
         *,
         source_type: str | None = None,
-        db=None,
+        db: ConnectionLike | None = None,
     ) -> asyncpg.Record | None:
         return await (db or self.pool).fetchrow(
             """SELECT a.* FROM plugin_artifacts a WHERE plugin_id=$1
@@ -453,13 +468,13 @@ class AuthorRereviewStore:
         consent: Consent,
         target_id: str,
         request_id: str,
-        candidate: dict,
+        candidate: dict[str, Any],
         tree: str,
-        reuse: Mapping | None,
+        reuse: Mapping[str, Any] | None,
         *,
         mode: str = "git_refresh",
         actor_proof: Mapping[str, Any] | None = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         if mode not in REREVIEW_MODES:
             raise cdn_error("invalid_rereview_mode", "不支持的重审模式", 400)
         observed_sha = candidate["archive_sha256"]
@@ -519,9 +534,11 @@ class AuthorRereviewStore:
                 source_type=candidate["source_type"],
                 db=db,
             )
-            if (same and same["id"]) != (reuse and reuse["id"]):
+            same_id = same["id"] if same is not None else None
+            reuse_id = reuse["id"] if reuse is not None else None
+            if same_id != reuse_id:
                 raise cdn_error("rereview_source_changed", "相同源码已有新的审查记录，请刷新工作台")
-            if same and (
+            if same is not None and (
                 same["review_status"] == "approved"
                 or same["publication_status"] != "unpublished"
                 or same["published_key"]
@@ -534,14 +551,16 @@ class AuthorRereviewStore:
                 target["current_artifact_id"],
                 consent.plugin_id,
             )
-            in_progress = bool(same) and await _review_in_progress(db, same)
-            merge = in_progress and _same_review_target(same, candidate, stable_id, consent)
-            if merge:
-                candidate_id = same["id"]
+            merge_target: asyncpg.Record | None = None
+            if same is not None and await _review_in_progress(db, same):
+                if _same_review_target(_record_dict(same), candidate, stable_id, consent):
+                    merge_target = same
+            if merge_target is not None:
+                candidate_id = merge_target["id"]
                 outcome = "merged"
             else:
                 candidate_id = candidate["id"]
-                outcome = "rescanned" if same else "new_candidate"
+                outcome = "rescanned" if same is not None else "new_candidate"
                 if mode == "reuse_existing":
                     expected_root_id = str(target["archive_root_id"] or target["id"])
                     if (
@@ -556,7 +575,7 @@ class AuthorRereviewStore:
                         archive_root_id=expected_root_id,
                         quarantine_key=target["quarantine_key"],
                     )
-                elif same:
+                elif same is not None:
                     candidate.update(
                         archive_root_id=same["archive_root_id"] or same["id"],
                         quarantine_key=same["quarantine_key"],
@@ -568,7 +587,12 @@ class AuthorRereviewStore:
                 await self.repository._insert_initial_job(db, precheck_job(candidate_id), None)
             if mode == "git_refresh":
                 await accept_observation(
-                    db, target, reservation, candidate, candidate_id, consent.generation
+                    _as_asyncpg_connection(db),
+                    _record_dict(target),
+                    _record_dict(reservation),
+                    candidate,
+                    candidate_id,
+                    consent.generation,
                 )
             result = {
                 "outcome": outcome,
@@ -599,7 +623,9 @@ class AuthorRereviewStore:
                 mode=mode,
             )
             if candidate_id != target_id:
-                status = same["review_status"] if merge else "quarantined"
+                status = (
+                    merge_target["review_status"] if merge_target is not None else "quarantined"
+                )
                 await _audit(
                     db, candidate_id, consent.actor_id, status, status, evidence, mode=mode
                 )
@@ -621,7 +647,10 @@ class AuthorRereviewStore:
 
 
 def _same_review_target(
-    same: Mapping, candidate: Mapping, stable_id: str | None, consent: Consent
+    same: Mapping[str, Any],
+    candidate: Mapping[str, Any],
+    stable_id: str | None,
+    consent: Consent,
 ) -> bool:
     same_data = dict(same)
     submitted = same_data.get("submitted_by_snapshot") or {}
@@ -658,20 +687,20 @@ def _same_review_target(
             )
         )
     return (
-        same["submitted_by"] == consent.actor_id
-        and same["source_type"] == candidate["source_type"]
-        and same["source_repo"] == candidate["source_repo"]
-        and same["archive_sha256"] == candidate["archive_sha256"]
-        and same["size_bytes"] == candidate["size_bytes"]
-        and same["source_commit_sha"] == candidate["source_commit_sha"]
-        and same["source_ref"] == candidate["source_ref"]
+        same_data["submitted_by"] == consent.actor_id
+        and same_data["source_type"] == candidate["source_type"]
+        and same_data["source_repo"] == candidate["source_repo"]
+        and same_data["archive_sha256"] == candidate["archive_sha256"]
+        and same_data["size_bytes"] == candidate["size_bytes"]
+        and same_data["source_commit_sha"] == candidate["source_commit_sha"]
+        and same_data["source_ref"] == candidate["source_ref"]
         and not submitted.get("github_release")
-        and (not same["base_artifact_id"] or same["base_artifact_id"] == stable_id)
+        and (not same_data["base_artifact_id"] or same_data["base_artifact_id"] == stable_id)
         and snapshot.get("source_target")
         == candidate["submitted_by_snapshot"]["review_snapshot"]["source_target"]
         and snapshot.get("cdn_generation") == consent.generation
         and snapshot.get("normalized_package_version") == candidate["normalized_version"]
-        and snapshot.get("archive_sha256") == same["archive_sha256"]
+        and snapshot.get("archive_sha256") == same_data["archive_sha256"]
         and all(
             previous.get(key)
             == candidate["submitted_by_snapshot"]["repository_authorization"].get(key)
@@ -691,25 +720,27 @@ def _same_review_target(
     )
 
 
-async def _review_in_progress(db, row) -> bool:
+async def _review_in_progress(db: ConnectionLike, row: asyncpg.Record) -> bool:
     if row["review_status"] == "pending_review":
         return True
     if row["review_status"] not in {"quarantined", "prechecking", "scanning"}:
         return False
-    return await db.fetchval(
-        """SELECT EXISTS(SELECT 1 FROM artifact_jobs WHERE artifact_id=$1 AND type=ANY($2::text[])
-                    AND status IN ('queued','running') AND superseded_at IS NULL
-                    AND stage_name IS DISTINCT FROM 'runtime:shadow')
-               OR EXISTS(SELECT 1 FROM external_review_requests
-                         WHERE artifact_id=$1 AND request_state='active')
-               OR EXISTS(SELECT 1 FROM runtime_dispatches d JOIN review_runs r ON r.id=d.run_id
-                         WHERE d.artifact_id=$1 AND d.status IN ('queued','running') AND r.tool_name <> 'runtime-shadow')""",
-        row["id"],
-        list(REVIEW_JOB_TYPES),
+    return bool(
+        await db.fetchval(
+            """SELECT EXISTS(SELECT 1 FROM artifact_jobs WHERE artifact_id=$1 AND type=ANY($2::text[])
+                        AND status IN ('queued','running') AND superseded_at IS NULL
+                        AND stage_name IS DISTINCT FROM 'runtime:shadow')
+                   OR EXISTS(SELECT 1 FROM external_review_requests
+                             WHERE artifact_id=$1 AND request_state='active')
+                   OR EXISTS(SELECT 1 FROM runtime_dispatches d JOIN review_runs r ON r.id=d.run_id
+                             WHERE d.artifact_id=$1 AND d.status IN ('queued','running') AND r.tool_name <> 'runtime-shadow')""",
+            row["id"],
+            list(REVIEW_JOB_TYPES),
+        )
     )
 
 
-async def _withdraw(db, target_id: str) -> None:
+async def _withdraw(db: ConnectionLike, target_id: str) -> None:
     await db.execute(
         "UPDATE plugin_artifacts SET review_status='withdrawn', updated_at=now() WHERE id=$1",
         target_id,
@@ -745,12 +776,12 @@ async def _withdraw(db, target_id: str) -> None:
 
 
 async def _audit(
-    db,
+    db: ConnectionLike,
     artifact_id: str,
     actor_id: str,
     before: str,
     after: str,
-    evidence: dict,
+    evidence: Mapping[str, Any],
     *,
     mode: str = "git_refresh",
 ) -> None:
