@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import app.main as main_module
@@ -26,7 +27,13 @@ MINIMAL_SSR_INDEX = """<!doctype html>
 """
 
 
-def _client(tmp_path: Path, monkeypatch) -> TestClient:
+def _fastapi_app(client: TestClient) -> FastAPI:
+    app = client.app
+    assert isinstance(app, FastAPI)
+    return app
+
+
+def _client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     dist = tmp_path / "dist"
     (dist / "assets").mkdir(parents=True)
     (dist / "font").mkdir(parents=True)
@@ -59,7 +66,9 @@ def _client(tmp_path: Path, monkeypatch) -> TestClient:
     return TestClient(main_module.create_app(settings=settings, store=store))
 
 
-def test_market_web_files_routes_and_real_404(tmp_path: Path, monkeypatch) -> None:
+def test_market_web_files_routes_and_real_404(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     client = _client(tmp_path, monkeypatch)
 
     asset = client.get("/assets/app-abc123.js")
@@ -114,7 +123,7 @@ def test_market_web_files_routes_and_real_404(tmp_path: Path, monkeypatch) -> No
         assert missing.headers["cache-control"] == "public, max-age=0, must-revalidate"
         assert '<meta name="robots" content="noindex,nofollow" />' in missing.text
 
-    client.app.state.store.update_plugin_status("astrbot_plugin_demo", "unlisted", None)
+    _fastapi_app(client).state.store.update_plugin_status("astrbot_plugin_demo", "unlisted", None)
     assert client.get("/plugin/Alice/astrbot_plugin_demo").status_code == 404
     assert client.get("/v1/plugins/by-author/Alice/astrbot_plugin_demo").status_code == 404
 
