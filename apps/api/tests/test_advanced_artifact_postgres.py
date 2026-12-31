@@ -84,10 +84,12 @@ class ObservedConnection:
         connection: Any,
         plugin_lock_requested: asyncio.Event,
         artifact_scan_queries: list[str],
+        artifact_lock_requested: asyncio.Event | None = None,
     ) -> None:
         self._connection = connection
         self._plugin_lock_requested = plugin_lock_requested
         self._artifact_scan_queries = artifact_scan_queries
+        self._artifact_lock_requested = artifact_lock_requested
 
     def transaction(self) -> Any:
         return self._connection.transaction()
@@ -105,6 +107,12 @@ class ObservedConnection:
         return await self._connection.fetchrow(query, *args)
 
     async def fetchval(self, query: str, *args: object) -> Any:
+        if (
+            self._artifact_lock_requested is not None
+            and query.strip().lower().startswith("select review_status from plugin_artifacts")
+            and "for update" in query.lower()
+        ):
+            self._artifact_lock_requested.set()
         return await self._connection.fetchval(query, *args)
 
     async def execute(self, query: str, *args: object) -> str:
@@ -117,10 +125,12 @@ class ObservedAcquire:
         lease: Any,
         plugin_lock_requested: asyncio.Event,
         artifact_scan_queries: list[str],
+        artifact_lock_requested: asyncio.Event | None = None,
     ) -> None:
         self._lease = lease
         self._plugin_lock_requested = plugin_lock_requested
         self._artifact_scan_queries = artifact_scan_queries
+        self._artifact_lock_requested = artifact_lock_requested
 
     async def __aenter__(self) -> ObservedConnection:
         connection = await self._lease.__aenter__()
@@ -128,6 +138,7 @@ class ObservedAcquire:
             connection,
             self._plugin_lock_requested,
             self._artifact_scan_queries,
+            self._artifact_lock_requested,
         )
 
     async def __aexit__(self, *exc_info: object) -> Any:
@@ -140,16 +151,19 @@ class ObservedPool:
         pool: asyncpg.Pool,
         plugin_lock_requested: asyncio.Event,
         artifact_scan_queries: list[str],
+        artifact_lock_requested: asyncio.Event | None = None,
     ) -> None:
         self._pool = pool
         self._plugin_lock_requested = plugin_lock_requested
         self._artifact_scan_queries = artifact_scan_queries
+        self._artifact_lock_requested = artifact_lock_requested
 
     def acquire(self) -> ObservedAcquire:
         return ObservedAcquire(
             self._pool.acquire(),
             self._plugin_lock_requested,
             self._artifact_scan_queries,
+            self._artifact_lock_requested,
         )
 
 
@@ -3412,6 +3426,76 @@ async def _run_storage_revision_concurrency_scenario() -> None:
             ),
             timeout=5,
         )
+
+
+def test_postgres_superseding_submission_locks_artifact_before_plugin() -> None:
+    asyncio.run(run_postgres_superseding_lock_order_scenario())
+
+
+async def run_postgres_superseding_lock_order_scenario() -> None:
+    async with (
+        isolated_database() as url,
+        pg_connection(url) as seed,
+        pg_connection(url) as blocker,
+        pg_connection(url) as observer,
+        asyncpg.create_pool(url, min_size=1, max_size=1, init=_configure_json_codec) as pool,
+    ):
+        await _configure_json_codec(seed)
+        await _configure_json_codec(blocker)
+        await _configure_json_codec(observer)
+        await seed_market(seed)
+        await seed.execute(
+            """UPDATE market_plugins
+                  SET status='listed',
+                      metadata='{"cdn_enabled":true,"cdn_generation":1}'::jsonb
+                WHERE id='plugin-1'"""
+        )
+        artifact_lock_requested = asyncio.Event()
+        observed_pool = ObservedPool(pool, asyncio.Event(), [], artifact_lock_requested)
+        store = PgRedisMarketStore("postgresql://unused", "redis://unused", 60)
+        setattr(store, "pool", observed_pool)
+        repository = PgArtifactRepository(store)
+        original = await repository.create_artifact(artifact_payload("a"))
+        await seed.execute(
+            "UPDATE plugin_artifacts SET review_status='changes_requested' WHERE id=$1",
+            original["id"],
+        )
+        payload = artifact_payload("b")
+        payload.update(id="artifact-superseding", supersedes_artifact_id=original["id"])
+
+        blocker_transaction = blocker.transaction()
+        await blocker_transaction.start()
+        create_task: asyncio.Task[dict[str, Any]] | None = None
+        committed = False
+        try:
+            await blocker.fetchval(
+                "SELECT id FROM plugin_artifacts WHERE id=$1 AND plugin_id=$2 FOR UPDATE",
+                original["id"],
+                "plugin-1",
+            )
+            create_task = asyncio.create_task(
+                repository.create_artifact(payload, submission_generation=1)
+            )
+            await asyncio.wait_for(artifact_lock_requested.wait(), timeout=5)
+            assert (
+                await observer.fetchval(
+                    "SELECT id FROM market_plugins WHERE id=$1 FOR UPDATE NOWAIT", "plugin-1"
+                )
+                == "plugin-1"
+            )
+            await blocker_transaction.commit()
+            committed = True
+            created = await asyncio.wait_for(create_task, timeout=5)
+            create_task = None
+            assert created["id"] == "artifact-superseding"
+            assert created["supersedes_artifact_id"] == original["id"]
+            assert created["review_status"] == ReviewStatus.QUARANTINED.value
+        finally:
+            if create_task is not None and not create_task.done():
+                create_task.cancel()
+                await asyncio.gather(create_task, return_exceptions=True)
+            if not committed:
+                await blocker_transaction.rollback()
 
 
 def test_postgres_unlist_retries_after_late_artifact_insert() -> None:

@@ -1232,6 +1232,14 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
         review_claim: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         artifact_id = str(payload.get("id") or new_domain_id("artifact"))
+        supersedes_id = payload.get("supersedes_artifact_id")
+        superseded_status = None
+        if submission_generation is not None and supersedes_id:
+            superseded_status = await connection.fetchval(
+                "SELECT review_status FROM plugin_artifacts WHERE id=$1 AND plugin_id=$2 FOR UPDATE",
+                supersedes_id,
+                payload["plugin_id"],
+            )
         plugin = await connection.fetchrow(
             "SELECT status, metadata FROM market_plugins WHERE id=$1 FOR UPDATE",
             payload["plugin_id"],
@@ -1246,15 +1254,12 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
             raise PrecheckError("plugin_unlisted", "插件已下架，不能提交新版本")
         if review_claim:
             await self._lock_review_claim(connection, review_claim, payload)
-        if submission_generation is not None and payload.get("supersedes_artifact_id"):
-            status = await connection.fetchval(
-                "SELECT review_status FROM plugin_artifacts WHERE id=$1 AND plugin_id=$2 FOR UPDATE",
-                payload["supersedes_artifact_id"],
-                payload["plugin_id"],
-            )
-            if status != ReviewStatus.CHANGES_REQUESTED.value:
+        if submission_generation is not None and supersedes_id:
+            if superseded_status != ReviewStatus.CHANGES_REQUESTED.value:
                 raise ArtifactStateError(
-                    ArtifactErrorCode.SUPERSEDED_ARTIFACT_INVALID, str(status), "resubmit"
+                    ArtifactErrorCode.SUPERSEDED_ARTIFACT_INVALID,
+                    str(superseded_status),
+                    "resubmit",
                 )
         row = await self._insert_artifact(connection, artifact_id, payload)
         created = row is not None
