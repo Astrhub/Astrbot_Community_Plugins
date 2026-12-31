@@ -2,20 +2,28 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 
 from app.artifacts.observability import normalize_worker_heartbeat
 from app.artifacts.policy import parse_review_policy
 from app.artifacts.repository import InMemoryArtifactRepository
-from app.artifacts.runtime import build_artifact_runtime
+from app.artifacts.runtime import ArtifactRuntime, build_artifact_runtime
 from app.config import load_settings
 from app.store import InMemoryMarketStore
 
 pytestmark = pytest.mark.unit
 
 
-def runtime_policy() -> dict:
+def _repository(runtime: ArtifactRuntime) -> InMemoryArtifactRepository:
+    repository = runtime.repository
+    if not isinstance(repository, InMemoryArtifactRepository):
+        raise AssertionError("in-memory artifact repository is required")
+    return repository
+
+
+def runtime_policy() -> dict[str, Any]:
     return {
         "schema_version": "1",
         "required_stages": ["static", "runtime"],
@@ -74,7 +82,7 @@ def test_worker_heartbeat_contract_rejects_unbounded_or_sensitive_fields() -> No
 def test_in_memory_heartbeats_use_server_time_and_expire_fail_visible() -> None:
     repository = InMemoryArtifactRepository()
 
-    async def scenario() -> tuple[dict, dict]:
+    async def scenario() -> tuple[dict[str, Any], dict[str, Any]]:
         stored = await repository.upsert_review_worker_heartbeat(
             worker_kind="runtime_runner",
             worker_id="runtime-1",
@@ -105,7 +113,7 @@ def test_in_memory_heartbeats_use_server_time_and_expire_fail_visible() -> None:
 
 
 def test_runtime_readiness_uses_shared_live_heartbeat_not_api_process_state() -> None:
-    async def scenario() -> tuple[list[dict[str, str]], list[dict[str, str]], dict]:
+    async def scenario() -> tuple[list[dict[str, str]], list[dict[str, str]], dict[str, Any]]:
         settings = load_settings(
             {
                 "ARTIFACTS_ENABLED": "true",
@@ -119,9 +127,10 @@ def test_runtime_readiness_uses_shared_live_heartbeat_not_api_process_state() ->
         )
         runtime = build_artifact_runtime(settings, InMemoryMarketStore())
         await runtime.start(runtime.store)
+        repository = _repository(runtime)
         policy = parse_review_policy(runtime_policy())
         missing = await runtime.review_policy_readiness_issues(policy)
-        await runtime.repository.upsert_review_worker_heartbeat(
+        await repository.upsert_review_worker_heartbeat(
             worker_kind="external_reviewer",
             worker_id="reviewer-1",
             components={
@@ -158,7 +167,7 @@ def test_runtime_readiness_uses_shared_live_heartbeat_not_api_process_state() ->
             heartbeat_id="hb-obs-1",
         )
         # runtime_runner remains read-only compatibility telemetry
-        await runtime.repository.upsert_review_worker_heartbeat(
+        await repository.upsert_review_worker_heartbeat(
             worker_kind="runtime_runner",
             worker_id="runtime-1",
             components={
@@ -174,7 +183,7 @@ def test_runtime_readiness_uses_shared_live_heartbeat_not_api_process_state() ->
             active_count=0,
         )
         ready = await runtime.review_policy_readiness_issues(policy)
-        runtime.repository.worker_heartbeats[("external_reviewer", "reviewer-1")]["expires_at"] = (
+        repository.worker_heartbeats[("external_reviewer", "reviewer-1")]["expires_at"] = (
             datetime.now(UTC) - timedelta(seconds=1)
         )
         operations = await runtime.review_operations_status()
@@ -199,7 +208,7 @@ def test_runtime_readiness_uses_shared_live_heartbeat_not_api_process_state() ->
 
 
 def test_metrics_projection_has_only_fixed_low_cardinality_dimensions() -> None:
-    async def scenario() -> dict:
+    async def scenario() -> dict[str, Any]:
         now = datetime.now(UTC)
         settings = load_settings(
             {
@@ -212,7 +221,7 @@ def test_metrics_projection_has_only_fixed_low_cardinality_dimensions() -> None:
         )
         runtime = build_artifact_runtime(settings, InMemoryMarketStore())
         await runtime.start(runtime.store)
-        repository = runtime.repository
+        repository = _repository(runtime)
         repository.jobs["job-safe"] = {
             "id": "job-safe",
             "type": "diff_graph",

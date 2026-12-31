@@ -8,10 +8,10 @@ from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
 
 from .artifacts.archive import (
     PrecheckError,
@@ -21,6 +21,9 @@ from .artifacts.archive import (
 )
 from .artifacts.github_source import GithubSourceError
 from .artifacts.maintenance import review_maintenance_enabled
+
+if TYPE_CHECKING:
+    from .artifacts.repository import ArtifactRepository
 from .artifacts.review_source import ReviewSource, pinned_review_version, matches_review_source
 from .artifacts.storage import ArtifactStorageError
 from .auth import can_configure_plugin_cdn_async, is_admin
@@ -151,7 +154,7 @@ class CdnObservation:
 
 
 class CdnSubscriptions:
-    def __init__(self, store: Any, *, repository: Any = None) -> None:
+    def __init__(self, store: Any, *, repository: ArtifactRepository | None = None) -> None:
         self.store = store
         self.repository = repository
         if not hasattr(store, "_pool"):
@@ -162,6 +165,11 @@ class CdnSubscriptions:
             self.rows = store._cdn_subscriptions
             self.requests = store._cdn_review_requests
             self.lock = store._cdn_lock
+
+    def _require_repository(self) -> ArtifactRepository:
+        if self.repository is None:
+            raise RuntimeError("artifact repository is required")
+        return self.repository
 
     async def get(self, plugin_id: str) -> dict[str, Any] | None:
         if hasattr(self.store, "_pool"):
@@ -216,8 +224,8 @@ class CdnSubscriptions:
                     row = await connection.fetchrow(
                         "SELECT * FROM market_plugins WHERE id=$1 FOR UPDATE", plugin_id
                     )
-                    plugin = self.store._plugin_from_record(row) if row else None
-                    await self._check_actor(plugin, actor)
+                    plugin = dict(self.store._plugin_from_record(row)) if row else None
+                    plugin = dict(await self._check_actor(plugin, actor))
                     if source_target and version_key(observed_version) != version_key(
                         plugin.get("repo_version") or plugin.get("version")
                     ):
@@ -230,13 +238,13 @@ class CdnSubscriptions:
                         plugin_id,
                     )
                     values = await self._configuration(
-                        plugin,
-                        old,
-                        enabled,
-                        authorization,
-                        queue_review,
-                        effective_whitelist,
-                        actor,
+                        plugin=plugin,
+                        old=old,
+                        enabled=enabled,
+                        authorization=authorization,
+                        queue_review=queue_review,
+                        effective_whitelist=effective_whitelist,
+                        actor=actor,
                         connection=connection,
                     )
                     if values.get("unchanged"):
@@ -256,7 +264,7 @@ class CdnSubscriptions:
                                 plugin_id,
                                 {"cdn_whitelist": effective_whitelist},
                             )
-                            return self.store._plugin_from_record(row)
+                            return dict(self.store._plugin_from_record(row))
                         return plugin
                     await connection.execute(
                         """UPDATE market_plugins SET metadata=metadata || $2::jsonb, updated_at=now()
@@ -289,7 +297,7 @@ class CdnSubscriptions:
             return await store_call(self.store, "get_plugin", plugin_id)
         async with self.lock:
             plugin = await store_call(self.store, "get_plugin", plugin_id)
-            await self._check_actor(plugin, actor)
+            plugin = dict(await self._check_actor(plugin, actor))
             if source_target and version_key(observed_version) != version_key(
                 plugin.get("repo_version") or plugin.get("version")
             ):
@@ -298,13 +306,13 @@ class CdnSubscriptions:
                 plugin, enabled=enabled, actor=actor, whitelist=whitelist
             )
             values = await self._configuration(
-                plugin,
-                self.rows.get(plugin_id),
-                enabled,
-                authorization,
-                queue_review,
-                effective_whitelist,
-                actor,
+                plugin=plugin,
+                old=self.rows.get(plugin_id),
+                enabled=enabled,
+                authorization=authorization,
+                queue_review=queue_review,
+                effective_whitelist=effective_whitelist,
+                actor=actor,
             )
             if values.get("unchanged"):
                 if source_target:
@@ -366,24 +374,25 @@ class CdnSubscriptions:
 
     async def _check_actor(
         self, plugin: Mapping[str, Any] | None, actor: Mapping[str, Any]
-    ) -> None:
+    ) -> Mapping[str, Any]:
         if not plugin:
             raise cdn_error("plugin_not_found", "插件不存在", 404)
         if not await can_configure_plugin_cdn_async(self.store, actor, plugin):
             raise cdn_error("plugin_owner_changed", "无权管理此插件的 CDN", 403)
+        return plugin
 
     async def _configuration(
         self,
-        plugin,
-        old,
-        enabled,
-        authorization,
-        queue_review,
-        effective_whitelist,
-        actor,
+        plugin: Mapping[str, Any],
+        old: Mapping[str, Any] | None,
+        enabled: bool,
+        authorization: Mapping[str, Any] | None,
+        queue_review: bool,
+        effective_whitelist: bool,
+        actor: Mapping[str, Any],
         *,
-        connection=None,
-    ):
+        connection: Any = None,
+    ) -> dict[str, Any]:
         generation = cdn_generation(plugin) + int(enabled != cdn_enabled(plugin))
         proof = dict(authorization or (old or {}).get("authorization") or {})
         proof.pop("auth_reference", None)
@@ -391,6 +400,7 @@ class CdnSubscriptions:
         revision += int(cdn_whitelist(plugin) and not effective_whitelist)
         proof["whitelist_revision"] = revision
         if enabled:
+            plugin_repo = ""
             try:
                 proof_repo = normalize_git_repo_url(str(proof.get("repo") or ""))
                 plugin_repo = normalize_git_repo_url(str(plugin["repo"]))
@@ -716,6 +726,8 @@ class CdnSubscriptions:
         notification: Mapping[str, Any] | None = None,
     ) -> None:
         state = "blocked" if blocked else ("error" if error_code else "submitted")
+        from .artifacts.repository import PgArtifactRepository
+
         if hasattr(self.store, "_pool"):
             async with self.store._pool().acquire() as connection, connection.transaction():
                 sub = await connection.fetchrow(
@@ -757,7 +769,11 @@ class CdnSubscriptions:
                         *self.key(claim),
                     )
                     if notification is not None:
-                        await self.repository.enqueue_outbox(notification, connection=connection)
+                        repository = self._require_repository()
+                        if isinstance(repository, PgArtifactRepository):
+                            await repository.enqueue_outbox(notification, connection=connection)
+                        else:
+                            await repository.enqueue_outbox(notification)
             return
         async with self.lock:
             try:
@@ -783,7 +799,7 @@ class CdnSubscriptions:
                         return
             current = sub["requested_version"] == claim["requested_version"]
             if current and notification is not None:
-                await self.repository.enqueue_outbox(notification)
+                await self._require_repository().enqueue_outbox(notification)
             row.update(
                 state=state,
                 artifact_id=row["artifact_id"] or artifact_id,
@@ -1072,7 +1088,7 @@ def _cdn_blocked_event(
 
 
 async def process_cdn_reviews(
-    app: Any,
+    app: FastAPI,
     *,
     repository_loader: Callable[[str], Awaitable[Mapping[str, Any]]],
     limit: int = 2,
