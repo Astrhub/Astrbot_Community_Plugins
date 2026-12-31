@@ -171,19 +171,14 @@ class ArtifactService:
                 max_plugin_tags=max_plugin_tags,
             )
 
-            stored = await self.storage.put_quarantine(
-                _archive_chunks(archive_path),
-                quarantine_key,
-                self.max_upload_bytes,
-                expected_sha256=digest.hexdigest(),
-            )
+            archive_sha256 = digest.hexdigest()
             observed_version: str | None = None
             if checked_report.result:
                 if plugin.get("hosting_mode") == "zip":
                     observed_version = checked_report.result.version
                 else:
                     historical = await self.repository.get_artifact_by_sha(
-                        plugin["id"], stored.sha256
+                        plugin["id"], archive_sha256
                     )
                     if (
                         historical
@@ -192,6 +187,12 @@ class ArtifactService:
                     ):
                         observed_version = checked_report.result.version
 
+            stored = await self.storage.put_quarantine(
+                _archive_chunks(archive_path),
+                quarantine_key,
+                self.max_upload_bytes,
+                expected_sha256=archive_sha256,
+            )
         return await self._create_artifact(
             artifact_id=artifact_id,
             plugin=plugin,

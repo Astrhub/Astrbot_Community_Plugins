@@ -719,6 +719,59 @@ def test_external_report_materialization_verifies_py006_flow_and_redacts_secrets
     assert evidence.has_deterministic_blocker is True
 
 
+def test_history_lookup_failure_happens_before_quarantine_write(
+    tmp_path: Path, monkeypatch
+) -> None:
+    async def scenario() -> None:
+        market_pem, peer_pub_pem, _, _ = _pem_pair()
+        settings = _external_settings(tmp_path, market_pem=market_pem, peer_pub_pem=peer_pub_pem)
+        store = InMemoryMarketStore()
+        owner = store.upsert_github_user({"id": "100", "login": "alice", "name": "Alice"})
+        plugin = store.register_plugin(
+            owner,
+            {
+                "name": "astrbot_plugin_demo",
+                "display_name": "Demo",
+                "desc": "Demo",
+                "author": "Alice",
+                "repo": "https://github.com/alice/astrbot_plugin_demo",
+                "tags": [],
+                "category": "other",
+            },
+        )
+        plugin = store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.0.0"})
+        repository = InMemoryArtifactRepository(store)
+        await _activate_compatible_policy(repository)
+        storage = LocalArtifactStorage(
+            settings.artifacts.local_root, settings.artifacts.cdn_base_url
+        )
+        service = ArtifactService(
+            repository=repository,
+            storage=storage,
+            github=GithubSourceClient(),
+            max_upload_bytes=settings.artifacts.max_upload_bytes,
+        )
+
+        async def fail_history_lookup(plugin_id: str, archive_sha256: str) -> dict[str, Any] | None:
+            del plugin_id, archive_sha256
+            raise RuntimeError("history lookup failed")
+
+        monkeypatch.setattr(repository, "get_artifact_by_sha", fail_history_lookup)
+        try:
+            with pytest.raises(RuntimeError, match="history lookup failed"):
+                await service.submit_upload(
+                    precheck_config=settings.artifacts,
+                    plugin=plugin,
+                    user=owner,
+                    stream=byte_stream(plugin_zip()),
+                )
+            assert not list(storage.quarantine_root.rglob("source.zip"))
+        finally:
+            await service.close()
+
+    asyncio.run(scenario())
+
+
 def test_full_single_track_pipeline_publishes_immutable_version_and_gates_feed(
     tmp_path: Path,
 ) -> None:
