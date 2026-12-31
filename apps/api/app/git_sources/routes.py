@@ -5,10 +5,10 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote, unquote, urlencode
 
-from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi import APIRouter, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
@@ -82,6 +82,17 @@ def _trust_cookie_name(provider: str) -> str:
     return f"oauth_trust_device_{provider}"
 
 
+def _normalized_cookie_same_site(settings: Settings) -> Literal["lax", "strict", "none"]:
+    same_site = settings.cookie_same_site.lower()
+    if same_site == "lax":
+        return "lax"
+    if same_site == "strict":
+        return "strict"
+    if same_site == "none":
+        return "none"
+    raise AssertionError("samesite must be either 'strict', 'lax' or 'none'")
+
+
 def _safe_normalized_repo_key(repo_url: str) -> str:
     try:
         return normalize_git_repo_key(repo_url)
@@ -91,7 +102,7 @@ def _safe_normalized_repo_key(repo_url: str) -> str:
 
 def build_git_provider_router(
     *,
-    runtime_settings_for_app: Callable[[Any], Awaitable[Settings]],
+    runtime_settings_for_app: Callable[[FastAPI], Awaitable[Settings]],
     call_store: Callable[..., Awaitable[Any]],
     current_user: Callable[[Request], Awaitable[dict[str, Any] | None]],
     require_user: Callable[[Request], Awaitable[dict[str, Any]]],
@@ -111,7 +122,7 @@ def build_git_provider_router(
             path="/",
             httponly=True,
             secure=settings.cookie_secure,
-            samesite=settings.cookie_same_site.lower(),
+            samesite=_normalized_cookie_same_site(settings),
         )
 
     def _adapter_for(request: Request, settings: Settings, provider: str) -> Any:

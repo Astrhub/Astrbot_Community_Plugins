@@ -235,7 +235,7 @@ def test_pg_store_invalidate_oauth_credential_rolls_back_if_identity_update_fail
                 await store.invalidate_oauth_credential(
                     identity["id"], "cred-1", expected_ciphertext="cipher-v2"
                 )
-            assert error.value.constraint_name == "test_reject_rotation"
+            assert getattr(error.value, "constraint_name", None) == "test_reject_rotation"
             assert (
                 await connection.fetchval(
                     "SELECT ciphertext FROM market_oauth_credentials WHERE credential_ref = 'cred-1'"

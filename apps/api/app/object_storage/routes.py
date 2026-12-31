@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Awaitable, Callable
-from typing import Any
+from collections.abc import Awaitable, Callable, Mapping
+from typing import Any, Protocol, TypeGuard
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
@@ -21,6 +21,28 @@ from .models import ObjectStorageError, StorageObjectRecord
 PUBLIC_OBJECT_CACHE_CONTROL = "public, max-age=3600"
 PRIVATE_NO_STORE = "private, no-store"
 _RANGE_HEADER = re.compile(r"^bytes=(\d*)-(\d*)$")
+
+
+class _PluginDownloadCounter(Protocol):
+    def __call__(self, plugin_id: str, requester: str) -> Awaitable[bool]:
+        raise NotImplementedError
+
+
+def _is_plugin_download_counter(value: object) -> TypeGuard[_PluginDownloadCounter]:
+    return callable(value)
+
+
+def _is_plugin_record_list(value: object) -> TypeGuard[list[dict[str, Any]]]:
+    return isinstance(value, list) and all(isinstance(item, dict) for item in value)
+
+
+def _plugin_records_from_state(state: object) -> list[dict[str, Any]]:
+    if not isinstance(state, Mapping):
+        return []
+    plugins = state.get("plugins")
+    if _is_plugin_record_list(plugins):
+        return plugins
+    return []
 
 
 class StorageProfileCreatePayload(BaseModel):
@@ -544,11 +566,14 @@ def build_object_storage_router(
             plugin_id: str,
             artifact_id: str,
             object_key: str | None = None,
-        ):
+        ) -> tuple[Mapping[str, Any], StorageObjectRecord] | None:
             if repository is None:
                 return None
             artifact = await repository.get_artifact(artifact_id)
-            if artifact is None or artifact.get("publication_status") != "published":
+            if (
+                not isinstance(artifact, Mapping)
+                or artifact.get("publication_status") != "published"
+            ):
                 return None
             if plugin_id and str(artifact.get("plugin_id") or "") != plugin_id:
                 return None
@@ -582,14 +607,13 @@ def build_object_storage_router(
             if request.method == "GET" and response.status_code in {200, 206}:
                 requester = requester_hash(request, plugin_id)
                 persist_count = getattr(manager.store, "record_plugin_download", None)
-                if callable(persist_count):
+                if _is_plugin_download_counter(persist_count):
                     counted = bool(await persist_count(plugin_id, requester))
                 else:
                     counted = await should_count_in_memory(plugin_id, requester)
                     if counted:
-                        counted = record_download_success(
-                            manager.store.state.get("plugins", []), plugin_id
-                        )
+                        plugins = _plugin_records_from_state(getattr(manager.store, "state", None))
+                        counted = record_download_success(plugins, plugin_id)
                         if counted:
                             persist = getattr(manager.store, "persist_object_storage", None)
                             if callable(persist):
@@ -610,7 +634,7 @@ def build_object_storage_router(
             raise HTTPException(404, {"code": "object_not_found", "error": "Package not found"})
         if record.purpose == StoragePurpose.ARTIFACT_PUBLISHED and repository is not None:
             artifact = await repository.get_artifact_by_published_key(record.key)
-            if artifact is not None:
+            if isinstance(artifact, Mapping):
                 artifact_id = str(artifact.get("id") or "")
                 plugin_id = str(artifact.get("plugin_id") or "")
                 resolved = await resolve_published_package(plugin_id, artifact_id, record.key)

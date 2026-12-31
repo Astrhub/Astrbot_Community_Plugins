@@ -4,6 +4,7 @@ import json
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -20,7 +21,9 @@ pytestmark = pytest.mark.unit
 ROOT = Path(__file__).parents[3]
 
 
-def test_local_file_store_persists_market_state_and_sessions_across_restarts(tmp_path) -> None:
+def test_local_file_store_persists_market_state_and_sessions_across_restarts(
+    tmp_path: Path,
+) -> None:
     data_path = tmp_path / "data" / "market-state.json"
     store = LocalFileMarketStore(data_path, session_ttl_seconds=3600)
     store.connect()
@@ -65,7 +68,9 @@ def test_local_file_store_persists_market_state_and_sessions_across_restarts(tmp
     reloaded.connect()
 
     assert reloaded.get_user_by_internal_username("owner") is not None
-    assert reloaded.get_user_by_session(session["token"])["id"] == admin["id"]
+    reloaded_user = reloaded.get_user_by_session(session["token"])
+    assert reloaded_user is not None
+    assert reloaded_user["id"] == admin["id"]
     listed = reloaded.list_public_plugins()
     assert len(listed) == 1
     assert listed[0]["id"] == plugin["id"]
@@ -82,7 +87,7 @@ def test_local_file_store_persists_market_state_and_sessions_across_restarts(tmp
     assert all("_repository_authorization" not in user for user in persisted_raw["users"])
 
 
-def test_local_file_store_prunes_expired_sessions(tmp_path) -> None:
+def test_local_file_store_prunes_expired_sessions(tmp_path: Path) -> None:
     data_path = tmp_path / "market-state.json"
     store = LocalFileMarketStore(data_path, session_ttl_seconds=60)
     store.connect()
@@ -106,7 +111,7 @@ def test_local_file_store_prunes_expired_sessions(tmp_path) -> None:
     assert json.loads(data_path.read_text(encoding="utf-8"))["sessions"] == []
 
 
-def test_local_mode_web_setup_and_restart_persistence(tmp_path) -> None:
+def test_local_mode_web_setup_and_restart_persistence(tmp_path: Path) -> None:
     env_file = tmp_path / ".env"
     data_path = tmp_path / "market-state.json"
     settings = load_settings(
@@ -187,11 +192,13 @@ def test_local_mode_web_setup_and_restart_persistence(tmp_path) -> None:
         assert login.json()["user"]["role"] == Role.CORE_ADMIN
 
 
-def test_local_mode_env_bootstrap_and_direct_admin_submission(tmp_path, monkeypatch) -> None:
+def test_local_mode_env_bootstrap_and_direct_admin_submission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     data_path = tmp_path / "market-state.json"
     env_file = tmp_path / ".env"
 
-    async def fake_fetch_preview(*_args, **_kwargs):
+    async def fake_fetch_preview(*_args: Any, **_kwargs: Any) -> dict[str, str]:
         return {
             "name": "astrbot_plugin_selfhost",
             "display_name": "Selfhost Plugin",
@@ -200,7 +207,7 @@ def test_local_mode_env_bootstrap_and_direct_admin_submission(tmp_path, monkeypa
             "version": "1.2.3",
         }
 
-    async def fake_safe_metadata(*_args, **_kwargs):
+    async def fake_safe_metadata(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         return {"stars": 12, "version": "1.2.3", "_has_root_main_py": True}
 
     monkeypatch.setattr(main_module, "fetch_github_plugin_metadata_files", fake_fetch_preview)

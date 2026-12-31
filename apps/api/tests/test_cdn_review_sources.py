@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from typing import AsyncIterator, TypeVar
+from pathlib import Path
+from typing import Any, AsyncIterator, TypeVar
 from unittest.mock import patch
 
 import httpx
@@ -50,7 +52,9 @@ REPO = "https://github.com/alice/astrbot_plugin_demo"
 
 
 @pytest.mark.unit
-def test_sync_pins_release_and_branch_before_download_and_survives_retries(tmp_path, monkeypatch):
+def test_sync_pins_release_and_branch_before_download_and_survives_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     settings = load_settings(
         {
             "ENABLE_DEV_AUTH": "true",
@@ -73,7 +77,7 @@ def test_sync_pins_release_and_branch_before_download_and_survives_retries(tmp_p
     branch_zip = _versioned_plugin_zip(version="v2.0.0")
     downloads = []
 
-    async def github(request):
+    async def github(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if path == repo_path:
             return httpx.Response(
@@ -148,7 +152,7 @@ def test_sync_pins_release_and_branch_before_download_and_survives_retries(tmp_p
             assert first["source_target"]["asset_id"] == 41
             assert first["source_target"]["commit_sha"] == "1" * 40
 
-            async def process(limit):
+            async def process(limit: int) -> int:
                 return await process_cdn_reviews(
                     app,
                     repository_loader=lambda repo: main.fetch_publication_repository(app, repo),
@@ -178,6 +182,7 @@ def test_sync_pins_release_and_branch_before_download_and_survives_retries(tmp_p
             assert await process(2) == 0
             assert sorted(downloads) == sorted(["asset:41", "asset:41", "b" * 40])
             repo = app.state.artifact_runtime.repository
+            assert repo is not None
             for row, data in ((first, release_zip), (second, branch_zip)):
                 completed = subscriptions.requests[subscriptions.key(row)]
                 assert completed["state"] == "submitted", completed["last_error_code"]
@@ -211,7 +216,7 @@ def test_sync_pins_release_and_branch_before_download_and_survives_retries(tmp_p
 @pytest.mark.parametrize("new_version", ["v1.0.0", "v2.0.0"])
 @pytest.mark.unit
 def test_failed_sha_requires_fresh_metadata_at_the_new_commit(
-    tmp_path, monkeypatch, provider, new_version
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, new_version: str
 ):
     from test_git_providers import _adapter_for, _base_env
 
@@ -227,7 +232,7 @@ def test_failed_sha_requires_fresh_metadata_at_the_new_commit(
     release_available = False
     reads = []
 
-    def upstream(request):
+    def upstream(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         assert "authorization" not in request.headers
         if path.endswith("/repos/alice/astrbot_plugin_demo"):
@@ -304,7 +309,7 @@ def test_failed_sha_requires_fresh_metadata_at_the_new_commit(
 def test_fresh_default_branch_lookup_never_selects_a_release():
     paths = []
 
-    def handler(request):
+    def handler(request: httpx.Request) -> httpx.Response:
         paths.append(request.url.path)
         if request.url.path.endswith("/commits/stable"):
             return httpx.Response(200, json={"sha": "e" * 40})
@@ -480,7 +485,7 @@ def test_matches_review_source_allows_same_commit_tag_archive_release_and_reject
 @pytest.mark.parametrize("legacy_snapshot", [True, False])
 @pytest.mark.unit
 def test_cdn_release_tag_archive_reuses_tag_artifact_and_allows_manual_approve(
-    tmp_path, monkeypatch, legacy_snapshot
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy_snapshot: bool
 ):
     settings = load_settings(
         {
@@ -501,7 +506,7 @@ def test_cdn_release_tag_archive_reuses_tag_artifact_and_allows_manual_approve(
     commit = "c" * 40
     archive = _versioned_plugin_zip(version="1.1.8")
 
-    async def github(request):
+    async def github(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/repos/alice/astrbot_plugin_demo":
             return httpx.Response(
                 200,
@@ -529,6 +534,7 @@ def test_cdn_release_tag_archive_reuses_tag_artifact_and_allows_manual_approve(
             actor = {**owner, "_repository_authorization": sub["authorization"]}
             service = app.state.artifact_runtime.service
             repo = app.state.artifact_runtime.repository
+            assert repo is not None
 
             async def stream_archive(
                 source: ResolvedGithubSource, *, chunk_size: int = 1024 * 1024
@@ -611,7 +617,7 @@ def test_cdn_release_tag_archive_reuses_tag_artifact_and_allows_manual_approve(
 
 
 @pytest.mark.integration
-def test_postgres_pinned_zip_admission_fences_versions_leases_and_consent(tmp_path):
+def test_postgres_pinned_zip_admission_fences_versions_leases_and_consent(tmp_path: Path):
     from app.artifacts.repository import PgArtifactRepository
 
     async def run():
@@ -622,8 +628,10 @@ def test_postgres_pinned_zip_admission_fences_versions_leases_and_consent(tmp_pa
         try:
             await seed_market(connection)
             store_pool.start()
-            plugin = await store.update_plugin_metadata(
-                "plugin-1", {"repo": REPO, "repo_version": "v1.0.0"}
+            plugin = require_value(
+                await store.update_plugin_metadata(
+                    "plugin-1", {"repo": REPO, "repo_version": "v1.0.0"}
+                )
             )
             owner = require_value(await store.get_user_by_id("owner-1"))
             proof = {
@@ -673,7 +681,7 @@ def test_postgres_pinned_zip_admission_fences_versions_leases_and_consent(tmp_pa
                 async for chunk in byte_stream(archive):
                     yield chunk
 
-            async def admit(claim, target):
+            async def admit(claim: Mapping[str, Any], target: ReviewSource) -> dict[str, Any]:
                 return await service.submit_review_source(
                     plugin=plugin,
                     user=actor,
