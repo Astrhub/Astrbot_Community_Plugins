@@ -92,7 +92,7 @@ def decrypt_storage_secret(
         raise ObjectStorageError(
             "storage_credential_corrupted", "Storage credential payload is invalid"
         )
-    return dict(secret)
+    return {str(key): value for key, value in secret.items()}
 
 
 class StorageSecretStore(Protocol):
@@ -104,12 +104,14 @@ class StorageSecretStore(Protocol):
         secret_ref: str = "",
     ) -> str:
         """Encrypt the profile's credentials and return the reference used to load them."""
+        raise NotImplementedError
 
     def load_secret(self, secret_ref: str, *, profile_id: str) -> dict[str, Any] | None:
         """Decrypt the referenced credentials for this profile, or return None if absent."""
 
     def delete_secret(self, secret_ref: str) -> bool:
         """Delete the referenced secret and report whether it existed."""
+        raise NotImplementedError
 
 
 class InMemoryStorageSecretStore:

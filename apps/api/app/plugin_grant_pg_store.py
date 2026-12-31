@@ -47,11 +47,31 @@ ConnectionLike = asyncpg.Connection | PoolConnectionProxy
 QuerySource = ConnectionLike | asyncpg.Pool
 
 
-def _required_record(row: asyncpg.Record | None) -> Record:
+def _optional_record(row: asyncpg.Record | None) -> Record | None:
     record = unpack(row)
+    if record is None:
+        return None
+    return {str(key): value for key, value in record.items()}
+
+
+def _required_record(row: asyncpg.Record | None) -> Record:
+    record = _optional_record(row)
     if record is None:
         raise RuntimeError("Expected a PostgreSQL record")
     return record
+
+
+def _record_value(record: Mapping[str, object] | asyncpg.Record, key: str) -> object | None:
+    return record[key]
+
+
+def _record_optional_text(record: Mapping[str, object] | asyncpg.Record, key: str) -> str | None:
+    value = _record_value(record, key)
+    return None if value is None else str(value)
+
+
+def _record_text(record: Mapping[str, object] | asyncpg.Record, key: str) -> str:
+    return _record_optional_text(record, key) or ""
 
 
 def _unique_violation_constraint_name(exc: asyncpg.UniqueViolationError) -> str:
@@ -125,7 +145,7 @@ class PostgresPluginGrantStore:
             owner_user_id,
             plugin_ids,
         )
-        if {str(row["id"]) for row in rows} != set(plugin_ids):
+        if {_record_text(row, "id") for row in rows} != set(plugin_ids):
             raise grant_error(
                 400,
                 "plugin_grant_invalid_plugins",
@@ -138,7 +158,7 @@ class PostgresPluginGrantStore:
         records = [_required_record(row) for row in rows]
         if not records:
             return []
-        grant_ids = [record["id"] for record in records]
+        grant_ids = [_record_text(record, "id") for record in records]
         link_rows = await connection.fetch(
             """
             SELECT grant_id, plugin_id FROM plugin_management_grant_plugins
@@ -148,7 +168,7 @@ class PostgresPluginGrantStore:
         )
         plugins_by_grant: dict[str, list[str]] = {grant_id: [] for grant_id in grant_ids}
         for link in link_rows:
-            plugins_by_grant[str(link["grant_id"])].append(str(link["plugin_id"]))
+            plugins_by_grant[_record_text(link, "grant_id")].append(_record_text(link, "plugin_id"))
         all_plugin_ids = sorted(
             {plugin_id for ids in plugins_by_grant.values() for plugin_id in ids}
         )
@@ -236,7 +256,7 @@ class PostgresPluginGrantStore:
                 "SELECT id FROM market_users WHERE id = ANY($1::text[])",
                 [owner_id, grantee_id],
             )
-            if {str(row["id"]) for row in users} != {owner_id, grantee_id}:
+            if {_record_text(row, "id") for row in users} != {owner_id, grantee_id}:
                 raise grant_error(404, "user_not_found", "主号或协作者不存在")
             await self._pg_grant_require_plugins(connection, owner_id, selected)
             await self._pg_grant_expire_pending(
@@ -281,8 +301,11 @@ class PostgresPluginGrantStore:
                         "该协作者已存在待接受或生效中的授权，请先撤销或等待处理",
                     ) from exc
                 raise
+            grant_row = _required_record(row)
             await self._pg_grant_replace_plugins(connection, grant_id, selected)
-            fetched = await connection.fetchrow(GRANT_SELECT + " WHERE g.id=$1", row["id"])
+            fetched = await connection.fetchrow(
+                GRANT_SELECT + " WHERE g.id=$1", _record_text(grant_row, "id")
+            )
             return (await self._pg_grant_records(connection, [fetched]))[0]
 
     async def get_plugin_management_grant(self, grant_id: str) -> Record | None:
@@ -322,24 +345,28 @@ class PostgresPluginGrantStore:
             row = await connection.fetchrow(
                 "SELECT * FROM plugin_management_grants WHERE id=$1 FOR UPDATE", str(grant_id)
             )
-            current = unpack(row)
+            current = _optional_record(row)
             if not current:
                 raise grant_error(404, "plugin_grant_not_found", "协作授权不存在")
-            if current["owner_user_id"] != str(owner_user_id):
+            if _record_text(current, "owner_user_id") != str(owner_user_id):
                 raise grant_error(403, "plugin_grant_forbidden", "只有主号可以修改该授权")
-            await self._pg_grant_expire_pending(connection, grant_id=current["id"])
-            if current["status"] == "expired" or _pending_expired(current):
+            await self._pg_grant_expire_pending(connection, grant_id=_record_text(current, "id"))
+            if _record_text(current, "status") == "expired" or _pending_expired(current):
                 raise grant_error(409, "plugin_grant_expired", "授权邀请已过期，请重新发起邀请")
-            if current["status"] not in LIVE_GRANT_STATUSES:
+            if _record_text(current, "status") not in LIVE_GRANT_STATUSES:
                 raise grant_error(409, "plugin_grant_invalid_state", "当前状态的授权不可修改")
-            await self._pg_grant_require_plugins(connection, current["owner_user_id"], selected)
+            await self._pg_grant_require_plugins(
+                connection, _record_text(current, "owner_user_id"), selected
+            )
             await connection.execute(
                 "UPDATE plugin_management_grants SET scope=$2, updated_at=now() WHERE id=$1",
-                current["id"],
+                _record_text(current, "id"),
                 scope,
             )
-            await self._pg_grant_replace_plugins(connection, current["id"], selected)
-            fetched = await connection.fetchrow(GRANT_SELECT + " WHERE g.id=$1", current["id"])
+            await self._pg_grant_replace_plugins(connection, _record_text(current, "id"), selected)
+            fetched = await connection.fetchrow(
+                GRANT_SELECT + " WHERE g.id=$1", _record_text(current, "id")
+            )
             return (await self._pg_grant_records(connection, [fetched]))[0]
 
     async def _pg_grant_transition(
@@ -356,31 +383,35 @@ class PostgresPluginGrantStore:
             row = await connection.fetchrow(
                 "SELECT * FROM plugin_management_grants WHERE id=$1 FOR UPDATE", str(grant_id)
             )
-            current = unpack(row)
+            current = _optional_record(row)
             if not current:
                 raise grant_error(404, "plugin_grant_not_found", "协作授权不存在")
-            if current[actor_field] != str(actor_user_id):
+            if _record_text(current, actor_field) != str(actor_user_id):
                 raise grant_error(403, "plugin_grant_forbidden", "无权操作该协作授权")
-            await self._pg_grant_expire_pending(connection, grant_id=current["id"])
-            if expired_code and (current["status"] == "expired" or _pending_expired(current)):
+            await self._pg_grant_expire_pending(connection, grant_id=_record_text(current, "id"))
+            if expired_code and (
+                _record_text(current, "status") == "expired" or _pending_expired(current)
+            ):
                 raise grant_error(409, "plugin_grant_expired", "授权邀请已过期，请重新发起邀请")
-            if current["status"] not in allowed_statuses:
+            if _record_text(current, "status") not in allowed_statuses:
                 raise grant_error(409, "plugin_grant_invalid_state", "当前授权状态不允许该操作")
             if target_status == "active":
                 await connection.execute(
                     """UPDATE plugin_management_grants
                           SET status=$2, accepted_at=now(), updated_at=now() WHERE id=$1""",
-                    current["id"],
+                    _record_text(current, "id"),
                     target_status,
                 )
             else:
                 await connection.execute(
                     """UPDATE plugin_management_grants
                           SET status=$2, ended_at=now(), updated_at=now() WHERE id=$1""",
-                    current["id"],
+                    _record_text(current, "id"),
                     target_status,
                 )
-            fetched = await connection.fetchrow(GRANT_SELECT + " WHERE g.id=$1", current["id"])
+            fetched = await connection.fetchrow(
+                GRANT_SELECT + " WHERE g.id=$1", _record_text(current, "id")
+            )
             return (await self._pg_grant_records(connection, [fetched]))[0]
 
     async def accept_plugin_management_grant(self, grant_id: str, grantee_user_id: str) -> Record:
@@ -410,22 +441,24 @@ class PostgresPluginGrantStore:
             row = await connection.fetchrow(
                 "SELECT * FROM plugin_management_grants WHERE id=$1 FOR UPDATE", str(grant_id)
             )
-            current = unpack(row)
+            current = _optional_record(row)
             if not current:
                 raise grant_error(404, "plugin_grant_not_found", "协作授权不存在")
-            if current["owner_user_id"] != str(actor_user_id) and not allow_admin:
+            if _record_text(current, "owner_user_id") != str(actor_user_id) and not allow_admin:
                 raise grant_error(403, "plugin_grant_forbidden", "只有主号或管理员可以撤销该授权")
-            await self._pg_grant_expire_pending(connection, grant_id=current["id"])
+            await self._pg_grant_expire_pending(connection, grant_id=_record_text(current, "id"))
             if _pending_expired(current):
                 raise grant_error(409, "plugin_grant_expired", "授权邀请已过期，无需撤销")
-            if current["status"] not in LIVE_GRANT_STATUSES:
+            if _record_text(current, "status") not in LIVE_GRANT_STATUSES:
                 raise grant_error(409, "plugin_grant_invalid_state", "当前授权状态不可撤销")
             await connection.execute(
                 """UPDATE plugin_management_grants
                       SET status='revoked', ended_at=now(), updated_at=now() WHERE id=$1""",
-                current["id"],
+                _record_text(current, "id"),
             )
-            fetched = await connection.fetchrow(GRANT_SELECT + " WHERE g.id=$1", current["id"])
+            fetched = await connection.fetchrow(
+                GRANT_SELECT + " WHERE g.id=$1", _record_text(current, "id")
+            )
             return (await self._pg_grant_records(connection, [fetched]))[0]
 
     async def leave_plugin_management_grant(self, grant_id: str, grantee_user_id: str) -> Record:
@@ -440,7 +473,7 @@ class PostgresPluginGrantStore:
     async def _pg_grant_covering_plugins(
         self, connection: ConnectionLike, records: list[Record]
     ) -> list[Record]:
-        owner_ids = sorted({record["owner_user_id"] for record in records})
+        owner_ids = sorted({_record_text(record, "owner_user_id") for record in records})
         if not owner_ids:
             return []
         rows = await connection.fetch(

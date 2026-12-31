@@ -17,7 +17,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from functools import wraps
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, ParamSpec, TypeVar
 
 import asyncpg
 from asyncpg.pool import PoolConnectionProxy
@@ -64,6 +64,26 @@ def _unique_violation_constraint_name(exc: asyncpg.UniqueViolationError) -> str:
 
 
 _RedisResultT = TypeVar("_RedisResultT")
+_PluginIdentityP = ParamSpec("_PluginIdentityP")
+_PluginIdentityT = TypeVar("_PluginIdentityT")
+
+
+def _in_memory_locked(method: Callable[..., Any]) -> Callable[..., Any]:
+    @wraps(method)
+    def wrapped(self: InMemoryMarketStore, *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapped
+
+
+def _in_memory_app_write(method: Callable[..., Any]) -> Callable[..., Any]:
+    @wraps(method)
+    def wrapped(self: InMemoryMarketStore, *args: Any, **kwargs: Any) -> Any:
+        with self._github_app_write():
+            return method(self, *args, **kwargs)
+
+    return wrapped
 
 
 async def _await_redis_result(result: _RedisResultT | Awaitable[_RedisResultT]) -> _RedisResultT:
@@ -167,9 +187,13 @@ def _canonical_repo_fields(
     return (str(provider or "").strip().lower(), str(external_id or "").strip(), fallback_key)
 
 
-def plugin_identity_write(method: Any) -> Any:
+def plugin_identity_write(
+    method: Callable[_PluginIdentityP, Awaitable[_PluginIdentityT]],
+) -> Callable[_PluginIdentityP, Awaitable[_PluginIdentityT]]:
     @wraps(method)
-    async def wrapped(*args: Any, **kwargs: Any) -> Any:
+    async def wrapped(
+        *args: _PluginIdentityP.args, **kwargs: _PluginIdentityP.kwargs
+    ) -> _PluginIdentityT:
         try:
             return await method(*args, **kwargs)
         except asyncpg.UniqueViolationError as exc:
@@ -407,6 +431,42 @@ class _StoreRecordNormalizer:
         return expires_at is None or expires_at <= (now or datetime.now(UTC))
 
 
+def _initial_in_memory_state(seed: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "users": seed.get("users", []),
+        "plugins": seed.get("plugins", []),
+        "pluginReports": seed.get("pluginReports", []),
+        "submissions": seed.get("submissions", []),
+        "zipQuarantineCleanup": list(seed.get("zipQuarantineCleanup", [])),
+        "comments": seed.get("comments", []),
+        "pluginLikes": seed.get("pluginLikes", []),
+        "pluginDailyViews": deepcopy(seed.get("pluginDailyViews", {})),
+        "pluginViewVisitors": deepcopy(seed.get("pluginViewVisitors", {})),
+        "commentLikes": seed.get("commentLikes", []),
+        "announcements": seed.get("announcements", []),
+        "notifications": seed.get("notifications", []),
+        "apiKeys": seed.get("apiKeys", []),
+        "oauthIdentities": seed.get("oauthIdentities", []),
+        "oauthCredentials": dict(seed.get("oauthCredentials", {})),
+        "gitBindings": [{"installation_id": "", **row} for row in seed.get("gitBindings", [])],
+        "githubAppInstallations": dict(seed.get("githubAppInstallations", {})),
+        "githubAppRepos": dict(seed.get("githubAppRepos", {})),
+        "githubAppDeliveries": dict(seed.get("githubAppDeliveries", {})),
+        "pluginManagementGrants": dict(seed.get("pluginManagementGrants", {})),
+        "pluginManagementGrantPlugins": {
+            str(key): list(value)
+            for key, value in seed.get("pluginManagementGrantPlugins", {}).items()
+        },
+        "emailChallenges": seed.get("emailChallenges", {}),
+        "rateLimits": seed.get("rateLimits", {}),
+        "cooldowns": seed.get("cooldowns", {}),
+        "options": seed.get("options", {}),
+        "objectStorage": deepcopy(seed.get("objectStorage", {})),
+        "sessions": seed.get("sessions", []),
+        "nextNumericId": seed.get("nextNumericId", 1),
+    }
+
+
 class InMemoryMarketStore(
     _StoreRecordNormalizer, app_grants.MemoryGithubAppStore, plugin_grants.MemoryPluginGrantStore
 ):
@@ -420,40 +480,7 @@ class InMemoryMarketStore(
         self.session_ttl_seconds = max(1, int(session_ttl_seconds))
         self._lock = threading.RLock()
         self._zip_reservations: dict[tuple[str, str], str] = {}
-        state = deepcopy(seed or {})
-        self.state: dict[str, Any] = {
-            "users": state.get("users", []),
-            "plugins": state.get("plugins", []),
-            "pluginReports": state.get("pluginReports", []),
-            "submissions": state.get("submissions", []),
-            "zipQuarantineCleanup": list(state.get("zipQuarantineCleanup", [])),
-            "comments": state.get("comments", []),
-            "pluginLikes": state.get("pluginLikes", []),
-            "pluginDailyViews": deepcopy(state.get("pluginDailyViews", {})),
-            "pluginViewVisitors": deepcopy(state.get("pluginViewVisitors", {})),
-            "commentLikes": state.get("commentLikes", []),
-            "announcements": state.get("announcements", []),
-            "notifications": state.get("notifications", []),
-            "apiKeys": state.get("apiKeys", []),
-            "oauthIdentities": state.get("oauthIdentities", []),
-            "oauthCredentials": dict(state.get("oauthCredentials", {})),
-            "gitBindings": [{"installation_id": "", **row} for row in state.get("gitBindings", [])],
-            "githubAppInstallations": dict(state.get("githubAppInstallations", {})),
-            "githubAppRepos": dict(state.get("githubAppRepos", {})),
-            "githubAppDeliveries": dict(state.get("githubAppDeliveries", {})),
-            "pluginManagementGrants": dict(state.get("pluginManagementGrants", {})),
-            "pluginManagementGrantPlugins": {
-                str(key): list(value)
-                for key, value in state.get("pluginManagementGrantPlugins", {}).items()
-            },
-            "emailChallenges": state.get("emailChallenges", {}),
-            "rateLimits": state.get("rateLimits", {}),
-            "cooldowns": state.get("cooldowns", {}),
-            "options": state.get("options", {}),
-            "objectStorage": deepcopy(state.get("objectStorage", {})),
-            "sessions": state.get("sessions", []),
-            "nextNumericId": state.get("nextNumericId", 1),
-        }
+        self.state = _initial_in_memory_state(deepcopy(seed or {}))
         self.state["users"] = [self._normalize_user(user) for user in self.state["users"]]
         self.state["plugins"] = [self._normalize_plugin(plugin) for plugin in self.state["plugins"]]
         self.state["sessions"] = [
@@ -1192,7 +1219,7 @@ class InMemoryMarketStore(
             target["updated_at"] = utc_now()
         return True
 
-    @app_grants.app_write
+    @_in_memory_app_write
     def upsert_git_repository_binding(
         self,
         user_id: str,
@@ -1311,7 +1338,7 @@ class InMemoryMarketStore(
         bindings.append(record)
         return deepcopy(record)
 
-    @app_grants.locked
+    @_in_memory_locked
     def get_active_git_repository_binding(self, normalized_repo: str) -> dict[str, Any] | None:
         norm_key = str(normalized_repo or "").strip().lower()
         return next(
@@ -1324,7 +1351,7 @@ class InMemoryMarketStore(
             None,
         )
 
-    @app_grants.locked
+    @_in_memory_locked
     def list_git_repository_bindings(self, include_revoked: bool = False) -> list[dict[str, Any]]:
         return [
             deepcopy(item)
@@ -1332,7 +1359,7 @@ class InMemoryMarketStore(
             if include_revoked or item.get("revoked_at") is None
         ]
 
-    @app_grants.locked
+    @_in_memory_locked
     def revoke_git_repository_binding(
         self,
         binding_id: str,
@@ -1357,7 +1384,7 @@ class InMemoryMarketStore(
         target["updated_at"] = now
         return deepcopy(target)
 
-    @app_grants.locked
+    @_in_memory_locked
     def transfer_git_repository_binding(
         self,
         binding_id: str,
@@ -2423,7 +2450,7 @@ class InMemoryMarketStore(
         user["updated_at"] = utc_now()
         return deepcopy(user)
 
-    @app_grants.locked
+    @_in_memory_locked
     def delete_user(self, user_id: str, replacement_user_id: str) -> dict[str, Any] | None:
         user = self.get_user_by_id(user_id)
         if not user:
@@ -2551,7 +2578,7 @@ class InMemoryMarketStore(
         user["updated_at"] = utc_now()
         return deepcopy(user)
 
-    @app_grants.locked
+    @_in_memory_locked
     def merge_user_into_user(self, from_user_id: str, to_user_id: str) -> dict[str, Any] | None:
         source = self.get_user_by_id(from_user_id)
         target = self.get_user_by_id(to_user_id)

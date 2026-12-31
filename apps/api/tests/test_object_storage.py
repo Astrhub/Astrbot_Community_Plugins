@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import io
+from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from botocore.exceptions import ClientError
@@ -41,7 +43,7 @@ from app.store import InMemoryMarketStore
 pytestmark = pytest.mark.unit
 
 
-async def _chunk_stream(*chunks: bytes):
+async def _chunk_stream(*chunks: bytes) -> AsyncIterator[bytes]:
     for chunk in chunks:
         yield chunk
 
@@ -50,7 +52,7 @@ class FakeS3Client:
     def __init__(self) -> None:
         self.objects: dict[tuple[str, str], tuple[bytes, str, dict[str, str]]] = {}
 
-    def put_object(self, **kwargs):
+    def put_object(self, **kwargs: Any) -> dict[str, Any]:
         location = (kwargs["Bucket"], kwargs["Key"])
         if kwargs.get("IfNoneMatch") == "*" and location in self.objects:
             raise ClientError(
@@ -66,7 +68,7 @@ class FakeS3Client:
         self.objects[location] = (content, content_type, dict(kwargs.get("Metadata") or {}))
         return {}
 
-    def head_object(self, *, Bucket: str, Key: str):
+    def head_object(self, *, Bucket: str, Key: str) -> dict[str, Any]:
         location = (Bucket, Key)
         if location not in self.objects:
             raise ClientError(
@@ -96,7 +98,7 @@ class FakeS3Client:
         content, _, _ = self.objects[location]
         Path(filename).write_bytes(content)
 
-    def get_object(self, *, Bucket: str, Key: str, **kwargs):
+    def get_object(self, *, Bucket: str, Key: str, **kwargs: Any) -> dict[str, Any]:
         location = (Bucket, Key)
         if location not in self.objects:
             raise ClientError(
@@ -127,11 +129,13 @@ class FakeS3Client:
             }
         return {"Body": io.BytesIO(content)}
 
-    def delete_object(self, *, Bucket: str, Key: str):
+    def delete_object(self, *, Bucket: str, Key: str) -> dict[str, Any]:
         self.objects.pop((Bucket, Key), None)
         return {}
 
-    def list_objects_v2(self, *, Bucket: str, Prefix: str = "", ContinuationToken: str = ""):
+    def list_objects_v2(
+        self, *, Bucket: str, Prefix: str = "", ContinuationToken: str = ""
+    ) -> dict[str, Any]:
         keys = sorted(
             key for (bucket, key) in self.objects if bucket == Bucket and key.startswith(Prefix)
         )
@@ -384,8 +388,10 @@ def test_multi_profile_bindings_object_registry_and_cross_profile_copy(tmp_path:
         ),
         s3_avatars,
     )
-    assert service.get_profile("s3-plugins").to_public_dict()["has_secret"] is True
-    assert "secret_ref" not in service.get_profile("s3-plugins").to_public_dict()
+    plugins_profile = service.get_profile("s3-plugins")
+    assert plugins_profile is not None
+    assert plugins_profile.to_public_dict()["has_secret"] is True
+    assert "secret_ref" not in plugins_profile.to_public_dict()
 
     # Inactive profile or disallowed backend for quarantine cannot be bound.
     class DummyImgbedDriver(LocalFilesystemDriver):
@@ -505,12 +511,12 @@ def test_legacy_config_mapping_preserves_artifact_urls_and_leaves_avatar_unbound
         }
     )
     service = build_legacy_object_storage_service(local_settings.artifacts)
-    assert service.get_binding(StoragePurpose.ARTIFACT_QUARANTINE).profile_id == (
-        LEGACY_QUARANTINE_PROFILE_ID
-    )
-    assert service.get_binding(StoragePurpose.ARTIFACT_PUBLISHED).profile_id == (
-        LEGACY_PUBLISHED_PROFILE_ID
-    )
+    quarantine_binding = service.get_binding(StoragePurpose.ARTIFACT_QUARANTINE)
+    published_binding = service.get_binding(StoragePurpose.ARTIFACT_PUBLISHED)
+    assert quarantine_binding is not None
+    assert published_binding is not None
+    assert quarantine_binding.profile_id == LEGACY_QUARANTINE_PROFILE_ID
+    assert published_binding.profile_id == LEGACY_PUBLISHED_PROFILE_ID
     assert service.get_binding(StoragePurpose.AVATAR) is None
     assert service.public_url(
         purpose=StoragePurpose.ARTIFACT_PUBLISHED,
@@ -533,9 +539,14 @@ def test_legacy_config_mapping_preserves_artifact_urls_and_leaves_avatar_unbound
         await runtime.start(runtime.store)
         try:
             assert runtime.available is True
-            assert runtime.object_storage is not None
-            assert runtime.storage.object_storage is runtime.object_storage
-            assert runtime.object_storage.get_binding(StoragePurpose.AVATAR) is None
+            storage = runtime.storage
+            assert storage is not None
+            storage_object_storage = storage.object_storage
+            assert storage_object_storage is not None
+            object_storage = runtime.object_storage
+            assert object_storage is not None
+            assert storage_object_storage is object_storage
+            assert object_storage.get_binding(StoragePurpose.AVATAR) is None
         finally:
             await runtime.close()
 
