@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 import redis.asyncio as redis_asyncio
 import pytest
-from fastapi import HTTPException
+from anyio.from_thread import BlockingPortal
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 import app.main as main_module
 from app.auth import hash_password
-from app.config import load_settings
+from app.config import ApiKey, load_settings
 from app.store import InMemoryMarketStore, LocalFileMarketStore, PgRedisMarketStore
 from app.email_challenges import utc_day_stamp
 from tests.github_access_helpers import install_github_access_double
@@ -51,6 +53,34 @@ def _make_app(
     app = main_module.create_app(settings=settings, store=market_store)
     install_github_access_double(app)
     return TestClient(app, follow_redirects=False), market_store
+
+
+def _portal(client: TestClient) -> BlockingPortal:
+    portal = getattr(client, "portal", None)
+    if not isinstance(portal, BlockingPortal):
+        raise AssertionError("TestClient portal is unavailable")
+    return portal
+
+
+def _app(client: TestClient) -> FastAPI:
+    app = getattr(client, "app", None)
+    if not isinstance(app, FastAPI):
+        raise AssertionError("TestClient app is unavailable")
+    return app
+
+
+def _api_keys(
+    store: InMemoryMarketStore | LocalFileMarketStore,
+) -> list[ApiKey | Mapping[str, Any]]:
+    api_keys: list[ApiKey | Mapping[str, Any]] = []
+    api_keys.extend(store.list_api_keys())
+    return api_keys
+
+
+def _require_record(record: dict[str, Any] | None) -> dict[str, Any]:
+    if record is None:
+        raise AssertionError("Expected store record")
+    return record
 
 
 def _capture_emails(monkeypatch: Any) -> list[dict[str, str]]:
@@ -95,7 +125,7 @@ def _bind_github(
     monkeypatch.setattr(main_module, "fetch_github_profile", fake_profile)
     login_resp = client.get("/v1/auth/github/login?next=/settings/personal")
     assert login_resp.status_code in {302, 307}
-    state = client.cookies[client.app.state.settings.oauth_state_cookie_name]
+    state = client.cookies[_app(client).state.settings.oauth_state_cookie_name]
     callback = client.get("/v1/auth/github/callback", params={"code": "code-123", "state": state})
     assert callback.status_code in {302, 307}
 
@@ -137,7 +167,7 @@ def test_direct_email_registration_and_login_by_username_or_email() -> None:
     assert user["is_developer"] is False
     assert user["has_oauth_binding"] is False
     assert user["has_password"] is True
-    assert reg.cookies.get(client.app.state.settings.session_cookie_name)
+    assert reg.cookies.get(_app(client).state.settings.session_cookie_name)
     authenticated = client.get("/v1/me")
     assert authenticated.status_code == 200
     assert authenticated.json()["id"] == user["id"]
@@ -247,7 +277,7 @@ def test_verified_email_registration_challenges_security_and_limits(monkeypatch:
     assert replay.json()["code"] == "challenge_expired"
 
     # Anti-enumeration: requesting registration with existing email still returns 202 without sending mail
-    client.app.state.store.state["cooldowns"].clear()
+    _app(client).state.store.state["cooldowns"].clear()
     before_count = len(sent)
     enum_req = client.post(
         "/v1/auth/email/register/request",
@@ -311,7 +341,9 @@ def test_verification_max_attempts_and_send_failure_rollback(monkeypatch: Any) -
 
 
 @pytest.fixture
-def tier_market(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def tier_market(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[tuple[TestClient, InMemoryMarketStore | LocalFileMarketStore]]:
     _capture_emails(monkeypatch)
     client, store = _make_app(
         {
@@ -330,7 +362,8 @@ def tier_market(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 @pytest.mark.unit
 def test_five_tier_lifecycle_oauth_binding_unbinding_and_api_keys(
-    monkeypatch: pytest.MonkeyPatch, tier_market
+    monkeypatch: pytest.MonkeyPatch,
+    tier_market: tuple[TestClient, InMemoryMarketStore | LocalFileMarketStore],
 ) -> None:
     client, store = tier_market
 
@@ -448,7 +481,7 @@ def test_five_tier_lifecycle_oauth_binding_unbinding_and_api_keys(
     cdn_on = client.patch(f"/v1/plugins/{plugin['id']}/cdn", json={"enabled": True})
     assert cdn_on.status_code == 200, cdn_on.text
     assert cdn_on.json()["cdn_enabled"] is True
-    assert store.get_plugin(plugin["id"])["cdn_enabled"] is True
+    assert _require_record(store.get_plugin(plugin["id"]))["cdn_enabled"] is True
     # 4. Unbind GitHub OAuth (allowed because user has local password)
     unbind = client.delete(f"/v1/me/oauth-identities/{identity_id}")
     assert unbind.status_code == 200
@@ -465,11 +498,11 @@ def test_five_tier_lifecycle_oauth_binding_unbinding_and_api_keys(
     )
     assert write_without_oauth.status_code == 403
     assert write_without_oauth.json()["code"] == "oauth_binding_required"
-    ok_write, status_write, _ = client.portal.call(
+    ok_write, status_write, _ = _portal(client).call(
         main_module.verify_api_key_access,
         store,
         f"Bearer {write_secret}",
-        store.list_api_keys(),
+        _api_keys(store),
         "market:write",
     )
     assert ok_write is False and status_write == 403
@@ -489,7 +522,7 @@ def test_five_tier_lifecycle_oauth_binding_unbinding_and_api_keys(
     # Can still self-unlist existing plugin AND disable CDN without OAuth token!
     cdn_off = client.patch(f"/v1/plugins/{plugin['id']}/cdn", json={"enabled": False})
     assert cdn_off.status_code == 200
-    assert store.get_plugin(plugin["id"])["cdn_enabled"] is False
+    assert _require_record(store.get_plugin(plugin["id"]))["cdn_enabled"] is False
     unlisted = client.post(f"/v1/plugins/{plugin['id']}/unlist", json={"reason": "暂停维护"})
     assert unlisted.status_code == 200
     assert unlisted.json()["status"] == "unlisted"
@@ -506,12 +539,12 @@ def test_five_tier_lifecycle_oauth_binding_unbinding_and_api_keys(
     assert client.get("/v1/me/plugins").status_code == 403
 
     # Previously issued write API key fails live market:write verification after downgrade
-    all_keys = store.list_api_keys()
-    ok_read, status_read, _ = client.portal.call(
+    all_keys = _api_keys(store)
+    ok_read, status_read, _ = _portal(client).call(
         main_module.verify_api_key_access, store, f"Bearer {write_secret}", all_keys, "market:read"
     )
     assert ok_read is True and status_read == 200
-    ok_write, status_write, _ = client.portal.call(
+    ok_write, status_write, _ = _portal(client).call(
         main_module.verify_api_key_access, store, f"Bearer {write_secret}", all_keys, "market:write"
     )
     assert ok_write is False and status_write == 403
@@ -574,7 +607,7 @@ def test_password_reset_verifies_unverified_email_and_revokes_all_sessions(
     assert reg.status_code == 201
     assert reg.json()["user"]["email_verified"] is False
     assert "token" not in reg.json()["session"]
-    cookie_name = client.app.state.settings.session_cookie_name
+    cookie_name = _app(client).state.settings.session_cookie_name
     session1_token = reg.cookies.get(cookie_name)
     assert session1_token
 
@@ -606,7 +639,7 @@ def test_password_reset_verifies_unverified_email_and_revokes_all_sessions(
     assert done.status_code == 200
 
     # Both old sessions are immediately revoked via session_version bump
-    cookie_name = client.app.state.settings.session_cookie_name
+    cookie_name = _app(client).state.settings.session_cookie_name
     client.cookies.set(cookie_name, session1_token)
     assert client.get("/v1/me").status_code == 401
     client2.cookies.set(cookie_name, session2_token)
@@ -675,7 +708,7 @@ def test_email_change_verified_and_unverified_modes(monkeypatch: Any) -> None:
     assert any(mail["to"] == "old@example.com" and "变更" in mail["subject"] for mail in sent)
 
     # When verification switch is turned off, email change completes in 1 step and clears verified flag
-    client.app.state.store.upsert_options({"EMAIL_VERIFICATION_REQUIRED": "false"})
+    _app(client).state.store.upsert_options({"EMAIL_VERIFICATION_REQUIRED": "false"})
     direct_change = client.post(
         "/v1/me/email/change/request",
         json={"current_password": "password123", "new_email": "direct@example.com"},
@@ -860,7 +893,7 @@ def test_password_reset_code_is_invalidated_by_email_change(monkeypatch: Any) ->
         ).status_code
         == 200
     )
-    current = store.get_user_by_id(registered.json()["user"]["id"])
+    current = _require_record(store.get_user_by_id(registered.json()["user"]["id"]))
     assert current["email"] == "new@example.com"
     assert current["email_verified_at"] is None
 
@@ -936,8 +969,8 @@ def test_site_email_daily_limit_reservation_is_atomic(monkeypatch: Any) -> None:
         async def send(index: int) -> int:
             try:
                 await main_module.send_email(
-                    client.app,
-                    client.app.state.settings,
+                    _app(client),
+                    _app(client).state.settings,
                     f"user{index}@example.com",
                     "Subject",
                     "Body",
@@ -963,8 +996,8 @@ def test_ambiguous_internal_and_public_username_login_is_rejected() -> None:
     second = store.create_email_user(
         username="shared", email="b@example.com", password_hash=hash_password("password-b")
     )
-    store.get_user_by_id(first["id"])["internal_username"] = "shared"
-    store.get_user_by_id(second["id"])["internal_username"] = "b_internal"
+    _require_record(store.get_user_by_id(first["id"]))["internal_username"] = "shared"
+    _require_record(store.get_user_by_id(second["id"]))["internal_username"] = "b_internal"
 
     response = client.post(
         "/v1/auth/internal/login", json={"username": "shared", "password": "password-b"}
@@ -986,7 +1019,7 @@ def test_author_namespace_uses_public_username_for_aliases_and_legacy_plugins() 
             "password": "password123",
         },
     )
-    user = store.get_user_by_id(registered.json()["user"]["id"])
+    user = _require_record(store.get_user_by_id(registered.json()["user"]["id"]))
     user["github_login"] = "alice_gh"
     plugin = store.submit_plugin(
         user,
@@ -1064,8 +1097,8 @@ def test_author_namespace_uses_public_username_for_aliases_and_legacy_plugins() 
             ],
         }
     )
-    assert seeded.get_user_by_id("user-2")["public_username"] == "name_3d58ce_2"
-    assert seeded.get_plugin("p1")["owner_username"] == "a_gh"
+    assert _require_record(seeded.get_user_by_id("user-2"))["public_username"] == "name_3d58ce_2"
+    assert _require_record(seeded.get_plugin("p1"))["owner_username"] == "a_gh"
     assert [item["name"] for item in seeded.list_author_plugins("shared")] == ["astrbot_plugin_b"]
     assert [item["name"] for item in seeded.list_author_plugins("a_gh")] == ["astrbot_plugin_a"]
 
@@ -1078,7 +1111,8 @@ def test_pg_redis_rate_limit_reservation_is_atomic() -> None:
 
     async def run() -> None:
         store = PgRedisMarketStore("postgresql://unused", url, 60)
-        store.redis = redis_asyncio.from_url(url)
+        redis_client = redis_asyncio.from_url(url)
+        store.redis = redis_client
         key = f"test:email-rate-limit:{uuid4().hex}"
         redis_key = f"astrbot_market:rl:{key}"
         try:
@@ -1092,7 +1126,7 @@ def test_pg_redis_rate_limit_reservation_is_atomic() -> None:
             assert await store.reserve_rate_limit(key, 1, 60) is True
             assert await store.get_rate_limit_count(key) == 1
         finally:
-            await store.redis.delete(redis_key)
-            await store.redis.aclose()
+            await redis_client.delete(redis_key)
+            await redis_client.aclose()
 
     asyncio.run(run())
