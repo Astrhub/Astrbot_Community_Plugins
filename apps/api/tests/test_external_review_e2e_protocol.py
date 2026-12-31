@@ -11,7 +11,7 @@ import secrets
 import time
 import uuid
 import zipfile
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -46,12 +46,12 @@ from app.artifacts.policy import review_policy_sha256
 from app.artifacts.publication_authorization import PublicationAuthorizationClient
 from app.artifacts.repository import PgArtifactRepository
 from app.artifacts.review_source import ReviewSource
-from app.artifacts.storage import create_artifact_storage
+from app.artifacts.storage import ArtifactStorage, create_artifact_storage
 from app.cdn import CdnSubscriptions, process_cdn_reviews
 from app.config import Settings, load_settings
 from app.main import create_app, fetch_publication_repository
 from app.object_storage import StorageManager
-from app.store import PgRedisMarketStore
+from app.store import PgRedisMarketStore, _redis_call
 from tests.support.accounts import fixture_password_hash
 from external_review_peer import (
     ControllableClock,
@@ -89,7 +89,7 @@ def _build_plugin_zip(
     version: str = "v1.0.0",
     repo: str = f"https://github.com/{OWNER_LOGIN}/{PLUGIN_NAME}",
     main_source: str = "print('hello e2e')\n",
-    extra_files: dict[str, bytes | str] | None = None,
+    extra_files: Mapping[str, bytes | str] | None = None,
 ) -> bytes:
     metadata = "\n".join(
         [
@@ -167,8 +167,10 @@ class _IsolatedPgRedisStore(PgRedisMarketStore):
             max_size=8,
             init=self._init_connection,
         )
-        self.redis = redis_asyncio.from_url(self.redis_url, decode_responses=True)
-        await self.redis.ping()
+        redis_client = redis_asyncio.from_url(self.redis_url, decode_responses=True)
+        ping_result = await _redis_call(redis_client.ping)
+        assert ping_result
+        self.redis = redis_client
 
 
 class _FakeGithubUpstream:
@@ -295,7 +297,7 @@ class E2EHarness:
     worker_store: _IsolatedPgRedisStore
     worker_storage_manager: StorageManager
     worker_repo: PgArtifactRepository
-    worker_storage: Any
+    worker_storage: ArtifactStorage
     worker_runner: ArtifactJobRunner
     worker_app: FastAPI
     market_keys: dict[str, TestKeyPair]
@@ -405,8 +407,10 @@ class E2EHarness:
                 },
             )
             assert activated.status_code == 200, activated.text
-            self.policy = activated.json()["policy"]
-            return self.policy
+            policy: dict[str, Any] | None = activated.json()["policy"]
+            assert policy is not None
+            self.policy = policy
+            return policy
 
     async def register_and_upload(
         self,
@@ -481,6 +485,7 @@ class E2EHarness:
         runner: ArtifactJobRunner | None = None,
     ) -> dict[str, Any]:
         active_runner = runner or self.worker_runner
+        req: dict[str, Any] | None = None
         for _ in range(30):
             await active_runner.run_once(limit=1)
             req = await self.worker_repo.get_active_external_review_request(artifact_id)
@@ -609,9 +614,10 @@ async def open_e2e_harness(
         worker_store = _IsolatedPgRedisStore(db_url, r_url, settings.session_max_age_seconds)
         stack.push_async_callback(worker_store.close)
         await worker_store.connect()
-        assert worker_store.redis is not None
+        worker_redis = worker_store.redis
+        assert worker_redis is not None
         rate_keys: set[str] = set()
-        stack.push_async_callback(_cleanup_redis_keys, worker_store.redis, reviewer_id, rate_keys)
+        stack.push_async_callback(_cleanup_redis_keys, worker_redis, reviewer_id, rate_keys)
         api_env = {
             key: value for key, value in env_map.items() if not key.startswith("EXTERNAL_REVIEW_")
         }
@@ -632,15 +638,16 @@ async def open_e2e_harness(
         market_cm = LiveMarketServer(market_app)
         stack.callback(market_cm.stop)
         market_cm.start()
-        assert market_store.redis is not None
-        increment = market_store.redis.incr
+        market_redis = market_store.redis
+        assert market_redis is not None
+        increment = market_redis.incr
 
         async def track_counter(key: str, amount: int = 1) -> int:
             if key.startswith("rate_limit:"):
                 rate_keys.add(key)
-            return await increment(key, amount)
+            return int(await _redis_call(increment, key, amount))
 
-        monkeypatch.setattr(market_store.redis, "incr", track_counter)
+        monkeypatch.setattr(market_redis, "incr", track_counter)
 
         peer_cm.market_base_url = market_cm.base_url
         ext_settings = replace(
@@ -694,7 +701,7 @@ async def open_e2e_harness(
             ),
             storage_refresh=worker_storage_manager.refresh,
             external_review_settings=ext_settings,
-            redis_client=worker_store.redis,
+            redis_client=worker_redis,
             clock=clock,
         )
 
@@ -806,6 +813,7 @@ def test_cdn_blocked_notification_and_mixed_case_recovery(tmp_path, monkeypatch)
                 plugin = await h.worker_store.update_plugin_metadata(
                     plugin_id, {"repo_version": version}
                 )
+                assert plugin is not None
                 target = ReviewSource(
                     repo, "default_branch", "main", commit, repo_external_id=REPO_ID
                 )
@@ -824,7 +832,9 @@ def test_cdn_blocked_notification_and_mixed_case_recovery(tmp_path, monkeypatch)
             )
             with pytest.raises(asyncpg.CheckViolationError):
                 await run_worker()
-            assert (await subscriptions.get(plugin_id))["state"] == "running"
+            subscription = await subscriptions.get(plugin_id)
+            assert subscription is not None
+            assert subscription["state"] == "running"
             await h.admin_conn.execute("ALTER TABLE outbox_events DROP CONSTRAINT reject_notice")
             expired = await h.admin_conn.fetchrow(
                 """UPDATE plugin_cdn_review_requests SET lease_until = '-infinity'
@@ -851,6 +861,7 @@ def test_cdn_blocked_notification_and_mixed_case_recovery(tmp_path, monkeypatch)
             assert current["cdn_state"] == "submitted" and current["last_error_code"] == ""
             assert current["name"] == name
             row = await subscriptions.get(plugin_id)
+            assert row is not None
             request = await h.drive_to_dispatched(row["artifact_id"])
             assert request["phase"] == "queued"
             assert json.loads(request["request_body"])["plugin_id"] == name
@@ -1491,13 +1502,13 @@ def test_e2e_maintenance_rejects_new_intake_and_completes_inflight_and_webhooks(
             # Re-bind matching generation after reactivation.
             resumed_sub = await CdnSubscriptions(h.worker_store).get(hook_plugin["id"])
             assert resumed_sub is not None
+            active_binding = await h.worker_store.get_active_git_repository_binding(
+                f"https://github.com/{OWNER_LOGIN}/{SECOND_PLUGIN_NAME}"
+            )
+            assert active_binding is not None
             updated_auth = {
                 **resumed_sub["authorization"],
-                "binding_generation": (
-                    await h.worker_store.get_active_git_repository_binding(
-                        f"https://github.com/{OWNER_LOGIN}/{SECOND_PLUGIN_NAME}"
-                    )
-                )["binding_generation"],
+                "binding_generation": active_binding["binding_generation"],
             }
             await h.admin_conn.execute(
                 'UPDATE plugin_cdn_subscriptions SET "authorization" = $2::jsonb WHERE plugin_id = $1',
@@ -1948,8 +1959,9 @@ def test_e2e_archive_download_authorization_boundaries(
             req_v2 = await h.drive_to_dispatched(art_v2["id"])
             state_v2 = h.peer.get_request_state(req_v2["request_id"])
             assert state_v2 is not None
-            assert state_v2.request.base_source is not None
-            assert state_v2.request.base_source.archive_sha256 == art_v1["archive_sha256"]
+            base_source = state_v2.request.base_source
+            assert base_source is not None
+            assert base_source.archive_sha256 == art_v1["archive_sha256"]
 
             # 3. Authorized peer downloads current and bound base archives (200, exact bytes, no download_count).
             curr_dl = await h.peer.download_archive(
@@ -1963,7 +1975,7 @@ def test_e2e_archive_download_authorization_boundaries(
             assert curr_dl.headers["cache-control"] == "private, no-store"
 
             base_dl = await h.peer.download_archive(
-                state_v2.request.base_source.download_path,
+                base_source.download_path,
                 timestamp_override=_wall_ts(),
             )
             assert base_dl.status_code == 200, base_dl.text
@@ -2206,12 +2218,14 @@ def test_e2e_protocol_and_state_machine_races(
             assert len(a_reqs) == 1
             assert a_reqs[0]["external_job_id"] == original_job_id
             assert a_reqs[0]["phase"] == "queued"
+            a_state = h.peer.get_request_state(a_reqs[0]["request_id"])
+            assert a_state is not None
 
             # Close art_a cleanly.
             await h.peer.send_callback(
                 build_outcome_report(
                     "clean_pass",
-                    request=h.peer.get_request_state(a_reqs[0]["request_id"]).request,
+                    request=a_state.request,
                     sequence=2,
                     now=datetime.now(UTC),
                 ),

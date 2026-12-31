@@ -7,9 +7,13 @@ from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from types import TracebackType
+from typing import Any, Optional
+from unittest.mock import patch
 
 import asyncpg
+from asyncpg.pool import PoolAcquireContext, PoolConnectionProxy
+from asyncpg.transaction import Transaction
 import pytest
 
 from app.artifacts.archive import PrecheckError
@@ -18,7 +22,7 @@ from app.artifacts.diff import ArtifactDiffService, DiffBuildError, manifest_tre
 from app.artifacts.history import ReviewHistoryService
 from app.artifacts.models import ArtifactErrorCode, PublicationStatus, ReviewStatus
 from app.artifacts.policy_service import ReviewPolicyService, ReviewPolicyServiceError
-from app.artifacts.repository import PgArtifactRepository
+from app.artifacts.repository import ConnectionLike, PgArtifactRepository
 from app.artifacts.review_source import ReviewSource
 from app.artifacts.storage import LocalArtifactStorage, build_content_key
 from app.config import load_settings
@@ -46,7 +50,12 @@ class ConnectionLease(AbstractAsyncContextManager[asyncpg.Connection]):
     async def __aenter__(self) -> asyncpg.Connection:
         return self.connection
 
-    async def __aexit__(self, *_: object) -> None:
+    async def __aexit__(
+        self,
+        exc_type: Optional[type[BaseException]] = None,
+        exc_value: Optional[BaseException] = None,
+        traceback: Optional[TracebackType] = None,
+    ) -> None:
         return None
 
 
@@ -66,7 +75,7 @@ class SingleConnectionPool:
     async def fetchrow(self, query: str, *args: object) -> asyncpg.Record | None:
         return await self.connection.fetchrow(query, *args)
 
-    async def fetchval(self, query: str, *args: object) -> object:
+    async def fetchval(self, query: str, *args: object) -> object | None:
         return await self.connection.fetchval(query, *args)
 
 
@@ -81,7 +90,7 @@ class RepositoryStore:
 class ObservedConnection:
     def __init__(
         self,
-        connection: Any,
+        connection: ConnectionLike,
         plugin_lock_requested: asyncio.Event,
         artifact_scan_queries: list[str],
         artifact_lock_requested: asyncio.Event | None = None,
@@ -91,7 +100,7 @@ class ObservedConnection:
         self._artifact_scan_queries = artifact_scan_queries
         self._artifact_lock_requested = artifact_lock_requested
 
-    def transaction(self) -> Any:
+    def transaction(self) -> Transaction:
         return self._connection.transaction()
 
     async def fetch(self, query: str, *args: object) -> list[asyncpg.Record]:
@@ -106,7 +115,7 @@ class ObservedConnection:
             self._plugin_lock_requested.set()
         return await self._connection.fetchrow(query, *args)
 
-    async def fetchval(self, query: str, *args: object) -> Any:
+    async def fetchval(self, query: str, *args: object) -> object | None:
         if (
             self._artifact_lock_requested is not None
             and query.strip().lower().startswith("select review_status from plugin_artifacts")
@@ -122,7 +131,7 @@ class ObservedConnection:
 class ObservedAcquire:
     def __init__(
         self,
-        lease: Any,
+        lease: PoolAcquireContext,
         plugin_lock_requested: asyncio.Event,
         artifact_scan_queries: list[str],
         artifact_lock_requested: asyncio.Event | None = None,
@@ -134,6 +143,7 @@ class ObservedAcquire:
 
     async def __aenter__(self) -> ObservedConnection:
         connection = await self._lease.__aenter__()
+        assert isinstance(connection, (asyncpg.Connection, PoolConnectionProxy))
         return ObservedConnection(
             connection,
             self._plugin_lock_requested,
@@ -141,8 +151,13 @@ class ObservedAcquire:
             self._artifact_lock_requested,
         )
 
-    async def __aexit__(self, *exc_info: object) -> Any:
-        return await self._lease.__aexit__(*exc_info)
+    async def __aexit__(
+        self,
+        exc_type: Optional[type[BaseException]] = None,
+        exc_value: Optional[BaseException] = None,
+        traceback: Optional[TracebackType] = None,
+    ) -> None:
+        return await self._lease.__aexit__(exc_type, exc_value, traceback)
 
 
 class ObservedPool:
@@ -1729,7 +1744,9 @@ async def run_review_policy_lifecycle_scenario(url: str) -> None:
 
         first_retired = await repository.get_review_policy(first["id"])
         assert first_retired and first_retired["status"] == "retired"
-        assert (await repository.get_active_review_policy())["id"] == second["id"]
+        active_policy = await repository.get_active_review_policy()
+        assert active_policy is not None
+        assert active_policy["id"] == second["id"]
 
         artifact = await repository.create_artifact(artifact_payload("d"))
         artifact = await repository.snapshot_active_review_policy(artifact["id"])
@@ -1761,7 +1778,9 @@ async def run_review_policy_lifecycle_scenario(url: str) -> None:
             reason="Rollback PostgreSQL policy",
         )
         assert rolled_back["status"] == "active"
-        assert (await repository.get_review_policy(second["id"]))["status"] == "retired"
+        retired_second = await repository.get_review_policy(second["id"])
+        assert retired_second is not None
+        assert retired_second["status"] == "retired"
         active_count = await connection.fetchval(
             "SELECT count(*) FROM review_policies WHERE status = 'active' AND is_default"
         )
@@ -2784,7 +2803,7 @@ async def pg_connection(url: str) -> AsyncIterator[asyncpg.Connection]:
         await connection.close()
 
 
-async def begin_test_transaction(url: str) -> tuple[asyncpg.Connection, asyncpg.Transaction]:
+async def begin_test_transaction(url: str) -> tuple[asyncpg.Connection, Transaction]:
     connection = await asyncpg.connect(url)
     try:
         await _configure_json_codec(connection)
@@ -3105,7 +3124,8 @@ async def run_worker_idle_perf_revision_scenario() -> None:
             list_calls += 1
             return await original_list_objects(*args, **kwargs)
 
-        object_repository.list_objects = counted_list_objects  # type: ignore[method-assign]
+        counted_patch = patch.object(object_repository, "list_objects", new=counted_list_objects)
+        counted_patch.start()
         rev_initial = await object_repository.get_objects_revision()
         assert rev_initial == 1
         await manager.refresh()
@@ -3171,20 +3191,21 @@ async def run_worker_idle_perf_revision_scenario() -> None:
             "c" * 64,
             record.id,
         )
-        failing_list_objects = object_repository.list_objects
 
         async def fail_list_objects(*args: Any, **kwargs: Any) -> list[StorageObjectRecord]:
             raise RuntimeError("object scan failed")
 
-        object_repository.list_objects = fail_list_objects  # type: ignore[method-assign]
+        failing_patch = patch.object(object_repository, "list_objects", new=fail_list_objects)
+        failing_patch.start()
         with pytest.raises(RuntimeError, match="object scan failed"):
             await manager.refresh()
         assert manager._objects_revision == previous_revision
-        object_repository.list_objects = counted_list_objects  # type: ignore[method-assign]
+        failing_patch.stop()
         await manager.refresh()
         assert list_calls == 5
-        assert manager.service.get_object_record(record.id).sha256 == "c" * 64
-        object_repository.list_objects = failing_list_objects  # type: ignore[method-assign]
+        refreshed_record = manager.service.get_object_record(record.id)
+        assert refreshed_record is not None
+        assert refreshed_record.sha256 == "c" * 64
 
         await connection.executemany(
             """
@@ -3291,6 +3312,7 @@ async def run_worker_idle_perf_revision_scenario() -> None:
         } <= indexes
 
         now = await connection.fetchval("SELECT now()")
+        assert isinstance(now, datetime)
         await connection.execute(
             """
             INSERT INTO artifact_jobs (id, type, idempotency_key, available_at)
@@ -3367,6 +3389,7 @@ async def run_worker_idle_perf_revision_scenario() -> None:
             )
             is None
         )
+        counted_patch.stop()
         await _run_storage_revision_concurrency_scenario()
 
 

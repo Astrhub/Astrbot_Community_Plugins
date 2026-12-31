@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import ExitStack
 from dataclasses import replace
 from functools import partial
@@ -71,6 +71,10 @@ def _make_app(
     )
     assert login.status_code == 200
     return client, app
+
+
+async def _single_chunk(data: bytes) -> AsyncIterator[bytes]:
+    yield data
 
 
 def test_p1_1_legacy_upgrade_backfills_existing_files_and_keeps_unmigrated_reads_working(
@@ -427,25 +431,24 @@ def test_p1_5_atomic_rebind_rolls_back_on_persistence_failure(
             content_type="application/zip",
         )
 
-        original_persist = store.persist_object_storage
-
         def failing_persist() -> None:
             raise OSError("Simulated disk full during rebind commit")
 
-        store.persist_object_storage = failing_persist  # type: ignore[method-assign]
+        monkeypatch = pytest.MonkeyPatch()
+        monkeypatch.setattr(store, "persist_object_storage", failing_persist)
         try:
             with pytest.raises(OSError, match="Simulated disk full"):
                 await manager.bind_purpose("artifact-published", "atomic-b", actor_id="core-1")
         finally:
-            store.persist_object_storage = original_persist  # type: ignore[method-assign]
+            monkeypatch.undo()
 
         binding = await manager.repository.get_binding(StoragePurpose.ARTIFACT_PUBLISHED)
         assert binding is not None
         assert binding.profile_id == "atomic-a"
         assert binding.generation == 1
-        assert (
-            manager.service.get_binding(StoragePurpose.ARTIFACT_PUBLISHED).profile_id == "atomic-a"
-        )  # type: ignore[union-attr]
+        binding_after_failure = manager.service.get_binding(StoragePurpose.ARTIFACT_PUBLISHED)
+        assert binding_after_failure is not None
+        assert binding_after_failure.profile_id == "atomic-a"
         profile_a = await manager.repository.get_profile("atomic-a")
         assert profile_a is not None
         assert profile_a.status == StorageProfileStatus.ACTIVE
@@ -594,19 +597,18 @@ def test_p2_3_decommission_persistence_failure_preserves_secret_and_active_drive
         assert before is not None and before.secret_ref
         original_secret_ref = before.secret_ref
 
-        original_persist = store.persist_object_storage
-
         def failing_persist() -> None:
             raise OSError("Simulated DB failure on decommission")
 
-        store.persist_object_storage = failing_persist  # type: ignore[method-assign]
+        monkeypatch = pytest.MonkeyPatch()
+        monkeypatch.setattr(store, "persist_object_storage", failing_persist)
         try:
             with pytest.raises(OSError, match="Simulated DB failure"):
                 await manager.retire_profile("dav-rollback", actor_id="core-1")
             with pytest.raises(OSError, match="Simulated DB failure"):
                 await manager.delete_profile("dav-rollback", actor_id="core-1")
         finally:
-            store.persist_object_storage = original_persist  # type: ignore[method-assign]
+            monkeypatch.undo()
 
         after = await manager.repository.get_profile("dav-rollback")
         assert after is not None
@@ -710,11 +712,11 @@ def test_p1_4_artifact_facade_switches_legacy_namespace_with_binding(
     )
 
     async def scenario() -> None:
-        await facade.put_quarantine(b"legacy", "artifacts/legacy.zip", 1024)
+        await facade.put_quarantine(_single_chunk(b"legacy"), "artifacts/legacy.zip", 1024)
         assert (legacy_root / "quarantine" / "artifacts/legacy.zip").is_file()
 
         service.bind_purpose(StoragePurpose.ARTIFACT_QUARANTINE, "modern-quarantine")
-        await facade.put_quarantine(b"modern", "artifacts/modern.zip", 1024)
+        await facade.put_quarantine(_single_chunk(b"modern"), "artifacts/modern.zip", 1024)
         assert (modern_root / "artifacts/modern.zip").is_file()
         assert not (modern_root / "quarantine" / "artifacts/modern.zip").exists()
 
@@ -1002,7 +1004,8 @@ def test_storage_manager_skips_unchanged_object_record_scans(tmp_path: Path) -> 
             list_calls += 1
             return await original_list_objects(*args, **kwargs)
 
-        repository.list_objects = counted_list_objects  # type: ignore[method-assign]
+        monkeypatch = pytest.MonkeyPatch()
+        monkeypatch.setattr(repository, "list_objects", counted_list_objects)
         record = StorageObjectRecord(
             id="revision-object",
             purpose=StoragePurpose.ARTIFACT_PUBLISHED,
@@ -1057,12 +1060,12 @@ def test_storage_manager_skips_unchanged_object_record_scans(tmp_path: Path) -> 
             list_calls += 1
             raise RuntimeError("object scan failed")
 
-        repository.list_objects = failing_list_objects  # type: ignore[method-assign]
+        monkeypatch.setattr(repository, "list_objects", failing_list_objects)
         with pytest.raises(RuntimeError, match="object scan failed"):
             await manager.refresh()
         assert manager._objects_revision == previous_revision
 
-        repository.list_objects = counted_list_objects  # type: ignore[method-assign]
+        monkeypatch.setattr(repository, "list_objects", counted_list_objects)
         await manager.refresh()
         assert list_calls == 6
         assert manager.service.get_object_record(record.id) == failed_update
@@ -1092,7 +1095,7 @@ def test_storage_manager_skips_unchanged_object_record_scans(tmp_path: Path) -> 
         async def fail_upsert(*args: Any, **kwargs: Any) -> StorageObjectRecord:
             raise RuntimeError("db write failed")
 
-        repository.upsert_object = fail_upsert  # type: ignore[method-assign]
+        monkeypatch.setattr(repository, "upsert_object", fail_upsert)
         with pytest.raises(RuntimeError, match="db write failed"):
             await manager.service._activate_record_async(
                 pending.id,
@@ -1107,19 +1110,23 @@ def test_storage_manager_skips_unchanged_object_record_scans(tmp_path: Path) -> 
                 ),
             )
         assert manager.service.has_dirty_object_cache is True
-        assert manager.service.get_object_record(pending.id).status == StorageObjectStatus.ACTIVE
+        active_pending = manager.service.get_object_record(pending.id)
+        assert active_pending is not None
+        assert active_pending.status == StorageObjectStatus.ACTIVE
 
-        repository.upsert_object = original_upsert  # type: ignore[method-assign]
+        monkeypatch.setattr(repository, "upsert_object", original_upsert)
         await manager.refresh()
         assert list_calls == 8
         assert manager.service.has_dirty_object_cache is False
-        assert manager.service.get_object_record(pending.id).status == StorageObjectStatus.PENDING
+        restored_pending = manager.service.get_object_record(pending.id)
+        assert restored_pending is not None
+        assert restored_pending.status == StorageObjectStatus.PENDING
 
         # Cancellation (BaseException) during persist must also mark cache dirty for refresh recovery.
         async def cancel_upsert(*args: Any, **kwargs: Any) -> StorageObjectRecord:
             raise asyncio.CancelledError()
 
-        repository.upsert_object = cancel_upsert  # type: ignore[method-assign]
+        monkeypatch.setattr(repository, "upsert_object", cancel_upsert)
         with pytest.raises(asyncio.CancelledError):
             await manager.service._activate_record_async(
                 pending.id,
@@ -1134,13 +1141,17 @@ def test_storage_manager_skips_unchanged_object_record_scans(tmp_path: Path) -> 
                 ),
             )
         assert manager.service.has_dirty_object_cache is True
-        assert manager.service.get_object_record(pending.id).status == StorageObjectStatus.ACTIVE
+        active_pending_after_cancel = manager.service.get_object_record(pending.id)
+        assert active_pending_after_cancel is not None
+        assert active_pending_after_cancel.status == StorageObjectStatus.ACTIVE
 
-        repository.upsert_object = original_upsert  # type: ignore[method-assign]
+        monkeypatch.setattr(repository, "upsert_object", original_upsert)
         await manager.refresh()
         assert list_calls == 9
         assert manager.service.has_dirty_object_cache is False
-        assert manager.service.get_object_record(pending.id).status == StorageObjectStatus.PENDING
+        restored_pending_after_cancel = manager.service.get_object_record(pending.id)
+        assert restored_pending_after_cancel is not None
+        assert restored_pending_after_cancel.status == StorageObjectStatus.PENDING
 
         # An in-flight refresh suspended across rebind_store() must not write the old repo's revision.
         rebound_store = InMemoryMarketStore()
@@ -1185,7 +1196,7 @@ def test_storage_manager_skips_unchanged_object_record_scans(tmp_path: Path) -> 
             await release_list.wait()
             return [record]
 
-        old_repo.list_objects = blocking_list_objects  # type: ignore[method-assign]
+        monkeypatch.setattr(old_repo, "list_objects", blocking_list_objects)
         manager._objects_revision = None
         refresh_task = asyncio.create_task(manager.refresh())
         await entered_list.wait()
@@ -1298,8 +1309,9 @@ def test_initialize_restarts_after_rebind_during_final_object_sync(tmp_path: Pat
                     await release_final_scan.wait()
             return await original_list_objects(*args, **kwargs)
 
-        old_repository.get_objects_revision = changing_revision  # type: ignore[method-assign]
-        old_repository.list_objects = blocking_final_scan  # type: ignore[method-assign]
+        monkeypatch = pytest.MonkeyPatch()
+        monkeypatch.setattr(old_repository, "get_objects_revision", changing_revision)
+        monkeypatch.setattr(old_repository, "list_objects", blocking_final_scan)
 
         initialize_task = asyncio.create_task(manager.initialize())
         await entered_final_scan.wait()
@@ -1415,7 +1427,8 @@ def test_initialize_rebind_during_pending_recovery_preserves_new_object(tmp_path
                 await release_pending_scan.wait()
             return await original_list_objects(*args, **kwargs)
 
-        old_repository.list_objects = blocking_pending_scan  # type: ignore[method-assign]
+        monkeypatch = pytest.MonkeyPatch()
+        monkeypatch.setattr(old_repository, "list_objects", blocking_pending_scan)
         initialize_task = asyncio.create_task(manager.initialize())
         await entered_pending_scan.wait()
         manager.rebind_store(new_store)
@@ -1468,14 +1481,15 @@ def test_legacy_bootstrap_closes_created_driver_on_failure_or_rebind(
             drivers.append(driver)
             return driver
 
-        manager._build_driver = build_driver  # type: ignore[method-assign]
+        monkeypatch = pytest.MonkeyPatch()
+        monkeypatch.setattr(manager, "_build_driver", build_driver)
 
         if failure_mode == "profile_error":
 
             async def fail_upsert_profile(profile: StorageProfile) -> StorageProfile:
                 raise RuntimeError("profile bootstrap failed")
 
-            repository.upsert_profile = fail_upsert_profile  # type: ignore[method-assign]
+            monkeypatch.setattr(repository, "upsert_profile", fail_upsert_profile)
             assert await manager._ensure_legacy_artifact_profiles(repository) is True
         elif failure_mode == "profile_rebind":
             entered = asyncio.Event()
@@ -1487,7 +1501,7 @@ def test_legacy_bootstrap_closes_created_driver_on_failure_or_rebind(
                 await release.wait()
                 return await original_upsert_profile(profile)
 
-            repository.upsert_profile = block_upsert_profile  # type: ignore[method-assign]
+            monkeypatch.setattr(repository, "upsert_profile", block_upsert_profile)
             bootstrap_task = asyncio.create_task(
                 manager._ensure_legacy_artifact_profiles(repository)
             )
@@ -1505,7 +1519,7 @@ def test_legacy_bootstrap_closes_created_driver_on_failure_or_rebind(
                 await release.wait()
                 return await original_upsert_binding(binding)
 
-            repository.upsert_binding = block_upsert_binding  # type: ignore[method-assign]
+            monkeypatch.setattr(repository, "upsert_binding", block_upsert_binding)
             bootstrap_task = asyncio.create_task(
                 manager._ensure_legacy_artifact_profiles(repository)
             )
@@ -1554,20 +1568,21 @@ def test_legacy_bootstrap_propagates_cancellation_after_closing_driver(
             drivers.append(driver)
             return driver
 
-        manager._build_driver = build_driver  # type: ignore[method-assign]
+        monkeypatch = pytest.MonkeyPatch()
+        monkeypatch.setattr(manager, "_build_driver", build_driver)
 
         if failure_stage == "profile":
 
             async def cancel_upsert_profile(profile: StorageProfile) -> StorageProfile:
                 raise asyncio.CancelledError()
 
-            repository.upsert_profile = cancel_upsert_profile  # type: ignore[method-assign]
+            monkeypatch.setattr(repository, "upsert_profile", cancel_upsert_profile)
         else:
 
             async def cancel_upsert_binding(binding: StorageBinding) -> StorageBinding:
                 raise asyncio.CancelledError()
 
-            repository.upsert_binding = cancel_upsert_binding  # type: ignore[method-assign]
+            monkeypatch.setattr(repository, "upsert_binding", cancel_upsert_binding)
 
         with pytest.raises(asyncio.CancelledError):
             await manager._ensure_legacy_artifact_profiles(repository)
@@ -1618,9 +1633,10 @@ def test_legacy_binding_exception_finishes_initialize_without_registered_profile
         async def skip_service_sync(expected_repository: Any | None = None) -> bool:
             return True
 
-        manager._build_driver = build_driver  # type: ignore[method-assign]
-        repository.upsert_binding = fail_upsert_binding  # type: ignore[method-assign]
-        manager._sync_service_from_repository = skip_service_sync  # type: ignore[method-assign]
+        monkeypatch = pytest.MonkeyPatch()
+        monkeypatch.setattr(manager, "_build_driver", build_driver)
+        monkeypatch.setattr(repository, "upsert_binding", fail_upsert_binding)
+        monkeypatch.setattr(manager, "_sync_service_from_repository", skip_service_sync)
 
         await manager.initialize()
 
@@ -1691,12 +1707,13 @@ def test_initialize_registers_and_binds_existing_active_legacy_profiles(
             built.append(driver)
             return driver
 
-        manager._build_driver = build_driver  # type: ignore[method-assign]
+        monkeypatch = pytest.MonkeyPatch()
+        monkeypatch.setattr(manager, "_build_driver", build_driver)
 
         async def skip_service_sync(expected_repository: Any | None = None) -> bool:
             return True
 
-        manager._sync_service_from_repository = skip_service_sync  # type: ignore[method-assign]
+        monkeypatch.setattr(manager, "_sync_service_from_repository", skip_service_sync)
         await manager.initialize()
 
         assert manager._initialized is True
@@ -1745,7 +1762,8 @@ def test_initialize_retries_legacy_bindings_after_rebind_during_profile_bootstra
                 manager.rebind_store(store)
             return saved_profile
 
-        repository.upsert_profile = upsert_profile_then_rebind  # type: ignore[method-assign]
+        monkeypatch = pytest.MonkeyPatch()
+        monkeypatch.setattr(repository, "upsert_profile", upsert_profile_then_rebind)
 
         await manager.initialize()
 
