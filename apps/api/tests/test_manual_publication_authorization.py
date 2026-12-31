@@ -81,7 +81,7 @@ class _GithubSourceStub(GithubSourceClient):
         *,
         token_loader: RepositoryTokenLoader | None = None,
     ) -> None:
-        self.token_loader = token_loader
+        super().__init__(token=token, client=client, token_loader=token_loader)
 
 
 async def manual_fixture(
@@ -341,37 +341,41 @@ def test_silent_publish_retry_carries_auditable_mail_suppression(failure):
             "github_unavailable", "temporary", retryable=True
         )
     storage.publish_if_absent.return_value = SimpleNamespace(size_bytes=10, sha256="a" * 64)
+    github = _GithubSourceStub()
     service = ArtifactService(
         repository=repository,
         storage=_ArtifactStorageAdapter(storage),
-        github=_GithubSourceStub(),
+        github=github,
         max_upload_bytes=100,
     )
 
     async def run():
-        failed = await repository.enqueue_job(
-            {
-                "artifact_id": "a1",
-                "type": "publish",
-                "idempotency_key": "publish:a1",
-                "payload": {"expected_repo_version": "v1.0.0"},
-            }
-        )
-        repository.jobs[failed["id"]]["status"] = "failed"
-        result = await service.retry_publish(
-            "a1", reviewer={"id": "admin", "role": "admin"}, suppress_email=True
-        )
-        job = repository.jobs[result["job_id"]]
-        job["max_attempts"] = 1
-        assert job["payload"]["suppress_email"] is True
-        assert next(iter(repository.decisions.values()))["metadata"]["suppress_email"] is True
-        if failure:
-            from app.artifacts.jobs import JobExecutionError
+        try:
+            failed = await repository.enqueue_job(
+                {
+                    "artifact_id": "a1",
+                    "type": "publish",
+                    "idempotency_key": "publish:a1",
+                    "payload": {"expected_repo_version": "v1.0.0"},
+                }
+            )
+            repository.jobs[failed["id"]]["status"] = "failed"
+            result = await service.retry_publish(
+                "a1", reviewer={"id": "admin", "role": "admin"}, suppress_email=True
+            )
+            job = repository.jobs[result["job_id"]]
+            job["max_attempts"] = 1
+            assert job["payload"]["suppress_email"] is True
+            assert next(iter(repository.decisions.values()))["metadata"]["suppress_email"] is True
+            if failure:
+                from app.artifacts.jobs import JobExecutionError
 
-            with pytest.raises(JobExecutionError):
+                with pytest.raises(JobExecutionError):
+                    await runner._run_publish(job)
+            else:
                 await runner._run_publish(job)
-        else:
-            await runner._run_publish(job)
-        assert next(iter(repository.outbox.values()))["payload"]["suppress_email"] is True
+            assert next(iter(repository.outbox.values()))["payload"]["suppress_email"] is True
+        finally:
+            await github.close()
 
     asyncio.run(run())
