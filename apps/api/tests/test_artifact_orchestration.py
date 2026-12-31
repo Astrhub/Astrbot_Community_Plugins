@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -193,7 +194,7 @@ async def _review_fixture(
 def test_default_runner_configures_single_track_stages_and_diff_tool() -> None:
     repository = InMemoryArtifactRepository()
     runner = ArtifactJobRunner(
-        repository=repository,
+        repository=cast(ArtifactRepository, repository),
         storage=cast(ArtifactStorage, object()),
         prechecker=cast(ArchivePrechecker, object()),
         worker_id="single-track-worker",
@@ -658,7 +659,9 @@ def _attempt_runner(repository: InMemoryArtifactRepository) -> ArtifactJobRunner
     )
 
 
-def test_runner_skips_idle_refresh_and_throttles_heartbeats() -> None:
+def test_runner_skips_idle_refresh_and_throttles_heartbeats(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     async def scenario() -> None:
         repository = InMemoryArtifactRepository()
         current_time = datetime.now(UTC) + timedelta(seconds=1)
@@ -680,8 +683,8 @@ def test_runner_skips_idle_refresh_and_throttles_heartbeats() -> None:
             heartbeat_calls.append(dict(kwargs))
             return await original_publish(**kwargs)
 
-        repository.claim_jobs = recorded_claim_jobs  # type: ignore[method-assign]
-        repository.upsert_review_worker_heartbeat = recorded_publish  # type: ignore[method-assign]
+        monkeypatch.setattr(repository, "claim_jobs", recorded_claim_jobs)
+        monkeypatch.setattr(repository, "upsert_review_worker_heartbeat", recorded_publish)
         runner = ArtifactJobRunner(
             repository=repository,
             storage=cast(ArtifactStorage, object()),
@@ -712,7 +715,7 @@ def test_runner_skips_idle_refresh_and_throttles_heartbeats() -> None:
             }
         )
 
-        async def successful_handler(_: dict[str, Any]) -> None:
+        async def successful_handler(_: Mapping[str, Any]) -> None:
             events.append("execute")
 
         runner._handlers["contract-job"] = successful_handler
@@ -732,7 +735,7 @@ def test_runner_skips_idle_refresh_and_throttles_heartbeats() -> None:
             claim_calls.append("claim")
             return await original_claim(*args, **kwargs)
 
-        repository.claim_jobs = ordered_claim  # type: ignore[method-assign]
+        monkeypatch.setattr(repository, "claim_jobs", ordered_claim)
         assert await runner.run_once() == 1
         assert events[:3] == ["refresh", "claim", "execute"]
         assert [item["active_count"] for item in heartbeat_calls[-3:]] == [0, 1, 0]
@@ -761,7 +764,9 @@ def test_runner_skips_idle_refresh_and_throttles_heartbeats() -> None:
     asyncio.run(scenario())
 
 
-def test_notification_dispatcher_checks_outbox_before_claiming() -> None:
+def test_notification_dispatcher_checks_outbox_before_claiming(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     async def scenario() -> None:
         repository = InMemoryArtifactRepository()
         settings = load_settings({"EMAIL_PROVIDER": "disabled"})
@@ -784,8 +789,8 @@ def test_notification_dispatcher_checks_outbox_before_claiming() -> None:
         async def record_delivery(event: dict[str, Any]) -> None:
             delivered.append(str(event["id"]))
 
-        repository.claim_outbox = recorded_claim  # type: ignore[method-assign]
-        dispatcher._deliver = record_delivery  # type: ignore[method-assign]
+        monkeypatch.setattr(repository, "claim_outbox", recorded_claim)
+        monkeypatch.setattr(dispatcher, "_deliver", record_delivery)
         assert await dispatcher.run_once() == 0
         assert claim_calls == 0
 
@@ -823,7 +828,9 @@ def test_notification_dispatcher_checks_outbox_before_claiming() -> None:
     asyncio.run(scenario())
 
 
-def test_heartbeat_retention_prunes_only_in_hourly_maintenance() -> None:
+def test_heartbeat_retention_prunes_only_in_hourly_maintenance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     async def scenario() -> None:
         repository = InMemoryArtifactRepository()
         now = datetime.now(UTC)
@@ -859,7 +866,7 @@ def test_heartbeat_retention_prunes_only_in_hourly_maintenance() -> None:
             prune_calls.append(older_than)
             return await original_prune(older_than)
 
-        repository.prune_expired_review_worker_heartbeats = recorded_prune  # type: ignore[method-assign]
+        monkeypatch.setattr(repository, "prune_expired_review_worker_heartbeats", recorded_prune)
         runner = ArtifactJobRunner(
             repository=repository,
             storage=cast(ArtifactStorage, object()),
@@ -903,7 +910,9 @@ def test_running_outbox_without_lease_is_not_pending_or_claimable() -> None:
     asyncio.run(scenario())
 
 
-def test_run_forever_throttles_idle_external_reconcile_scans() -> None:
+def test_run_forever_throttles_idle_external_reconcile_scans(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     async def scenario() -> None:
         repository = InMemoryArtifactRepository()
         start = datetime.now(UTC)
@@ -911,7 +920,6 @@ def test_run_forever_throttles_idle_external_reconcile_scans() -> None:
         scan_times: list[datetime | None] = []
         wait_calls = 0
         original_list_due = repository.list_due_external_review_requests
-        original_wait_for = jobs_module.asyncio.wait_for
 
         async def recorded_list_due(
             *, now: datetime | None = None, limit: int = 20
@@ -929,7 +937,7 @@ def test_run_forever_throttles_idle_external_reconcile_scans() -> None:
             if wait_calls == 6:
                 runner.stop()
 
-        repository.list_due_external_review_requests = recorded_list_due  # type: ignore[method-assign]
+        monkeypatch.setattr(repository, "list_due_external_review_requests", recorded_list_due)
         runner = ArtifactJobRunner(
             repository=repository,
             storage=cast(ArtifactStorage, object()),
@@ -939,11 +947,8 @@ def test_run_forever_throttles_idle_external_reconcile_scans() -> None:
             poll_seconds=2,
             clock=lambda: current_time,
         )
-        jobs_module.asyncio.wait_for = immediate_wait_for
-        try:
-            await runner.run_forever()
-        finally:
-            jobs_module.asyncio.wait_for = original_wait_for
+        monkeypatch.setattr(jobs_module.asyncio, "wait_for", immediate_wait_for)
+        await runner.run_forever()
 
         assert wait_calls == 6
         assert scan_times == [start, start + timedelta(seconds=10)]

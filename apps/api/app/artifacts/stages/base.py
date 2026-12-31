@@ -53,7 +53,7 @@ class StageOutcome:
 
     @property
     def retryable(self) -> bool:
-        return self.kind == StageOutcomeKind.RETRYABLE_FAILURE
+        return bool(self.kind == StageOutcomeKind.RETRYABLE_FAILURE)
 
     @classmethod
     def completed(
@@ -235,10 +235,12 @@ class ReviewStage(Protocol):
 
     async def execute(self, context: StageContext) -> StageOutcome:
         """Run this review stage for the supplied job and return its outcome."""
+        raise NotImplementedError
 
 
 def _frozen_copy(value: Mapping[str, Any]) -> Mapping[str, Any]:
-    return MappingProxyType({str(key): _frozen_value(item) for key, item in value.items()})
+    frozen: dict[str, Any] = {str(key): _frozen_value(item) for key, item in value.items()}
+    return MappingProxyType(frozen)
 
 
 def _frozen_value(value: Any) -> Any:

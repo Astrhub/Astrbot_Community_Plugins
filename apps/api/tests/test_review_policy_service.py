@@ -682,9 +682,9 @@ def test_retired_stages_are_rejected_on_create_validate_activate_rollback_and_mi
                 "validation_summary": {"valid": True},
             }
         )
-        assert (await repository.get_review_policy(stored["id"]))[
-            "version"
-        ] == "historical-retired-v1"
+        stored_row = await repository.get_review_policy(stored["id"])
+        assert stored_row is not None
+        assert stored_row["version"] == "historical-retired-v1"
 
         validated = await service.validate_draft(
             stored["id"],

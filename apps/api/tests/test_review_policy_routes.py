@@ -3,11 +3,15 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime
 from functools import partial
+from typing import Any, cast
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.artifacts.policy import review_policy_sha256
+from app.artifacts.policy_service import ReviewPolicyService
+from app.artifacts.repository import ArtifactRepository
 from app.artifacts.routes import _policy_envelope
 from app.config import load_settings
 from app.main import create_app
@@ -72,8 +76,14 @@ def _register_external_reviewer_heartbeat(
     runtime_ready: bool = True,
     runtime_reason: str = "",
 ) -> None:
-    repository = client.app.state.artifact_runtime.repository
-    client.portal.call(
+    app = client.app
+    if not isinstance(app, FastAPI):
+        raise TypeError("TestClient app is not FastAPI")
+    repository = app.state.artifact_runtime.repository
+    portal = client.portal
+    if portal is None:
+        raise RuntimeError("TestClient portal is unavailable")
+    portal.call(
         partial(
             repository.upsert_review_worker_heartbeat,
             worker_kind="external_reviewer",
@@ -333,12 +343,10 @@ def test_core_health_and_metrics_are_typed_bounded_and_redacted() -> None:
 
 def test_policy_envelope_diff_lookup_is_best_effort_after_mutation() -> None:
     class FailingRepository:
-        async def get_review_policy(self, policy_id: str) -> dict:
+        async def get_review_policy(self, policy_id: str) -> dict[str, Any] | None:
             raise RuntimeError(f"unavailable:{policy_id}")
 
-    class Service:
-        repository = FailingRepository()
-
+    service = ReviewPolicyService(cast(ArtifactRepository, FailingRepository()))
     timestamp = "2026-07-17T00:00:00Z"
     policy = {
         "id": "policy-draft",
@@ -353,7 +361,7 @@ def test_policy_envelope_diff_lookup_is_best_effort_after_mutation() -> None:
         "updated_at": timestamp,
     }
 
-    result = asyncio.run(_policy_envelope(Service(), policy))
+    result = asyncio.run(_policy_envelope(service, policy))
 
     assert result["policy"]["id"] == "policy-draft"
     assert result["diff"]["before_sha256"] == ""
@@ -396,8 +404,14 @@ def test_retired_policies_are_readable_via_get_but_rejected_on_mutations() -> No
 
     with _client() as client:
         _register_external_reviewer_heartbeat(client)
-        repo = client.app.state.artifact_runtime.repository
-        legacy_row = client.portal.call(
+        app = client.app
+        if not isinstance(app, FastAPI):
+            raise TypeError("TestClient app is not FastAPI")
+        repo = app.state.artifact_runtime.repository
+        portal = client.portal
+        if portal is None:
+            raise RuntimeError("TestClient portal is unavailable")
+        legacy_row = portal.call(
             repo.create_review_policy,
             {
                 "version": "legacy-retired-v1",

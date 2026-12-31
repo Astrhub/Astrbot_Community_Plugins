@@ -103,7 +103,13 @@ class DiffGraphStage:
         if existing is not None:
             return existing
 
-        policy = parse_review_policy(context.policy.get("policy") or {})
+        policy_snapshot = context.policy
+        if policy_snapshot is None:
+            return StageOutcome.terminal_failure(
+                "review_policy_unavailable",
+                "Artifact diff policy is unavailable",
+            )
+        policy = parse_review_policy(policy_snapshot.get("policy") or {})
         forced_paths = set(policy.llm.required_files)
         try:
             result = await self.diff_service.build(
