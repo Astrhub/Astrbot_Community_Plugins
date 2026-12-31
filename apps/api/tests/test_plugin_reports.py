@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Literal, TypedDict
 
 import pytest
 from fastapi.testclient import TestClient
@@ -13,12 +14,23 @@ from app.store import InMemoryMarketStore, LocalFileMarketStore
 
 pytestmark = pytest.mark.unit
 
+
+class ReportPayload(TypedDict):
+    category: Literal["security_vulnerability"]
+    reason: str
+
+
+class ResolutionPayload(TypedDict):
+    status: Literal["upheld"]
+    resolution_note: str
+
+
 CREATE = "/v1/plugins/{plugin_id}/reports"
 SUBMIT = CREATE.format(plugin_id="p1")
 QUEUE = "/v1/admin/plugin-reports"
 REASON = "\u3000" + "𠮷" * 24 + "\n证\ufeff"
-PAYLOAD = {"category": "security_vulnerability", "reason": REASON}
-DECISION = {"status": "upheld", "resolution_note": " 核实属实。\n"}
+PAYLOAD: ReportPayload = {"category": "security_vulnerability", "reason": REASON}
+DECISION: ResolutionPayload = {"status": "upheld", "resolution_note": " 核实属实。\n"}
 
 
 def seed() -> dict:
@@ -182,6 +194,7 @@ def test_local_report_persistence_and_failed_write(tmp_path: Path) -> None:
         store.create_plugin_report("p1", "reader", payload)
     store.data_path = path
     receipt = store.create_plugin_report("p1", "reader", payload)
+    assert receipt is not None
     resolved = store.resolve_plugin_report(
         receipt["id"], "admin", PluginReportResolution(**DECISION)
     )

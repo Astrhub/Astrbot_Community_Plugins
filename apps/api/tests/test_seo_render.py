@@ -5,9 +5,11 @@ import json
 import re
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 
@@ -62,6 +64,12 @@ def _extract_json_ld(html_text: str) -> dict[str, Any]:
 
 def _count_h1(html_text: str) -> int:
     return len(re.findall(r"<h1(?:\s[^>]*)?>", html_text))
+
+
+def _fastapi_app(client: TestClient) -> FastAPI:
+    app = client.app
+    assert isinstance(app, FastAPI)
+    return app
 
 
 def _setup_client(
@@ -534,14 +542,14 @@ def test_dynamic_sitemap_only_lists_authors_with_listed_plugins_and_invalidates_
     assert "https://market.example.org/plugin/Alice/astrbot_plugin_alpha" in listed_sitemap.text
     assert "https://market.example.org/author/Alice" in listed_sitemap.text
     assert "/author/empty_user" not in listed_sitemap.text
-    assert get_cached_sitemap_xml(client.app, "https://market.example.org") is not None
+    assert get_cached_sitemap_xml(_fastapi_app(client), "https://market.example.org") is not None
 
     # Saving non-origin settings under the same WEB_URL must still invalidate the cached sitemap.
     same_origin_settings = client.get("/v1/admin/settings").json()
     same_origin_settings["site"]["name"] = "更新后的插件市场"
     same_origin_saved = client.put("/v1/admin/settings", json=same_origin_settings)
     assert same_origin_saved.status_code == 200
-    assert get_cached_sitemap_xml(client.app, "https://market.example.org") is None
+    assert get_cached_sitemap_xml(_fastapi_app(client), "https://market.example.org") is None
     updated_home = client.get("/")
     assert "<title>AstrBot 社区插件 - 更新后的插件市场</title>" in updated_home.text
 
@@ -768,7 +776,7 @@ def test_persisted_config_failure_falls_back_to_env_settings(
 
     # Pre-populated sitemap cache matching the environment fallback origin still hits during outage.
     main_module.set_cached_sitemap_xml(
-        client.app,
+        _fastapi_app(client),
         "https://env.example.org",
         warm.text,
     )
@@ -777,7 +785,7 @@ def test_persisted_config_failure_falls_back_to_env_settings(
     assert "https://env.example.org/plugin/EnvAuthor/astrbot_plugin_cached" in cached_sitemap.text
 
     # On sitemap cache miss, plugin DB query errors must still propagate.
-    client.app.state._seo_sitemap_cache.clear()
+    _fastapi_app(client).state._seo_sitemap_cache.clear()
     with pytest.raises(RuntimeError, match="plugins db unavailable"):
         client.get("/sitemap.xml")
 
@@ -789,20 +797,21 @@ def test_concurrent_invalidation_prevents_stale_sitemap_cache_write(
         read_started = asyncio.Event()
         allow_resume = asyncio.Event()
 
-        class CoordinatedStore(InMemoryMarketStore):
-            def __init__(self) -> None:
-                super().__init__()
-                self.pause_first_read = True
+        store = InMemoryMarketStore()
+        original_list_public_plugins = store.list_public_plugins
+        pause_first_read = True
 
-            async def list_public_plugins(self) -> list[dict[str, Any]]:
-                snapshot = super().list_public_plugins()
-                if self.pause_first_read:
-                    self.pause_first_read = False
-                    read_started.set()
-                    await allow_resume.wait()
-                return snapshot
+        async def coordinated_list_public_plugins() -> list[dict[str, Any]]:
+            nonlocal pause_first_read
+            snapshot = original_list_public_plugins()
+            if pause_first_read:
+                pause_first_read = False
+                read_started.set()
+                await allow_resume.wait()
+            return snapshot
 
-        store = CoordinatedStore()
+        patcher = patch.object(store, "list_public_plugins", new=coordinated_list_public_plugins)
+        patcher.start()
         store.create_internal_user(
             username="coreadmin",
             password_hash=fixture_password_hash("password123"),
@@ -863,6 +872,7 @@ def test_concurrent_invalidation_prevents_stale_sitemap_cache_write(
             cached = get_cached_sitemap_xml(app, "https://market.example.org")
             assert cached is not None
             assert "https://market.example.org/plugin/RaceAuthor/astrbot_plugin_race" in cached
+            patcher.stop()
 
     asyncio.run(scenario())
 

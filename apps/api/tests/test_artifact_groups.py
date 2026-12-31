@@ -7,6 +7,7 @@ from typing import Any
 
 import asyncpg
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.artifacts.repository import InMemoryArtifactRepository, PgArtifactRepository
@@ -26,11 +27,18 @@ OWNERS = {ALICE_PLUGIN_ID: "alice", REVIEWER_PLUGIN_ID: "reviewer"}
 REPOS = {key: f"https://github.com/{owner}/{NAME}" for key, owner in OWNERS.items()}
 
 
+def _fastapi_app(client: TestClient) -> FastAPI:
+    app = client.app
+    assert isinstance(app, FastAPI)
+    return app
+
+
 def login(client: TestClient, role: str) -> None:
-    store = client.app.state.store
+    app = _fastapi_app(client)
+    store = app.state.store
     user = store.create_internal_user(f"queue-{role}", "unused", role)
     session = store.create_session(user["id"])
-    client.cookies.set(client.app.state.settings.session_cookie_name, session["token"])
+    client.cookies.set(app.state.settings.session_cookie_name, session["token"])
 
 
 @pytest.mark.unit
@@ -276,7 +284,9 @@ async def seed_cursor_groups(repository: InMemoryArtifactRepository | PgArtifact
     plugins = [f"astrbot_plugin_queue_{i:02}" for i in range(1, 43)]
     db = None
     if isinstance(repository, PgArtifactRepository):
-        db = repository.store.pool.connection
+        store = repository.store
+        assert store is not None
+        db = store.pool.connection
         await db.executemany(
             """INSERT INTO market_plugins
                    (id, name, display_name, desc_text, author, repo,
@@ -285,9 +295,11 @@ async def seed_cursor_groups(repository: InMemoryArtifactRepository | PgArtifact
             [(plugin, f"https://github.com/alice/{plugin}") for plugin in plugins],
         )
     else:
-        owner = repository.store.upsert_github_user({"login": "alice"})
+        store = repository.store
+        assert store is not None
+        owner = store.upsert_github_user({"login": "alice"})
         for plugin in plugins:
-            repository.store.register_plugin(
+            store.register_plugin(
                 owner,
                 {
                     "id": plugin,
@@ -308,7 +320,8 @@ async def seed_cursor_groups(repository: InMemoryArtifactRepository | PgArtifact
 
 
 def test_group_cursors_survive_reviews_on_either_side(queue_client: TestClient) -> None:
-    repository = queue_client.app.state.artifact_runtime.service.repository
+    app = _fastapi_app(queue_client)
+    repository = app.state.artifact_runtime.service.repository
     portal = queue_client.portal
     assert portal is not None
     portal.call(seed_cursor_groups, repository)

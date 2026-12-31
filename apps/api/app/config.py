@@ -890,7 +890,8 @@ def _degraded_review_component(
     component: dict[str, object],
     reason: str,
 ) -> dict[str, object]:
-    reasons = [str(item) for item in component.get("reasons") or []]
+    raw_reasons = component.get("reasons")
+    reasons = [str(item) for item in raw_reasons] if isinstance(raw_reasons, list) else []
     if reason not in reasons:
         reasons.append(reason)
     return {
@@ -1207,7 +1208,13 @@ def _normalize_peer_public_keys(
             )
         grouped: Mapping[str, Mapping[str, object]] = {default_reviewer_id: raw}
     else:
-        grouped = raw  # type: ignore[assignment]
+        grouped = {
+            raw_reviewer_id: {
+                str(raw_kid): raw_material for raw_kid, raw_material in raw_keys.items()
+            }
+            for raw_reviewer_id, raw_keys in raw.items()
+            if isinstance(raw_keys, Mapping)
+        }
 
     normalized: dict[str, dict[str, str]] = {}
     for raw_reviewer_id, raw_keys in grouped.items():

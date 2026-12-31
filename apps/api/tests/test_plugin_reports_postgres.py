@@ -1,5 +1,6 @@
 import asyncio
 from collections import Counter
+from datetime import datetime
 from math import ceil
 
 import asyncpg
@@ -104,6 +105,7 @@ async def midnight_window() -> None:
     async with market_schema() as (store, db):
         await db.execute("UPDATE market_plugins SET status = 'listed' WHERE id = 'plugin-1'")
         midnight = await db.fetchval("SELECT date_trunc('day', clock_timestamp(), 'Asia/Shanghai')")
+        assert isinstance(midnight, datetime)
         await db.execute(
             """INSERT INTO market_plugin_reports
                    (id, plugin_id, plugin_name, category, reason, reporter_id, created_at)
@@ -120,14 +122,17 @@ async def midnight_window() -> None:
             cookies={app.state.settings.session_cookie_name: session["token"]},
         ) as client:
             before = await db.fetchval("SELECT clock_timestamp()")
+            assert isinstance(before, datetime)
             limited = await client.post(FIRST, json=PAYLOAD)
             after = await db.fetchval("SELECT clock_timestamp()")
+            assert isinstance(after, datetime)
             assert limited.status_code == 429
             assert limited.json()["code"] == "plugin_report_rate_limited"
             retry_after = int(limited.headers["retry-after"])
             next_midnight = await db.fetchval(
                 "SELECT $1::timestamptz + interval '24 hours'", midnight
             )
+            assert isinstance(next_midnight, datetime)
             assert ceil((next_midnight - after).total_seconds()) <= retry_after
             assert retry_after <= ceil((next_midnight - before).total_seconds())
 

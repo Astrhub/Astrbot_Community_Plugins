@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
-from types import SimpleNamespace
 
 import pytest
 import httpx
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from starlette.requests import Request
+from starlette.types import Scope
 
 import app.main as main_module
 from app.config import load_settings
@@ -30,6 +32,30 @@ def make_client() -> TestClient:
     app = main_module.create_app(settings=settings, store=InMemoryMarketStore())
     install_github_access_double(app)
     return TestClient(app)
+
+
+def _fastapi_app(client: TestClient) -> FastAPI:
+    app = client.app
+    assert isinstance(app, FastAPI)
+    return app
+
+
+def _request_for(app: FastAPI) -> Request:
+    scope: Scope = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/",
+        "raw_path": b"/",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [],
+        "client": ("testclient", 50000),
+        "server": ("testserver", 80),
+        "app": app,
+    }
+    return Request(scope)
 
 
 def test_promote_org_admin_falls_back_to_site_token_when_oauth_membership_is_private(monkeypatch):
@@ -57,11 +83,12 @@ def test_promote_org_admin_falls_back_to_site_token_when_oauth_membership_is_pri
     use_async_client(monkeypatch, main_module, MockAsyncClient)
 
     client = make_client()
-    store = client.app.state.store
+    app = _fastapi_app(client)
+    store = app.state.store
     user = store.upsert_github_user({"login": "testuser", "name": "Test User"})
     assert user["role"] == "user"
 
-    request = SimpleNamespace(app=client.app)
+    request = _request_for(_fastapi_app(client))
     asyncio.run(main_module.promote_org_admin_if_needed(request, user, "user-oauth-token"))
 
     updated = store.get_user_by_id(user["id"])
@@ -90,10 +117,11 @@ def test_promote_org_admin_does_not_promote_non_member_with_site_token(monkeypat
     use_async_client(monkeypatch, main_module, MockAsyncClient)
 
     client = make_client()
-    store = client.app.state.store
+    app = _fastapi_app(client)
+    store = app.state.store
     user = store.upsert_github_user({"login": "nonmember", "name": "Non Member"})
 
-    request = SimpleNamespace(app=client.app)
+    request = _request_for(_fastapi_app(client))
     asyncio.run(main_module.promote_org_admin_if_needed(request, user, "user-oauth-token"))
 
     updated = store.get_user_by_id(user["id"])

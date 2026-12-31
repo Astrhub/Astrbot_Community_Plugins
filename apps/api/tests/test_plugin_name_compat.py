@@ -181,7 +181,9 @@ def submit_cdn(client: TestClient, name: str, repo: str):
 
 async def run_cdn_once(app, store, plugin_id: str, archive_bytes: bytes):
     plugin = store.get_plugin(plugin_id)
+    assert plugin is not None
     subscription = await CdnSubscriptions(store).get(plugin["id"])
+    assert subscription is not None
     proof = subscription["authorization"]
     loader = AsyncMock(
         return_value={
@@ -209,7 +211,9 @@ def test_submission_patch_and_registration_share_case_rule(market) -> None:
     )
     assert created.status_code == 201, created.text
     plugin_id = created.json()["id"]
-    assert store.get_plugin(plugin_id)["name"] == "astrbot_plugin_ScoreEcho"
+    stored_plugin = store.get_plugin(plugin_id)
+    assert stored_plugin is not None
+    assert stored_plugin["name"] == "astrbot_plugin_ScoreEcho"
 
     dash_submit = submit_cdn(
         client,
@@ -280,6 +284,7 @@ def test_mixed_case_cdn_precheck_creates_artifact_without_blocking(market) -> No
     count = asyncio.run(run_cdn_once(app, store, plugin_id, archive))
     assert count == 1
     row = asyncio.run(CdnSubscriptions(store).get(plugin_id))
+    assert row is not None
     assert row["state"] == "submitted", row["last_error_code"]
     artifact_id = row["artifact_id"]
     assert artifact_id in repository.artifacts
@@ -309,6 +314,7 @@ def test_cdn_blocked_notifies_author_and_exposes_error_code(market, monkeypatch)
     count = asyncio.run(run_cdn_once(app, store, plugin_id, archive))
     assert count == 1
     row = asyncio.run(CdnSubscriptions(store).get(plugin_id))
+    assert row is not None
     assert row["state"] == "blocked" and row["last_error_code"] == "plugin_name_invalid"
     repository = app.state.artifact_runtime.repository
     assert repository.artifacts == {}
@@ -380,6 +386,7 @@ def test_transient_cdn_error_does_not_send_blocked_notification(market) -> None:
     service.submit_review_source = AsyncMock(side_effect=RuntimeError("temporary timeout"))
     assert asyncio.run(run_cdn_once(app, store, plugin_id, b"")) == 1
     row = asyncio.run(CdnSubscriptions(store).get(plugin_id))
+    assert row is not None
     assert row["state"] == "error"
     repository = app.state.artifact_runtime.repository
     assert not [e for e in repository.outbox.values() if e["event_type"] == "cdn_review_blocked"]

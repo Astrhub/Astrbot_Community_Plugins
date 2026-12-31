@@ -4,6 +4,7 @@ import asyncio
 import secrets
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -94,9 +95,11 @@ def test_release_asset_token_stays_on_github_api_and_requires_public_repository(
     async def run():
         token = secrets.token_hex()
         full_name = REPO.removeprefix("https://github.com/")
+        owner, repo_name = full_name.split("/", 1)
         source = ResolvedGithubSource(
             REPO,
-            *full_name.split("/"),
+            owner,
+            repo_name,
             "v1.0",
             "a" * 40,
             release_asset_id=17,
@@ -105,7 +108,7 @@ def test_release_asset_token_stays_on_github_api_and_requires_public_repository(
         private = False
         downloads = []
 
-        async def token_for(repo, allow_site_token):
+        async def token_for(repo: str, allow_site_token: bool) -> str:
             assert repo == REPO and not allow_site_token
             return token
 
@@ -133,8 +136,14 @@ def test_release_asset_token_stays_on_github_api_and_requires_public_repository(
         transport = httpx.MockTransport(respond)
         async with httpx.AsyncClient(transport=transport) as api:
             client = GithubSourceClient(client=api, token_loader=token_for)
-            await client.archive_client.aclose()
-            client.archive_client = httpx.AsyncClient(transport=transport, follow_redirects=True)
+            old_archive_client = client.archive_client
+            await old_archive_client.aclose()
+            archive_patch = patch.object(
+                client,
+                "archive_client",
+                new=httpx.AsyncClient(transport=transport, follow_redirects=True),
+            )
+            archive_patch.start()
             try:
                 assert b"".join([part async for part in client.stream_archive(source)]) == b"zip"
                 branch = replace(source, release_asset_id=0)
@@ -145,5 +154,6 @@ def test_release_asset_token_stays_on_github_api_and_requires_public_repository(
                 assert downloads == ["objects.example.test", "codeload.github.com"]
             finally:
                 await client.close()
+                archive_patch.stop()
 
     asyncio.run(run())
