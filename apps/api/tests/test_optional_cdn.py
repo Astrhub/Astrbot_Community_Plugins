@@ -856,6 +856,92 @@ def test_new_version_requeues_blocked_cdn_review(market):
     client.portal.call(run)
 
 
+@pytest.mark.unit
+def test_relisting_same_version_requeues_only_plugin_unlisted_cdn_review(market):
+    client, app, store, _ = market
+    plugin = submit(client, cdn_enabled=True).json()
+
+    async def run():
+        subscriptions = CdnSubscriptions(store)
+        queued = await subscriptions.get(plugin["id"])
+        assert queued is not None
+        generation = queued["generation"]
+        version = queued["requested_version"]
+        for requested_version, error_code in (
+            ("2.0.0", "review_source_conflict"),
+            ("3.0.0", "archive_too_large"),
+        ):
+            subscriptions.requests[(plugin["id"], generation, requested_version)] = {
+                "plugin_id": plugin["id"],
+                "generation": generation,
+                "requested_version": requested_version,
+                "observed_version": f"v{requested_version}",
+                "observed_at": datetime.now(UTC),
+                "source_target": {},
+                "state": "blocked",
+                "artifact_id": None,
+                "lease_id": "",
+                "lease_until": None,
+                "available_at": datetime.now(UTC),
+                "last_error_code": error_code,
+            }
+
+        await app.state.artifact_runtime.repository.unlist_plugin(
+            plugin["id"], "reviewer", "测试下架"
+        )
+        blocked = await subscriptions.get(plugin["id"])
+        assert blocked is not None
+        assert (blocked["state"], blocked["last_error_code"]) == ("blocked", "plugin_unlisted")
+
+        listed = store.update_plugin_status(plugin["id"], "listed", plugin["owner_user_id"])
+        assert listed is not None
+        source = ReviewSource(
+            listed["repo"], "default_branch", "main", "b" * 40, repo_external_id="repo-fixture"
+        )
+        for requested_version, error_code in (
+            ("2.0.0", "review_source_conflict"),
+            ("3.0.0", "archive_too_large"),
+        ):
+            candidate = store.update_plugin_metadata(
+                plugin["id"], {"repo_version": f"v{requested_version}"}
+            )
+            assert candidate is not None
+            await subscriptions.queue_version(candidate, source)
+            still_blocked = await subscriptions.get(plugin["id"])
+            assert still_blocked is not None
+            assert (
+                still_blocked["requested_version"],
+                still_blocked["state"],
+                still_blocked["last_error_code"],
+            ) == (requested_version, "blocked", error_code)
+
+        relisted = store.update_plugin_metadata(
+            plugin["id"], {"repo_version": queued["observed_version"]}
+        )
+        assert relisted is not None
+        await subscriptions.queue_version(relisted, source)
+
+        recovered = await subscriptions.get(plugin["id"])
+        assert recovered is not None
+        assert (
+            recovered["generation"],
+            recovered["requested_version"],
+            recovered["state"],
+            recovered["last_error_code"],
+        ) == (generation, version, "queued", "")
+        claims = await subscriptions.claim(10)
+        assert len(claims) == 1 and claims[0]["requested_version"] == version
+        assert not await subscriptions.claim(1)
+        for requested_version, error_code in (
+            ("2.0.0", "review_source_conflict"),
+            ("3.0.0", "archive_too_large"),
+        ):
+            unchanged = subscriptions.requests[(plugin["id"], generation, requested_version)]
+            assert (unchanged["state"], unchanged["last_error_code"]) == ("blocked", error_code)
+
+    client.portal.call(run)
+
+
 @pytest.mark.parametrize("when", ["before", "during", "off_then_on"])
 @pytest.mark.unit
 def test_disable_or_toggle_during_publish_cannot_expose_old_job_or_send_failure_mail(

@@ -833,6 +833,12 @@ def test_manual_approve_omits_cdn_generation_for_unbound_git_and_withdraws_stale
                 "idempotency_key": "stale-cdn-diff",
             }
         )
+        run = await repo.create_review_run(
+            {"artifact_id": stale["id"], "type": "runtime", "status": "running"}
+        )
+        dispatch = await repo.create_runtime_dispatch(
+            {"artifact_id": stale["id"], "run_id": run["id"], "request_sha256": "a" * 64}
+        )
         request = await repo.create_external_review_request(
             {
                 "request_id": "stale-cdn-external",
@@ -863,14 +869,33 @@ def test_manual_approve_omits_cdn_generation_for_unbound_git_and_withdraws_stale
             for job in repo.jobs.values()
             if job["artifact_id"] == stale["id"] and job["type"] == "publish"
         ] == []
-        assert repo.jobs[running["id"]]["status"] == JobStatus.CANCELLED.value
+        code = "cdn_disabled_or_changed"
+        message = "CDN 已关闭或授权已变化"
+        job = repo.jobs[running["id"]]
+        assert job["status"] == JobStatus.CANCELLED.value
+        assert (job["last_error_code"], job["last_error"]) == (code, message)
+        (cancelled_run,) = await repo.list_review_runs(stale["id"])
+        assert cancelled_run["status"] == "cancelled"
+        assert (cancelled_run["error_code"], cancelled_run["summary"]) == (code, message)
+        late_run = await repo.complete_review_run(
+            run["id"], {"status": "succeeded", "summary": "迟到的审查结果"}
+        )
+        assert late_run == cancelled_run
+        assert await repo.list_review_runs(stale["id"]) == [cancelled_run]
+        cancelled_dispatch = repo.dispatches[dispatch["id"]]
+        assert (cancelled_dispatch["error_code"], cancelled_dispatch["error_message"]) == (
+            code,
+            message,
+        )
         closed = await repo.get_external_review_request(request["request_id"])
         assert closed is not None and closed["request_state"] == "cancelled"
+        assert closed["terminal_reason"] == code
         decision = next(
             item for item in repo.decisions.values() if item["artifact_id"] == stale["id"]
         )
         assert decision["to_status"] == ReviewStatus.WITHDRAWN.value
         assert decision["metadata"]["request_sha256"]
+        assert decision["metadata"]["withdrawn_reason"] == code
         repeated = await repo.review_action(
             stale["id"],
             action="manual_approve",
@@ -896,6 +921,7 @@ def test_manual_approve_omits_cdn_generation_for_unbound_git_and_withdraws_stale
         }
         old = await repo.create_artifact(old_approve_payload)
         repo.artifacts[old["id"]]["review_status"] = ReviewStatus.PENDING_REVIEW.value
+        old_run = await repo.create_review_run({"artifact_id": old["id"], "type": "static"})
         old_result = await repo.approve_artifact(
             old["id"],
             reviewer={"id": "admin-1", "role": "admin"},
@@ -907,6 +933,7 @@ def test_manual_approve_omits_cdn_generation_for_unbound_git_and_withdraws_stale
         assert (
             old_result is not None and old_result["review_status"] == ReviewStatus.WITHDRAWN.value
         )
+        assert repo.runs[old_run["id"]]["error_code"] == code
         assert [
             job
             for job in repo.jobs.values()

@@ -469,10 +469,16 @@ class CdnSubscriptions:
             """INSERT INTO plugin_cdn_review_requests
                    (plugin_id,generation,requested_version,observed_version,source_target,state)
                VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (plugin_id,generation,requested_version)
-               DO UPDATE SET source_target=EXCLUDED.source_target, state='queued',
-                             observed_version=EXCLUDED.observed_version, observed_at=now(), available_at=now(),
-                             last_error_code=''
-               WHERE plugin_cdn_review_requests.state='awaiting_observation' AND EXCLUDED.state='queued'""",
+              DO UPDATE SET source_target=EXCLUDED.source_target, state='queued',
+                            observed_version=EXCLUDED.observed_version, observed_at=now(), available_at=now(),
+                            lease_id='', lease_until=NULL, last_error_code=''
+              WHERE EXCLUDED.state='queued' AND (
+                    plugin_cdn_review_requests.state='awaiting_observation'
+                    OR (
+                        plugin_cdn_review_requests.state='blocked'
+                        AND plugin_cdn_review_requests.last_error_code='plugin_unlisted'
+                    )
+              )""",
             plugin["id"],
             generation,
             version,
@@ -525,12 +531,19 @@ class CdnSubscriptions:
                 "last_error_code": "",
             },
         )
-        if source_target and row["state"] == "awaiting_observation":
+        if source_target and (
+            row["state"] == "awaiting_observation"
+            or (row["state"] == "blocked" and row.get("last_error_code") == "plugin_unlisted")
+        ):
+            now = datetime.now(UTC)
             row.update(
                 state="queued",
-                observed_at=datetime.now(UTC),
+                observed_at=now,
                 observed_version=observed,
                 source_target=source_target.as_dict(),
+                available_at=now,
+                lease_id="",
+                lease_until=None,
                 last_error_code="",
             )
         sub.update(

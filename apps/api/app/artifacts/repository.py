@@ -36,6 +36,7 @@ from .whitelist import (
     whitelist_identity,
 )
 from .manual_review import (
+    CDN_WITHDRAWAL_MESSAGE,
     InMemoryManualReviewMixin,
     PgManualReviewMixin,
     REVIEW_JOB_TYPES,
@@ -91,6 +92,7 @@ _UNLISTABLE_REVIEW_STATUSES = (
     ReviewStatus.PENDING_REVIEW.value,
     ReviewStatus.PROCESSING_FAILED.value,
 )
+_WITHDRAWAL_ERROR_CODES = ("plugin_unlisted", CdnPublicationError.code)
 
 
 _QUEUE_FILTER_SQL = f"""
@@ -634,7 +636,7 @@ class ArtifactRepository(Protocol):
     async def complete_review_run(
         self, run_id: str, payload: Mapping[str, Any]
     ) -> dict[str, Any] | None:
-        """Record the run's final status and results unless manual review already closed it."""
+        """Record results unless manual review, author rereview, or withdrawal closed the run."""
         raise NotImplementedError
 
     async def review_action(
@@ -934,6 +936,8 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
         artifact_id: str,
         *,
         reason: str,
+        cancel_code: str = "plugin_unlisted",
+        cancel_message: str = "插件已下架",
         reviewer: Mapping[str, Any] | None = None,
         idempotency_key: str | None = None,
         audit_action: str | None = None,
@@ -971,7 +975,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                 str(policy_version or "p1"),
                 idempotency_key,
                 current.get("policy_version_id"),
-                dict(metadata or {}),
+                {**(metadata or {}), "withdrawn_reason": cancel_code},
             )
 
         updated = await connection.fetchrow(
@@ -990,45 +994,52 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                   SET status='cancelled',
                       lease_owner=NULL,
                       lease_expires_at=NULL,
-                      last_error_code='plugin_unlisted',
-                      last_error='插件已下架',
+                      last_error_code=$2,
+                      last_error=$3,
                       completed_at=now(),
                       updated_at=now()
                 WHERE artifact_id=$1 AND status IN ('queued','running')""",
             artifact_id,
+            cancel_code,
+            cancel_message,
         )
         await connection.execute(
             """UPDATE review_runs
                   SET status='cancelled',
-                      error_code='plugin_unlisted',
-                      summary='插件已下架，取消审查',
+                      error_code=$2,
+                      summary=$3,
                       completed_at=now()
                 WHERE artifact_id=$1 AND status IN ('queued','running')""",
             artifact_id,
+            cancel_code,
+            cancel_message,
         )
         await connection.execute(
             """UPDATE runtime_dispatches
                   SET status='cancelled',
-                      error_code='plugin_unlisted',
-                      error_message='插件已下架',
+                      error_code=$2,
+                      error_message=$3,
                       lease_owner=NULL,
                       lease_expires_at=NULL,
                       completed_at=now(),
                       updated_at=now()
                 WHERE artifact_id=$1 AND status IN ('queued','running')""",
             artifact_id,
+            cancel_code,
+            cancel_message,
         )
         await connection.execute(
             """UPDATE external_review_requests
                   SET request_state='cancelled',
                       phase='cancelled',
                       terminal_status='cancelled',
-                      terminal_reason='plugin_unlisted',
+                      terminal_reason=$2,
                       finished_at=now(),
                       next_reconcile_at=NULL,
                       updated_at=now()
                 WHERE artifact_id=$1 AND request_state='active'""",
             artifact_id,
+            cancel_code,
         )
         if updated is None:
             return None
@@ -1039,6 +1050,17 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
     ) -> dict[str, Any] | None:
         async with self._pool().acquire() as connection:
             async with connection.transaction():
+                artifact_rows = await connection.fetch(
+                    """SELECT id
+                           FROM plugin_artifacts
+                          WHERE plugin_id=$1
+                            AND review_status = ANY($2::text[])
+                            AND publication_status <> 'published'
+                          ORDER BY id
+                          FOR UPDATE""",
+                    plugin_id,
+                    list(_UNLISTABLE_REVIEW_STATUSES),
+                )
                 plugin = await connection.fetchrow(
                     "SELECT * FROM market_plugins WHERE id=$1 FOR UPDATE", plugin_id
                 )
@@ -1067,32 +1089,12 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                         WHERE plugin_id=$1 AND status='pending'""",
                     plugin_id,
                 )
-                artifact_rows = await connection.fetch(
-                    """SELECT id
-                           FROM plugin_artifacts
-                          WHERE plugin_id=$1
-                            AND review_status = ANY($2::text[])
-                            AND publication_status <> 'published'
-                          FOR UPDATE""",
-                    plugin_id,
-                    list(_UNLISTABLE_REVIEW_STATUSES),
-                )
                 for artifact_row in artifact_rows:
                     await self._withdraw_artifact_in_connection(
                         connection,
                         str(artifact_row["id"]),
                         reason="plugin_unlisted",
                     )
-                await connection.execute(
-                    """UPDATE plugin_cdn_review_requests
-                          SET state='blocked',
-                              last_error_code='plugin_unlisted',
-                              lease_id='',
-                              lease_until=NULL
-                        WHERE plugin_id=$1
-                          AND state IN ('awaiting_observation','queued','running','error')""",
-                    plugin_id,
-                )
                 await connection.execute(
                     """UPDATE plugin_cdn_subscriptions
                           SET state='blocked',
@@ -1101,6 +1103,16 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                               lease_until=NULL,
                               updated_at=now()
                         WHERE plugin_id=$1 AND state IN ('queued','running','error')""",
+                    plugin_id,
+                )
+                await connection.execute(
+                    """UPDATE plugin_cdn_review_requests
+                          SET state='blocked',
+                              last_error_code='plugin_unlisted',
+                              lease_id='',
+                              lease_until=NULL
+                        WHERE plugin_id=$1
+                          AND state IN ('awaiting_observation','queued','running','error')""",
                     plugin_id,
                 )
         return self.store._plugin_from_record(plugin)
@@ -1175,10 +1187,38 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                     ArtifactErrorCode.SUPERSEDED_ARTIFACT_INVALID, str(status), "resubmit"
                 )
         row = await self._insert_artifact(connection, artifact_id, payload)
+        created = row is not None
         if row is None:
+            await connection.fetchval(
+                "SELECT id FROM market_plugins WHERE id=$1 FOR UPDATE",
+                payload["plugin_id"],
+            )
             row = await self._submission_duplicate(connection, payload, submission_generation)
             check_review_reuse(row, payload)
-        elif submission_generation is not None:
+            plugin_status = await connection.fetchval(
+                "SELECT status FROM market_plugins WHERE id=$1", payload["plugin_id"]
+            )
+            if (
+                str(row["id"]) != artifact_id
+                and submission_generation is not None
+                and row["review_status"] == ReviewStatus.WITHDRAWN.value
+                and plugin_status == "listed"
+            ):
+                shared_payload = dict(payload)
+                shared_payload.update(
+                    archive_root_id=row["archive_root_id"] or row["id"],
+                    archive_sha256=row["archive_sha256"],
+                    quarantine_key=row["quarantine_key"],
+                    size_bytes=row["size_bytes"],
+                )
+                row = await self._insert_artifact(connection, artifact_id, shared_payload)
+                created = row is not None
+                if row is None:
+                    row = await self._submission_duplicate(
+                        connection, payload, submission_generation
+                    )
+                    check_review_reuse(row, payload)
+        if created and submission_generation is not None:
             artifact = await self._load_artifact(connection, artifact_id, lock=True)
             assert artifact is not None
             job = initial_job(artifact, submission_generation)
@@ -2007,6 +2047,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
     async def complete_review_run(
         self, run_id: str, payload: Mapping[str, Any]
     ) -> dict[str, Any] | None:
+        withdrawal_codes = list(_WITHDRAWAL_ERROR_CODES)
         row = await self._pool().fetchrow(
             """
             UPDATE review_runs
@@ -2027,6 +2068,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                    completed_at = now()
              WHERE id = $1
                AND error_code NOT IN ('manual_review_completed', 'author_rereview')
+               AND NOT (status = 'cancelled' AND error_code = ANY($14::text[]))
          RETURNING *
             """,
             run_id,
@@ -2042,7 +2084,15 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
             payload.get("worker_id", ""),
             payload.get("input_sha256", ""),
             payload.get("ruleset_version", ""),
+            withdrawal_codes,
         )
+        if row is None:
+            row = await self._pool().fetchrow(
+                """SELECT * FROM review_runs
+                    WHERE id = $1 AND status = 'cancelled' AND error_code = ANY($2::text[])""",
+                run_id,
+                withdrawal_codes,
+            )
         return _record(row) if row else None
 
     async def list_review_runs(
@@ -2743,7 +2793,8 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                         reviewer=reviewer,
                         idempotency_key=idempotency_key,
                         audit_action="manual_approve",
-                        metadata={"withdrawn_reason": "cdn_disabled_or_changed"},
+                        cancel_code=CdnPublicationError.code,
+                        cancel_message=CDN_WITHDRAWAL_MESSAGE,
                     )
                     if withdrawn is None:
                         return None
@@ -3852,6 +3903,8 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
         artifact_id: str,
         *,
         reason: str,
+        cancel_code: str = "plugin_unlisted",
+        cancel_message: str = "插件已下架",
         reviewer: Mapping[str, Any] | None = None,
         idempotency_key: str | None = None,
         audit_action: str | None = None,
@@ -3891,7 +3944,7 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
                 "input_run_ids": [],
                 "input_fingerprints": [],
                 "coverage_sha256": "",
-                "metadata": dict(metadata or {}),
+                "metadata": {**(metadata or {}), "withdrawn_reason": cancel_code},
                 "idempotency_key": idempotency_key,
                 "created_at": now,
             }
@@ -3912,8 +3965,8 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
                     status=JobStatus.CANCELLED.value,
                     lease_owner=None,
                     lease_expires_at=None,
-                    last_error_code="plugin_unlisted",
-                    last_error="插件已下架",
+                    last_error_code=cancel_code,
+                    last_error=cancel_message,
                     completed_at=now,
                     updated_at=now,
                 )
@@ -3924,8 +3977,8 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
             }:
                 run.update(
                     status=ReviewRunStatus.CANCELLED.value,
-                    error_code="plugin_unlisted",
-                    summary="插件已下架，取消审查",
+                    error_code=cancel_code,
+                    summary=cancel_message,
                     completed_at=now,
                 )
         for dispatch in self.dispatches.values():
@@ -3935,8 +3988,8 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
             }:
                 dispatch.update(
                     status=RuntimeDispatchStatus.CANCELLED.value,
-                    error_code="plugin_unlisted",
-                    error_message="插件已下架",
+                    error_code=cancel_code,
+                    error_message=cancel_message,
                     lease_owner=None,
                     lease_expires_at=None,
                     completed_at=now,
@@ -3951,7 +4004,7 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
                     request_state="cancelled",
                     phase="cancelled",
                     terminal_status="cancelled",
-                    terminal_reason="plugin_unlisted",
+                    terminal_reason=cancel_code,
                     finished_at=now_dt,
                     next_reconcile_at=None,
                     updated_at=now_dt,
@@ -4111,15 +4164,34 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
                     raise PrecheckError(
                         "review_source_conflict", "此版本已送审其他 ZIP，不能自动替换"
                     )
-        for artifact in self.artifacts.values():
+        shared_payload = dict(payload)
+        matching = [
+            artifact
+            for artifact in self.artifacts.values()
             if (
                 artifact["plugin_id"] == payload["plugin_id"]
                 and artifact["archive_sha256"] == payload["archive_sha256"]
+            )
+        ]
+        for artifact in reversed(matching):
+            check_review_reuse(artifact, payload)
+            if (
+                str(artifact["id"]) != str(payload.get("id") or "")
+                and submission_generation is not None
+                and artifact["review_status"] == ReviewStatus.WITHDRAWN.value
+                and (self._plugin(str(payload["plugin_id"])) or {}).get("status") == "listed"
             ):
-                check_review_reuse(artifact, payload)
-                if request is not None:
-                    request["artifact_id"] = artifact["id"]
-                return deepcopy(artifact)
+                shared_payload.update(
+                    archive_root_id=artifact.get("archive_root_id") or artifact["id"],
+                    archive_sha256=artifact["archive_sha256"],
+                    quarantine_key=artifact["quarantine_key"],
+                    size_bytes=artifact["size_bytes"],
+                )
+                break
+            if request is not None:
+                request["artifact_id"] = artifact["id"]
+            return deepcopy(artifact)
+        payload = shared_payload
         now = _utc_now()
         artifact = {
             "id": str(payload.get("id") or new_domain_id("artifact")),
@@ -4157,6 +4229,8 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
             "published_at": None,
             "revoked_at": None,
         }
+        if payload.get("archive_root_id"):
+            artifact["archive_root_id"] = payload["archive_root_id"]
         job = (
             initial_job(
                 self._with_plugin(artifact, publication_context=True), submission_generation
@@ -4501,6 +4575,8 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
         artifact = self.artifacts.get(str(payload["artifact_id"]))
         if not artifact:
             raise ValueError(ArtifactErrorCode.RUNTIME_RESULT_INVALID.value)
+        if artifact["review_status"] == ReviewStatus.WITHDRAWN.value:
+            raise ValueError("artifact_not_reviewable")
         policy_version_id = _resolved_policy_snapshot(
             artifact.get("policy_version_id"),
             payload.get("policy_version_id"),
@@ -4565,7 +4641,13 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
         run = self.runs.get(run_id)
         if not run:
             return None
-        if run.get("error_code") == "manual_review_completed":
+        error_code = run.get("error_code")
+        if error_code == "author_rereview":
+            return None
+        if error_code == "manual_review_completed" or (
+            run["status"] == ReviewRunStatus.CANCELLED.value
+            and error_code in _WITHDRAWAL_ERROR_CODES
+        ):
             return deepcopy(run)
         run.update(
             {
@@ -5147,7 +5229,8 @@ class InMemoryArtifactRepository(InMemoryManualReviewMixin, InMemoryAdvancedRevi
                     reviewer=reviewer,
                     idempotency_key=idempotency_key,
                     audit_action="manual_approve",
-                    metadata={"withdrawn_reason": "cdn_disabled_or_changed"},
+                    cancel_code=CdnPublicationError.code,
+                    cancel_message=CDN_WITHDRAWAL_MESSAGE,
                 )
                 if withdrawn is None:
                     return None

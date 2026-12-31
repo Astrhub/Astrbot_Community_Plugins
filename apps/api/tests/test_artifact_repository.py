@@ -71,6 +71,52 @@ def test_create_artifact_is_idempotent_by_plugin_and_sha256() -> None:
     assert len(repo.artifacts) == 1
 
 
+def test_resubmitting_withdrawn_archive_after_relisting_creates_new_review_batch() -> None:
+    async def scenario() -> None:
+        repo, user, plugin = make_repository()
+        repo.store.update_plugin_metadata(plugin["id"], {"cdn_enabled": True, "cdn_generation": 1})
+        original_payload = artifact_payload(plugin, user)
+        original = await repo.create_artifact(original_payload)
+        repo.store.update_plugin_status(plugin["id"], "unlisted", "admin")
+        repo.artifacts[original["id"]]["review_status"] = ReviewStatus.WITHDRAWN.value
+        repo.store.update_plugin_status(plugin["id"], "listed", "admin")
+
+        resubmitted = await repo.create_artifact(
+            {
+                **original_payload,
+                "id": "artifact-resubmitted",
+                "quarantine_key": "quarantine/resubmitted.zip",
+            },
+            submission_generation=1,
+        )
+        assert repo.artifacts[original["id"]]["review_status"] == ReviewStatus.WITHDRAWN.value
+        assert resubmitted["review_status"] == ReviewStatus.QUARANTINED.value
+        assert resubmitted["archive_sha256"] == original["archive_sha256"]
+        assert resubmitted["archive_root_id"] == original["id"]
+        assert resubmitted["quarantine_key"] == original["quarantine_key"]
+        jobs = await repo.list_artifact_jobs(resubmitted["id"])
+        assert len(jobs) == 1
+        assert (jobs[0]["type"], jobs[0]["status"]) == ("precheck", JobStatus.QUEUED.value)
+        assert [job["artifact_id"] for job in repo.jobs.values()] == [resubmitted["id"]]
+
+        terminal_payload = artifact_payload(plugin, user, "b")
+        terminal = await repo.create_artifact(terminal_payload)
+        repo.artifacts[terminal["id"]]["review_status"] = ReviewStatus.REJECTED.value
+        repeated = await repo.create_artifact(
+            {
+                **terminal_payload,
+                "id": "artifact-rejected-repeat",
+                "quarantine_key": "quarantine/rejected-repeat.zip",
+            },
+            submission_generation=1,
+        )
+        assert repeated["id"] == terminal["id"]
+        assert len(repo.artifacts) == 3
+        assert len(repo.jobs) == 1
+
+    asyncio.run(scenario())
+
+
 def test_concurrent_decisions_create_only_one_terminal_decision() -> None:
     repo, user, plugin = make_repository()
 
@@ -289,6 +335,27 @@ def test_revoke_request_atomically_hides_release_and_supports_retry() -> None:
     assert len([item for item in repo.decisions.values() if item["action"] == "revoke"]) == 2
 
 
+def test_runtime_cancellation_without_withdrawal_allows_final_result() -> None:
+    async def scenario() -> None:
+        repo, user, plugin = make_repository()
+        artifact = await repo.create_artifact(artifact_payload(plugin, user))
+        run = await repo.create_review_run(
+            {
+                "artifact_id": artifact["id"],
+                "type": "runtime",
+                "status": "cancelled",
+                "error_code": "runtime_cancelled",
+            }
+        )
+        result = await repo.complete_review_run(
+            run["id"], {"status": "failed", "error_code": "runtime_cancelled"}
+        )
+        assert result is not None and result["status"] == "failed"
+        assert repo.runs[run["id"]] == result
+
+    asyncio.run(scenario())
+
+
 def test_unlist_plugin_closes_all_active_work_and_ignores_late_callback() -> None:
     async def scenario() -> None:
         repo, user, plugin = make_repository()
@@ -467,7 +534,16 @@ def test_unlist_plugin_closes_all_active_work_and_ignores_late_callback() -> Non
             assert artifact_jobs and all(
                 job["status"] == JobStatus.CANCELLED.value for job in artifact_jobs
             )
-        assert repo.runs[run["id"]]["status"] == ReviewRunStatus.CANCELLED.value
+        (cancelled,) = await repo.list_review_runs(active_ids[0])
+        assert cancelled["status"] == ReviewRunStatus.CANCELLED.value
+        assert cancelled["error_code"] == "plugin_unlisted"
+        late_run = await repo.complete_review_run(
+            run["id"], {"status": "succeeded", "summary": "迟到的审查结果"}
+        )
+        assert late_run == cancelled
+        with pytest.raises(ValueError, match="artifact_not_reviewable"):
+            await repo.create_review_run({"artifact_id": active_ids[0], "type": "static"})
+        assert await repo.list_review_runs(active_ids[0]) == [cancelled]
         assert repo.dispatches[dispatch["id"]]["status"] == RuntimeDispatchStatus.CANCELLED.value
         closed = await repo.get_external_review_request(request["request_id"])
         assert closed is not None

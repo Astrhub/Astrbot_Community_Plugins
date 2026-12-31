@@ -18,8 +18,10 @@ from app.artifacts.history import ReviewHistoryService
 from app.artifacts.models import ArtifactErrorCode, PublicationStatus, ReviewStatus
 from app.artifacts.policy_service import ReviewPolicyService, ReviewPolicyServiceError
 from app.artifacts.repository import PgArtifactRepository
+from app.artifacts.review_source import ReviewSource
 from app.artifacts.storage import LocalArtifactStorage, build_content_key
 from app.config import load_settings
+from app.cdn import CdnSubscriptions
 from app.store import PgRedisMarketStore
 from app.object_storage.manager import StorageManager
 from app.object_storage.models import (
@@ -294,10 +296,13 @@ async def run_postgres_unlist_closeout_scenario(url: str) -> None:
             ("stable-revoke-job", "revoke", "queued", None),
             ("stable-cleanup-job", "cleanup_orphan", "running", "cleanup-worker"),
         }
-        run = await connection.fetchrow(
-            "SELECT status, error_code FROM review_runs WHERE id='run-unlist'"
+        (cancelled,) = await repository.list_review_runs(active_ids[0])
+        assert (cancelled["status"], cancelled["error_code"]) == ("cancelled", "plugin_unlisted")
+        late_run = await repository.complete_review_run(
+            "run-unlist", {"status": "succeeded", "summary": "迟到的审查结果"}
         )
-        assert run and (run["status"], run["error_code"]) == ("cancelled", "plugin_unlisted")
+        assert late_run == cancelled
+        assert await repository.list_review_runs(active_ids[0]) == [cancelled]
         dispatch = await connection.fetchrow(
             "SELECT status, error_code, lease_owner FROM runtime_dispatches WHERE id='dispatch-unlist'"
         )
@@ -382,6 +387,203 @@ async def run_postgres_unlist_closeout_scenario(url: str) -> None:
             preserved["review_status"],
             preserved["publication_status"],
         ) == ("approved", "published")
+    finally:
+        await transaction.rollback()
+        await connection.close()
+
+
+def test_postgres_relisting_same_version_requeues_only_plugin_unlisted_cdn_review() -> None:
+    asyncio.run(run_postgres_relisting_same_version_scenario(database_url()))
+
+
+async def run_postgres_relisting_same_version_scenario(url: str) -> None:
+    connection, transaction = await begin_test_transaction(url)
+    try:
+        await seed_market(connection)
+        await connection.execute(
+            """UPDATE market_plugins
+                  SET status='listed', repo_version='v1.0.0',
+                      metadata='{"cdn_enabled":true,"cdn_generation":1}'::jsonb
+                WHERE id='plugin-1'"""
+        )
+        source_target = {
+            "repo": "https://github.com/alice/astrbot_plugin_advanced",
+            "kind": "default_branch",
+            "ref": "main",
+            "commit_sha": "a" * 40,
+            "repo_external_id": "repo-1",
+        }
+        await connection.execute(
+            """INSERT INTO plugin_cdn_subscriptions (
+                    plugin_id, "authorization", generation, requested_version, state
+                ) VALUES ('plugin-1', '{}'::jsonb, 1, '1.0.0', 'queued')"""
+        )
+        await connection.execute(
+            """INSERT INTO plugin_cdn_review_requests (
+                    plugin_id, generation, requested_version, observed_version,
+                    source_target, state, last_error_code, available_at
+                ) VALUES
+                    ('plugin-1', 1, '1.0.0', 'v1.0.0', $1::jsonb, 'queued', '', now()),
+                    ('plugin-1', 1, '2.0.0', 'v2.0.0', $1::jsonb, 'blocked',
+                     'review_source_conflict', now()),
+                    ('plugin-1', 1, '3.0.0', 'v3.0.0', $1::jsonb, 'blocked',
+                     'archive_too_large', now())""",
+            source_target,
+        )
+
+        store = PgRedisMarketStore("postgresql://unused", "redis://unused", 60)
+        setattr(store, "pool", SingleConnectionPool(connection))
+        repository = PgArtifactRepository(store)
+        subscriptions = CdnSubscriptions(store, repository=repository)
+        await repository.unlist_plugin("plugin-1", "reviewer-1", "测试下架")
+        blocked = await connection.fetchrow(
+            """SELECT state, last_error_code
+                 FROM plugin_cdn_review_requests
+                WHERE plugin_id='plugin-1' AND requested_version='1.0.0'"""
+        )
+        assert blocked and (blocked["state"], blocked["last_error_code"]) == (
+            "blocked",
+            "plugin_unlisted",
+        )
+
+        await connection.execute("UPDATE market_plugins SET status='listed' WHERE id='plugin-1'")
+        source = ReviewSource(
+            "https://github.com/alice/astrbot_plugin_advanced",
+            "default_branch",
+            "main",
+            "b" * 40,
+            repo_external_id="repo-1",
+        )
+        for requested_version, error_code in (
+            ("2.0.0", "review_source_conflict"),
+            ("3.0.0", "archive_too_large"),
+        ):
+            await connection.execute(
+                "UPDATE market_plugins SET repo_version=$2 WHERE id=$1",
+                "plugin-1",
+                f"v{requested_version}",
+            )
+            candidate = await store.get_plugin("plugin-1")
+            assert candidate is not None
+            await subscriptions.queue_version(candidate, source)
+            still_blocked = await connection.fetchrow(
+                """SELECT state, last_error_code
+                     FROM plugin_cdn_review_requests
+                    WHERE plugin_id='plugin-1' AND requested_version=$1""",
+                requested_version,
+            )
+            assert still_blocked and (
+                still_blocked["state"],
+                still_blocked["last_error_code"],
+            ) == ("blocked", error_code)
+
+        await connection.execute(
+            "UPDATE market_plugins SET repo_version='v1.0.0' WHERE id='plugin-1'"
+        )
+        relisted = await store.get_plugin("plugin-1")
+        assert relisted is not None
+        await subscriptions.queue_version(relisted, source)
+
+        recovered = await connection.fetchrow(
+            """SELECT generation, requested_version, state, last_error_code,
+                       lease_id, lease_until
+                 FROM plugin_cdn_review_requests
+                WHERE plugin_id='plugin-1' AND requested_version='1.0.0'"""
+        )
+        assert recovered and (
+            recovered["generation"],
+            recovered["requested_version"],
+            recovered["state"],
+            recovered["last_error_code"],
+            recovered["lease_id"],
+            recovered["lease_until"],
+        ) == (1, "1.0.0", "queued", "", "", None)
+        claims = await subscriptions.claim(10)
+        assert len(claims) == 1 and claims[0]["requested_version"] == "1.0.0"
+        unchanged = await connection.fetch(
+            """SELECT requested_version, state, last_error_code
+                 FROM plugin_cdn_review_requests
+                WHERE plugin_id='plugin-1' AND requested_version IN ('2.0.0', '3.0.0')
+                ORDER BY requested_version"""
+        )
+        assert [
+            (row["requested_version"], row["state"], row["last_error_code"]) for row in unchanged
+        ] == [
+            ("2.0.0", "blocked", "review_source_conflict"),
+            ("3.0.0", "blocked", "archive_too_large"),
+        ]
+    finally:
+        await transaction.rollback()
+        await connection.close()
+
+
+def test_postgres_resubmits_same_withdrawn_archive_after_relisting() -> None:
+    asyncio.run(run_postgres_resubmits_same_withdrawn_archive_scenario(database_url()))
+
+
+async def run_postgres_resubmits_same_withdrawn_archive_scenario(url: str) -> None:
+    connection, transaction = await begin_test_transaction(url)
+    try:
+        await seed_market(connection)
+        await connection.execute(
+            """UPDATE market_plugins
+                  SET status='listed',
+                      metadata='{"cdn_enabled":true,"cdn_generation":1,"cdn_whitelist":false}'::jsonb
+                WHERE id='plugin-1'"""
+        )
+        store = PgRedisMarketStore("postgresql://unused", "redis://unused", 60)
+        setattr(store, "pool", SingleConnectionPool(connection))
+        repository = PgArtifactRepository(store)
+        original_payload = artifact_payload("a")
+        original_payload["id"] = "artifact-old-archive"
+        original = await repository.create_artifact(original_payload, submission_generation=1)
+
+        await repository.unlist_plugin("plugin-1", "reviewer-1", "下架后重新审查")
+        withdrawn = await repository.get_artifact(original["id"])
+        assert withdrawn is not None and withdrawn["review_status"] == ReviewStatus.WITHDRAWN.value
+
+        await connection.execute("UPDATE market_plugins SET status='listed' WHERE id='plugin-1'")
+        resubmission_payload = {
+            **original_payload,
+            "id": "artifact-new-archive",
+            "quarantine_key": "artifacts/artifact-new-archive/source.zip",
+        }
+        resubmitted = await repository.create_artifact(
+            resubmission_payload, submission_generation=1
+        )
+        assert resubmitted["id"] != original["id"]
+        assert resubmitted["review_status"] == ReviewStatus.QUARANTINED.value
+        assert resubmitted["archive_sha256"] == original["archive_sha256"]
+        assert resubmitted["archive_root_id"] == original["id"]
+        assert resubmitted["quarantine_key"] == original["quarantine_key"]
+        (precheck,) = await repository.list_artifact_jobs(resubmitted["id"])
+        assert (precheck["type"], precheck["status"]) == ("precheck", "queued")
+
+        still_withdrawn = await repository.get_artifact(original["id"])
+        assert still_withdrawn is not None
+        assert still_withdrawn["review_status"] == ReviewStatus.WITHDRAWN.value
+
+        terminal_payload = artifact_payload("b")
+        terminal_payload["id"] = "artifact-terminal"
+        terminal = await repository.create_artifact(terminal_payload)
+        await connection.execute(
+            "UPDATE plugin_artifacts SET review_status='rejected' WHERE id=$1", terminal["id"]
+        )
+        repeated = await repository.create_artifact(
+            {
+                **terminal_payload,
+                "id": "artifact-terminal-repeated",
+                "quarantine_key": "artifacts/artifact-terminal-repeated/source.zip",
+            },
+            submission_generation=1,
+        )
+        assert repeated["id"] == terminal["id"]
+        assert (
+            await connection.fetchval(
+                "SELECT count(*) FROM plugin_artifacts WHERE plugin_id='plugin-1'"
+            )
+            == 3
+        )
     finally:
         await transaction.rollback()
         await connection.close()

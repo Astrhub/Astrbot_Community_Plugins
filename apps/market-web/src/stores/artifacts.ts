@@ -588,7 +588,7 @@ export const useArtifactStore = defineStore("artifacts", () => {
     artifact: PluginArtifact,
     action: "comment" | "manual_approve" | "retry_review",
     reason: string,
-  ): Promise<void> {
+  ): Promise<PluginArtifact> {
     const key = JSON.stringify([artifact.id, artifact.archive_sha256, action, reason]);
     if (!actionKeys.has(key)) actionKeys.set(key, generateIdempotencyUuid());
     deciding.value = true;
@@ -616,7 +616,7 @@ export const useArtifactStore = defineStore("artifacts", () => {
           }),
         },
       );
-      parseReceipt(response, parseArtifactEnvelope);
+      return parseReceipt(response, parseArtifactEnvelope);
     } finally {
       deciding.value = false;
     }

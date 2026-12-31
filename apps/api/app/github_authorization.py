@@ -1201,7 +1201,7 @@ async def verify_publication_access(
             None,
         )
 
-    if not cdn_enabled(plugin):
+    if artifact_has_cdn_binding(artifact) and not cdn_enabled(plugin):
         raise auth_error(409, "cdn_disabled_or_changed", "该插件已关闭 CDN")
 
     try:

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Protocol
 import asyncpg
 from asyncpg.pool import PoolConnectionProxy
 
+from ..cdn import CdnPublicationError
 from ..github_app_recheck import store_call
 from .archive import PRECHECK_RULESET_VERSION
 from .models import (
@@ -63,6 +64,7 @@ def _as_mapping(value: object) -> Mapping[str, object]:
     return value
 
 
+CDN_WITHDRAWAL_MESSAGE = "CDN 已关闭或授权已变化"
 REVIEWABLE = frozenset(
     {
         ReviewStatus.SCANNING.value,
@@ -314,10 +316,9 @@ class PgManualReviewMixin:
                         reviewer=actor,
                         idempotency_key=idempotency_key,
                         audit_action="manual_approve",
-                        metadata={
-                            "request_sha256": digest,
-                            "withdrawn_reason": "cdn_disabled_or_changed",
-                        },
+                        cancel_code=CdnPublicationError.code,
+                        cancel_message=CDN_WITHDRAWAL_MESSAGE,
+                        metadata={"request_sha256": digest},
                     )
                     if withdrawn is None:
                         raise ValueError("artifact_not_found")
@@ -569,10 +570,9 @@ class InMemoryManualReviewMixin:
                     reviewer=actor,
                     idempotency_key=idempotency_key,
                     audit_action="manual_approve",
-                    metadata={
-                        "request_sha256": digest,
-                        "withdrawn_reason": "cdn_disabled_or_changed",
-                    },
+                    cancel_code=CdnPublicationError.code,
+                    cancel_message=CDN_WITHDRAWAL_MESSAGE,
+                    metadata={"request_sha256": digest},
                 )
                 if withdrawn is None:
                     raise ValueError("artifact_not_found")

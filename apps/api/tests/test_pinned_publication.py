@@ -338,9 +338,24 @@ def test_review_snapshot_conflicts_leave_no_approval_or_publish_job(tmp_path: Pa
                     {"review_snapshot": {**original, field: value}},
                 )
                 if field == "cdn_generation":
+                    pending_run = await repo.create_review_run(
+                        {"artifact_id": item["id"], "type": "runtime", "status": "running"}
+                    )
                     await approve(repo, item, "manual")
                     current = await repo.get_artifact(item["id"])
                     assert current["review_status"] == "withdrawn"
+                    runs = await repo.list_review_runs(item["id"])
+                    cancelled = next(r for r in runs if r["id"] == pending_run["id"])
+                    assert (cancelled["status"], cancelled["error_code"]) == ("cancelled", code)
+                    late_run = await repo.complete_review_run(
+                        pending_run["id"], {"status": "succeeded", "summary": "迟到的审查结果"}
+                    )
+                    assert late_run == cancelled
+                    assert cancelled in await repo.list_review_runs(item["id"])
+                    with pytest.raises(ValueError, match="artifact_not_reviewable"):
+                        await repo.create_review_run({"artifact_id": item["id"], "type": "static"})
+                    (decision,) = await repo.list_review_decisions(item["id"])
+                    assert decision["metadata"]["withdrawn_reason"] == code
                 else:
                     with pytest.raises(ValueError) as failure:
                         await approve(repo, item, "manual")
