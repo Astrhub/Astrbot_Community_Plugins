@@ -471,6 +471,12 @@ class CdnSubscriptions:
                VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (plugin_id,generation,requested_version)
               DO UPDATE SET source_target=EXCLUDED.source_target, state='queued',
                             observed_version=EXCLUDED.observed_version, observed_at=now(), available_at=now(),
+                            artifact_id=CASE
+                                WHEN plugin_cdn_review_requests.state='blocked'
+                                     AND plugin_cdn_review_requests.last_error_code='plugin_unlisted'
+                                THEN NULL
+                                ELSE plugin_cdn_review_requests.artifact_id
+                            END,
                             lease_id='', lease_until=NULL, last_error_code=''
               WHERE EXCLUDED.state='queued' AND (
                     plugin_cdn_review_requests.state='awaiting_observation'
@@ -531,9 +537,11 @@ class CdnSubscriptions:
                 "last_error_code": "",
             },
         )
+        was_plugin_unlisted_blocked = (
+            row["state"] == "blocked" and row.get("last_error_code") == "plugin_unlisted"
+        )
         if source_target and (
-            row["state"] == "awaiting_observation"
-            or (row["state"] == "blocked" and row.get("last_error_code") == "plugin_unlisted")
+            row["state"] == "awaiting_observation" or was_plugin_unlisted_blocked
         ):
             now = datetime.now(UTC)
             row.update(
@@ -545,9 +553,11 @@ class CdnSubscriptions:
                 lease_id="",
                 lease_until=None,
                 last_error_code="",
+                artifact_id=None if was_plugin_unlisted_blocked else row["artifact_id"],
             )
         sub.update(
             requested_version=key[2],
+            artifact_id=row["artifact_id"],
             state="queued" if row["state"] == "awaiting_observation" else row["state"],
             last_error_code=row["last_error_code"],
         )

@@ -94,6 +94,17 @@ _UNLISTABLE_REVIEW_STATUSES = (
 )
 _WITHDRAWAL_ERROR_CODES = ("plugin_unlisted", CdnPublicationError.code)
 
+_UNLIST_MAX_ATTEMPTS = 3
+
+
+class _UnlistRetryRequired(Exception):
+    def __init__(self, plugin_id: str, artifact_ids: Sequence[str]) -> None:
+        self.artifact_ids = tuple(artifact_ids)
+        super().__init__(
+            f"late artifacts require an unlist retry plugin_id={plugin_id} "
+            f"artifact_ids={','.join(self.artifact_ids)}"
+        )
+
 
 _QUEUE_FILTER_SQL = f"""
     ($1::text = 'all' OR a.review_status = $1 OR (
@@ -1052,7 +1063,7 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
             return None
         return await self._load_artifact(connection, artifact_id) or _record(updated)
 
-    async def unlist_plugin(
+    async def _unlist_plugin_once(
         self, plugin_id: str, by_user_id: str, reason: str
     ) -> dict[str, Any] | None:
         async with self._pool().acquire() as connection:
@@ -1105,18 +1116,19 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                           WHERE plugin_id=$1
                             AND review_status = ANY($2::text[])
                             AND publication_status <> 'published'
-                          ORDER BY id
-                          FOR UPDATE""",
+                          ORDER BY id""",
                     plugin_id,
                     list(_UNLISTABLE_REVIEW_STATUSES),
                 )
                 artifact_ids = [str(row["id"]) for row in artifact_rows]
-                seen_artifact_ids = set(artifact_ids)
-                for artifact_row in late_artifact_rows:
-                    artifact_id = str(artifact_row["id"])
-                    if artifact_id not in seen_artifact_ids:
-                        artifact_ids.append(artifact_id)
-                        seen_artifact_ids.add(artifact_id)
+                late_artifact_ids = [str(row["id"]) for row in late_artifact_rows]
+                unexpected_artifact_ids = [
+                    artifact_id
+                    for artifact_id in late_artifact_ids
+                    if artifact_id not in artifact_ids
+                ]
+                if unexpected_artifact_ids:
+                    raise _UnlistRetryRequired(plugin_id, unexpected_artifact_ids)
                 for artifact_id in artifact_ids:
                     await self._withdraw_artifact_in_connection(
                         connection,
@@ -1144,6 +1156,24 @@ class PgArtifactRepository(PgManualReviewMixin, PgAdvancedReviewRepositoryMixin)
                     plugin_id,
                 )
         return self.store._plugin_from_record(plugin)
+
+    async def unlist_plugin(
+        self, plugin_id: str, by_user_id: str, reason: str
+    ) -> dict[str, Any] | None:
+        for attempt in range(1, _UNLIST_MAX_ATTEMPTS + 1):
+            try:
+                return await self._unlist_plugin_once(plugin_id, by_user_id, reason)
+            except _UnlistRetryRequired as exc:
+                if attempt == _UNLIST_MAX_ATTEMPTS:
+                    late_artifact_ids = ",".join(exc.artifact_ids)
+                    raise RuntimeError(
+                        "unlist_plugin retry exhausted "
+                        f"plugin_id={plugin_id} attempts={_UNLIST_MAX_ATTEMPTS} "
+                        f"late_artifact_ids={late_artifact_ids}"
+                    ) from exc
+        raise RuntimeError(
+            f"unlist_plugin retry loop ended plugin_id={plugin_id} attempts={_UNLIST_MAX_ATTEMPTS}"
+        )
 
     def rebind_store(self, store: Any) -> None:
         self.store = store

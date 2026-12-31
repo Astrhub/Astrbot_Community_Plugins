@@ -978,7 +978,10 @@ class ArtifactService:
                 submission_generation=cdn_generation(plugin),
                 review_claim=review_claim,
             )
-            if str(artifact["id"]) != artifact_id:
+            if (
+                str(artifact["id"]) != artifact_id
+                or artifact.get("quarantine_key") != quarantine_key
+            ):
                 existing_normalized = str(artifact.get("normalized_version") or "")
                 if github_release and existing_normalized:
                     validate_release_version(

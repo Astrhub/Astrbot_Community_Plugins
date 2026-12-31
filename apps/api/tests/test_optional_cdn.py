@@ -867,6 +867,21 @@ def test_relisting_same_version_requeues_only_plugin_unlisted_cdn_review(market)
         assert queued is not None
         generation = queued["generation"]
         version = queued["requested_version"]
+        repository = app.state.artifact_runtime.repository
+        withdrawn_artifact = await repository.create_artifact(
+            {
+                "id": "cdn-withdrawn-artifact",
+                "plugin_id": plugin["id"],
+                "source_type": "upload",
+                "source_repo": plugin["repo"],
+                "archive_sha256": "a" * 64,
+                "size_bytes": 1,
+                "quarantine_key": "quarantine/cdn-withdrawn.zip",
+                "submitted_by": plugin["owner_user_id"],
+            }
+        )
+        subscriptions.requests[subscriptions.key(queued)]["artifact_id"] = withdrawn_artifact["id"]
+        subscriptions.rows[plugin["id"]]["artifact_id"] = withdrawn_artifact["id"]
         for requested_version, error_code in (
             ("2.0.0", "review_source_conflict"),
             ("3.0.0", "archive_too_large"),
@@ -892,6 +907,8 @@ def test_relisting_same_version_requeues_only_plugin_unlisted_cdn_review(market)
         blocked = await subscriptions.get(plugin["id"])
         assert blocked is not None
         assert (blocked["state"], blocked["last_error_code"]) == ("blocked", "plugin_unlisted")
+        assert blocked["artifact_id"] == withdrawn_artifact["id"]
+        assert repository.artifacts[withdrawn_artifact["id"]]["review_status"] == "withdrawn"
 
         listed = store.update_plugin_status(plugin["id"], "listed", plugin["owner_user_id"])
         assert listed is not None
@@ -929,9 +946,42 @@ def test_relisting_same_version_requeues_only_plugin_unlisted_cdn_review(market)
             recovered["state"],
             recovered["last_error_code"],
         ) == (generation, version, "queued", "")
+        assert recovered["artifact_id"] is None
+        assert subscriptions.rows[plugin["id"]]["artifact_id"] is None
         claims = await subscriptions.claim(10)
-        assert len(claims) == 1 and claims[0]["requested_version"] == version
+        assert (
+            len(claims) == 1
+            and claims[0]["requested_version"] == version
+            and claims[0]["artifact_id"] is None
+        )
         assert not await subscriptions.claim(1)
+        for requested_version, state in (
+            ("4.0.0", "queued"),
+            ("5.0.0", "submitted"),
+        ):
+            subscriptions.requests[(plugin["id"], generation, requested_version)] = {
+                "plugin_id": plugin["id"],
+                "generation": generation,
+                "requested_version": requested_version,
+                "observed_version": f"v{requested_version}",
+                "observed_at": datetime.now(UTC),
+                "source_target": source.as_dict(),
+                "state": state,
+                "artifact_id": withdrawn_artifact["id"],
+                "lease_id": "",
+                "lease_until": None,
+                "available_at": datetime.now(UTC),
+                "last_error_code": "",
+            }
+            candidate = store.update_plugin_metadata(
+                plugin["id"], {"repo_version": f"v{requested_version}"}
+            )
+            assert candidate is not None
+            await subscriptions.queue_version(candidate, source)
+            ordinary = subscriptions.requests[(plugin["id"], generation, requested_version)]
+            assert ordinary["state"] == state
+            assert ordinary["artifact_id"] == withdrawn_artifact["id"]
+            assert subscriptions.rows[plugin["id"]]["artifact_id"] == (withdrawn_artifact["id"])
         for requested_version, error_code in (
             ("2.0.0", "review_source_conflict"),
             ("3.0.0", "archive_too_large"),
