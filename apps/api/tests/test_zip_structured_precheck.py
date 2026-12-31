@@ -7,11 +7,14 @@ import logging
 import stat
 import tempfile
 import zipfile
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import replace
+from typing import IO, Literal, TypeVar
 
 import httpx
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import app.main as market
@@ -39,17 +42,22 @@ PLUGIN = {"name": "astrbot_plugin_demo", "author": "Alice", "desc": "Demo", "rep
 META = "name: astrbot_plugin_demo\nauthor: Alice\ndesc: Demo\nversion: v1.2.3\n"
 GIT_META = META + f"repo: {REPO}\n"
 
+KeyT = TypeVar("KeyT", bound=str | zipfile.ZipInfo)
+ContentT = TypeVar("ContentT", bound=str | bytes)
 
-def package(entries, *, compressed=False):
+
+def package(entries: Mapping[KeyT, ContentT], *, compressed: bool = False) -> bytes:
     buf = io.BytesIO()
     method = zipfile.ZIP_DEFLATED if compressed else zipfile.ZIP_STORED
     with zipfile.ZipFile(buf, "w", method) as archive:
         for path, content in entries.items():
+            assert isinstance(path, (str, zipfile.ZipInfo))
+            assert isinstance(content, (str, bytes))
             archive.writestr(path, content)
     return buf.getvalue()
 
 
-def flat(metadata=META, **extra):
+def flat(metadata: str | bytes = META, **extra: str | bytes) -> bytes:
     return package({"metadata.yaml": metadata, "main.py": b"not Python\xff", **extra})
 
 
@@ -184,6 +192,7 @@ def test_collects_independent_archive_structure_and_field_errors(inspect_zip):
     }
     assert sum(i.code == "path_traversal" for i in report.issues) == 4
     assert all(i.severity == "error" for i in report.issues)
+    assert report.metadata is not None
     assert report.metadata["name"] == "bad"
     assert len(inspect_zip(package({f"{i}.wasm": "" for i in range(300)})).issues) == 200
 
@@ -212,10 +221,17 @@ def test_archive_limits_stop_before_reading_members(inspect_zip, monkeypatch):
 
     original = zipfile.ZipFile.open
 
-    def guarded(archive, name, mode="r", **kwargs):
+    def guarded(
+        archive: zipfile.ZipFile,
+        name: str | zipfile.ZipInfo,
+        mode: Literal["r", "w"] = "r",
+        *,
+        force_zip64: bool = False,
+    ) -> IO[bytes]:
         if mode == "r":
             forbidden()
-        return original(archive, name, mode, **kwargs)
+        result = original(archive, name, mode, force_zip64=force_zip64)
+        return result
 
     monkeypatch.setattr(zipfile.ZipFile, "open", guarded)
     for data, overrides, code in [
@@ -325,7 +341,8 @@ def test_yaml_error_locations(inspect_zip, source, detail):
 @pytest.mark.unit
 def test_yaml_extension_dates_are_json_strings(inspect_zip):
     report = inspect_zip(flat(META + "released: 2026-01-01\next: [2026-01-01T12:00:00Z]"))
-    assert report.valid and report.metadata["released"] == "2026-01-01"
+    assert report.valid and report.metadata is not None
+    assert report.metadata["released"] == "2026-01-01"
     assert report.metadata["ext"] == ["2026-01-01T12:00:00+00:00"]
 
 
@@ -370,8 +387,11 @@ def test_metadata_bytes_and_required_fields(inspect_zip):
         "author",
         "repo",
     }
+    assert report.metadata is not None
     assert report.metadata["desc"] == ""
-    assert inspect_zip(flat(META.replace("desc:", "description:"))).metadata["desc"] == "Demo"
+    description_report = inspect_zip(flat(META.replace("desc:", "description:")))
+    assert description_report.metadata is not None
+    assert description_report.metadata["desc"] == "Demo"
 
 
 @pytest.mark.unit
@@ -469,8 +489,14 @@ def make_app(tmp_path, **env):
     return market.create_app(settings=settings, store=InMemoryMarketStore())
 
 
+def _app(client: TestClient) -> FastAPI:
+    app = client.app
+    assert isinstance(app, FastAPI)
+    return app
+
+
 def login(client, name="alice", *, verified=True):
-    store = client.app.state.store
+    store = _app(client).state.store
     user = store.create_email_user(
         username=name,
         email=f"{name}@example.test",
@@ -478,7 +504,7 @@ def login(client, name="alice", *, verified=True):
         email_verified_at="2025-01-01T00:00:00Z" if verified else None,
     )
     token = store.create_session(user["id"])["token"]
-    client.cookies.set(client.app.state.settings.session_cookie_name, token)
+    client.cookies.set(_app(client).state.settings.session_cookie_name, token)
     return user
 
 
@@ -590,8 +616,8 @@ def test_chunked_precheck_stops_at_raw_body_limit(tmp_path):
 def test_revoked_memory_session_is_denied_without_mutation(tmp_path):
     with TestClient(make_app(tmp_path)) as client:
         login(client)
-        store = client.app.state.store
-        token = client.cookies[client.app.state.settings.session_cookie_name]
+        store = _app(client).state.store
+        token = client.cookies[_app(client).state.settings.session_cookie_name]
         store.state["sessions"][0]["revoked_at"] = "2025-01-01T00:00:00Z"
         before = deepcopy(store.state)
         assert store.get_user_by_session(token, read_only=True) is None
@@ -641,6 +667,7 @@ def test_precheck_no_persistence_and_cleanup(tmp_path, monkeypatch, enabled):
         assert large.headers["cache-control"] == "private, no-store"
         assert store.state == before and set(tmp_path.rglob("*")) == files
         if enabled:
+            assert runtime.repository is not None
             assert not runtime.repository.artifacts and not runtime.repository.jobs
         else:
             assert not runtime.available
@@ -787,9 +814,11 @@ def test_stage_records_diagnostics_and_only_enqueues_diff_for_valid_archives(
                 "policy_version_id": policy["id"],
             }
         )
+        artifact_for_stage = await repository.get_artifact(artifact["id"])
+        assert artifact_for_stage is not None
         context = StageContext.create(
             job={"id": "pre", "type": "precheck"},
-            artifact=await repository.get_artifact(artifact["id"]),
+            artifact=artifact_for_stage,
             policy=policy,
             repository=repository,
             storage=storage,
@@ -815,7 +844,9 @@ def test_stage_records_diagnostics_and_only_enqueues_diff_for_valid_archives(
                 "archive_wrapper_dir_detected",
             }
             assert raw["code"] == outcome.error_code
-            assert (await repository.get_artifact(artifact["id"]))["review_status"] == "rejected"
+            rejected_artifact = await repository.get_artifact(artifact["id"])
+            assert rejected_artifact is not None
+            assert rejected_artifact["review_status"] == "rejected"
             assert not repository.jobs and not repository.files
             assert [d["action"] for d in repository.decisions.values()] == ["auto_reject"]
 
@@ -840,6 +871,12 @@ def test_runtime_precheck_checks_identity_and_tag_limit(tmp_path, source_type, d
         runtime = build_artifact_runtime(settings, store)
         await runtime.start(store)
         try:
+            repository = runtime.repository
+            storage = runtime.storage
+            job_runner = runtime.job_runner
+            assert repository is not None
+            assert storage is not None
+            assert job_runner is not None
             if dynamic:
                 store.state["options"]["MAX_PLUGIN_TAGS"] = "1"
             owner = store.upsert_github_user({"id": "10", "login": "alice"})
@@ -847,11 +884,10 @@ def test_runtime_precheck_checks_identity_and_tag_limit(tmp_path, source_type, d
             plugin = store.register_plugin(
                 owner, {**PLUGIN, "hosting_mode": "zip" if zip_hosted else "git"}
             )
-            repository = runtime.repository
             policy = await _activate_compatible_policy(repository)
             metadata = META.replace("demo", "other").replace("Alice", "Bob")
             data = flat(metadata + "tags: [a, b]\n")
-            saved = await runtime.storage.put_quarantine(
+            saved = await storage.put_quarantine(
                 byte_stream(data), "artifacts/demo/source.zip", len(data)
             )
             artifact = await repository.create_artifact(
@@ -866,7 +902,7 @@ def test_runtime_precheck_checks_identity_and_tag_limit(tmp_path, source_type, d
                     "policy_version_id": policy["id"],
                 }
             )
-            await runtime.job_runner._run_review_stage(
+            await job_runner._run_review_stage(
                 {"id": "pre", "type": "precheck", "artifact_id": artifact["id"]}
             )
             (run,) = await repository.list_review_runs(artifact["id"])
