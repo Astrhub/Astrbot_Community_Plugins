@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from ..cdn import CdnPublicationError, check_publication_cdn
 from ..github_app_recheck import store_call
@@ -81,6 +81,16 @@ LOGGER = logging.getLogger(__name__)
 
 ZIP_README_MAX_BYTES = 512 * 1024
 ZIP_LOGO_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _mapping_or_empty(value: object) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+@runtime_checkable
+class _HeartbeatPruner(Protocol):
+    async def __call__(self, cutoff: datetime) -> None:
+        raise NotImplementedError
 
 
 def _read_zip_member_bounded(
@@ -174,7 +184,7 @@ def _zip_display_metadata(path: Path) -> dict[str, Any]:
             translated = parse_i18n_metadata_json(raw)
             if translated:
                 i18n[name[len(prefix) : -5]] = {"metadata": translated}
-    result = {
+    result: dict[str, Any] = {
         key: str(metadata.get(key) or "").strip()
         for key in (
             "author",
@@ -209,14 +219,15 @@ async def _prepare_zip_publication_assets(
     if str(artifact.get("hosting_mode") or "git") != "zip":
         return {}
     with tempfile.TemporaryDirectory(prefix="zip-publish-assets-") as directory:
-        archive_path = verified_archive
-        if archive_path is None:
+        if verified_archive is None:
             archive_path = Path(directory) / "source.zip"
             downloaded = await storage.download_quarantine(
                 str(artifact["quarantine_key"]), archive_path
             )
             if downloaded.sha256 != str(artifact["archive_sha256"]):
                 raise ArtifactStorageError("sha256_mismatch", "隔离包摘要与已批准的插件包不一致")
+        else:
+            archive_path = verified_archive
         readme, readme_name, logo, logo_mime = await asyncio.to_thread(
             _extract_zip_assets, archive_path
         )
@@ -225,7 +236,10 @@ async def _prepare_zip_publication_assets(
             "readme_content": readme or "",
             "readme_filename": readme_name or "",
         }
-        if logo is None or logo_mime is None:
+        if logo is None:
+            payload.update({"logo": "", "logo_object_key": "", "logo_mime": "", "logo_sha256": ""})
+            return payload
+        if logo_mime is None:
             payload.update({"logo": "", "logo_object_key": "", "logo_mime": "", "logo_sha256": ""})
             return payload
         extension = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}[logo_mime]
@@ -338,7 +352,7 @@ class ArtifactJobRunner:
 
         self._last_heartbeat_at: datetime | None = None
         self._last_heartbeat_state: tuple[int, int] | None = None
-        tool_snapshots: dict[ReviewPolicyStage, StageToolSnapshot] = {
+        tool_snapshots: Mapping[ReviewPolicyStage | str, StageToolSnapshot] = {
             ReviewPolicyStage.DIFF: StageToolSnapshot(DIFF_TOOL_VERSION),
         }
         self.review_orchestrator = review_orchestrator or ReviewOrchestrator(
@@ -385,11 +399,7 @@ class ArtifactJobRunner:
     async def close(self) -> None:
         client = self.external_review_client
         if client is not None:
-            close_fn = getattr(client, "close", None)
-            if close_fn is not None:
-                result = close_fn()
-                if hasattr(result, "__await__"):
-                    await result
+            await client.close()
 
     async def run_forever(self) -> None:
         reconcile_cadence = timedelta(seconds=max(float(self.poll_seconds), 10.0))
@@ -452,7 +462,7 @@ class ArtifactJobRunner:
             prune_heartbeats = getattr(
                 self.repository, "prune_expired_review_worker_heartbeats", None
             )
-            if callable(prune_heartbeats):
+            if isinstance(prune_heartbeats, _HeartbeatPruner):
                 try:
                     await prune_heartbeats(now - timedelta(days=7))
                 except Exception:
@@ -535,7 +545,7 @@ class ArtifactJobRunner:
             if isinstance(stage, RoutingStage):
                 stage.auto_approve_enabled = auto_approve_enabled
             if hasattr(stage, "advanced_review_enabled"):
-                stage.advanced_review_enabled = bool(enabled)
+                setattr(stage, "advanced_review_enabled", bool(enabled))
 
     def update_external_review_settings(
         self,
@@ -606,7 +616,8 @@ class ArtifactJobRunner:
                 has_inflight_reconcile = any(
                     item.get("type") == JobType.EXTERNAL_REVIEW_RECONCILE.value
                     and item.get("status") in {"queued", "running"}
-                    and str((item.get("payload") or {}).get("request_id") or "") == request_id
+                    and str(_mapping_or_empty(item.get("payload")).get("request_id") or "")
+                    == request_id
                     for item in existing_jobs
                 )
                 if has_inflight_reconcile:
@@ -861,7 +872,8 @@ class ArtifactJobRunner:
         )
 
     async def _run_external_review_dispatch(self, job: Mapping[str, Any]) -> None:
-        payload = job.get("payload") if isinstance(job.get("payload"), Mapping) else {}
+        payload = _mapping_or_empty(job.get("payload"))
+        client = self.external_review_client
         request_id = str(payload.get("request_id") or "").strip()
         if not request_id:
             raise JobExecutionError(
@@ -889,8 +901,8 @@ class ArtifactJobRunner:
         if _deadline_reached(now, deadline_at) or (
             phase in {"pending_dispatch", "queued"} and _deadline_reached(now, queue_deadline_at)
         ):
-            if self.external_review_client is not None:
-                reconciled = await self.external_review_client.reconcile_review(request_id)
+            if client is not None:
+                reconciled = await client.reconcile_review(request_id)
                 if reconciled.status == "report":
                     await self._apply_reconciled_report(request_row, reconciled, now=now)
                     latest = await self.repository.get_external_review_request(request_id)
@@ -923,7 +935,7 @@ class ArtifactJobRunner:
                 )
             return
 
-        if self.external_review_client is None:
+        if client is None:
             raise JobExecutionError(
                 "external_review_unavailable",
                 "External review client is not configured",
@@ -934,7 +946,7 @@ class ArtifactJobRunner:
             request_id, str(job["id"]), self.worker_id, settings.max_inflight
         ):
             return
-        outcome = await self.external_review_client.dispatch_review(request_row)
+        outcome = await client.dispatch_review(request_row)
         if outcome.status == "accepted":
             latest = await self.repository.get_external_review_request(request_id)
             if latest is None or str(latest.get("request_state") or "") != "active":
@@ -994,7 +1006,7 @@ class ArtifactJobRunner:
             )
 
         if outcome.status == "conflict":
-            reconciled = await self.external_review_client.reconcile_review(request_id)
+            reconciled = await client.reconcile_review(request_id)
             if reconciled.status == "report":
                 await self._apply_reconciled_report(request_row, reconciled, now=now)
                 latest = await self.repository.get_external_review_request(request_id)
@@ -1015,7 +1027,7 @@ class ArtifactJobRunner:
         if _deadline_reached(next_try_at, queue_deadline_at) or _deadline_reached(
             next_try_at, deadline_at
         ):
-            reconciled = await self.external_review_client.reconcile_review(request_id)
+            reconciled = await client.reconcile_review(request_id)
             if reconciled.status == "report":
                 await self._apply_reconciled_report(request_row, reconciled, now=now)
                 latest = await self.repository.get_external_review_request(request_id)
@@ -1049,7 +1061,8 @@ class ArtifactJobRunner:
         )
 
     async def _run_external_review_reconcile(self, job: Mapping[str, Any]) -> None:
-        payload = job.get("payload") if isinstance(job.get("payload"), Mapping) else {}
+        payload = _mapping_or_empty(job.get("payload"))
+        client = self.external_review_client
         request_id = str(payload.get("request_id") or "").strip()
         if not request_id:
             raise JobExecutionError(
@@ -1071,8 +1084,9 @@ class ArtifactJobRunner:
         settings = self.external_review_settings
         interval_seconds = settings.reconcile_interval_seconds if settings else 15
         backoff_max = settings.reconcile_backoff_max_seconds if settings else 120
-        snapshot = request_row["target_snapshot"]
-        limits = snapshot.get("time_limits", snapshot)
+        snapshot = _mapping_or_empty(request_row["target_snapshot"])
+        raw_limits = snapshot.get("time_limits")
+        limits = _mapping_or_empty(raw_limits) if isinstance(raw_limits, Mapping) else snapshot
         stale_seconds = int(limits.get("heartbeat_stale_seconds", DEFAULT_HEARTBEAT_STALE_SECONDS))
 
         phase = str(request_row.get("phase") or "pending_dispatch")
@@ -1107,7 +1121,7 @@ class ArtifactJobRunner:
         if not reconcile_due:
             return
 
-        if self.external_review_client is None:
+        if client is None:
             if queue_expired or execution_expired or total_expired:
                 timeout_phase, timeout_status, timeout_reason = _timeout_classification(
                     phase=phase,
@@ -1130,7 +1144,7 @@ class ArtifactJobRunner:
                 retryable=True,
             )
 
-        outcome = await self.external_review_client.reconcile_review(request_id)
+        outcome = await client.reconcile_review(request_id)
         if outcome.status == "report":
             try:
                 applied = await self._apply_reconciled_report(request_row, outcome, now=now)
@@ -1210,7 +1224,8 @@ class ArtifactJobRunner:
                 has_active_dispatch = any(
                     item.get("type") == JobType.EXTERNAL_REVIEW_DISPATCH.value
                     and item.get("status") in {"queued", "running"}
-                    and str((item.get("payload") or {}).get("request_id") or "") == request_id
+                    and str(_mapping_or_empty(item.get("payload")).get("request_id") or "")
+                    == request_id
                     for item in jobs
                 )
                 if not has_active_dispatch:
@@ -1320,11 +1335,12 @@ class ArtifactJobRunner:
                 "external_review_unavailable",
                 "External review settings are unavailable",
             )
+        request_record: Mapping[str, Any] = request_row if isinstance(request_row, Mapping) else {}
         await verify_reconcile_report_response(
             outcome.headers,
             outcome.raw_body,
             settings=settings,
-            expected_sender=str(request_row.get("reviewer_id") or ""),
+            expected_sender=str(request_record.get("reviewer_id") or ""),
             redis_client=self.redis_client,
             now=now,
         )
@@ -1339,17 +1355,16 @@ class ArtifactJobRunner:
                 "Reconciled report failed contract validation",
             ) from exc
 
-        source_snapshot = (
-            request_row.get("source_snapshot")
-            if isinstance(request_row.get("source_snapshot"), Mapping)
-            else {}
+        raw_source_snapshot = request_record.get("source_snapshot")
+        source_snapshot: Mapping[str, Any] = (
+            raw_source_snapshot if isinstance(raw_source_snapshot, Mapping) else {}
         )
         expected_sha = str(source_snapshot.get("archive_sha256") or "").lower()
         if (
-            report.request_id != str(request_row.get("request_id") or "")
-            or report.attempt != int(request_row.get("attempt") or 0)
-            or report.artifact_id != str(request_row.get("artifact_id") or "")
-            or report.policy_version_id != str(request_row.get("policy_version_id") or "")
+            report.request_id != str(request_record.get("request_id") or "")
+            or report.attempt != int(request_record.get("attempt") or 0)
+            or report.artifact_id != str(request_record.get("artifact_id") or "")
+            or report.policy_version_id != str(request_record.get("policy_version_id") or "")
             or (expected_sha and report.archive_sha256 != expected_sha)
         ):
             raise ExternalReviewProtocolError(
@@ -1360,6 +1375,7 @@ class ArtifactJobRunner:
 
         evidence = None
         next_attempt_payload: dict[str, Any] | None = None
+        category_minimum_confidence = 0.8
         if report.status in TERMINAL_REPORT_STATUSES:
             artifact = await self.repository.get_artifact(report.artifact_id)
             if artifact is None:
@@ -1376,13 +1392,14 @@ class ArtifactJobRunner:
                     "Bound review policy could not be loaded",
                 )
             policy = parse_review_policy(policy_row.get("policy") or {})
+            policy_category_minimum_confidence = policy.category.minimum_confidence
             artifact_files = await self.repository.list_artifact_files(report.artifact_id)
             runs = await self.repository.list_review_runs(report.artifact_id, include_shadow=True)
             selection = precheck_selection(runs, report.policy_version_id)
             try:
                 evidence = materialize_review_report(
                     report=report,
-                    request_row=request_row,
+                    request_row=request_record,
                     artifact=artifact,
                     policy=policy,
                     artifact_files=artifact_files,
@@ -1393,7 +1410,9 @@ class ArtifactJobRunner:
                     409, "external_review_conflict", str(exc)
                 ) from exc
 
-            next_attempt_payload = build_retry_request(request_row, evidence, now)
+            next_attempt_payload = build_retry_request(request_record, evidence, now)
+            if evidence is not None:
+                category_minimum_confidence = policy_category_minimum_confidence
 
         next_reconcile = now + timedelta(seconds=settings.reconcile_interval_seconds)
         applied = await self.repository.apply_external_review_report(
@@ -1405,9 +1424,7 @@ class ArtifactJobRunner:
             body_sha256=body_sha256(outcome.raw_body),
             report=report.model_dump(mode="json"),
             evidence=evidence,
-            category_minimum_confidence=(
-                policy.category.minimum_confidence if evidence is not None else 0.8
-            ),
+            category_minimum_confidence=(category_minimum_confidence),
             next_attempt_payload=next_attempt_payload,
             next_reconcile_at=next_reconcile,
             now=now,
@@ -1444,7 +1461,7 @@ class ArtifactJobRunner:
 
     async def _run_publish(self, job: Mapping[str, Any]) -> None:
         artifact = await self._artifact_for_job(job, publication=True)
-        payload = job.get("payload") or {}
+        payload = _mapping_or_empty(job.get("payload"))
         if (
             artifact["review_status"] == ReviewStatus.APPROVED.value
             and artifact["publication_status"] in {"unpublished", "publish_failed"}
@@ -1463,7 +1480,7 @@ class ArtifactJobRunner:
             raise
 
     async def _publish_package(self, job: Mapping[str, Any], artifact: Mapping[str, Any]) -> None:
-        payload = job.get("payload") or {}
+        payload = _mapping_or_empty(job.get("payload"))
         initial = payload.get("inspect_whitelist_archive") is True
         audit = artifact.get("whitelist_approval")
         if initial and job.get("idempotency_key") != f"cdn-whitelist-publish:{artifact['id']}":
@@ -1606,15 +1623,17 @@ class ArtifactJobRunner:
     ) -> None:
         artifact = {
             **artifact,
-            "suppress_email": (job.get("payload") or {}).get("suppress_email") is True,
+            "suppress_email": _mapping_or_empty(job.get("payload")).get("suppress_email") is True,
         }
-        expected_cdn_generation = int((job.get("payload") or {}).get("cdn_generation") or 0)
+        expected_cdn_generation = int(
+            _mapping_or_empty(job.get("payload")).get("cdn_generation") or 0
+        )
         if artifact["review_status"] != ReviewStatus.APPROVED.value:
             raise JobExecutionError(
                 "artifact_not_approved", "Artifact is not approved", retryable=False
             )
         current_publication = str(artifact["publication_status"])
-        payload = job.get("payload") or {}
+        payload = _mapping_or_empty(job.get("payload"))
         check_publish_payload(artifact, payload)
         if artifact.get("approval_payload") is not None:
             check_publish_payload(artifact, artifact["approval_payload"])
@@ -1668,9 +1687,10 @@ class ArtifactJobRunner:
             )
         authorization = None
         hosting_mode = str(artifact.get("hosting_mode") or "git")
-        if (artifact.get("submitted_by_snapshot") or {}).get(
-            "repository_authorization"
-        ) or hosting_mode == "zip":
+        if (
+            _mapping_or_empty(artifact.get("submitted_by_snapshot")).get("repository_authorization")
+            or hosting_mode == "zip"
+        ):
             try:
                 if self.publication_authorizer is None:
                     raise PublicationAuthorizationError(
@@ -1817,7 +1837,7 @@ class ArtifactJobRunner:
         )
 
     async def _run_cleanup_orphan(self, job: Mapping[str, Any]) -> None:
-        key = str((job.get("payload") or {}).get("published_key") or "")
+        key = str(_mapping_or_empty(job.get("payload")).get("published_key") or "")
         if not key:
             raise JobExecutionError(
                 "published_key_missing", "Cleanup job has no object key", retryable=False
@@ -1828,7 +1848,7 @@ class ArtifactJobRunner:
             raise JobExecutionError(
                 "publication_in_progress", "插件包正在发布，稍后检查孤立对象", retryable=True
             )
-        for asset_key in (job.get("payload") or {}).get("asset_keys") or []:
+        for asset_key in _mapping_or_empty(job.get("payload")).get("asset_keys") or []:
             artifact = await self._artifact_for_job(job)
             await self._cleanup_logo(artifact, str(asset_key))
 
@@ -1844,7 +1864,7 @@ class ArtifactJobRunner:
         self, job: Mapping[str, Any], *, publication: bool = False
     ) -> dict[str, Any]:
         artifact_id = str(job.get("artifact_id") or "")
-        loader = (
+        loader: Callable[[str], Awaitable[dict[str, Any] | None]] = (
             self.repository.get_publication_artifact
             if publication
             else self.repository.get_artifact
@@ -1874,7 +1894,8 @@ class ArtifactJobRunner:
         await self._status_event(
             {
                 **artifact,
-                "suppress_email": (job.get("payload") or {}).get("suppress_email") is True,
+                "suppress_email": _mapping_or_empty(job.get("payload")).get("suppress_email")
+                is True,
             },
             "artifact_publish_failed",
             f"publish-failed:{error_code}",
@@ -1939,7 +1960,7 @@ def _heartbeat_component(
     timestamp = ""
     if data_updated_at:
         isoformat = getattr(data_updated_at, "isoformat", None)
-        timestamp = isoformat() if callable(isoformat) else str(data_updated_at)
+        timestamp = str(isoformat()) if callable(isoformat) else str(data_updated_at)
         timestamp = timestamp.replace("+00:00", "Z")
     return {
         "ready": bool(ready),

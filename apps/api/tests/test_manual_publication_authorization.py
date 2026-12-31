@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import AsyncIterable, AsyncIterator
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,7 +14,12 @@ from starlette.requests import Request
 from app import main
 from app.artifacts.github_source import GithubSourceClient
 from app.artifacts.service import ArtifactService
-from app.artifacts.storage import ArtifactStorage, StoredObject
+from app.artifacts.storage import (
+    ArtifactStorage,
+    COPY_CHUNK_SIZE,
+    StoredObject,
+    StoredObjectRange,
+)
 from app.cdn import CdnSubscriptions
 from app.github_authorization import verify_publication_access
 from app.main import create_app
@@ -71,6 +77,93 @@ class _ArtifactStorageAdapter(ArtifactStorage):
             size_bytes=int(result.size_bytes),
             sha256=str(result.sha256),
         )
+
+    async def put_quarantine(
+        self,
+        stream: AsyncIterable[bytes],
+        key: str,
+        max_bytes: int,
+        expected_sha256: str = "",
+    ) -> StoredObject:
+        return await self.delegate.put_quarantine(stream, key, max_bytes, expected_sha256)
+
+    async def download_quarantine(self, key: str, destination: Path) -> StoredObject:
+        return await self.delegate.download_quarantine(key, destination)
+
+    async def stream_quarantine(
+        self,
+        key: str,
+        *,
+        expected_size_bytes: int | None = None,
+        expected_sha256: str = "",
+        chunk_size: int = COPY_CHUNK_SIZE,
+    ) -> tuple[StoredObject, AsyncIterator[bytes]]:
+        return await self.delegate.stream_quarantine(
+            key,
+            expected_size_bytes=expected_size_bytes,
+            expected_sha256=expected_sha256,
+            chunk_size=chunk_size,
+        )
+
+    async def put_text_content(self, key: str, content: bytes) -> StoredObject:
+        return await self.delegate.put_text_content(key, content)
+
+    async def stat_text_content(self, key: str) -> StoredObject | None:
+        return await self.delegate.stat_text_content(key)
+
+    async def read_text_content_range(
+        self,
+        key: str,
+        *,
+        start_byte: int,
+        max_bytes: int,
+        max_object_bytes: int,
+        expected_size_bytes: int | None = None,
+        expected_sha256: str = "",
+    ) -> StoredObjectRange:
+        return await self.delegate.read_text_content_range(
+            key,
+            start_byte=start_byte,
+            max_bytes=max_bytes,
+            max_object_bytes=max_object_bytes,
+            expected_size_bytes=expected_size_bytes,
+            expected_sha256=expected_sha256,
+        )
+
+    async def read_text_content(self, key: str, max_bytes: int, expected_sha256: str = "") -> bytes:
+        return await self.delegate.read_text_content(key, max_bytes, expected_sha256)
+
+    async def publish_verified_file(
+        self,
+        path: Path,
+        published_key: str,
+        expected_sha256: str,
+        size_bytes: int,
+        *,
+        content_type: str = "application/zip",
+    ) -> StoredObject:
+        return await self.delegate.publish_verified_file(
+            path,
+            published_key,
+            expected_sha256,
+            size_bytes,
+            content_type=content_type,
+        )
+
+    async def stat_published(self, key: str) -> StoredObject | None:
+        return await self.delegate.stat_published(key)
+
+    async def read_published(self, key: str, max_bytes: int, expected_sha256: str = "") -> bytes:
+        return await self.delegate.read_published(key, max_bytes, expected_sha256)
+
+    async def delete_quarantine(self, key: str) -> None:
+        await self.delegate.delete_quarantine(key)
+
+    async def revoke_published(self, key: str) -> None:
+        await self.delegate.revoke_published(key)
+
+    def public_url(self, key: str) -> str:
+        return self.delegate.public_url(key)
 
 
 async def manual_fixture(

@@ -21,6 +21,7 @@ class ObjectStorageDriver(Protocol):
 
     def capabilities(self) -> StorageCapabilities:
         """Report which operations this storage backend supports."""
+        raise NotImplementedError
 
     async def put_object(
         self,
@@ -36,8 +37,12 @@ class ObjectStorageDriver(Protocol):
     ) -> StoredObject:
         """Store the content under the key and return the stored object's metadata."""
 
+        raise NotImplementedError
+
     async def stat_object(self, key: str, *, namespace: str = "") -> StoredObject | None:
         """Return the object's metadata, or None if the key does not exist."""
+
+        raise NotImplementedError
 
     async def read_object(
         self,
@@ -48,6 +53,8 @@ class ObjectStorageDriver(Protocol):
         expected_sha256: str = "",
     ) -> bytes:
         """Read the object's bytes, enforcing any supplied size limit and expected digest."""
+
+        raise NotImplementedError
 
     async def read_range(
         self,
@@ -62,6 +69,8 @@ class ObjectStorageDriver(Protocol):
     ) -> ObjectRange:
         """Return a bounded byte range starting at the given offset, along with object metadata."""
 
+        raise NotImplementedError
+
     async def download_to_path(
         self,
         key: str,
@@ -70,6 +79,8 @@ class ObjectStorageDriver(Protocol):
         namespace: str = "",
     ) -> StoredObject:
         """Write the object's contents to the destination path and return its metadata."""
+
+        raise NotImplementedError
 
     async def copy_object(
         self,
@@ -85,6 +96,8 @@ class ObjectStorageDriver(Protocol):
     ) -> StoredObject:
         """Copy the object to the target namespace and key and return the copy's metadata."""
 
+        raise NotImplementedError
+
     def stream_object(
         self,
         key: str,
@@ -93,12 +106,17 @@ class ObjectStorageDriver(Protocol):
         chunk_size: int = 1024 * 1024,
     ) -> AsyncIterator[bytes]:
         """Yield the object's bytes in bounded chunks."""
+        raise NotImplementedError
 
     async def delete_object(self, key: str, *, namespace: str = "") -> None:
         """Remove the object identified by the key and namespace."""
 
+        raise NotImplementedError
+
     def public_url(self, key: str, *, namespace: str = "") -> str:
         """Build the public URL for the object in the given namespace."""
+
+        raise NotImplementedError
 
     async def list_objects(
         self,
@@ -107,3 +125,4 @@ class ObjectStorageDriver(Protocol):
         prefix: str = "",
     ) -> list[ObjectListingEntry]:
         """List entries in the namespace whose keys start with the given prefix."""
+        raise NotImplementedError
