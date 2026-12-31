@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
 
 import asyncpg
+from asyncpg.pool import PoolConnectionProxy
 
 from .github_app_store import (
     ExpectedUpdatedAt,
@@ -34,6 +36,7 @@ LIST_REPOS = """
     SELECT * FROM market_github_app_installation_repos
     WHERE installation_id = $1 AND active ORDER BY normalized_repo
 """
+ConnectionLike = asyncpg.Connection | PoolConnectionProxy
 
 
 def unpack(row: asyncpg.Record | None) -> Record | None:
@@ -46,9 +49,39 @@ def unpack(row: asyncpg.Record | None) -> Record | None:
     return result
 
 
+def _unpack_rows(rows: Iterable[asyncpg.Record]) -> list[Record]:
+    records: list[Record] = []
+    for row in rows:
+        record = unpack(row)
+        if record is not None:
+            records.append(record)
+    return records
+
+
+def _timestamp_text(value: object) -> str:
+    if not isinstance(value, str):
+        raise TypeError("Expected timestamp as a string")
+    return value
+
+
+def _optional_timestamp_text(value: object) -> str | None:
+    if value is None:
+        return None
+    return _timestamp_text(value)
+
+
+def _unique_violation_constraint_name(exc: asyncpg.UniqueViolationError) -> str:
+    return str(getattr(exc, "constraint_name", ""))
+
+
 class PostgresGithubAppStore:
+    if TYPE_CHECKING:
+
+        def _pool(self) -> asyncpg.Pool:
+            raise NotImplementedError
+
     async def _check_pg_retained_installations(
-        self, connection: asyncpg.Connection, user_id: str
+        self, connection: ConnectionLike, user_id: str
     ) -> None:
         if await connection.fetchval(
             "SELECT true FROM market_github_app_installations WHERE linked_user_id=$1 LIMIT 1",
@@ -61,7 +94,7 @@ class PostgresGithubAppStore:
     @asynccontextmanager
     async def _installation_transaction(
         self, installation_id: str
-    ) -> AsyncIterator[tuple[asyncpg.Connection, Record | None]]:
+    ) -> AsyncIterator[tuple[ConnectionLike, Record | None]]:
         async with self._pool().acquire() as connection, connection.transaction():
             # The advisory lock also serializes first claims before an installation row exists.
             await connection.execute(
@@ -76,13 +109,13 @@ class PostgresGithubAppStore:
 
     async def _pg_save_installation(
         self,
-        connection: asyncpg.Connection,
+        connection: ConnectionLike,
         installation: Record,
         repos: dict[str, Record] | None,
         removed: list[str] | None = None,
     ) -> Record:
         iid = installation["installation_id"]
-        now = datetime.fromisoformat(installation["updated_at"])
+        now = datetime.fromisoformat(_timestamp_text(installation["updated_at"]))
         if installation["status"] != "active":
             repos, removed = {}, None
         elif repos is not None:
@@ -187,7 +220,7 @@ class PostgresGithubAppStore:
             "SELECT * FROM market_github_app_installations WHERE linked_user_id=$1 ORDER BY installation_id",
             user_id,
         )
-        return [unpack(row) for row in rows]
+        return _unpack_rows(rows)
 
     async def revoke_github_app_installation(
         self,
@@ -208,7 +241,7 @@ class PostgresGithubAppStore:
                 current["status"] == "revoked" and status != "deleted"
             ):
                 return current
-            now = timestamp(current["updated_at"])
+            now = timestamp(_optional_timestamp_text(current["updated_at"]))
             return await self._pg_save_installation(
                 connection,
                 {
@@ -231,15 +264,21 @@ class PostgresGithubAppStore:
             try:
                 await self._pg_save_installation(
                     connection,
-                    {**current, "updated_at": timestamp(current["updated_at"])},
+                    {
+                        **current,
+                        "updated_at": timestamp(_optional_timestamp_text(current["updated_at"])),
+                    },
                     repository_records(iid, added),
                     removed,
                 )
             except asyncpg.UniqueViolationError as exc:
-                if exc.constraint_name != "market_github_app_installation_repos_active_repo_idx":
+                if (
+                    _unique_violation_constraint_name(exc)
+                    != "market_github_app_installation_repos_active_repo_idx"
+                ):
                     raise
                 raise ValueError("Duplicate active repository in GitHub App snapshot") from exc
-            return [unpack(row) for row in await connection.fetch(LIST_REPOS, iid)]
+            return _unpack_rows(await connection.fetch(LIST_REPOS, iid))
 
     async def replace_github_app_installation_repos(
         self, installation_id: str, repos: list[Record]
@@ -252,14 +291,14 @@ class PostgresGithubAppStore:
         return await self._pg_change_repos(installation_id, added, removed)
 
     async def list_github_app_installation_repos(self, installation_id: str) -> list[Record]:
-        return [unpack(row) for row in await self._pool().fetch(LIST_REPOS, str(installation_id))]
+        return _unpack_rows(await self._pool().fetch(LIST_REPOS, str(installation_id)))
 
     async def list_user_github_app_repos(self, user_id: str) -> list[Record]:
         rows = await self._pool().fetch(
             ACTIVE_REPOS + " AND i.linked_user_id=$1 ORDER BY r.normalized_repo, i.installation_id",
             user_id,
         )
-        return [unpack(row) for row in rows]
+        return _unpack_rows(rows)
 
     async def find_active_github_app_repo_for_user(
         self, user_id: str, normalized_repo: str
@@ -286,7 +325,7 @@ class PostgresGithubAppStore:
 
     async def _check_app_binding(
         self,
-        connection: asyncpg.Connection,
+        connection: ConnectionLike,
         iid: str,
         user_id: str,
         key: str,
