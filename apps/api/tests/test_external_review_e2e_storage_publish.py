@@ -504,9 +504,9 @@ def test_e2e_whitelist_fallback_cdn_toggle_and_orphan_quarantine_cleanup(
             assert [j["type"] for j in wl_jobs] == [JobType.PRECHECK.value]
             wl_ext_req = await h.drive_to_dispatched(wl_art["id"])
             assert wl_ext_req["request_state"] == "active"
-            assert (await h.worker_repo.get_artifact(wl_art["id"]))[
-                "publication_status"
-            ] == "unpublished"
+            wl_art_row = await h.worker_repo.get_artifact(wl_art["id"])
+            assert wl_art_row is not None
+            assert wl_art_row["publication_status"] == "unpublished"
 
             # Close wl_art external review cleanly
             await _complete_external_review_clean_pass(h, wl_art["id"])
