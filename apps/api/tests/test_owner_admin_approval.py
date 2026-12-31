@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+from anyio.from_thread import BlockingPortal
 import asyncpg
 import pytest
 from fastapi.testclient import TestClient
@@ -36,6 +37,12 @@ def _settings(tmp_path: Path) -> Any:
     )
 
 
+def _portal(client: TestClient) -> BlockingPortal:
+    portal = client.portal
+    assert portal is not None
+    return portal
+
+
 class _Harness:
     def __init__(
         self,
@@ -47,7 +54,7 @@ class _Harness:
     ) -> None:
         self.kind = kind
         self.client = client
-        self.portal = client.portal
+        self.portal = _portal(client)
         self.store = store
         self.repo = repo
         self.pool = pool
@@ -76,7 +83,9 @@ class _Harness:
         github_id = str(910000 + self.seq)
         user = self.store.upsert_github_user({"id": github_id, "login": login, "name": login})
         if role != "user":
-            user = self.store.update_user_role(user["id"], role)
+            updated = self.store.update_user_role(user["id"], role)
+            assert updated is not None
+            user = updated
         if self.pool is not None:
             self.call(
                 self.pool.execute,
@@ -116,7 +125,9 @@ class _Harness:
                 "tags": [],
             },
         )
-        plugin = self.store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.0.0"})
+        updated = self.store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.0.0"})
+        assert updated is not None
+        plugin = updated
         if self.pool is not None:
             self.call(
                 self.pool.execute,
@@ -229,13 +240,12 @@ def harness(request: pytest.FixtureRequest, tmp_path: Path) -> Any:
     store = InMemoryMarketStore()
     app = create_app(settings=_settings(tmp_path), store=store)
     with TestClient(app) as client:
-        assert client.portal is not None
         runtime = app.state.artifact_runtime
         if kind == "memory":
             yield _Harness(kind, client, store, runtime.repository, None)
             return
 
-        portal = client.portal
+        portal = _portal(client)
         with portal.wrap_async_context_manager(isolated_database()) as url:
             pool = portal.call(
                 lambda: asyncpg.create_pool(url, min_size=2, max_size=8, init=_configure_json_codec)
