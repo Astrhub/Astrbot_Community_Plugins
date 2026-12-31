@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 
@@ -21,7 +23,7 @@ from app.store import InMemoryMarketStore
 pytestmark = pytest.mark.unit
 
 
-def make_repository() -> tuple[InMemoryArtifactRepository, dict, dict]:
+def make_repository() -> tuple[InMemoryArtifactRepository, dict[str, Any], dict[str, Any]]:
     store = InMemoryMarketStore()
     user = store.upsert_github_user({"id": "100", "login": "alice", "name": "Alice"})
     plugin = store.submit_plugin(
@@ -35,11 +37,15 @@ def make_repository() -> tuple[InMemoryArtifactRepository, dict, dict]:
             "tags": [],
         },
     )
-    plugin = store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.0.0"})
+    updated_plugin = store.update_plugin_metadata(plugin["id"], {"repo_version": "v1.0.0"})
+    assert updated_plugin is not None
+    plugin = updated_plugin
     return InMemoryArtifactRepository(store), user, plugin
 
 
-def artifact_payload(plugin: dict, user: dict, digest: str = "a") -> dict:
+def artifact_payload(
+    plugin: Mapping[str, Any], user: Mapping[str, Any], digest: str = "a"
+) -> dict[str, Any]:
     return {
         "plugin_id": plugin["id"],
         "version": "v1.0.0",
@@ -318,7 +324,10 @@ def test_direct_unlisted_status_does_not_block_artifact_creation() -> None:
 def test_concurrent_decisions_create_only_one_terminal_decision() -> None:
     repo, user, plugin = make_repository()
 
-    async def scenario() -> list[object]:
+    async def scenario() -> tuple[
+        dict[str, Any] | None | BaseException,
+        dict[str, Any] | None | BaseException,
+    ]:
         artifact = await repo.create_artifact(artifact_payload(plugin, user))
         await move_to_pending_review(repo, artifact["id"])
         return await asyncio.gather(
@@ -343,8 +352,17 @@ def test_concurrent_decisions_create_only_one_terminal_decision() -> None:
 
     results = asyncio.run(scenario())
 
-    assert sum(isinstance(item, dict) for item in results) == 1
-    errors = [item for item in results if isinstance(item, ArtifactStateError)]
+    decisions: list[dict[str, Any]] = []
+    errors: list[ArtifactStateError] = []
+    for item in results:
+        if isinstance(item, ArtifactStateError):
+            errors.append(item)
+        elif isinstance(item, dict):
+            decisions.append(item)
+        else:
+            pytest.fail(f"Unexpected concurrent decision result: {item!r}")
+
+    assert len(decisions) == 1
     assert len(errors) == 1
     assert errors[0].code == "artifact_already_decided"
     assert len(repo.decisions) == 1
@@ -353,7 +371,7 @@ def test_concurrent_decisions_create_only_one_terminal_decision() -> None:
 def test_same_decision_idempotency_key_returns_existing_result() -> None:
     repo, user, plugin = make_repository()
 
-    async def scenario() -> tuple[dict | None, dict | None]:
+    async def scenario() -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         artifact = await repo.create_artifact(artifact_payload(plugin, user))
         await move_to_pending_review(repo, artifact["id"])
         kwargs = {
@@ -378,7 +396,7 @@ def test_same_decision_idempotency_key_returns_existing_result() -> None:
 def test_workers_claim_distinct_jobs_and_reclaim_expired_lease() -> None:
     repo, user, plugin = make_repository()
 
-    async def scenario() -> tuple[list[dict], list[dict], list[dict]]:
+    async def scenario() -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
         artifact = await repo.create_artifact(artifact_payload(plugin, user))
         for suffix in ("one", "two"):
             await repo.enqueue_job(
@@ -447,12 +465,16 @@ def test_legacy_package_cannot_publish_after_listing_transfer() -> None:
             {**artifact_payload(plugin, user), "tree_sha256": "b" * 64}
         )
         repo.artifacts[item["id"]].update(review_status="approved", publication_status="publishing")
-        repo.store.get_plugin(plugin["id"])["owner_user_id"] = "new-owner"
+        plugin_row = repo.store.get_plugin(plugin["id"])
+        assert plugin_row is not None
+        plugin_row["owner_user_id"] = "new-owner"
         with pytest.raises(ValueError, match="repository_authorization_changed"):
             await repo.publish_artifact(
                 item["id"], expected_artifact=item, published_key="never.zip", download_url=""
             )
-        assert not repo.store.get_plugin(plugin["id"]).get("current_artifact_id")
+        current_plugin = repo.store.get_plugin(plugin["id"])
+        assert current_plugin is not None
+        assert not current_plugin.get("current_artifact_id")
 
     asyncio.run(scenario())
 
@@ -465,18 +487,22 @@ def test_only_one_artifact_can_publish_the_same_plugin_version() -> None:
         second = await repo.create_artifact(artifact_payload(plugin, user, "b"))
         repo.artifacts[first["id"]].update(review_status="approved", tree_sha256="b" * 64)
         await repo.transition_publication_status(first["id"], PublicationStatus.PUBLISHING.value)
+        first_for_publish = await repo.get_artifact(first["id"])
+        assert first_for_publish is not None
         await repo.publish_artifact(
             first["id"],
-            expected_artifact=await repo.get_artifact(first["id"]),
+            expected_artifact=first_for_publish,
             published_key="100/demo/v1/first.zip",
             download_url="https://cdn.example.com/first.zip",
         )
         repo.artifacts[second["id"]].update(review_status="approved", tree_sha256="b" * 64)
         await repo.transition_publication_status(second["id"], PublicationStatus.PUBLISHING.value)
+        second_for_publish = await repo.get_artifact(second["id"])
+        assert second_for_publish is not None
         with pytest.raises(ValueError, match="published_version_conflict"):
             await repo.publish_artifact(
                 second["id"],
-                expected_artifact=await repo.get_artifact(second["id"]),
+                expected_artifact=second_for_publish,
                 published_key="100/demo/v1/second.zip",
                 download_url="https://cdn.example.com/second.zip",
             )
@@ -484,19 +510,22 @@ def test_only_one_artifact_can_publish_the_same_plugin_version() -> None:
     asyncio.run(scenario())
 
     current_plugin = repo.store.get_plugin(plugin["id"])
+    assert current_plugin is not None
     assert current_plugin["current_artifact_id"] in repo.artifacts
 
 
 def test_revoke_request_atomically_hides_release_and_supports_retry() -> None:
     repo, user, plugin = make_repository()
 
-    async def scenario() -> tuple[dict, dict, dict]:
+    async def scenario() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
         artifact = await repo.create_artifact(artifact_payload(plugin, user))
         repo.artifacts[artifact["id"]].update(review_status="approved", tree_sha256="b" * 64)
         await repo.transition_publication_status(artifact["id"], PublicationStatus.PUBLISHING.value)
+        artifact_for_publish = await repo.get_artifact(artifact["id"])
+        assert artifact_for_publish is not None
         await repo.publish_artifact(
             artifact["id"],
-            expected_artifact=await repo.get_artifact(artifact["id"]),
+            expected_artifact=artifact_for_publish,
             published_key="100/demo/v1/demo.zip",
             download_url="https://cdn.example.com/demo.zip",
         )
@@ -521,6 +550,9 @@ def test_revoke_request_atomically_hides_release_and_supports_retry() -> None:
             reviewer={"id": "admin", "internal_username": "admin"},
             idempotency_key="revoke-retry",
         )
+        assert first is not None
+        assert repeated is not None
+        assert retried is not None
         return first, repeated, retried
 
     first, repeated, retried = asyncio.run(scenario())
@@ -528,7 +560,9 @@ def test_revoke_request_atomically_hides_release_and_supports_retry() -> None:
     assert first["publication_status"] == PublicationStatus.REVOKING.value
     assert repeated["publication_status"] == PublicationStatus.REVOKING.value
     assert retried["publication_status"] == PublicationStatus.REVOKING.value
-    assert repo.store.get_plugin(plugin["id"])["status"] == "unlisted"
+    unlisted_plugin = repo.store.get_plugin(plugin["id"])
+    assert unlisted_plugin is not None
+    assert unlisted_plugin["status"] == "unlisted"
     assert len([job for job in repo.jobs.values() if job["type"] == "revoke"]) == 2
     assert len([item for item in repo.decisions.values() if item["action"] == "revoke"]) == 2
 
@@ -620,7 +654,7 @@ def test_unlist_plugin_closes_all_active_work_and_ignores_late_callback() -> Non
             }
         )
 
-        preserved: dict[str, dict] = {}
+        preserved: dict[str, dict[str, Any]] = {}
         for index, state in enumerate(
             (
                 ReviewStatus.CHANGES_REQUESTED.value,
