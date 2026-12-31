@@ -2,12 +2,20 @@
 
 import asyncio
 import hashlib
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any, TypeVar
+from unittest.mock import patch
 
+import asyncpg
 import pytest
 
+from app.artifacts.jobs import ArtifactJobRunner
+from app.artifacts.github_source import GithubSourceClient
 from app.artifacts.publication import retry_publish_job
+from app.artifacts.repository import PgArtifactRepository
 from app.artifacts.service import ArtifactService, ArtifactServiceError
+from app.artifacts.storage import LocalArtifactStorage, StoredObject
 from app.cdn import CdnPublicationError
 from test_artifact_whitelist_postgres import (
     REPO,
@@ -21,9 +29,24 @@ from test_git_providers import _make_plugin_zip
 pytestmark = pytest.mark.integration
 
 REVIEWER = {"id": "reviewer-1", "role": "admin"}
+T = TypeVar("T")
 
 
-async def register(db, repo, storage, worker, version, route, *, desc="Demo"):
+def _require_present(value: T | None) -> T:
+    assert value is not None
+    return value
+
+
+async def register(
+    db: asyncpg.Connection,
+    repo: PgArtifactRepository,
+    storage: LocalArtifactStorage,
+    worker: ArtifactJobRunner,
+    version: str,
+    route: str,
+    *,
+    desc: str = "Demo",
+) -> dict[str, Any]:
     await db.execute("UPDATE market_plugins SET repo_version=$1 WHERE id='plugin-1'", version)
     archive = _make_plugin_zip(repo=REPO, version=version, desc=desc)
     artifact = await queue_package(repo, storage, release_tag=version, archive=archive)
@@ -34,12 +57,15 @@ async def register(db, repo, storage, worker, version, route, *, desc="Demo"):
         )
     else:
         await drive_to_pending_review(db, worker, artifact["id"])
-        assert (await repo.get_artifact(artifact["id"]))["review_status"] == "pending_review"
+        assert (
+            _require_present(await repo.get_artifact(artifact["id"]))["review_status"]
+            == "pending_review"
+        )
     assert artifact["archive_sha256"] == hashlib.sha256(archive).hexdigest()
     return artifact
 
 
-async def approve(repo, artifact, route) -> None:
+async def approve(repo: PgArtifactRepository, artifact: Mapping[str, Any], route: str) -> None:
     if route == "manual":
         await repo.review_action(
             artifact["id"],
@@ -61,7 +87,12 @@ async def approve(repo, artifact, route) -> None:
         )
 
 
-async def ordinary_market(db, repo=None, worker=None, root: Path | None = None):
+async def ordinary_market(
+    db: asyncpg.Connection,
+    repo: PgArtifactRepository | None = None,
+    worker: ArtifactJobRunner | None = None,
+    root: Path | None = None,
+) -> None:
     await db.execute("""UPDATE market_plugins SET metadata=metadata || '{"cdn_whitelist":false}'::jsonb
                         WHERE id='plugin-1'""")
     if repo is not None and worker is not None and root is not None:
@@ -79,7 +110,7 @@ async def ordinary_market(db, repo=None, worker=None, root: Path | None = None):
     ],
 )
 def test_publish_pinned_versions(tmp_path: Path, route: str, order: str):
-    async def run():
+    async def run() -> None:
         async with whitelist_market(tmp_path) as (db, repo, storage, worker):
             if route != "whitelist":
                 await ordinary_market(db, repo, worker, tmp_path)
@@ -101,17 +132,17 @@ def test_publish_pinned_versions(tmp_path: Path, route: str, order: str):
                     item["id"],
                 )
                 assert await worker.run_once() == 1
-                result = await repo.get_artifact(item["id"])
+                result = _require_present(await repo.get_artifact(item["id"]))
                 assert (result["review_status"], result["publication_status"]) == (
                     "approved",
                     "published",
                 )
-                stored = await storage.stat_published(result["published_key"])
+                stored = _require_present(await storage.stat_published(result["published_key"]))
                 assert (
                     stored.sha256 == item["archive_sha256"]
                     and stored.size_bytes == item["size_bytes"]
                 )
-                plugin = await repo.store.get_plugin("plugin-1")
+                plugin = _require_present(await repo.store.get_plugin("plugin-1"))
                 if item == old and order != "new_first":
                     assert (plugin["current_artifact_id"], plugin["status"]) == (None, "unlisted")
                 else:
@@ -142,7 +173,7 @@ def test_publish_pinned_versions(tmp_path: Path, route: str, order: str):
 
 
 def test_publish_retry_cannot_acquire_new_cdn_consent_at_enqueue(tmp_path: Path):
-    async def run():
+    async def run() -> None:
         async with whitelist_market(tmp_path) as (db, repo, storage, worker):
             await ordinary_market(db, repo, worker, tmp_path)
             candidate = await register(db, repo, storage, worker, "v1.0.0", "manual")
@@ -153,7 +184,7 @@ def test_publish_retry_cannot_acquire_new_cdn_consent_at_enqueue(tmp_path: Path)
                 artifact_id,
             )
             job = retry_publish_job(
-                await repo.get_publication_artifact(artifact_id),
+                _require_present(await repo.get_publication_artifact(artifact_id)),
                 await repo.list_artifact_jobs(artifact_id),
                 suppress_email=False,
             )
@@ -173,7 +204,7 @@ def test_publish_retry_cannot_acquire_new_cdn_consent_at_enqueue(tmp_path: Path)
 
 
 def test_legacy_failed_unpublished_job_retries_once_with_original_consent(tmp_path: Path):
-    async def run():
+    async def run() -> None:
         async with whitelist_market(tmp_path) as (db, repo, storage, worker):
             await ordinary_market(db, repo, worker, tmp_path)
             old = await register(db, repo, storage, worker, "v1.0.0", "manual")
@@ -185,9 +216,12 @@ def test_legacy_failed_unpublished_job_retries_once_with_original_consent(tmp_pa
                 old["id"],
             )
             await db.execute("UPDATE market_plugins SET repo_version='v2.0.0' WHERE id='plugin-1'")
-            assert (await repo.get_artifact(old["id"]))["can_retry_publish"]
+            assert _require_present(await repo.get_artifact(old["id"]))["can_retry_publish"]
             retry = ArtifactService(
-                repository=repo, storage=storage, github=None, max_upload_bytes=65536
+                repository=repo,
+                storage=storage,
+                github=GithubSourceClient(),
+                max_upload_bytes=65536,
             ).retry_publish
             results = await asyncio.gather(
                 *(retry(old["id"], reviewer=REVIEWER) for _ in range(2)), return_exceptions=True
@@ -196,16 +230,17 @@ def test_legacy_failed_unpublished_job_retries_once_with_original_consent(tmp_pa
             assert [r.code for r in results if isinstance(r, ArtifactServiceError)] == [
                 "publish_not_failed"
             ]
-            assert not (await repo.get_artifact(old["id"]))["can_retry_publish"]
+            assert not _require_present(await repo.get_artifact(old["id"]))["can_retry_publish"]
             assert await worker.run_once() == 1
-            published = await repo.get_artifact(old["id"])
+            published = _require_present(await repo.get_artifact(old["id"]))
             assert (
                 published["publication_status"] == "published"
                 and published["current_artifact_id"] is None
             )
-            assert (await storage.stat_published(published["published_key"])).sha256 == old[
-                "archive_sha256"
-            ]
+            assert (
+                _require_present(await storage.stat_published(published["published_key"])).sha256
+                == old["archive_sha256"]
+            )
             assert [d["action"] for d in await repo.list_review_decisions(old["id"])] == [
                 "manual_approve",
                 "retry_publish",
@@ -225,7 +260,7 @@ def test_legacy_failed_unpublished_job_retries_once_with_original_consent(tmp_pa
     "change", ["selected_id", "source_commit", "withdrawn", "binding", "generation"]
 )
 def test_publication_rechecks_target_after_copy(tmp_path: Path, change: str):
-    async def run():
+    async def run() -> None:
         async with whitelist_market(tmp_path) as (db, repo, storage, worker):
             await ordinary_market(db, repo, worker, tmp_path)
             old = await register(db, repo, storage, worker, "v1.0.0", "manual")
@@ -235,9 +270,14 @@ def test_publication_rechecks_target_after_copy(tmp_path: Path, change: str):
             await approve(repo, old, "manual")
             copy = storage.publish_if_absent
 
-            async def copy_then_change(*args, **kwargs):
-                assert kwargs.get("expected_size_bytes") == old["size_bytes"]
-                stored = await copy(*args, **kwargs)
+            async def copy_then_change(
+                source_key: str,
+                published_key: str,
+                expected_sha256: str,
+                expected_size_bytes: int | None = None,
+            ) -> StoredObject:
+                assert expected_size_bytes == old["size_bytes"]
+                stored = await copy(source_key, published_key, expected_sha256, expected_size_bytes)
                 if change in {"selected_id", "source_commit"}:
                     await db.execute(
                         """INSERT INTO plugin_cdn_review_requests
@@ -268,9 +308,9 @@ def test_publication_rechecks_target_after_copy(tmp_path: Path, change: str):
                     )
                 return stored
 
-            storage.publish_if_absent = copy_then_change
-            assert await worker.run_once() == 1
-            current = await repo.get_artifact(old["id"])
+            with patch.object(storage, "publish_if_absent", new=copy_then_change):
+                assert await worker.run_once() == 1
+            current = _require_present(await repo.get_artifact(old["id"]))
             assert not current["published_key"] and current["current_artifact_id"] is None
             assert current["publication_status"] == "publish_failed"
             (job,) = [j for j in await repo.list_artifact_jobs(old["id"]) if j["type"] == "publish"]
@@ -291,7 +331,9 @@ def test_publication_rechecks_target_after_copy(tmp_path: Path, change: str):
             ]
             assert cleanup["status"] == "queued"
             key = cleanup["payload"]["published_key"]
-            assert (await storage.stat_published(key)).sha256 == old["archive_sha256"]
+            assert (
+                _require_present(await storage.stat_published(key)).sha256 == old["archive_sha256"]
+            )
             handled = await worker.run_once()
             assert handled == 1, await db.fetchrow(
                 "SELECT status, attempts, available_at, clock_timestamp() AS checked_at "
@@ -300,10 +342,12 @@ def test_publication_rechecks_target_after_copy(tmp_path: Path, change: str):
             )
             assert await storage.stat_published(key) is None
             if change == "selected_id":
-                storage.publish_if_absent = copy
                 await approve(repo, other, "manual")
                 assert await worker.run_once() == 1
-                assert (await repo.get_artifact(other["id"]))["current_artifact_id"] == other["id"]
+                assert (
+                    _require_present(await repo.get_artifact(other["id"]))["current_artifact_id"]
+                    == other["id"]
+                )
             if change == "generation":
                 with pytest.raises(ValueError, match="cdn_disabled_or_changed"):
                     await repo.retry_publication(old["id"], reviewer=REVIEWER, suppress_email=False)
@@ -312,7 +356,7 @@ def test_publication_rechecks_target_after_copy(tmp_path: Path, change: str):
 
 
 def test_review_snapshot_conflicts_leave_no_approval_or_publish_job(tmp_path: Path):
-    async def run():
+    async def run() -> None:
         async with whitelist_market(tmp_path) as (db, repo, storage, worker):
             await ordinary_market(db, repo, worker, tmp_path)
             item = await register(db, repo, storage, worker, "v1.0.0", "manual")
@@ -342,7 +386,7 @@ def test_review_snapshot_conflicts_leave_no_approval_or_publish_job(tmp_path: Pa
                         {"artifact_id": item["id"], "type": "runtime", "status": "running"}
                     )
                     await approve(repo, item, "manual")
-                    current = await repo.get_artifact(item["id"])
+                    current = _require_present(await repo.get_artifact(item["id"]))
                     assert current["review_status"] == "withdrawn"
                     runs = await repo.list_review_runs(item["id"])
                     cancelled = next(r for r in runs if r["id"] == pending_run["id"])
@@ -360,9 +404,10 @@ def test_review_snapshot_conflicts_leave_no_approval_or_publish_job(tmp_path: Pa
                     with pytest.raises(ValueError) as failure:
                         await approve(repo, item, "manual")
                     assert getattr(failure.value, "code", str(failure.value)) == code
-                    assert (await repo.get_artifact(item["id"]))[
-                        "review_status"
-                    ] == "pending_review"
+                    assert (
+                        _require_present(await repo.get_artifact(item["id"]))["review_status"]
+                        == "pending_review"
+                    )
                     assert not await repo.list_review_decisions(item["id"])
                 assert not any(
                     j["type"] == "publish" for j in await repo.list_artifact_jobs(item["id"])
