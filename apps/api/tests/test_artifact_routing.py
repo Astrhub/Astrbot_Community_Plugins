@@ -870,7 +870,8 @@ async def _repository_fixture(
             )
         )
     current_artifact = await repository.get_artifact(artifact["id"])
-    assert current_artifact is not None
+    if current_artifact is None:
+        raise AssertionError("artifact disappeared while building the routing fixture")
     evaluation = RoutingEvaluator().evaluate(
         artifact=current_artifact,
         policy=policy_model,
@@ -1053,7 +1054,14 @@ def test_atomic_auto_approve_rejects_hash_drift_without_partial_state() -> None:
 
 
 def test_concurrent_auto_approve_and_admin_reject_have_one_legal_winner() -> None:
-    async def scenario() -> tuple[list[Any], dict[str, Any], list[dict[str, Any]]]:
+    async def scenario() -> tuple[
+        tuple[
+            dict[str, Any] | BaseException | None,
+            dict[str, Any] | BaseException | None,
+        ],
+        dict[str, Any],
+        list[dict[str, Any]],
+    ]:
         repository, artifact, policy, evaluation = await _repository_fixture()
         results = await asyncio.gather(
             repository.auto_approve_artifact(

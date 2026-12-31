@@ -5,10 +5,11 @@ import json
 import logging
 import re
 
+from collections.abc import Awaitable
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import PurePosixPath
-from typing import Any, Literal, Mapping, Self
+from typing import Any, Literal, Mapping, Protocol, Self, runtime_checkable
 
 from packaging.version import InvalidVersion, Version
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -487,7 +488,7 @@ class RoutingPolicy(FrozenPolicyModel):
 
 
 class ReviewPolicyV1(FrozenPolicyModel):
-    schema_version: Literal[POLICY_SCHEMA_VERSION]
+    schema_version: Literal["1"]
     required_stages: tuple[ReviewPolicyStage, ...]
     runtime_targets: tuple[RuntimeTarget, ...] = ()
     metadata_runtime: MetadataRuntimePolicy | None = Field(
@@ -725,6 +726,12 @@ async def resolve_bound_review_mode(
     return configured_mode if configured_mode in {"off", "manual", "external"} else "manual"
 
 
+@runtime_checkable
+class _ReviewPolicyLoader(Protocol):
+    def __call__(self, *, limit: int, offset: int) -> Awaitable[list[dict[str, Any]]]:
+        raise NotImplementedError
+
+
 async def ensure_system_dispatch_policy(
     repository: Any,
     *,
@@ -745,7 +752,7 @@ async def ensure_system_dispatch_policy(
     }
 
     list_policies = getattr(repository, "list_review_policies", None)
-    if not callable(list_policies):
+    if not isinstance(list_policies, _ReviewPolicyLoader):
         raise ValueError("review_policy_repository_unsupported")
 
     async def find_existing() -> dict[str, Any] | None:

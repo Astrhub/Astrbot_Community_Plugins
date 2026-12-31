@@ -19,6 +19,7 @@ from ..diff import DIFF_TOOL_VERSION
 from ..metadata_runtime import ReleaseDirectory, precheck_selection, select_runtime
 from ..models import JobStatus, JobType, ReviewStatus
 from ..policy import (
+    ReviewPolicyV1,
     ensure_system_dispatch_policy,
     parse_review_policy,
     policy_is_external_compatible,
@@ -52,8 +53,9 @@ class PrecheckStage:
         self.directory = ReleaseDirectory()
 
     async def _current_review_settings(self) -> MarketReviewSettings | None:
-        if self.review_settings_loader is not None:
-            return await self.review_settings_loader()
+        loader = self.review_settings_loader
+        if loader is not None:
+            return await loader()
         return None
 
     async def execute(self, context: StageContext) -> StageOutcome:
@@ -125,7 +127,8 @@ class PrecheckStage:
                     "Quarantine artifact digest changed",
                 )
             source_type = str(context.artifact.get("source_type") or "")
-            max_tags = await self.max_plugin_tags_loader() if self.max_plugin_tags_loader else 8
+            max_tags_loader = self.max_plugin_tags_loader
+            max_tags = await max_tags_loader() if max_tags_loader is not None else 8
             precheck = await asyncio.to_thread(
                 prechecker.inspect_report,
                 archive_path,
@@ -433,7 +436,7 @@ async def _ensure_compatible_policy(
     review_mode: str = "external",
     review_mode_explicit: bool = False,
     auto_provision_policy: bool = False,
-) -> tuple[StageContext, Any] | StageOutcome:
+) -> tuple[StageContext, ReviewPolicyV1] | StageOutcome:
     artifact_id = str(context.artifact["id"])
     if context.artifact.get("policy_version_id"):
         snapshot = context.artifact
@@ -524,7 +527,12 @@ async def _ensure_diff_job_enqueued(context: StageContext) -> None:
 def _is_diff_stage_job(job: Mapping[str, Any]) -> bool:
     if job.get("type") != JobType.DIFF_GRAPH.value:
         return False
-    payload = job.get("payload") if isinstance(job.get("payload"), Mapping) else {}
+    payload_value = job.get("payload")
+    payload: Mapping[str, Any] = (
+        {str(key): value for key, value in payload_value.items()}
+        if isinstance(payload_value, Mapping)
+        else {}
+    )
     stage = str(payload.get("stage") or job.get("stage_name") or "")
     return stage == "diff"
 

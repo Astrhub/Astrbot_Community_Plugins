@@ -89,7 +89,9 @@ def test_ocr_policy_config_budget_defaults_and_accepts_valid_values() -> None:
     assert OcrPolicyConfig().max_tokens_budget is None
     assert "max_tokens_budget" not in OcrPolicyConfig(mode="optional").model_dump(mode="json")
     for value in (10_000, 30_000, 100_000, 200_000, "100000", 100_000.0):
-        assert OcrPolicyConfig(max_tokens_budget=value).max_tokens_budget == int(value)
+        assert OcrPolicyConfig.model_validate(
+            {"max_tokens_budget": value}
+        ).max_tokens_budget == int(value)
 
 
 def test_stored_ocr_policy_without_budget_preserves_pre_pr_hash() -> None:
@@ -145,7 +147,7 @@ def test_stored_ocr_policy_without_budget_preserves_pre_pr_hash() -> None:
 @pytest.mark.parametrize("value", [9_999, 200_001, 100_000.5, True, False])
 def test_ocr_policy_config_budget_rejects_invalid_values(value: Any) -> None:
     with pytest.raises(ValidationError):
-        OcrPolicyConfig(max_tokens_budget=value)
+        OcrPolicyConfig.model_validate({"max_tokens_budget": value})
 
 
 def test_review_policy_json_schema_is_strict_and_versioned() -> None:

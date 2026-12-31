@@ -13,6 +13,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from app.artifacts.archive import ArchivePrechecker
 from app.artifacts.external_review import ExternalReviewClient
 from app.artifacts.jobs import ArtifactJobRunner, JobExecutionError
 from app.artifacts.models import JobType
@@ -174,7 +175,7 @@ def test_runner_translates_failed_stage_outcomes(
         runner = ArtifactJobRunner(
             repository=cast(ArtifactRepository, repository),
             storage=cast(ArtifactStorage, object()),
-            prechecker=cast(Any, object()),
+            prechecker=cast(ArchivePrechecker, object()),
             worker_id="stage-contract-worker",
             lease_seconds=60,
             poll_seconds=1,
@@ -207,7 +208,7 @@ def test_runner_completes_handled_stage_outcomes(outcome: StageOutcome) -> None:
         runner = ArtifactJobRunner(
             repository=cast(ArtifactRepository, repository),
             storage=cast(ArtifactStorage, object()),
-            prechecker=cast(Any, object()),
+            prechecker=cast(ArchivePrechecker, object()),
             worker_id="stage-contract-worker",
             lease_seconds=60,
             poll_seconds=1,
@@ -227,7 +228,7 @@ def test_runner_emits_bounded_alert_only_for_degraded_diff_graph() -> None:
         runner = ArtifactJobRunner(
             repository=cast(ArtifactRepository, repository),
             storage=cast(ArtifactStorage, object()),
-            prechecker=cast(Any, object()),
+            prechecker=cast(ArchivePrechecker, object()),
             worker_id="stage-contract-worker",
             lease_seconds=60,
             poll_seconds=1,
@@ -269,7 +270,7 @@ def test_runner_emits_bounded_alert_only_for_degraded_diff_graph() -> None:
 
 
 def test_current_main_site_stages_enforce_state_and_policy_boundaries() -> None:
-    async def scenario() -> tuple[StageOutcome, StageOutcome, StageOutcome]:
+    async def scenario() -> tuple[StageOutcome, StageOutcome, StageOutcome, StageOutcome]:
         repository = InMemoryArtifactRepository()
         artifact = await repository.create_artifact(
             {
@@ -419,7 +420,7 @@ def test_external_review_dispatch_and_reconcile_boundaries() -> None:
         runner = ArtifactJobRunner(
             repository=repository,
             storage=cast(ArtifactStorage, object()),
-            prechecker=cast(Any, object()),
+            prechecker=cast(ArchivePrechecker, object()),
             worker_id="ext-boundary-worker",
             lease_seconds=60,
             poll_seconds=1,
@@ -457,7 +458,7 @@ def test_external_review_dispatch_and_reconcile_boundaries() -> None:
         rate_runner = ArtifactJobRunner(
             repository=repository,
             storage=cast(ArtifactStorage, object()),
-            prechecker=cast(Any, object()),
+            prechecker=cast(ArchivePrechecker, object()),
             worker_id="ext-rate-worker",
             lease_seconds=60,
             poll_seconds=1,
@@ -490,7 +491,7 @@ def test_external_review_dispatch_and_reconcile_boundaries() -> None:
         reconcile_runner = ArtifactJobRunner(
             repository=repository,
             storage=cast(ArtifactStorage, object()),
-            prechecker=cast(Any, object()),
+            prechecker=cast(ArchivePrechecker, object()),
             worker_id="ext-reconcile-worker",
             lease_seconds=60,
             poll_seconds=1,

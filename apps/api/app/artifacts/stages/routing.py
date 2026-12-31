@@ -7,7 +7,9 @@ from typing import Any
 
 from ...config import MarketReviewSettings
 from ..models import JobType, ReviewStatus, TERMINAL_REVIEW_STATUSES
+from ..repository import ArtifactRepository
 from ..policy import (
+    ReviewPolicyV1,
     parse_review_policy,
     policy_is_external_compatible,
     resolve_bound_review_mode,
@@ -49,8 +51,9 @@ class RoutingStage:
         invalid = _validate_snapshot(context)
         if invalid is not None:
             return invalid
+        review_settings_loader = self.review_settings_loader
         review_settings = (
-            await self.review_settings_loader() if self.review_settings_loader is not None else None
+            await review_settings_loader() if review_settings_loader is not None else None
         )
         configured_mode = str(review_settings.mode) if review_settings is not None else "external"
         review_mode = await resolve_bound_review_mode(
@@ -126,8 +129,9 @@ class RoutingStage:
                 },
             )
 
-        assert context.policy is not None
-        policy = parse_review_policy(context.policy.get("policy") or {})
+        policy_snapshot = context.policy
+        assert policy_snapshot is not None
+        policy = parse_review_policy(policy_snapshot.get("policy") or {})
         runs = await context.repository.list_review_runs(artifact_id)
         findings = await context.repository.list_findings(artifact_id)
         evaluation = await _evaluate_final_route(
@@ -264,8 +268,9 @@ class RoutingStage:
             )
             return routed, False
         if evaluation.kind is RouteKind.AUTO_APPROVE:
-            assert context.policy is not None
-            policy = parse_review_policy(context.policy.get("policy") or {})
+            policy_snapshot = context.policy
+            assert policy_snapshot is not None
+            policy = parse_review_policy(policy_snapshot.get("policy") or {})
             compatible, _ = policy_is_external_compatible(policy)
             if not compatible:
                 raise ValueError("artifact_policy_incompatible")
@@ -292,9 +297,9 @@ class RoutingStage:
 
 
 async def _evaluate_final_route(
-    repository: Any,
+    repository: ArtifactRepository,
     evaluation: RoutingEvaluation,
-    policy: Any,
+    policy: ReviewPolicyV1,
     *,
     artifact_id: str,
     policy_id: str,
@@ -317,7 +322,7 @@ async def _evaluate_final_route(
 
 def _enforce_policy_compatibility(
     evaluation: RoutingEvaluation,
-    policy: Any,
+    policy: ReviewPolicyV1,
 ) -> RoutingEvaluation:
     if evaluation.kind is not RouteKind.AUTO_APPROVE:
         return evaluation
@@ -424,7 +429,12 @@ def _external_checks_all_unexecuted(
     for run in runs:
         if not str(run.get("idempotency_key") or "").startswith(prefix):
             continue
-        coverage = run.get("coverage") if isinstance(run.get("coverage"), Mapping) else {}
+        coverage_value = run.get("coverage")
+        coverage: Mapping[str, Any] = (
+            {str(key): value for key, value in coverage_value.items()}
+            if isinstance(coverage_value, Mapping)
+            else {}
+        )
         outcome = str(coverage.get("outcome") or "")
         if str(run.get("status") or "") not in {"skipped", "cancelled"} or outcome not in {
             "",
@@ -527,19 +537,29 @@ async def _recovered_outcome(
     policy_id = str(context.artifact.get("policy_version_id") or "")
     runs = await context.repository.list_review_runs(str(context.artifact["id"]))
     for run in reversed(runs):
-        coverage = run.get("coverage") if isinstance(run.get("coverage"), Mapping) else {}
+        coverage_value = run.get("coverage")
+        coverage: Mapping[str, Any] = (
+            {str(key): value for key, value in coverage_value.items()}
+            if isinstance(coverage_value, Mapping)
+            else {}
+        )
         if (
             run.get("type") == ROUTING_STAGE_NAME
             and run.get("status") == "succeeded"
             and str(run.get("policy_version_id") or "") == policy_id
             and str(coverage.get("target_status") or "") == status
         ):
+            recovered_coverage: Mapping[str, Any] = {
+                **dict(coverage),
+                "recovered": True,
+            }
             return StageOutcome.completed(
                 "Automated routing side effects were already applied",
-                coverage={**dict(coverage), "recovered": True},
+                coverage=recovered_coverage,
             )
-    assert context.policy is not None
-    policy = parse_review_policy(context.policy.get("policy") or {})
+    policy_snapshot = context.policy
+    assert policy_snapshot is not None
+    policy = parse_review_policy(policy_snapshot.get("policy") or {})
     findings = await context.repository.list_findings(str(context.artifact["id"]))
     job_run_prefix = f"routing-run:{context.job['id']}:"
     original_gate = next(
