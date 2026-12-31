@@ -1,10 +1,13 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from anyio.from_thread import BlockingPortal
+from collections.abc import AsyncIterator, Mapping
 from functools import partial
 from pathlib import Path
+from typing import Any, TypeVar
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.artifacts.github_source import ResolvedGithubSource
@@ -18,6 +21,26 @@ from test_artifact_pipeline import _activate_compatible_policy, byte_stream, plu
 from tests.github_access_helpers import install_github_access_double
 
 pytestmark = pytest.mark.unit
+
+
+ValueT = TypeVar("ValueT")
+
+
+def _require_value(value: ValueT | None) -> ValueT:
+    assert value is not None
+    return value
+
+
+def _app(client: TestClient) -> FastAPI:
+    app = client.app
+    assert isinstance(app, FastAPI)
+    return app
+
+
+def _portal(client: TestClient) -> BlockingPortal:
+    portal = client.portal
+    assert portal is not None
+    return portal
 
 
 def test_upload_and_github_resubmission_create_new_artifacts_and_full_precheck(
@@ -41,7 +64,8 @@ def test_upload_and_github_resubmission_create_new_artifacts_and_full_precheck(
     owner_headers = {"x-dev-github-login": "alice"}
 
     with TestClient(app) as client:
-        plugin = client.post(
+        app = _app(client)
+        plugin: Mapping[str, Any] = client.post(
             "/v1/plugins/registrations",
             headers=owner_headers,
             json={
@@ -65,10 +89,10 @@ def test_upload_and_github_resubmission_create_new_artifacts_and_full_precheck(
         )
         assert submitted.status_code == 202
         original = submitted.json()["artifact"]
-        repository = app.state.artifact_runtime.repository
-        client.portal.call(repository.transition_review_status, original["id"], "prechecking")
-        client.portal.call(repository.transition_review_status, original["id"], "scanning")
-        client.portal.call(repository.transition_review_status, original["id"], "pending_review")
+        repository = _require_value(app.state.artifact_runtime.repository)
+        _portal(client).call(repository.transition_review_status, original["id"], "prechecking")
+        _portal(client).call(repository.transition_review_status, original["id"], "scanning")
+        _portal(client).call(repository.transition_review_status, original["id"], "pending_review")
 
         reviewer = store.upsert_github_user(
             {"id": "reviewer-1", "login": "reviewer", "name": "Reviewer"}
@@ -123,9 +147,17 @@ def test_upload_and_github_resubmission_create_new_artifacts_and_full_precheck(
             name="astrbot_plugin_resubmit",
             repo=plugin["repo"],
         )
-        github = app.state.artifact_runtime.service.github
+        service = _require_value(app.state.artifact_runtime.service)
+        github = service.github
 
-        async def resolve(_: str, requested_ref: str = "") -> ResolvedGithubSource:
+        async def resolve(
+            repo_url: str,
+            requested_ref: str = "",
+            *,
+            default_branch_only: bool = False,
+            expected_identity: tuple[str, str] | None = None,
+        ) -> ResolvedGithubSource:
+            del repo_url, default_branch_only, expected_identity
             return ResolvedGithubSource(
                 repo_url=plugin["repo"],
                 owner="alice",
@@ -134,11 +166,14 @@ def test_upload_and_github_resubmission_create_new_artifacts_and_full_precheck(
                 commit_sha="a" * 40,
             )
 
-        async def stream_archive(_: ResolvedGithubSource) -> AsyncIterator[bytes]:
+        async def stream_archive(
+            source: ResolvedGithubSource, *, chunk_size: int = 1024 * 1024
+        ) -> AsyncIterator[bytes]:
+            del source, chunk_size
             yield github_zip
 
-        github.resolve = resolve  # type: ignore[method-assign]
-        github.stream_archive = stream_archive  # type: ignore[method-assign]
+        github.resolve = resolve
+        github.stream_archive = stream_archive
         github_response = client.post(
             f"/v1/plugins/{plugin['id']}/artifacts/github",
             headers=owner_headers,
@@ -157,7 +192,7 @@ def test_upload_and_github_resubmission_create_new_artifacts_and_full_precheck(
             job["artifact_id"] for job in repository.jobs.values() if job["type"] == "precheck"
         }
         assert new_ids <= precheck_ids
-        stored_original = client.portal.call(repository.get_artifact, original["id"])
+        stored_original = _portal(client).call(repository.get_artifact, original["id"])
         assert stored_original is not None
         assert stored_original["review_status"] == "changes_requested"
         assert stored_original["archive_sha256"] == original["archive_sha256"]
@@ -205,7 +240,8 @@ def test_direct_submission_defers_version_to_precheck_and_reuses_same_zip(
     package_version = "0.1.0-beta.5"
 
     with TestClient(app) as client:
-        plugin = client.post(
+        app = _app(client)
+        plugin: Mapping[str, Any] = client.post(
             "/v1/plugins/registrations",
             headers=owner_headers,
             json={
@@ -217,7 +253,9 @@ def test_direct_submission_defers_version_to_precheck_and_reuses_same_zip(
                 "tags": [],
             },
         ).json()["plugin"]
-        plugin = store.update_plugin_metadata(plugin["id"], {"repo_version": old_repo_version})
+        plugin = _require_value(
+            store.update_plugin_metadata(plugin["id"], {"repo_version": old_repo_version})
+        )
         archive = plugin_zip(version=package_version)
         resolved = ResolvedGithubSource(
             repo_url=plugin["repo"],
@@ -226,16 +264,27 @@ def test_direct_submission_defers_version_to_precheck_and_reuses_same_zip(
             requested_ref="main",
             commit_sha="a" * 40,
         )
-        github = app.state.artifact_runtime.service.github
+        service = _require_value(app.state.artifact_runtime.service)
+        github = service.github
 
-        async def resolve(_: str, requested_ref: str = "") -> ResolvedGithubSource:
+        async def resolve(
+            repo_url: str,
+            requested_ref: str = "",
+            *,
+            default_branch_only: bool = False,
+            expected_identity: tuple[str, str] | None = None,
+        ) -> ResolvedGithubSource:
+            del repo_url, requested_ref, default_branch_only, expected_identity
             return resolved
 
-        async def stream_archive(_: ResolvedGithubSource) -> AsyncIterator[bytes]:
+        async def stream_archive(
+            source: ResolvedGithubSource, *, chunk_size: int = 1024 * 1024
+        ) -> AsyncIterator[bytes]:
+            del source, chunk_size
             yield archive
 
-        github.resolve = resolve  # type: ignore[method-assign]
-        github.stream_archive = stream_archive  # type: ignore[method-assign]
+        github.resolve = resolve
+        github.stream_archive = stream_archive
         response = client.post(
             f"/v1/plugins/{plugin['id']}/artifacts/github",
             headers=owner_headers,
@@ -243,17 +292,17 @@ def test_direct_submission_defers_version_to_precheck_and_reuses_same_zip(
         )
         assert response.status_code == 202, response.text
         artifact_id = response.json()["artifact"]["id"]
-        repository = app.state.artifact_runtime.repository
-        client.portal.call(_activate_compatible_policy, repository)
-        submitted = client.portal.call(repository.get_artifact, artifact_id)
+        repository = _require_value(app.state.artifact_runtime.repository)
+        _portal(client).call(_activate_compatible_policy, repository)
+        submitted = _require_value(_portal(client).call(repository.get_artifact, artifact_id))
         snapshot = submitted["submitted_by_snapshot"]["review_snapshot"]
         assert snapshot["observed_version"] is None
         assert snapshot["package_version"] is None
         assert snapshot["normalized_package_version"] is None
 
-        runner = app.state.artifact_runtime.job_runner
-        assert client.portal.call(runner.run_once) == 1
-        prechecked = client.portal.call(repository.get_artifact, artifact_id)
+        runner = _require_value(app.state.artifact_runtime.job_runner)
+        assert _portal(client).call(runner.run_once) == 1
+        prechecked = _require_value(_portal(client).call(repository.get_artifact, artifact_id))
         assert prechecked["version"] == package_version
         assert pinned_review_version(prechecked) == prechecked["normalized_version"]
 
@@ -268,11 +317,11 @@ def test_direct_submission_defers_version_to_precheck_and_reuses_same_zip(
         assert len(repository.artifacts) == 1
         assert set(repository.jobs) == job_ids
 
-        owner = store.get_user_by_id(plugin["owner_user_id"])
+        owner: Mapping[str, Any] = _require_value(store.get_user_by_id(plugin["owner_user_id"]))
         with pytest.raises(ArtifactServiceError) as mismatch:
-            client.portal.call(
+            _portal(client).call(
                 partial(
-                    app.state.artifact_runtime.service.submit_github,
+                    service.submit_github,
                     plugin=plugin,
                     user=owner,
                     source_ref="main",
@@ -296,7 +345,7 @@ def test_direct_submission_defers_version_to_precheck_and_reuses_same_zip(
         )
         assert uploaded.status_code == 202, uploaded.text
         upload_id = uploaded.json()["artifact"]["id"]
-        upload_artifact = client.portal.call(repository.get_artifact, upload_id)
+        upload_artifact = _require_value(_portal(client).call(repository.get_artifact, upload_id))
         upload_snapshot = upload_artifact["submitted_by_snapshot"]["review_snapshot"]
         assert upload_snapshot["observed_version"] is None
         assert upload_snapshot["package_version"] is None
@@ -312,9 +361,9 @@ def test_direct_submission_defers_version_to_precheck_and_reuses_same_zip(
             archive_url="https://github.com/alice/astrbot_plugin_demo/archive/main.zip",
             repo_external_id="repo-fixture",
         )
-        git_submitted = client.portal.call(
+        git_submitted = _portal(client).call(
             partial(
-                app.state.artifact_runtime.service.submit_git,
+                service.submit_git,
                 plugin=plugin,
                 user=owner,
                 source=git_source,
@@ -323,6 +372,8 @@ def test_direct_submission_defers_version_to_precheck_and_reuses_same_zip(
                 ),
             )
         )
-        git_artifact = client.portal.call(repository.get_artifact, git_submitted["id"])
+        git_artifact = _require_value(
+            _portal(client).call(repository.get_artifact, git_submitted["id"])
+        )
         git_snapshot = git_artifact["submitted_by_snapshot"]["review_snapshot"]
         assert git_snapshot["observed_version"] is None
