@@ -5,7 +5,7 @@ import logging
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NotRequired, TypedDict
 from urllib.parse import quote, urlencode
 
 from ..auth import is_admin, is_core_admin
@@ -29,6 +29,25 @@ class NotificationCopy:
     body: str
     status: str
     email_reason: str
+
+
+class _NotificationMetadata(TypedDict):
+    artifact_id: NotRequired[str]
+    policy_id: NotRequired[str]
+    plugin_id: NotRequired[str]
+    error_code: NotRequired[str]
+    email_delivery: NotRequired[str]
+    action_path: NotRequired[str]
+    action_label: NotRequired[str]
+
+
+class _NotificationSubject(TypedDict):
+    name: str
+    version: str
+    link: str
+    metadata: _NotificationMetadata
+    notification_type: str
+    link_label: NotRequired[str]
 
 
 STATUS_COPY: dict[str, NotificationCopy] = {
@@ -192,12 +211,34 @@ _DEFAULT_COPY = NotificationCopy(
 )
 
 
+def _string_mapping(value: object) -> Mapping[str, str]:
+    if not isinstance(value, Mapping):
+        return {}
+    return {
+        key: item for key, item in value.items() if isinstance(key, str) and isinstance(item, str)
+    }
+
+
+def _mapping_or_none(value: object) -> Mapping[str, Any] | None:
+    return value if isinstance(value, Mapping) else None
+
+
+def _mapping_records(value: object) -> tuple[Mapping[str, Any], ...]:
+    if not isinstance(value, (list, tuple)):
+        return ()
+    records: list[Mapping[str, Any]] = []
+    for item in value:
+        if isinstance(item, Mapping):
+            records.append(item)
+    return tuple(records)
+
+
 class ArtifactNotificationDispatcher:
     def __init__(
         self,
         *,
         repository: ArtifactRepository,
-        store: Any,
+        store: object,
         settings: Settings,
         worker_id: str,
         lease_seconds: int,
@@ -208,13 +249,17 @@ class ArtifactNotificationDispatcher:
         self.worker_id = worker_id
         self.lease_seconds = lease_seconds
 
-    def rebind_store(self, store: Any) -> None:
+    def rebind_store(self, store: object) -> None:
         self.store = store
 
     async def run_once(self, limit: int = 10) -> int:
         has_pending = getattr(self.repository, "has_pending_outbox", None)
-        if callable(has_pending) and not await has_pending():
-            return 0
+        if callable(has_pending):
+            pending_result: object = has_pending()
+            if inspect.isawaitable(pending_result):
+                pending_result = await pending_result
+            if not pending_result:
+                return 0
         events = await self.repository.claim_outbox(
             self.worker_id,
             limit,
@@ -238,13 +283,15 @@ class ArtifactNotificationDispatcher:
         return len(events)
 
     async def _deliver(self, event: Mapping[str, Any]) -> None:
-        options = (
+        raw_options: object = (
             await self._call_store("list_options") if hasattr(self.store, "list_options") else {}
         )
-        settings = notification_settings(self.settings, options or {})
+        options = _string_mapping(raw_options)
+        settings = notification_settings(self.settings, options)
         event_type = str(event.get("event_type") or "")
         copy = STATUS_COPY.get(event_type, _DEFAULT_COPY)
-        payload = event.get("payload") if isinstance(event.get("payload"), Mapping) else {}
+        raw_payload = event.get("payload")
+        payload: Mapping[str, Any] = raw_payload if isinstance(raw_payload, Mapping) else {}
         if event_type == "artifact_pending_review" and payload.get("review_mode") == "manual":
             copy = NotificationCopy(
                 "[自动审查] 插件等待人工复核",
@@ -260,7 +307,10 @@ class ArtifactNotificationDispatcher:
                 "版本已通过基础校验并进入发布队列",
             )
         recipient_id = str(event.get("recipient_user_id") or "")
-        recipient = await self._call_store("get_user_by_id", recipient_id) if recipient_id else None
+        raw_recipient: object = (
+            await self._call_store("get_user_by_id", recipient_id) if recipient_id else None
+        )
+        recipient = _mapping_or_none(raw_recipient)
         subject = await self._notification_subject(event, payload, settings, recipient)
         if payload.get("suppress_email") is True:
             settings = settings.with_updates(email_provider="disabled")
@@ -278,7 +328,7 @@ class ArtifactNotificationDispatcher:
             )
         )
         if event_type == "cdn_review_blocked":
-            code = subject["metadata"]["error_code"]
+            code = subject["metadata"].get("error_code", "cdn_review_unavailable")
             explanation = _REVIEW_REASONS.get(code, "未能送审，请查看工作台详情")
             reason = f"{subject['name']} {subject['version']}：{explanation}"
             email_body += f"\n送审结果：{explanation}"
@@ -294,11 +344,8 @@ class ArtifactNotificationDispatcher:
         full_body = full_body.rstrip()
         action = site_action(settings.web_url, subject["link"])
         if action is not None:
-            subject["metadata"] = {
-                **dict(subject["metadata"]),
-                "action_path": action.path,
-                "action_label": action.label,
-            }
+            subject["metadata"]["action_path"] = action.path
+            subject["metadata"]["action_label"] = action.label
         if recipient:
             await self._notify_user(
                 recipient,
@@ -326,8 +373,8 @@ class ArtifactNotificationDispatcher:
             or (event_type in _EMERGENCY_ADMIN_EVENTS and payload.get("emergency") is True)
         )
         if notify_admins:
-            users = await self._call_store("list_users")
-            for admin in users or []:
+            users = _mapping_records(await self._call_store("list_users"))
+            for admin in users:
                 allowed_role = (
                     is_core_admin(admin) if event_type in _POLICY_EVENTS else is_admin(admin)
                 )
@@ -361,7 +408,7 @@ class ArtifactNotificationDispatcher:
     async def _review_evaluation(
         self,
         event_type: str,
-        metadata: Mapping[str, str],
+        metadata: _NotificationMetadata,
         payload: Mapping[str, Any],
     ) -> str:
         if event_type not in {"artifact_approved", "artifact_published"}:
@@ -390,7 +437,7 @@ class ArtifactNotificationDispatcher:
         title: str,
         body: str,
         email_body: str,
-        metadata: Mapping[str, str],
+        metadata: _NotificationMetadata,
         notification_type: str,
         email_preference: str,
         settings: Settings,
@@ -436,32 +483,34 @@ class ArtifactNotificationDispatcher:
         payload: Mapping[str, Any],
         settings: Settings,
         recipient: Mapping[str, Any] | None,
-    ) -> dict[str, Any]:
+    ) -> _NotificationSubject:
         event_type = str(event.get("event_type") or "")
         if event_type in _POLICY_EVENTS or event.get("aggregate_type") == "review_policy":
             policy_id = str(payload.get("policy_id") or event.get("aggregate_id") or "")
             policy = await self.repository.get_review_policy(policy_id) if policy_id else None
             version = _mail_field((policy or {}).get("version") or payload.get("version"), "未知")
+            policy_metadata: _NotificationMetadata = {"policy_id": policy_id}
             return {
                 "name": "审查策略",
                 "version": version,
                 "link": self._policy_link(settings),
-                "metadata": {"policy_id": policy_id},
+                "metadata": policy_metadata,
                 "notification_type": "review_policy",
             }
 
         if event_type == "cdn_review_blocked":
             owner = canonical_author_username(recipient)
             path = f"/author/{quote(owner, safe='')}" if owner else "/settings/personal"
+            cdn_metadata: _NotificationMetadata = {
+                "plugin_id": str(event["aggregate_id"]),
+                "error_code": _mail_field(payload.get("error_code"), "cdn_review_unavailable"),
+            }
             return {
                 "name": _mail_field(payload.get("plugin_name"), "未知插件"),
                 "version": _mail_field(payload.get("version"), "未知"),
                 "link": f"{settings.web_url.rstrip('/')}{path}",
                 "link_label": "我的插件" if owner else "账号设置",
-                "metadata": {
-                    "plugin_id": event["aggregate_id"],
-                    "error_code": _mail_field(payload.get("error_code"), "cdn_review_unavailable"),
-                },
+                "metadata": cdn_metadata,
                 "notification_type": "plugin_cdn",
             }
 
@@ -474,7 +523,7 @@ class ArtifactNotificationDispatcher:
             "未知插件",
         )
         version = _mail_field((artifact or {}).get("version") or payload.get("version"), "未知")
-        metadata = {"artifact_id": artifact_id}
+        metadata: _NotificationMetadata = {"artifact_id": artifact_id}
         if event_type in QUIET_REVIEW_EVENTS and (artifact or {}).get("quiet_review_email"):
             metadata["email_delivery"] = "suppressed_by_author_rereview"
         return {
@@ -493,7 +542,7 @@ class ArtifactNotificationDispatcher:
         query = urlencode({"view": "policy"})
         return f"{settings.web_url.rstrip('/')}/plugin-workbench?{query}"
 
-    async def _call_store(self, method_name: str, *args: Any) -> Any:
+    async def _call_store(self, method_name: str, *args: object) -> object:
         method = getattr(self.store, method_name)
         result = method(*args)
         return await result if inspect.isawaitable(result) else result
@@ -511,7 +560,7 @@ def _email_evaluation(reason: str) -> str:
     return redact_llm_text(reason, maximum=1000)
 
 
-def _mail_field(value: Any, fallback: str) -> str:
+def _mail_field(value: object, fallback: str) -> str:
     normalized = " ".join(str(value or "").split())[:120]
     return normalized or fallback
 

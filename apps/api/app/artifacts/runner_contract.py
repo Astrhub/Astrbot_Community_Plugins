@@ -9,7 +9,14 @@ from typing import Any, Literal, Self
 
 from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 from ..plugin_name import is_valid_plugin_name, plugin_name_key
 
@@ -168,7 +175,7 @@ class ExpectedPluginMetadata(ContractModel):
 
 
 class RuntimeDispatchRequest(ContractModel):
-    schema_version: Literal[RUNTIME_CONTRACT_SCHEMA_VERSION]
+    schema_version: Literal["1"]
     dispatch_id: str = Field(min_length=1, max_length=128)
     artifact_id: str = Field(min_length=1, max_length=128)
     artifact_sha256: str = Field(min_length=64, max_length=64)
@@ -583,7 +590,7 @@ class CleanupResult(ProbeResult):
 
 
 class _RuntimeDispatchResultPayload(ContractModel):
-    schema_version: Literal[RUNTIME_CONTRACT_SCHEMA_VERSION]
+    schema_version: Literal["1"]
     dispatch_id: str = Field(min_length=1, max_length=128)
     artifact_sha256: str = Field(min_length=64, max_length=64)
     target: RuntimeTargetSnapshot
@@ -603,10 +610,13 @@ class _RuntimeDispatchResultPayload(ContractModel):
 
     @field_validator("artifact_sha256", "logs_sha256")
     @classmethod
-    def validate_hashes(cls, value: str | None, info: Any) -> str | None:
+    def validate_hashes(cls, value: str | None, info: ValidationInfo) -> str | None:
         if value is None:
             return None
-        return _validate_sha256(value, info.field_name)
+        field_name = info.field_name
+        if field_name is None:
+            raise ValueError("Hash field name is unavailable")
+        return _validate_sha256(value, field_name)
 
     @field_validator("logs_key")
     @classmethod
@@ -649,7 +659,7 @@ def canonical_contract_json(
     exclude: Sequence[str] = (),
 ) -> str:
     if isinstance(value, BaseModel):
-        payload = value.model_dump(mode="json")
+        payload: dict[str, Any] = value.model_dump(mode="json")
     else:
         payload = dict(value)
     for key in exclude:
@@ -673,7 +683,7 @@ def runtime_result_sha256(value: BaseModel | Mapping[str, Any]) -> str:
 
 
 def build_runtime_dispatch_result(payload: Mapping[str, Any]) -> RuntimeDispatchResult:
-    normalized = dict(payload)
+    normalized: dict[str, Any] = dict(payload)
     normalized.pop("result_sha256", None)
     validated = _RuntimeDispatchResultPayload.model_validate(normalized)
     normalized = validated.model_dump(mode="json")
@@ -716,7 +726,7 @@ def validate_runtime_result_identity(
             or set(install.plugin_packages) - graph.keys()
             or bool(install.plugin_packages)
             != (install.core_before_sha256 != install.core_after_sha256)
-            or graph.get("astrbot") != target.astrbot_version
+            or graph.get(canonicalize_name("astrbot")) != target.astrbot_version
             or install.astrbot_version != target.astrbot_version
             or target.resolved_python_version.split(".")[: len(target.python_version.split("."))]
             != target.python_version.split(".")
@@ -791,7 +801,7 @@ def runtime_sbom_object_key(
 
 
 def _validate_contract_boundary(value: BaseModel, maximum_bytes: int) -> None:
-    payload = value.model_dump(mode="json")
+    payload: dict[str, Any] = value.model_dump(mode="json")
     _reject_secret_material(payload)
     size = len(canonical_contract_json(payload).encode("utf-8"))
     if size > maximum_bytes:
