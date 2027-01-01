@@ -242,6 +242,21 @@ def _pyright_check_dict(status: str = "completed") -> dict[str, Any]:
     }
 
 
+def _advisory_check_dict(status: str = "completed") -> dict[str, Any]:
+    return {
+        "id": "future_check_v2",
+        "status": status,
+        "duration_ms": 430,
+        "version": "future-check-2.0",
+        "reason": "" if status == "completed" else "future_check_degraded",
+        "evidence": {
+            "provider": "private-provider-name",
+            "prompt": "private prompt content",
+            "summary": {"recommendation": "review later"},
+        },
+    }
+
+
 def _pyright_finding_dict() -> dict[str, Any]:
     return {
         "check_id": "pyright_typecheck",
@@ -780,6 +795,72 @@ def test_pyright_side_check_never_blocks_auto_approve_or_enters_required_units(
         unit["run_type"] != "pyright_typecheck" for unit in result.coverage["required_units"]
     )
     assert "pyright_typecheck" not in result.coverage["missing_units"]
+
+
+def test_unknown_advisory_check_materializes_and_hides_internal_evidence() -> None:
+    policy_payload = _policy_payload()
+    row = _request_row(policy_payload)
+    base_report = _clean_report_with_extensions(row)
+    payload = base_report.model_dump(mode="json")
+    payload["advisory_checks"] = [_advisory_check_dict()]
+    report = ReviewReport.model_validate(payload)
+
+    repo, runs, _ = asyncio.run(_persist_report(row, report, policy_payload))
+    advisory_runs = [run for run in runs if run["type"] == ReviewRunType.LLM_SUMMARY.value]
+    assert len(advisory_runs) == 1
+    advisory_run = advisory_runs[0]
+    assert advisory_run["coverage"]["advisory_check_id"] == "future_check_v2"
+    assert advisory_run["coverage"]["stage_name"] == "advisory"
+    assert advisory_run["tool_version"] == "future-check-2.0"
+    assert advisory_run["raw_result"]["evidence"]["provider"] == "private-provider-name"
+    assert repo.runs[advisory_run["id"]]["raw_result"] == advisory_run["raw_result"]
+
+    projected = public_review_run(advisory_run, include_diagnostics=True)
+    PublicReviewRun.model_validate(projected)
+    assert projected["type"] == ReviewRunType.LLM_SUMMARY.value
+    assert projected["label"] == "自动审查建议"
+    assert projected["advisory"] is True
+    serialized = json.dumps(projected, ensure_ascii=False)
+    assert "private-provider-name" not in serialized
+    assert "private prompt content" not in serialized
+
+
+def test_advisory_degraded_does_not_change_completed_routing_gates() -> None:
+    policy_payload = _policy_payload()
+    row = _request_row(policy_payload)
+    base_report = _clean_report_with_extensions(row)
+    base_evidence = _materialize(row, base_report, policy_payload)
+    policy = parse_review_policy(policy_payload)
+    base_result = RoutingEvaluator().evaluate(
+        artifact=_artifact(),
+        policy=policy,
+        runs=base_evidence.runs,
+        findings=base_evidence.findings,
+        auto_approve_enabled=True,
+    )
+
+    payload = base_report.model_dump(mode="json")
+    payload["advisory_checks"] = [_advisory_check_dict("degraded")]
+    report = ReviewReport.model_validate(payload)
+    evidence = _materialize(row, report, policy_payload)
+    result = RoutingEvaluator().evaluate(
+        artifact=_artifact(),
+        policy=policy,
+        runs=evidence.runs,
+        findings=evidence.findings,
+        auto_approve_enabled=True,
+    )
+
+    assert report.status.value == "completed"
+    assert report.coverage is not None and report.coverage.complete is True
+    assert result.kind is base_result.kind is RouteKind.AUTO_APPROVE
+    assert result.target_status == base_result.target_status == "approved"
+    assert result.reason_codes == base_result.reason_codes == ("all_auto_approve_gates_passed",)
+    assert result.input_run_ids == base_result.input_run_ids
+    assert all(
+        item["run_type"] != ReviewRunType.LLM_SUMMARY.value
+        for item in result.coverage["required_units"]
+    )
 
 
 # ==============================================================================

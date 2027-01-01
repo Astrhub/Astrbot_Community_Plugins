@@ -143,6 +143,12 @@ MODEL_CHECKS = frozenset(
     {CheckId.DECISION_MODEL, CheckId.TRIAGE_SMALL_LLM, CheckId.OCR_DEEP_REVIEW}
 )
 ADVISORY_OPTIONAL_CHECKS = frozenset({CheckId.PYRIGHT_TYPECHECK})
+MAX_ADVISORY_CHECKS = 32
+MAX_ADVISORY_EVIDENCE_BYTES = 16 * 1024
+MAX_ADVISORY_EVIDENCE_DEPTH = 4
+MAX_ADVISORY_EVIDENCE_ENTRIES = 32
+MAX_ADVISORY_EVIDENCE_NODES = 128
+MAX_ADVISORY_EVIDENCE_TEXT_LENGTH = 1024
 # Worst status first; a per-target check takes the worst status of its target results.
 _CHECK_STATUS_ORDER = (
     CheckStatus.FAILED,
@@ -1133,6 +1139,78 @@ CheckResult = Annotated[
 ]
 
 
+def _validate_advisory_evidence(value: dict[str, object]) -> dict[str, object]:
+    """Validate the bounded JSON object carried by an advisory check."""
+    nodes = 0
+
+    def visit(item: object, depth: int) -> None:
+        nonlocal nodes
+        if depth > MAX_ADVISORY_EVIDENCE_DEPTH:
+            raise ValueError("advisory evidence is too deeply nested")
+        nodes += 1
+        if nodes > MAX_ADVISORY_EVIDENCE_NODES:
+            raise ValueError("advisory evidence has too many values")
+        if isinstance(item, Mapping):
+            if len(item) > MAX_ADVISORY_EVIDENCE_ENTRIES:
+                raise ValueError("advisory evidence objects are too large")
+            for key, child in item.items():
+                if not isinstance(key, str) or not _META_KEY.fullmatch(key):
+                    raise ValueError("advisory evidence keys are bounded printable strings")
+                visit(child, depth + 1)
+        elif isinstance(item, list):
+            if len(item) > MAX_ADVISORY_EVIDENCE_ENTRIES:
+                raise ValueError("advisory evidence arrays are too large")
+            for child in item:
+                visit(child, depth + 1)
+        elif isinstance(item, str):
+            if len(item) > MAX_ADVISORY_EVIDENCE_TEXT_LENGTH or _CONTROL_CHARACTER.search(item):
+                raise ValueError(
+                    "advisory evidence text is too long or contains control characters"
+                )
+        elif item is None or isinstance(item, (bool, int)):
+            return
+        elif isinstance(item, float) and math.isfinite(item):
+            return
+        else:
+            raise ValueError("advisory evidence contains an unsupported value")
+
+    visit(value, 0)
+    encoded = json.dumps(
+        value, ensure_ascii=False, allow_nan=False, separators=(",", ":"), sort_keys=True
+    ).encode("utf-8")
+    if len(encoded) > MAX_ADVISORY_EVIDENCE_BYTES:
+        raise ValueError("advisory evidence is too large")
+    return value
+
+
+class AdvisoryCheckResult(ContractModel):
+    """One bounded check result that never participates in review gates."""
+
+    id: Identifier
+    status: CheckStatus
+    duration_ms: int = Field(default=0, ge=0, le=7_200_000)
+    version: str = Field(min_length=1, max_length=64)
+    reason: ErrorCode = ""
+    evidence: dict[str, object] = Field(
+        max_length=MAX_ADVISORY_EVIDENCE_ENTRIES,
+        description=(
+            "Bounded JSON evidence: at most 16 KiB, depth 4, 128 values and "
+            "1024 characters per text value."
+        ),
+    )
+
+    @field_validator("evidence")
+    @classmethod
+    def validate_evidence(cls, value: dict[str, object]) -> dict[str, object]:
+        return _validate_advisory_evidence(value)
+
+    @model_validator(mode="after")
+    def validate_status(self) -> Self:
+        if (self.status is not CheckStatus.COMPLETED) != bool(self.reason):
+            raise ValueError("only advisory checks that did not complete carry a reason")
+        return self
+
+
 class TargetCoverage(ContractModel):
     target: RuntimeTargetRef
     checks: dict[CheckId, CheckStatus] = Field(min_length=1, max_length=8)
@@ -1205,6 +1283,9 @@ class ReviewReport(ContractModel):
     checks: tuple[CheckResult, ...] | None = Field(
         default=None, exclude_if=lambda value: value is None, max_length=128
     )
+    advisory_checks: tuple[AdvisoryCheckResult, ...] | None = Field(
+        default=None, exclude_if=lambda value: value is None, max_length=MAX_ADVISORY_CHECKS
+    )
     coverage: ReportCoverage | None = Field(default=None, exclude_if=lambda value: value is None)
     findings: tuple[ReportFinding, ...] | None = Field(
         default=None, exclude_if=lambda value: value is None, max_length=2000
@@ -1224,6 +1305,15 @@ class ReviewReport(ContractModel):
     key_points: tuple[str, ...] | None = Field(
         default=None, exclude_if=lambda value: value is None, max_length=20
     )
+
+    @field_validator("advisory_checks")
+    @classmethod
+    def validate_advisory_check_ids(
+        cls, value: tuple[AdvisoryCheckResult, ...] | None
+    ) -> tuple[AdvisoryCheckResult, ...] | None:
+        if value is not None and len({item.id for item in value}) != len(value):
+            raise ValueError("advisory check IDs must be unique")
+        return value
 
     @field_validator("suggested_category")
     @classmethod
@@ -1266,6 +1356,7 @@ class ReviewReport(ContractModel):
             self.source_verification,
             self.checks,
             self.coverage,
+            self.advisory_checks,
             self.findings,
             self.suggested_category,
             self.category_confidence,
@@ -1384,6 +1475,7 @@ class ReviewReport(ContractModel):
                 or coverage.degraded
                 or coverage.failed
                 or self.findings
+                or self.advisory_checks
             ):
                 raise ValueError(
                     "unstarted queue_timeout reports allow only queue_timeout skipped "
@@ -1777,6 +1869,13 @@ __all__ = [
     "CallbackResult",
     "CheckId",
     "ADVISORY_OPTIONAL_CHECKS",
+    "AdvisoryCheckResult",
+    "MAX_ADVISORY_CHECKS",
+    "MAX_ADVISORY_EVIDENCE_BYTES",
+    "MAX_ADVISORY_EVIDENCE_DEPTH",
+    "MAX_ADVISORY_EVIDENCE_ENTRIES",
+    "MAX_ADVISORY_EVIDENCE_NODES",
+    "MAX_ADVISORY_EVIDENCE_TEXT_LENGTH",
     "PyrightTypecheckCheck",
     "PyrightTypecheckEvidence",
     "CheckResult",
