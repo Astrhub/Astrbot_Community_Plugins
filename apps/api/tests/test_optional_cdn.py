@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from hashlib import sha256
@@ -1085,8 +1086,9 @@ def test_subscription_allows_expired_oauth_only_for_approved_bound_package(tmp_p
         with pytest.raises(HTTPException) as disabled:
             await verify_publication_access(request, "a1", site_repository_loader=loader)
         detail = disabled.value.detail
-        assert isinstance(detail, dict)
-        assert detail["code"] == "cdn_disabled_or_changed"
+        assert isinstance(detail, Mapping)
+        detail_map: Mapping[str, object] = {str(key): value for key, value in detail.items()}
+        assert detail_map["code"] == "cdn_disabled_or_changed"
 
     asyncio.run(run())
 
@@ -1256,6 +1258,7 @@ def test_postgres_cdn_leases_and_publication_fence():
                 assert job["payload"]["cdn_generation"] == reopened["cdn_generation"]
 
                 updated = await store.update_plugin_metadata("plugin-1", {"repo_version": "v2.0.0"})
+                assert updated is not None
                 await subscriptions.queue_version(
                     updated,
                     ReviewSource(
