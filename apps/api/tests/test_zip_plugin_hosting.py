@@ -31,7 +31,7 @@ from test_artifact_orchestration import _external_settings
 from test_artifact_pipeline import plugin_zip
 from app.artifacts.models import ReviewStatus
 from app.artifacts.jobs import ZIP_LOGO_MAX_BYTES, _extract_zip_assets
-from app.artifacts.storage import ArtifactStorageError, build_quarantine_key
+from app.artifacts.storage import ArtifactStorageError, LocalArtifactStorage, build_quarantine_key
 from tests.github_access_helpers import install_github_access_double
 
 pytestmark = pytest.mark.unit
@@ -315,7 +315,7 @@ def test_external_review_git_hosted_manual_upload_is_upload_origin() -> None:
     assert request.origin_kind == "upload"
 
 
-def test_quarantine_cleanup_deletes_while_advisory_lock_is_held():
+def test_quarantine_cleanup_deletes_while_advisory_lock_is_held(tmp_path, monkeypatch):
     events: list[str] = []
 
     class Connection:
@@ -350,16 +350,21 @@ def test_quarantine_cleanup_deletes_while_advisory_lock_is_held():
         def _pool(self):
             return Pool()
 
-    class Storage:
-        async def delete_quarantine(self, _key):
-            assert "lock" in events and "db-exit" not in events
-            events.append("delete")
+    storage = LocalArtifactStorage(tmp_path, "https://cdn.example.test")
+    original_delete = storage.delete_quarantine
+
+    async def delete_quarantine(key: str) -> None:
+        assert "lock" in events and "db-exit" not in events
+        events.append("delete")
+        await original_delete(key)
+
+    monkeypatch.setattr(storage, "delete_quarantine", delete_quarantine)
 
     async def run():
         repository = PgArtifactRepository(Store())
         assert await cleanup_failed_quarantine_object(
             repository=repository,
-            storage=Storage(),
+            storage=storage,
             quarantine_key="artifacts/orphan/source.zip",
         )
 
