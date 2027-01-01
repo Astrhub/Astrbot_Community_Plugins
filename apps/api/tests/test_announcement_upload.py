@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 import pytest
+from starlette.requests import Request
+from starlette.types import Message, Receive, Scope, Send
 
 from app.announcement_upload import (
     MAX_ANNOUNCEMENT_MULTIPART_BYTES,
@@ -15,15 +18,15 @@ pytestmark = pytest.mark.unit
 
 
 def test_streaming_body_limit_rejects_misdeclared_content_length() -> None:
-    async def exercise() -> list[dict]:
-        async def application(scope, receive, send) -> None:
+    async def exercise() -> list[Message]:
+        async def application(scope: Scope, receive: Receive, send: Send) -> None:
             while True:
                 message = await receive()
                 if not message.get("more_body", False):
                     break
             raise AssertionError("The oversized body must be rejected before route handling")
 
-        async def user_loader(request) -> dict:
+        async def user_loader(request: Request) -> dict[str, Any]:
             return {"id": "core-1", "role": "core_admin"}
 
         middleware = AnnouncementImageUploadMiddleware(
@@ -32,7 +35,7 @@ def test_streaming_body_limit_rejects_misdeclared_content_length() -> None:
             role_checker=lambda user: user.get("role") == "core_admin",
             settings_loader=load_settings,
         )
-        chunks = [
+        chunks: list[Message] = [
             {
                 "type": "http.request",
                 "body": b"0" * MAX_ANNOUNCEMENT_MULTIPART_BYTES,
@@ -41,15 +44,15 @@ def test_streaming_body_limit_rejects_misdeclared_content_length() -> None:
             {"type": "http.request", "body": b"1", "more_body": False},
         ]
 
-        async def receive() -> dict:
+        async def receive() -> Message:
             return chunks.pop(0)
 
-        sent: list[dict] = []
+        sent: list[Message] = []
 
-        async def send(message: dict) -> None:
+        async def send(message: Message) -> None:
             sent.append(message)
 
-        scope = {
+        scope: Scope = {
             "type": "http",
             "asgi": {"version": "3.0", "spec_version": "2.3"},
             "http_version": "1.1",

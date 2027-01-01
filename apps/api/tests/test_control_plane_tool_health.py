@@ -1,13 +1,16 @@
+from collections.abc import Mapping
+from pathlib import Path
+
 import pytest
 
-from app.artifacts.policy import parse_review_policy
+from app.artifacts.policy import ReviewPolicyV1, parse_review_policy
 from app.artifacts.runtime import _finalize_review_status
 from app.config import load_settings
 
 pytestmark = pytest.mark.unit
 
 
-def test_api_uses_live_worker_health_without_copying_scanner_endpoints(tmp_path):
+def test_api_uses_live_worker_health_without_copying_scanner_endpoints(tmp_path: Path) -> None:
     config = load_settings(
         {
             "APP_ENV_FILE": str(tmp_path / "absent.env"),
@@ -28,7 +31,11 @@ def test_api_uses_live_worker_health_without_copying_scanner_endpoints(tmp_path)
         }
     )
 
-    def status(policy_model, health, remote):
+    def status(
+        policy_model: ReviewPolicyV1 | None,
+        health: Mapping[str, Mapping[str, object]],
+        remote: bool,
+    ) -> dict[str, object]:
         return _finalize_review_status(
             config.review.public_status(),
             policy={"enabled": True, "ready": True},
@@ -70,7 +77,7 @@ def test_api_uses_live_worker_health_without_copying_scanner_endpoints(tmp_path)
     assert status(compatible_policy, ready_health, False)["ready"] is False
 
 
-def test_retired_clamav_and_legacy_llm_policies_never_report_ready(tmp_path):
+def test_retired_clamav_and_legacy_llm_policies_never_report_ready(tmp_path: Path) -> None:
     config = load_settings(
         {
             "APP_ENV_FILE": str(tmp_path / "absent.env"),
@@ -111,6 +118,13 @@ def test_retired_clamav_and_legacy_llm_policies_never_report_ready(tmp_path):
         remote_tools=True,
     )
 
-    assert result["ready"] is False
-    assert result["components"]["clamav"]["reasons"] == ["retired_policy_clamav"]
-    assert result["components"]["llm"]["reasons"] == ["retired_policy_llm"]
+    payload: Mapping[str, object] = result
+    assert payload["ready"] is False
+    components = payload["components"]
+    assert isinstance(components, Mapping)
+    clamav = components["clamav"]
+    assert isinstance(clamav, Mapping)
+    llm = components["llm"]
+    assert isinstance(llm, Mapping)
+    assert clamav["reasons"] == ["retired_policy_clamav"]
+    assert llm["reasons"] == ["retired_policy_llm"]

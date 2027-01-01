@@ -155,7 +155,7 @@ def test_composite_score_balances_popularity_trend_recency_cdn_cap_and_ignores_u
 
 
 def test_default_listing_and_ssr_use_composite_ranking_and_ignore_background_updated_at(
-    tmp_path: Path, monkeypatch: Any
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     dist = tmp_path / "dist"
     dist.mkdir(parents=True)
@@ -279,7 +279,9 @@ def test_silent_view_beacon_deduplicates_filters_bots_and_stays_private() -> Non
     schema_paths = client.get("/openapi.json").json().get("paths", {})
     assert "/v1/plugins/{plugin_id}/view" not in schema_paths
 
-    updated_before = store.get_plugin(plugin_b["id"])["updated_at"]
+    plugin_b_before = store.get_plugin(plugin_b["id"])
+    assert plugin_b_before is not None
+    updated_before = plugin_b_before["updated_at"]
 
     # Bots, missing UA, and cross-site beacons are ignored silently.
     for headers in (
@@ -322,7 +324,9 @@ def test_silent_view_beacon_deduplicates_filters_bots_and_stays_private() -> Non
         )
         assert resp.status_code == 204
     assert store.list_plugin_ranking_signals()[plugin_b["id"]].recent_views == 7
-    assert store.get_plugin(plugin_b["id"])["updated_at"] == updated_before
+    plugin_b_after = store.get_plugin(plugin_b["id"])
+    assert plugin_b_after is not None
+    assert plugin_b_after["updated_at"] == updated_before
 
     listed_ids = [item["id"] for item in client.get("/v1/plugins").json()["items"]]
     assert listed_ids == [plugin_b["id"], plugin_a["id"]]
