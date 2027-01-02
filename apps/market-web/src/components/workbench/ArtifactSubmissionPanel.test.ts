@@ -85,8 +85,7 @@ describe("ArtifactSubmissionPanel", () => {
     expect(wrapper.getComponent(NTabs).props("value")).toBe("upload");
     expect(wrapper.getComponent(ZipPackageUploadCard).props("pluginId")).toBe("second");
     await chooseZip(wrapper, zipFile("tags: [one, two]"));
-    expect(wrapper.text()).toContain("插件标签不能超过 1 个");
-    await chooseZip(wrapper);
+    expect(wrapper.text()).toContain("metadata_tags_warning");
     await clickUpload(wrapper);
     expect(wrapper.emitted("upload")).toHaveLength(1);
     await wrapper.setProps({ uploadFailure: { pluginId: zip.id, error: diagnostics } });

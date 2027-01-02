@@ -360,6 +360,39 @@ describe("metadata contract", () => {
       expect((await check(metadata + "repo: " + repo)).issues).toEqual([]);
   });
 
+  it("downgrades tag-count overflow to a warning while retaining strict tag shape errors", async () => {
+    const overLimit = await check(metadata + 'tags: ["one", "two", "three"]\n', {
+      ...options,
+      maxPluginTags: 2,
+    });
+    expect(overLimit.valid).toBe(true);
+    expect(overLimit.issues).toEqual([
+      expect.objectContaining({
+        code: "metadata_tags_warning",
+        severity: "warning",
+        category: "metadata",
+        field: "tags",
+        message: "插件标签超过建议上限 2 个，不阻断发布",
+      }),
+    ]);
+
+    for (const tags of ["[]", "{}", '["ok", 1]', '["ok", "  "]']) {
+      const report = await check(metadata + "tags: " + tags + "\n", {
+        ...options,
+        maxPluginTags: 2,
+      });
+      expect(report.valid).toBe(false);
+      expect(report.issues).toEqual([
+        expect.objectContaining({
+          code: "metadata_tags_invalid",
+          severity: "error",
+          category: "metadata",
+          field: "tags",
+        }),
+      ]);
+    }
+  });
+
   it("counts author code points and checks raw controls and identity", async () => {
     const author = "𠮷".repeat(120);
     expect((await check(metadata.replace("Alice", author))).valid).toBe(true);

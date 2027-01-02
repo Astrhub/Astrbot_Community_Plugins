@@ -1,6 +1,8 @@
 """CDN whitelist transactions against PostgreSQL and a local quarantine store."""
 
 import asyncio
+import io
+import zipfile
 from contextlib import asynccontextmanager
 from email import policy
 from email.parser import BytesParser
@@ -205,6 +207,18 @@ async def queue_package(
     )
 
 
+def plugin_zip_with_tags(count: int) -> bytes:
+    source = io.BytesIO(plugin_zip())
+    output = io.BytesIO()
+    with zipfile.ZipFile(source) as original, zipfile.ZipFile(output, "w") as rewritten:
+        for member in original.infolist():
+            content = original.read(member)
+            if member.filename == "metadata.yaml":
+                content += f"tags: [{', '.join(f'tag{i}' for i in range(count))}]\n".encode()
+            rewritten.writestr(member, content)
+    return output.getvalue()
+
+
 async def assert_publication_delivery(db, repo, artifact_id, event_type, status):
     messages = []
 
@@ -329,6 +343,36 @@ def test_whitelist_publish_and_redelivery_against_postgres(tmp_path):
             await assert_publication_delivery(
                 db, repo, artifact["id"], "artifact_published", "已发布"
             )
+
+    asyncio.run(run())
+
+
+def test_whitelist_publish_allows_tags_above_site_limit(tmp_path):
+    async def run():
+        async with whitelist_market(tmp_path) as (_, repo, storage, worker):
+            artifact = await queue_package(
+                repo,
+                storage,
+                archive=plugin_zip_with_tags(12),
+            )
+            queued = await repo.get_artifact(artifact["id"])
+            assert queued is not None
+            path = tmp_path / "inspection.zip"
+            await storage.download_quarantine(queued["quarantine_key"], path)
+            inspection = inspect_whitelist_archive(
+                worker.prechecker,
+                path,
+                queued,
+                "v1.0.0",
+                max_plugin_tags=10,
+            )
+            assert inspection.metadata["tags"] == [f"tag{i}" for i in range(12)]
+            assert inspection.warnings == ("插件标签超过建议上限 10 个，不阻断发布",)
+
+            assert await worker.run_once() == 1
+            current = await repo.get_artifact(artifact["id"])
+            assert current is not None
+            assert current["publication_status"] == "published"
 
     asyncio.run(run())
 

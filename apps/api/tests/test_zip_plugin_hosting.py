@@ -756,8 +756,8 @@ def test_zip_key_validation_and_replay_before_dynamic_precheck(tmp_path):
         first = _submit(client, headers, raw, idempotency_key=key, category=" game ")
         assert first.status_code == 202, first.text
         store.state["options"]["MAX_PLUGIN_TAGS"] = "1"
-        invalid = _submit(client, headers, raw, idempotency_key="new")
-        assert invalid.status_code == 400 and invalid.json()["code"] == "metadata_tags_invalid"
+        limited = _submit(client, headers, raw, idempotency_key="new")
+        assert limited.status_code == 409 and limited.json()["code"] == "zip_pending_limit_reached"
         conflict = _submit(client, headers, raw, idempotency_key=key, category="other")
         assert conflict.status_code == 409 and conflict.json()["code"] == "idempotency_key_conflict"
         replay = _submit(client, headers, raw, idempotency_key=key, category="game")

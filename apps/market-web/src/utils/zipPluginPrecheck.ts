@@ -545,7 +545,16 @@ function validateMetadata(
     )
       error("metadata_tags_invalid", "tags", "metadata tags 必须是非空字符串组成的列表");
     else if (tags.length > maxTags)
-      error("metadata_tags_invalid", "tags", "插件标签不能超过 " + maxTags + " 个");
+      issues.push(
+        issue(
+          "metadata_tags_warning",
+          "warning",
+          "metadata",
+          "插件标签超过建议上限 " + maxTags + " 个，不阻断发布",
+          path,
+          "tags",
+        ),
+      );
   }
   if (social_link !== undefined && !validHttps(social_link))
     error(

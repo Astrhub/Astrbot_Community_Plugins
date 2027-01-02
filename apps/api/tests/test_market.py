@@ -3756,6 +3756,51 @@ def test_background_sync_respects_market_category_override(monkeypatch) -> None:
     assert locked["category_explicit"] is True
 
 
+def test_repo_patch_does_not_block_metadata_tags_over_site_limit(monkeypatch) -> None:
+    client = make_client()
+    login = client.get("/v1/auth/debug-login?login=alice")
+    app = client.app
+    app.state.settings = app.state.settings.with_updates(max_plugin_tags=1)
+    store = app.state.store
+    owner = store.get_user_by_id(login.json()["user"]["id"])
+    assert owner is not None
+    plugin = store.submit_plugin(
+        owner,
+        plugin_payload(
+            name="astrbot_plugin_repo_sync_tags",
+            repo="https://github.com/alice/astrbot_plugin_repo_sync_tags",
+        ),
+    )
+
+    async def fake_safe_fetch(*args, **kwargs):
+        return {
+            "tags": ["one", "two"],
+            "version": "v1.0.0",
+            "_has_root_main_py": True,
+        }
+
+    monkeypatch.setattr(main_module, "safe_fetch_plugin_github_metadata", fake_safe_fetch)
+
+    response = client.patch(
+        f"/v1/plugins/{plugin['id']}",
+        json={"repo": "https://github.com/alice/astrbot_plugin_repo_sync_tags_v2"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["tags"] == ["one", "two"]
+
+    combined = client.patch(
+        f"/v1/plugins/{plugin['id']}",
+        json={
+            "repo": "https://github.com/alice/astrbot_plugin_repo_sync_tags_v3",
+            "tags": ["only-one"],
+        },
+    )
+
+    assert combined.status_code == 200, combined.text
+    assert combined.json()["tags"] == ["one", "two"]
+
+
 def test_submission_and_repo_patch_respect_market_category_precedence(monkeypatch) -> None:
     client = make_client()
     client.get("/v1/auth/debug-login?login=alice")

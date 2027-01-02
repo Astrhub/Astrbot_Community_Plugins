@@ -2519,9 +2519,9 @@ def register_routes(app: FastAPI) -> None:
                 fetched_metadata["category_source"] = "user"
                 fetched_metadata["category_explicit"] = False
             patch.update(fetched_metadata)
-        if "tags" in patch:
+        if "tags" in payload.model_fields_set:
             validate_plugin_tag_count(
-                patch.get("tags") or [],
+                payload.tags or [],
                 await runtime_settings_for_app(request.app),
             )
         if category_in_patch:

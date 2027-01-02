@@ -298,7 +298,7 @@ create_app(settings, store)
 ### 双层配置模型
 
 - **静态环境层**：`.env` 与系统环境变量承载基础设施连接（`DATABASE_URL`、`REDIS_URL`、`MARKET_STORAGE_MODE`、`LOCAL_DATA_PATH`）、密钥（如 `GITHUB_CLIENT_SECRET`）和启动期安全开关（`ENABLE_DEV_AUTH`、`COOKIE_SECURE`）。
-- **运行时配置层**：站点展示、GitHub OAuth 公开参数、市场功能开关与邮件参数保存在持久化配置表（`market_options` / 本地 `options`）中，由核心管理员通过 `/v1/admin/settings` 热更新，并通过 `runtime_settings_for_app()` 覆盖环境层同名项，无需重启进程。标签数量上限 `max_plugin_tags` 的有效范围是 1–50、默认 8，环境变量或已存配置中小于 1 的值按 1 生效、大于 50 的值按 50 生效，预览截断与提交、编辑校验使用同一个上限；`/v1/site` 的 `market` 同时公开该上限和 `plugin_auto_approve_enabled`；`auth.terms_revision` 是生效登录协议与服务条款的摘要，`/v1/site` 与 `GET/PUT /v1/admin/settings` 返回同一个值。
+- **运行时配置层**：站点展示、GitHub OAuth 公开参数、市场功能开关与邮件参数保存在持久化配置表（`market_options` / 本地 `options`）中，由核心管理员通过 `/v1/admin/settings` 热更新，并通过 `runtime_settings_for_app()` 覆盖环境层同名项，无需重启进程。标签数量上限 `max_plugin_tags` 的有效范围是 1–50、默认 8，环境变量或已存配置中小于 1 的值按 1 生效、大于 50 的值按 50 生效，表单预览截断与显式提交、编辑校验使用同一个上限，仓库 `metadata.yaml` 预检超量只记录告警；`/v1/site` 的 `market` 同时公开该上限和 `plugin_auto_approve_enabled`；`auth.terms_revision` 是生效登录协议与服务条款的摘要，`/v1/site` 与 `GET/PUT /v1/admin/settings` 返回同一个值。
 
 ### 首次启动热切换
 

@@ -181,8 +181,7 @@ describe("owner source review", () => {
     expect(wrapper.get<HTMLInputElement>('input[type="file"]').element.disabled).toBe(true);
     await wrapper.setProps({ plugin: { ...plugin, hosting_mode: "zip" } });
     await chooseZip(wrapper, zipFile("tags: [a, b]"));
-    expect(wrapper.text()).toContain("插件标签不能超过 1 个");
-    await chooseZip(wrapper);
+    expect(wrapper.text()).toContain("metadata_tags_warning");
     for (const [i, reason] of ["连接中断", "业务失败", "服务端作者不匹配"].entries()) {
       await clickUpload(wrapper, "上传新 ZIP 重审");
       await vi.waitFor(() => expect(wrapper.text()).toContain(reason));
