@@ -15,6 +15,7 @@ from packaging.utils import canonicalize_name
 
 from .external_review_contract import (
     ADVISORY_OPTIONAL_CHECKS,
+    AdvisoryCheckResult,
     ArchiveVerifyCheck,
     CheckId,
     DecisionModelCheck,
@@ -37,7 +38,7 @@ from .external_review_contract import (
     YaraOfflineCheck,
 )
 from .metadata_runtime import MINIMUM_STAGE, SHADOW_STAGE, SHADOW_TOOL
-from .models import is_framework_baseline_dependency_finding, risk_rank
+from .models import ReviewRunType, is_framework_baseline_dependency_finding, risk_rank
 from .policy import ReviewPolicyV1, is_declaration_free_policy, policy_is_external_compatible
 from .redaction import redact_llm_text
 
@@ -266,6 +267,8 @@ def materialize_review_report(
             run_lookup[(CheckId.PYRIGHT_TYPECHECK, "")] = run
             continue
 
+    for check in report.advisory_checks or ():
+        runs.append(_materialize_advisory_check(check=check, report=report))
     decision_check = next(
         (check for check in report.checks if isinstance(check, DecisionModelCheck)), None
     )
@@ -1458,6 +1461,38 @@ def _materialize_pyright_check(
         summary=_check_summary("pyright_typecheck", outcome, error_code),
         error_code=error_code,
         tool_name="pyright",
+        tool_version=check.version,
+        input_sha256=report.archive_sha256,
+        output_sha256=_canonical_sha256(raw_result),
+        coverage=coverage,
+        raw_result=raw_result,
+    )
+
+
+def _materialize_advisory_check(
+    *,
+    check: AdvisoryCheckResult,
+    report: ReviewReport,
+) -> dict[str, Any]:
+    status, outcome, complete, error_code = _map_check_status(check.status, check.reason)
+    raw_result = check.model_dump(mode="json")
+    coverage = {
+        "advisory_check_id": check.id,
+        "stage_name": "advisory",
+        "status": check.status.value,
+        "outcome": outcome,
+        "complete": complete,
+        "duration_ms": check.duration_ms,
+        "error_code": error_code,
+    }
+    return _base_run_dict(
+        report=report,
+        run_type=ReviewRunType.LLM_SUMMARY.value,
+        stage_key=f"advisory:{check.id}",
+        status=status,
+        summary=_check_summary(f"advisory:{check.id}", outcome, error_code),
+        error_code=error_code,
+        tool_name="external_advisory",
         tool_version=check.version,
         input_sha256=report.archive_sha256,
         output_sha256=_canonical_sha256(raw_result),

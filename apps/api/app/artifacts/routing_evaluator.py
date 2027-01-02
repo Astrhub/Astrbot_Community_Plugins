@@ -18,6 +18,7 @@ from .metadata_runtime import (
 from .models import (
     FindingSeverity,
     ReviewStatus,
+    ReviewRunType,
     is_framework_baseline_dependency_finding,
     risk_rank,
 )
@@ -119,6 +120,7 @@ class RoutingEvaluator:
             if str(item.get("policy_version_id") or "") == policy_id
             and not _is_shadow_run(item)
             and not _is_pyright_side_run(item)
+            and not _is_advisory_run(item)
         ]
         current_run_ids = {str(item.get("id") or "") for item in current_runs}
         selection = precheck_selection(current_runs, policy_id)
@@ -340,6 +342,13 @@ class RoutingEvaluator:
         )
 
 
+def _is_advisory_run(run: Mapping[str, Any]) -> bool:
+    if str(run.get("type") or "") != ReviewRunType.LLM_SUMMARY.value:
+        return False
+    coverage = _as_mapping(run.get("coverage"))
+    return str(coverage.get("stage_name") or "") == "advisory"
+
+
 def _is_pyright_side_run(run: Mapping[str, Any]) -> bool:
     return str(run.get("type") or "") == "pyright_typecheck"
 
@@ -455,7 +464,7 @@ def _declaration_free_unit_results(
     policy: ReviewPolicyV1,
     runs: Sequence[Mapping[str, Any]],
 ) -> tuple[tuple[RoutingUnitResult, ...], tuple[str, ...]]:
-    """Collect baseline required units plus every non-shadow, non-pyright external check run."""
+    """Collect required units plus non-shadow, non-pyright, non-advisory external check runs."""
     values: list[RoutingUnitResult] = []
     missing: list[str] = []
     seen_keys: set[tuple[str, str]] = set()
@@ -473,7 +482,7 @@ def _declaration_free_unit_results(
     latest_extra_by_key: dict[tuple[str, str], Mapping[str, Any]] = {}
     for run in runs:
         run_type = str(run.get("type") or "")
-        if run_type in {"precheck", "routing", "pyright_typecheck"}:
+        if run_type in {"precheck", "routing", "pyright_typecheck"} or _is_advisory_run(run):
             continue
         coverage = _as_mapping(run.get("coverage"))
         stage_name = str(coverage.get("stage_name") or run_type)

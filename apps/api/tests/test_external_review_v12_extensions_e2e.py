@@ -1764,3 +1764,87 @@ def test_e2e_p2_legacy_osv_attribution_omitted_on_http_and_postgres(
             ArtifactDetailResponse.model_validate(detail_resp.json())
 
     asyncio.run(scenario())
+
+
+def test_e2e_unknown_advisory_check_persists_on_postgres(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario() -> None:
+        async with open_e2e_harness(tmp_path, monkeypatch) as h:
+            await h.activate_compatible_policy(policy_payload=_policy_payload())
+            _, artifact, _ = await h.register_and_upload(
+                version="v1.0.0", main_source=_MULTILINE_SAFE_SOURCE
+            )
+            artifact_id = artifact["id"]
+            request = await h.drive_to_dispatched(artifact_id)
+            state = h.peer.get_request_state(request["request_id"])
+            assert state is not None
+            _, main_sha = await _first_py_file(h, artifact_id)
+
+            report = build_outcome_report(
+                "clean_pass",
+                request=state.request,
+                scope="full",
+                sequence=2,
+                now=h.clock.now(),
+                finding_file_sha256=main_sha,
+            )
+            data = report.model_dump(mode="json")
+            data["advisory_checks"] = [
+                {
+                    "id": "future_check_v2",
+                    "status": "completed",
+                    "duration_ms": 10,
+                    "version": "future-check-2.0",
+                    "reason": "",
+                    "evidence": {
+                        "provider": "private-provider-name",
+                        "prompt": "private prompt content",
+                        "summary": "future check completed",
+                    },
+                }
+            ]
+            report = ReviewReport.model_validate(data)
+
+            callback = await h.peer.send_callback(
+                report,
+                request_id=request["request_id"],
+                attempt=1,
+                sequence=2,
+                timestamp_override=_wall_ts(),
+            )
+            assert callback.status_code == 200, callback.text
+            assert callback.json()["applied"] is True, callback.text
+            await h.run_jobs_until_idle()
+
+            runs = await h.worker_repo.list_review_runs(artifact_id, include_shadow=True)
+            advisory_runs = [
+                run
+                for run in runs
+                if run["type"] == "llm_summary" and run["coverage"].get("stage_name") == "advisory"
+            ]
+            assert len(advisory_runs) == 1
+            advisory_run = advisory_runs[0]
+            assert advisory_run["coverage"]["advisory_check_id"] == "future_check_v2"
+            assert advisory_run["raw_result"]["evidence"]["provider"] == ("private-provider-name")
+            assert advisory_run["raw_result"]["evidence"]["prompt"] == ("private prompt content")
+
+            async with httpx.AsyncClient(
+                base_url=h.market.base_url,
+                cookies=h.cookies["developer"],
+                trust_env=False,
+                timeout=10.0,
+            ) as client:
+                response = await client.get(f"/v1/artifacts/{artifact_id}/runs")
+
+            assert response.status_code == 200, response.text
+            runs_model = ReviewRunListResponse.model_validate(response.json())
+            public_run = next(
+                item for item in runs_model.items if item.id == str(advisory_run["id"])
+            )
+            assert public_run.advisory is True
+            assert public_run.label == "自动审查建议"
+            assert "private-provider-name" not in response.text
+            assert "private prompt content" not in response.text
+
+    asyncio.run(scenario())

@@ -260,6 +260,66 @@ def _completed_ocr_report() -> dict[str, Any]:
     return report
 
 
+def _advisory_check_payload(**overrides: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "id": "future_check_v2",
+        "status": "completed",
+        "duration_ms": 120,
+        "version": "future-check-2.0",
+        "reason": "",
+        "evidence": {"summary": "bounded"},
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_unknown_advisory_check_is_outside_coverage_buckets() -> None:
+    report = _completed_report()
+    report["advisory_checks"] = [_advisory_check_payload()]
+
+    parsed = contract.ReviewReport.model_validate(report)
+
+    assert parsed.advisory_checks is not None
+    assert parsed.advisory_checks[0].id == "future_check_v2"
+    coverage = parsed.coverage
+    assert coverage is not None
+    buckets = (
+        coverage.completed
+        + coverage.blocked
+        + coverage.skipped
+        + coverage.degraded
+        + coverage.failed
+    )
+    assert "future_check_v2" not in {item.value for item in buckets}
+    assert coverage.complete is True
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"id": ""},
+        {"id": "future check"},
+        {"status": "completed", "reason": "unexpected_reason"},
+        {"status": "degraded", "reason": ""},
+        {
+            "evidence": {
+                "text": "x" * (contract.MAX_ADVISORY_EVIDENCE_TEXT_LENGTH + 1),
+            }
+        },
+        {"evidence": {"a": {"b": {"c": {"d": {"e": "too-deep"}}}}}},
+    ],
+)
+def test_advisory_check_envelope_rejects_invalid_or_unbounded_values(
+    changes: dict[str, Any],
+) -> None:
+    report = _completed_report()
+    payload = _advisory_check_payload(**changes)
+    report["advisory_checks"] = [payload]
+
+    with pytest.raises(ValidationError):
+        contract.ReviewReport.model_validate(report)
+
+
 def test_runtime_targets_must_pair_checks_and_match_coverage() -> None:
     report = _completed_report()
     del report["checks"][8]

@@ -1,5 +1,51 @@
 {
   "$defs": {
+    "AdvisoryCheckResult": {
+      "additionalProperties": false,
+      "description": "One bounded check result that never participates in review gates.",
+      "properties": {
+        "duration_ms": {
+          "default": 0,
+          "maximum": 7200000,
+          "minimum": 0,
+          "title": "Duration Ms",
+          "type": "integer"
+        },
+        "evidence": {
+          "additionalProperties": true,
+          "description": "Bounded JSON evidence: at most 16 KiB, depth 4, 128 values and 1024 characters per text value.",
+          "maxProperties": 32,
+          "title": "Evidence",
+          "type": "object"
+        },
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "reason": {
+          "default": "",
+          "title": "Reason",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/CheckStatus"
+        },
+        "version": {
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "status",
+        "version",
+        "evidence"
+      ],
+      "title": "AdvisoryCheckResult",
+      "type": "object"
+    },
     "ArchiveVerifyCheck": {
       "additionalProperties": false,
       "properties": {
@@ -2017,6 +2063,22 @@
   "additionalProperties": false,
   "description": "Callback and status body; a terminal report is the final sequence of a request.",
   "properties": {
+    "advisory_checks": {
+      "anyOf": [
+        {
+          "items": {
+            "$ref": "#/$defs/AdvisoryCheckResult"
+          },
+          "maxItems": 32,
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Advisory Checks"
+    },
     "archive_sha256": {
       "title": "Archive Sha256",
       "type": "string"
