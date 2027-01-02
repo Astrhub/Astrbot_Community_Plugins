@@ -1002,7 +1002,16 @@ def _validate_metadata(
         ):
             error("metadata_tags_invalid", "tags", "metadata tags 必须是非空字符串组成的列表")
         elif max_plugin_tags is not None and len(tags) > max_plugin_tags:
-            error("metadata_tags_invalid", "tags", f"插件标签不能超过 {max_plugin_tags} 个")
+            issues.append(
+                PrecheckIssue(
+                    "metadata_tags_warning",
+                    "warning",
+                    "metadata",
+                    f"插件标签超过建议上限 {max_plugin_tags} 个，不阻断发布",
+                    path,
+                    "tags",
+                )
+            )
     link = metadata.get("social_link")
     if "social_link" in metadata and not _valid_https_url(link):
         error(

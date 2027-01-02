@@ -411,10 +411,21 @@ def test_optional_fields_and_compatibility_warnings(inspect_zip):
         "metadata_tags_invalid",
         "metadata_social_link_invalid",
     } <= codes(report)
-    for tags in ("invalid", "[a, '  ']", "[a, b]"):
+    for tags in ("invalid", "[1]", "[a, '  ']"):
         assert codes(inspect_zip(flat(META + f"tags: {tags}"), max_plugin_tags=1)) == {
             "metadata_tags_invalid"
         }
+    report = inspect_zip(flat(META + "tags: [a, b]"), max_plugin_tags=1)
+    assert report.valid and report.result is not None
+    assert codes(report) == {"metadata_tags_warning"}
+    warning = report.issues[0]
+    assert (
+        warning.severity == "warning"
+        and warning.category == "metadata"
+        and warning.field == "tags"
+        and warning.message == "插件标签超过建议上限 1 个，不阻断发布"
+    )
+    assert report.result.warnings == (warning.message,)
     for field in ("views", "pages"):
         report = inspect_zip(
             flat(
@@ -656,9 +667,18 @@ def test_precheck_no_persistence_and_cleanup(tmp_path, monkeypatch, enabled):
         assert valid.json()["structure"]["has_root_main_py"]
         assert set(valid.headers["cache-control"].split(", ")) == {"private", "no-store"}
         bad = post(client, flat(META + "tags: [a, b]"))
-        assert (
-            not bad.json()["valid"] and bad.json()["issues"][0]["code"] == "metadata_tags_invalid"
-        )
+        assert bad.json()["valid"]
+        assert bad.json()["issues"] == [
+            {
+                "code": "metadata_tags_warning",
+                "severity": "warning",
+                "category": "metadata",
+                "message": "插件标签超过建议上限 1 个，不阻断发布",
+                "path": "metadata.yaml",
+                "field": "tags",
+                "hint": "",
+            }
+        ]
         assert not post(client, b"corrupt").json()["valid"]
         invalid = post(client, filename="test.zip.txt")
         assert invalid.status_code == 400 and invalid.json()["code"] == "invalid_zip_filename"
@@ -909,7 +929,7 @@ def test_runtime_precheck_checks_identity_and_tag_limit(tmp_path, source_type, d
             assert run["status"] == "failed" and not repository.jobs
             assert {issue["field"]: issue["code"] for issue in run["raw_result"]["issues"]} == {
                 "name": "plugin_identity_mismatch",
-                "tags": "metadata_tags_invalid",
+                "tags": "metadata_tags_warning",
                 **(
                     {"author": "plugin_identity_mismatch"}
                     if zip_hosted

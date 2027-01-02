@@ -150,7 +150,7 @@ GitHub App 的 Client Secret、RSA 私钥和 Webhook Secret 只从部署环境�
 
 - **插件名校验**：必须符合 `astrbot_plugin_*` 命名格式。
 - **仓库地址校验**：必须为受支持 OAuth Git 平台（`github.com`、`gitlab.com`、`gitee.com`、`atomgit.com` / `gitcode.com`、`gitea.com`）的公开 HTTPS 仓库地址；社区模式下提交者必须通过对应平台 OAuth 或 GitHub App 安装证明仓库维护权限并写入 `market_git_repository_bindings`，本地单进程模式下仅管理员在不启用 CDN 时可直填白名单内的公开仓库地址。
-- **分类与标签限制**：插件分类必须在官方白名单内，标签数量受 `MAX_PLUGIN_TAGS`（默认 8）限制。
+- **分类与标签限制**：插件分类必须在官方白名单内，表单显式提交或编辑时，标签数量受 `MAX_PLUGIN_TAGS`（默认 8）限制；`metadata.yaml` 中格式合法但超过该上限的标签只产生 `metadata_tags_warning` 预检告警，不阻断白名单直发、普通预检、手工 ZIP 上传、作者重审或仓库元数据同步。
 - **Markdown 与预览清洗**：前端先通过 `marked` 渲染 Markdown，再由 `DOMPurify` 清洗输出，并在写入 `v-html` 前再次执行最终 `DOMPurify` 门禁；图片预览强制校验 `http(s)://` 协议。
 - **海外媒体与头像受限代理**：服务端仅对已登记的海外平台（`GitLab.com`、`Gitea`）插件 Logo（`/v1/plugins/{id}/logo`）、README 仓库内图片（`/v1/plugins/{id}/readme-asset`）与白名单海外头像域名（`/v1/authors/{username}/avatar`、`/v1/me/avatar`）提供代理；国内平台（Gitee / AtomGit）保持浏览器直连并设置 `referrerpolicy="no-referrer"`，GitHub 沿用既有 jsDelivr / raw 规则。代理接口不接受任意 URL，强制校验仓库内相对路径、文件大小上限与栅格图片魔数（仅放行 PNG/JPEG/GIF/WebP/AVIF，拒绝 SVG/HTML），并输出 `X-Content-Type-Options: nosniff`。
 - **评论软删除**：删除根评论会同时隐藏其下回复（通过 `deleted` 标记与部分索引 `WHERE deleted = false` 实现），保留服务端审计记录。
@@ -204,6 +204,6 @@ GitHub App 的 Client Secret、RSA 私钥和 Webhook Secret 只从部署环境�
 - API Key 明文单次返回、`sk-ah-` 前缀与 `scopes` 权限校验。
 - `/v1/setup` 失败不写 `.env`、初始化完成后自动关闭以及进程内存储热切换。
 - GitHub OAuth `state` 校验、本地回环回调拒绝、短期加密授权凭据吊销与发布前仓库身份复核。
-- 插件命名空间冲突、评论软删除、点赞唯一约束、分类白名单与标签数量上限。
+- 插件命名空间冲突、评论软删除、点赞唯一约束、分类白名单与表单标签数量上限。
 - OpenAPI 分级文档的 `components` 引用闭包裁剪、`/v1/auth/debug-login` 与外部审查内部端点文档隐藏，以及公开插件接口的字段白名单过滤。
 - External Review Protocol v1.2 双向 Ed25519 签名验证、Redis Nonce 防重放、时间偏差拒绝、绑定包流式下载隔离与 `ARTIFACT_REVIEW_MAINTENANCE` 维护开关。

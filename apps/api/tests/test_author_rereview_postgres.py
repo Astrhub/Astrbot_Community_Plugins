@@ -1130,7 +1130,7 @@ def test_git_hosting_upload_relists_same_archive_after_generation_change(tmp_pat
     asyncio.run(run())
 
 
-def test_git_refresh_rejects_current_tag_limit_during_sync(tmp_path):
+def test_git_refresh_allows_current_tag_limit_during_sync(tmp_path):
     async def run():
         async with market(tmp_path) as m:
             origin, old = await m.add()
@@ -1147,9 +1147,11 @@ def test_git_refresh_rejects_current_tag_limit_during_sync(tmp_path):
 
             response = await m.call(old)
 
-            assert response.status_code == 400, response.text
-            assert response.json()["code"] == "metadata_tags_invalid"
+            assert response.status_code == 202, response.text
+            result = response.json()
+            assert result["outcome"] == "new_candidate"
+            assert result["normalized_version"] == "2.0.0"
             assert origin.downloads == 1
-            assert await m.db.fetchval("SELECT count(*) FROM plugin_artifacts") == 1
+            assert await m.db.fetchval("SELECT count(*) FROM plugin_artifacts") == 2
 
     asyncio.run(run())

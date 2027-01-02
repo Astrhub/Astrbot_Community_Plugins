@@ -29,9 +29,9 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function card(serverPrecheck?: (file: File) => Promise<ZipPrecheckReport>) {
+function card(serverPrecheck?: (file: File) => Promise<ZipPrecheckReport>, maxPluginTags = 20) {
   const wrapper = mount(ZipPackageUploadCard, {
-    props: { mode: "create-zip", serverPrecheck },
+    props: { mode: "create-zip", serverPrecheck, maxPluginTags },
     attachTo: document.body,
   });
   mounted.push(() => wrapper.unmount());
@@ -260,6 +260,16 @@ describe("ZipPackageUploadCard", () => {
     expect(button(submit).element.disabled).toBe(true);
     expect(wrapper.emitted("fileUpdated")).toEqual([[original]]);
     expect(wrapper.emitted("submit")).toBeUndefined();
+  });
+
+  it("keeps a tag-count warning non-blocking for ZIP submission", async () => {
+    const { wrapper, choose, click, button } = card(undefined, 1);
+    const input = plugin(metadata.replace('tags: ["A,B"]', 'tags: ["A", "B"]'));
+    await choose(input);
+    expect(wrapper.text()).toContain("metadata_tags_warning");
+    expect(button(submit).element.disabled).toBe(false);
+    await click(submit);
+    expect(wrapper.emitted("submit")?.[0][0]).toBe(input);
   });
 
   it("discards a stale service response instead of submitting the new selection", async () => {
